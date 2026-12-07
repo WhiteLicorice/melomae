@@ -124,7 +124,8 @@ The validator rejects any other status value.
 | 59 | [Give the engine lock its real reason](mvp/59-give-the-engine-lock-its-real-reason.md) | TODO | 46 |
 | 60 | [Print the chunk the fixed peak uses](mvp/60-print-the-chunk-the-fixed-peak-uses.md) | TODO | 46 |
 | 61 | [Compare the four-minute peak with its total](mvp/61-compare-the-four-minute-peak-with-its-total.md) | TODO | 46 |
-| 62 | [Fetch ONNX Runtime from a live source](mvp/62-fetch-onnx-runtime-from-a-live-source.md) | TODO | — |
+| 62 | [Fetch ONNX Runtime from a live source](mvp/62-fetch-onnx-runtime-from-a-live-source.md) | DONE | — |
+| 63 | [Move to ONNX Runtime 1.31 and ort rc.15](mvp/63-move-to-onnx-runtime-1-31-and-ort-rc-15.md) | DONE | 62 |
 
 ## Phase 2 — Metadata, triage, and provenance
 
@@ -271,6 +272,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-067 | [Typecheck the Vite configuration files in the gate](backlog/B-067-typecheck-the-vite-configuration-files-in-the-gate.md) | TODO | 00 |
 | B-068 | [Put a timeout on the pinned downloads](backlog/B-068-put-a-timeout-on-the-pinned-downloads.md) | TODO | 00 |
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
+| B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | TODO | 46, 63 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 

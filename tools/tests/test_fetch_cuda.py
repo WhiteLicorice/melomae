@@ -1,0 +1,126 @@
+"""Tests for the CUDA ONNX Runtime fetch script.
+
+These tests never touch the network.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import zipfile
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "fetch_cuda.py"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location("fetch_cuda", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_pin_names_the_microsoft_cuda_12_gpu_nuget_package() -> None:
+    module = load_module()
+    version = module.ORT_TAG.lstrip("v")
+    assert module.ORT_ASSET == f"microsoft.ml.onnxruntime.gpu.windows.{version}.nupkg"
+    # From 1.27 the nuget.org GPU package is a CUDA 13 build. The CUDA 12 build that
+    # the pinned NVIDIA wheels and `ort`'s CUDA 12 preload match is on Microsoft's
+    # `onnxruntime-cuda-12` feed (task 62).
+    assert module.ORT_URL == (
+        "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/"
+        f"nuget/v3/flat2/microsoft.ml.onnxruntime.gpu.windows/{version}/{module.ORT_ASSET}"
+    )
+    assert version.startswith("1.31")
+    assert module.CUDA_MAJOR == 12
+
+
+def test_the_win_x64_libraries_of_a_nuget_package_are_flattened(tmp_path: Path) -> None:
+    module = load_module()
+    package = tmp_path / "package.nupkg"
+    with zipfile.ZipFile(package, "w") as handle:
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", "x64 runtime")
+        handle.writestr("runtimes/win-x64/native/onnxruntime_providers_cuda.dll", "x64 cuda")
+        handle.writestr("runtimes/win-x64/native/onnxruntime.lib", "import library")
+        handle.writestr("runtimes/win-arm64/native/onnxruntime.dll", "arm64 runtime")
+    dest = tmp_path / "lib"
+    dest.mkdir()
+
+    module.extract_libraries(package, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == [
+        "onnxruntime.dll",
+        "onnxruntime_providers_cuda.dll",
+    ]
+    # Another platform's library of the same name must never replace the x64 one.
+    assert (dest / "onnxruntime.dll").read_text(encoding="utf-8") == "x64 runtime"
+
+
+def test_extract_libraries_skips_other_platforms_regardless_of_case_or_separators(
+    tmp_path: Path,
+) -> None:
+    module = load_module()
+    package = tmp_path / "package.nupkg"
+    with zipfile.ZipFile(package, "w") as handle:
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", "x64 runtime")
+        handle.writestr("Runtimes/win-arm64/native/onnxruntime.dll", "arm64 mixed case")
+        handle.writestr("runtimes\\win-arm64\\native\\onnxruntime.dll", "arm64 backslash")
+        handle.writestr("nested/runtimes/win-arm64/native/onnxruntime.dll", "arm64 nested")
+        handle.writestr("runtimes/win-x64/native/..\\escaped.dll", "traversal")
+    dest = tmp_path / "lib"
+    dest.mkdir()
+
+    module.extract_libraries(package, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == ["onnxruntime.dll"]
+    assert (dest / "onnxruntime.dll").read_text(encoding="utf-8") == "x64 runtime"
+    assert not any(path.name == "escaped.dll" for path in tmp_path.rglob("*"))
+
+
+def test_is_complete_requires_both_the_runtime_and_the_cuda_provider(tmp_path: Path) -> None:
+    module = load_module()
+    tag_dir = tmp_path / "cuda" / module.TAG
+    lib_dir = tag_dir / "lib"
+    lib_dir.mkdir(parents=True)
+    (tag_dir / module.COMPLETE_MARKER).write_text("done\n", encoding="utf-8")
+    (lib_dir / module.RUNTIME_NAME).write_bytes(b"runtime")
+
+    assert not module.is_complete(tag_dir), "a cache missing the CUDA provider must not be complete"
+
+    (lib_dir / module.PROVIDER_NAME).write_bytes(b"provider")
+    assert module.is_complete(tag_dir)
+
+
+def test_fetch_archive_reuses_matching_cache_and_rejects_mismatch_without_replacing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import hashlib
+    import pytest
+
+    module = load_module()
+    archives = tmp_path / "archives"
+    monkeypatch.setattr(module, "ARCHIVE_DIR", archives)
+
+    payload = b"valid archive bytes"
+    digest = hashlib.sha256(payload).hexdigest()
+    cached = module.fetch_archive("pkg.nupkg", "stub", digest, fetch=lambda url: payload)
+    assert cached == archives / "pkg.nupkg"
+    assert cached.read_bytes() == payload
+
+    # Matching cached archive is reused without calling fetch again.
+    def explode(url: str) -> bytes:
+        raise AssertionError("a matching cached archive must not download again")
+
+    assert module.fetch_archive("pkg.nupkg", "stub", digest, fetch=explode) == cached
+
+    # A mismatch against a new file leaves no archive or staging file behind.
+    with pytest.raises(module.ChecksumError):
+        module.fetch_archive("bad.nupkg", "stub", "0" * 64, fetch=lambda url: b"corrupt")
+    assert sorted(path.name for path in archives.iterdir()) == ["pkg.nupkg"]
+
+    # A mismatch against a stale existing file leaves the previous file untouched instead of
+    # overwriting or deleting it before the new download is verified.
+    with pytest.raises(module.ChecksumError):
+        module.fetch_archive("pkg.nupkg", "stub", "f" * 64, fetch=lambda url: b"corrupt")
+    assert sorted(path.name for path in archives.iterdir()) == ["pkg.nupkg"]
+    assert cached.read_bytes() == payload
