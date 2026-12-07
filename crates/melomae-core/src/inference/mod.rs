@@ -561,11 +561,10 @@ enum RuntimeState {
 ///
 /// A path that is not a file returns [`InferenceError::Runtime`] before ONNX
 /// Runtime is touched, so the caller can correct it. After ONNX Runtime itself
-/// fails, the failure is remembered. Every later call returns the same
-/// [`InferenceError::Runtime`] and never touches ONNX Runtime again. `ort`
-/// 2.0.0-rc.15 marks its dylib slot as used even when a load fails, so a second
-/// load reads uninitialized data and aborts the process. Restart the process to
-/// retry the load after a failure.
+/// fails, the failure is remembered for the rest of the process so later calls
+/// return the same [`InferenceError::Runtime`] deterministically without
+/// re-entering dynamic library or environment initialization. Restart the
+/// process to retry the load after a failure.
 pub fn init_runtime(library: &Path) -> Result<(), InferenceError> {
     runtime_environment(library).map(|_| ())
 }

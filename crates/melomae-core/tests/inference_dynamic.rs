@@ -79,4 +79,11 @@ fn e2e_inference_loads_the_runtime_from_a_caller_given_library() {
         }
         RestoreOutcome::Cancelled => panic!("the run must not cancel"),
     }
+
+    // `ort` 2.0.0-rc.15 allows at most one Environment per process. Loading a
+    // second backend must reuse the cached Environment instead of calling
+    // `EnvironmentBuilder::build` again.
+    let second = load_onnx_backend(setup::ort_library(), &model_path)
+        .expect("loading a second backend must reuse the process environment");
+    drop(second);
 }

@@ -115,9 +115,14 @@ def extract(archive: Path, dest: Path, rid: str) -> None:
     native = f"runtimes/{rid}/native/"
     with zipfile.ZipFile(archive) as handle:
         for member in handle.infolist():
-            name = member.filename
-            if name.startswith(native) and not member.is_dir() and "/" not in name[len(native):]:
-                target = lib / name[len(native):]
+            if member.is_dir():
+                continue
+            name = member.filename.replace("\\", "/")
+            if name.startswith(native):
+                leaf = name[len(native) :]
+                if "/" in leaf or leaf in ("", ".", ".."):
+                    continue
+                target = lib / leaf
             elif name in DOCUMENTS:
                 target = folder / name
             else:
@@ -160,7 +165,16 @@ def install(
 
         unpacked = staging / "unpacked"
         unpacked.mkdir()
-        extract(archive, unpacked, rid or platform_rid())
+        chosen_rid = rid or platform_rid()
+        extract(archive, unpacked, chosen_rid)
+        if library(unpacked) is None:
+            raise RuntimeError(
+                f"{asset_name} did not provide a shared library for {chosen_rid}"
+            )
+        folder = unpacked / f"onnxruntime-{chosen_rid}-{VERSION}"
+        for document in DOCUMENTS:
+            if not (folder / document).is_file():
+                raise RuntimeError(f"{asset_name} did not provide {document}")
         (unpacked / COMPLETE_MARKER).write_text(f"{asset_name}\n{expected_sha256}\n", encoding="utf-8")
 
         if tag_dir.exists():
@@ -177,6 +191,8 @@ def main() -> int:
     url = f"{BASE_URL}/{asset_name}"
     tag_dir = install(TAG_DIR, asset_name, expected_sha256, url=url)
     shared = library(tag_dir)
+    if shared is None:
+        raise RuntimeError(f"ONNX Runtime library missing from {tag_dir}")
     print(f"onnxruntime ready: {shared}")
     return 0
 

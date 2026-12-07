@@ -34,7 +34,7 @@ Two pins:
    table "CUDA 12.x", checked 2026-10-14. The pinned wheels are CUDA 12.9 and
    cuDNN 9.27.
 
-The wheels publish a SHA-256, and task 62 measured the package's. The script checks the SHA-256
+The wheels publish a SHA-256, and task 63 measured the package's. The script checks the SHA-256
 of every archive before it extracts, and it leaves no partial folder when a check
 fails. It is idempotent: when the pinned build is already installed it does
 nothing. Standard library only. It never writes outside `.cache/cuda`.
@@ -46,12 +46,13 @@ the tests and the measurements.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import sys
 import tempfile
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # The CUDA major the engine preloads on Windows (`CUDA_DYLIBS` in
 # `crates/melomae-core/src/inference/onnx.rs`: cudart64_12, cublasLt64_12, cublas64_12,
@@ -148,24 +149,36 @@ def fetch_archive(file_name: str, url: str, expected_sha256: str, *, fetch=downl
     """Return the pinned archive, downloading it into the archive cache on first use.
 
     An archive whose SHA-256 already matches is reused, so a re-run after a failure
-    does not download gigabytes again. A mismatch removes the file, so a partial or
-    corrupt archive is never reused.
+    does not download gigabytes again. Downloads stage into a temporary file before
+    replacing the cache entry, so a mismatch or interrupt never leaves a partial or
+    corrupt archive in place.
     """
     ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
     target = ARCHIVE_DIR / file_name
     if target.is_file() and sha256_of(target) == expected_sha256:
         return target
-    target.write_bytes(fetch(url))
-    digest = sha256_of(target)
-    if digest != expected_sha256:
-        target.unlink(missing_ok=True)
-        raise ChecksumError(f"{file_name}: sha256 {digest} does not match {expected_sha256}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{file_name}.", suffix=".tmp", dir=ARCHIVE_DIR)
+    os.close(fd)
+    staged = Path(tmp_name)
+    try:
+        staged.write_bytes(fetch(url))
+        digest = sha256_of(staged)
+        if digest != expected_sha256:
+            raise ChecksumError(f"{file_name}: sha256 {digest} does not match {expected_sha256}")
+        os.replace(staged, target)
+    finally:
+        staged.unlink(missing_ok=True)
     return target
 
 
 def is_complete(tag_dir: Path) -> bool:
     """True when the tag directory holds a finished install."""
-    return (tag_dir / COMPLETE_MARKER).is_file() and (tag_dir / "lib" / RUNTIME_NAME).is_file()
+    lib_dir = tag_dir / "lib"
+    return (
+        (tag_dir / COMPLETE_MARKER).is_file()
+        and (lib_dir / RUNTIME_NAME).is_file()
+        and (lib_dir / PROVIDER_NAME).is_file()
+    )
 
 
 def extract_libraries(archive: Path, dest: Path) -> None:
@@ -182,14 +195,21 @@ def extract_libraries(archive: Path, dest: Path) -> None:
         for member in handle.infolist():
             if member.is_dir():
                 continue
-            parts = Path(member.filename).parts
-            name = parts[-1]
+            normalized = member.filename.replace("\\", "/")
+            raw_parts = [part for part in PurePosixPath(normalized).parts if part not in ("", ".")]
+            if not raw_parts or any(part == ".." for part in raw_parts):
+                continue
+            name = raw_parts[-1]
+            parents = raw_parts[:-1]
             if not name.lower().endswith(SUFFIXES):
                 continue
-            if not any(part.lower() in ("lib", "bin", "native") for part in parts[:-1]):
+            if not any(part.lower() in ("lib", "bin", "native") for part in parents):
                 continue
-            if len(parts) > 1 and parts[0] == "runtimes" and parts[1] != "win-x64":
-                continue
+            lower_parents = [part.lower() for part in parents]
+            if "runtimes" in lower_parents:
+                idx = lower_parents.index("runtimes")
+                if idx + 1 >= len(lower_parents) or lower_parents[idx + 1] != "win-x64":
+                    continue
             with handle.open(member) as source:
                 (dest / name).write_bytes(source.read())
 

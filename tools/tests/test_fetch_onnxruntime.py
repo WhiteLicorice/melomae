@@ -139,3 +139,80 @@ def test_library_finds_the_extracted_library(tmp_path: Path) -> None:
 
     assert module.library(tag_dir) == binary
     assert module.library(tmp_path / "missing") is None
+
+
+def test_an_archive_missing_the_shared_library_is_rejected_and_leaves_no_partial_folder(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import zipfile
+
+    module = load_module()
+    package = tmp_path / "missing-lib.nupkg"
+    with zipfile.ZipFile(package, "w") as handle:
+        handle.writestr("LICENSE", "license text\n")
+        handle.writestr("ThirdPartyNotices.txt", "notices text\n")
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", "win-x64 only")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    tag_dir = tmp_path / "onnxruntime" / module.TAG
+
+    with pytest.raises(RuntimeError):
+        module.install(
+            tag_dir,
+            package.name,
+            digest,
+            url="stub",
+            rid="linux-x64",
+            fetch=lambda url: package.read_bytes(),
+        )
+
+    assert not tag_dir.exists(), "an install without a shared library must leave no tag folder"
+    assert list(tag_dir.parent.iterdir()) == [], "a failed install must leave no staging folder"
+
+
+def test_an_archive_missing_a_required_notice_document_is_rejected(tmp_path: Path) -> None:
+    import hashlib
+    import zipfile
+
+    module = load_module()
+    package = tmp_path / "missing-notices.nupkg"
+    with zipfile.ZipFile(package, "w") as handle:
+        handle.writestr("LICENSE", "license text\n")
+        handle.writestr("runtimes/linux-x64/native/libonnxruntime.so", "linux-x64 runtime")
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    tag_dir = tmp_path / "onnxruntime" / module.TAG
+
+    with pytest.raises(RuntimeError):
+        module.install(
+            tag_dir,
+            package.name,
+            digest,
+            url="stub",
+            rid="linux-x64",
+            fetch=lambda url: package.read_bytes(),
+        )
+
+    assert not tag_dir.exists(), "an install without required notices must leave no tag folder"
+    assert list(tag_dir.parent.iterdir()) == [], "a failed install must leave no staging folder"
+
+
+def test_extract_ignores_backslash_traversal_and_directory_document_entries(tmp_path: Path) -> None:
+    import zipfile
+
+    module = load_module()
+    package = tmp_path / "weird.nupkg"
+    with zipfile.ZipFile(package, "w") as handle:
+        handle.writestr("LICENSE/", "")
+        handle.writestr("LICENSE", "license text\n")
+        handle.writestr("ThirdPartyNotices.txt", "notices text\n")
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", "win-x64 runtime")
+        handle.writestr("runtimes/win-x64/native/..\\escaped.dll", "traversal payload")
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+
+    module.extract(package, dest, "win-x64")
+
+    folder = dest / f"onnxruntime-win-x64-{module.VERSION}"
+    assert sorted(path.name for path in (folder / "lib").iterdir()) == ["onnxruntime.dll"]
+    assert (folder / "LICENSE").read_text(encoding="utf-8") == "license text\n"
+    assert not any(path.name == "escaped.dll" for path in tmp_path.rglob("*"))

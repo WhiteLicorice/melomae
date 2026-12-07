@@ -245,3 +245,35 @@ impl Model for OnnxModel {
 fn model_error(error: impl std::fmt::Display) -> InferenceError {
     InferenceError::Model(error.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cuda_dylibs_pin_cuda_12_libraries_in_dependency_order() {
+        assert!(!CUDA_DYLIBS.is_empty());
+        for name in CUDA_DYLIBS {
+            assert!(
+                !name.contains("_13") && !name.contains(".so.13"),
+                "CUDA_DYLIBS must stay on CUDA 12, not CUDA 13: {name}"
+            );
+        }
+        let cudart = CUDA_DYLIBS
+            .iter()
+            .position(|name| name.contains("cudart"))
+            .expect("cudart must be preloaded");
+        let cublas_lt = CUDA_DYLIBS
+            .iter()
+            .position(|name| name.contains("cublasLt"))
+            .expect("cublasLt must be preloaded");
+        let cublas = CUDA_DYLIBS
+            .iter()
+            .position(|name| name.contains("cublas") && !name.contains("cublasLt"))
+            .expect("cublas must be preloaded");
+        assert!(
+            cudart < cublas_lt && cublas_lt < cublas,
+            "CUDA_DYLIBS must load cudart before cublasLt before cublas: {CUDA_DYLIBS:?}"
+        );
+    }
+}
