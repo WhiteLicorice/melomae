@@ -2491,6 +2491,42 @@ mod tests {
     }
 
     #[test]
+    fn the_walk_ticks_at_an_entry_with_no_audio_after_the_interval() {
+        let dir = temp_dir("walktick");
+        fs::create_dir(dir.join("empty-subfolder")).expect("make an empty subfolder");
+        fs::write(dir.join("note.txt"), b"not audio").expect("write a text file");
+        let mut state = ProgressState {
+            last_report: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("one second ago"),
+            last_found: None,
+        };
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skipped = Vec::new();
+        let mut events = Vec::new();
+
+        walk(
+            &dir,
+            &mut files,
+            &mut seen,
+            &mut skipped,
+            &mut |event| events.push(event),
+            &AtomicBool::new(false),
+            &mut state,
+        )
+        .expect("walk the folder");
+
+        assert!(files.is_empty(), "no audio file stands collected");
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(0)],
+            "the aged timer ticks at the first entry with no audio"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn progress_reports_by_count_or_elapsed_time() {
         use std::time::Duration;
         assert!(progress_due(1, Duration::ZERO));
