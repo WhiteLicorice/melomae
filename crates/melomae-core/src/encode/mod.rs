@@ -415,6 +415,14 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
     }
 }
 
+/// Seeking passes through for the FLAC header patch. The writes after a seek
+/// still check the flag.
+impl<W: Write + std::io::Seek> std::io::Seek for CancellableWriter<'_, W> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
 /// Why a publish failed.
 #[derive(Debug)]
 enum PublishFailure {
