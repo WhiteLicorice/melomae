@@ -141,6 +141,7 @@ The validator rejects any other status value.
 | 44 | [Keep the triage scan running when a file or folder cannot be read](mvp/44-keep-the-triage-scan-running-when-a-file-or-folder-cannot-be-read.md) | DONE | 16 |
 | 68 | [Keep the provenance field name and the input hash of a failed file](mvp/68-keep-the-provenance-field-name-and-the-input-hash-of-a-failed-file.md) | DONE | 31 |
 | 69 | [Scan a file again when the analysis changes](mvp/69-scan-a-file-again-when-the-analysis-changes.md) | TODO | 16 |
+| 70 | [Scan a file without resampling all of it](mvp/70-scan-a-file-without-resampling-all-of-it.md) | TODO | 69 |
 
 ## Phase 3 — Jobs and pipeline
 
@@ -280,7 +281,6 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | TODO | 46, 63 |
 | B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
-| B-072 | [Scan a file without resampling all of it](backlog/B-072-scan-a-file-without-resampling-all-of-it.md) | TODO | 69 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 
