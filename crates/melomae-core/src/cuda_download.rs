@@ -792,7 +792,10 @@ fn trash_path(cache_dir: &Path, tag: &str) -> PathBuf {
 /// A loaded library in the old set blocks deletion of the trash folder.
 /// The next run removes it while it holds the lock, once no process
 /// holds the library loaded. Only direct children with a `.trash-`
-/// name for this tag go.
+/// name for this tag go. The name after the tag must hold exactly
+/// three numeric parts (pid, nanos, counter), as [`trash_path`]
+/// writes them. A tag that extends this tag never matches, so its
+/// trash sibling stays for its own run.
 fn sweep_trash(cache_dir: &Path, tag: &str) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
@@ -802,7 +805,17 @@ fn sweep_trash(cache_dir: &Path, tag: &str) {
     };
     let prefix = format!(".trash-{tag}-");
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('-').collect();
+        let own = parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        if !own {
             continue;
         }
         let path = entry.path();
@@ -886,10 +899,13 @@ impl DownloadLock {
 }
 
 /// Reject a tag or archive file name that is not exactly one normal
-/// path component. Runs before any file or network access. The plan
-/// type is public. A caller could otherwise join a traversing name
-/// outside the cache downloads folder.
-fn validate_plan_names(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
+/// path component. Reject a plan that mixes `http` and `https` archive
+/// URLs. Runs before any file or network access. The plan type is
+/// public. A caller could otherwise join a traversing name outside the
+/// cache downloads folder, or weaken the https-only client for every
+/// archive with one plain http URL. All-https plans and all-http plans
+/// keep working.
+fn validate_plan(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
     for value in std::iter::once(&plan.tag).chain(plan.archives.iter().map(|a| &a.file_name)) {
         let mut components = Path::new(value).components();
         let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -899,6 +915,13 @@ fn validate_plan_names(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
                 "invalid CUDA plan name: {value:?}"
             )));
         }
+    }
+    let any_http = plan.archives.iter().any(|a| a.url.starts_with("http://"));
+    let any_https = plan.archives.iter().any(|a| a.url.starts_with("https://"));
+    if any_http && any_https {
+        return Err(CudaDownloadError::Download(
+            "the CUDA plan has mixed http and https URLs".to_string(),
+        ));
     }
     Ok(())
 }
@@ -913,7 +936,7 @@ pub fn ensure_cuda_libraries_with_plan(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<EnsureOutcome, CudaDownloadError> {
-    validate_plan_names(plan)?;
+    validate_plan(plan)?;
     match consent {
         CudaConsent::Accepted => {}
         CudaConsent::Declined => {
