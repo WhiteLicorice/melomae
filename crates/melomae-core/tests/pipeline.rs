@@ -2146,6 +2146,53 @@ fn pipeline_pending_job_takes_its_format_from_its_recorded_path() {
     assert_eq!(&bytes[..4], b"fLaC", "the .flac file must hold FLAC data");
 }
 
+/// Fix round 5 (point 11): a resumed job takes its verdict from its row.
+/// The history row must carry the recorded verdict, not a fresh guess.
+#[test]
+fn pipeline_pending_job_takes_its_verdict_from_its_row() {
+    let dir = TempDir::new("melomae-pipeline-pending-verdict");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("pending-verdict");
+    let store = db.open();
+    let job_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(output.to_string_lossy().into_owned()),
+            Some(Verdict::Lossless),
+        )])
+        .expect("insert the job")[0];
+
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the pending job");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(
+        history[0].verdict,
+        Some(Verdict::Lossless),
+        "the resumed path records the verdict from the job row"
+    );
+    assert_eq!(
+        store.job(job_id).expect("read the job").verdict,
+        Some(Verdict::Lossless)
+    );
+}
+
 #[test]
 fn pipeline_pending_job_with_an_unknown_output_extension_fails() {
     let dir = TempDir::new("melomae-pipeline-pending-ext");
