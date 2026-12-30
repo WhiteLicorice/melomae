@@ -261,8 +261,57 @@ describe("App", () => {
     expect(alert).toHaveTextContent("Melomae could not load. Try again.");
     expect(alert).not.toHaveTextContent("invalid args");
     expect(
+      screen.getByRole("heading", { level: 1, name: "Could not load" }),
+    ).toBeInTheDocument();
+    expect(
       screen.getByText("invalid args `x` for command `get_app_state`: missing field"),
     ).toBeInTheDocument();
+  });
+
+  it("shows an alert with Try again when a state refresh fails after first load (F4)", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          });
+        }
+        if (stateCalls === 2) {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not refresh its state. Try again.",
+            detail: "database busy",
+          });
+        }
+        return Promise.resolve(readyState);
+      }
+      if (command === "attach_batch") {
+        return Promise.resolve(null);
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Melomae could not refresh its state. Try again.");
+    expect(alert).not.toHaveTextContent("database busy");
+    expect(screen.getByText("database busy")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(stateCalls).toBe(3);
+    });
   });
 
   it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {

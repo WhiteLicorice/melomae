@@ -5,6 +5,7 @@ import {
   type SetupClient,
 } from "./bridge/setupClient";
 import { AppShell, type RouteId } from "./components/AppShell";
+import { ErrorAlert } from "./components/ErrorAlert";
 import { AboutScreen } from "./screens/AboutScreen";
 import { FirstRunScreen } from "./screens/FirstRunScreen";
 import { HistoryScreen } from "./screens/HistoryScreen";
@@ -37,6 +38,7 @@ function AppContent() {
     navigate,
     appState,
     error,
+    appStateError,
     refresh,
     setup,
     setupLoaded,
@@ -65,32 +67,24 @@ function AppContent() {
     );
   }
 
+  const refreshError = appStateError ?? error;
+
   return (
     <AppShell route={route} onNavigate={navigate}>
       {error !== null && appState === null ? (
-        <section className="panel error-banner" aria-labelledby="heading-error">
-          <h1 id="heading-error" className="screen-title" tabIndex={-1}>
-            Melomae could not load
-          </h1>
-          <p className="body-text" role="alert">
-            {error.message}
-          </p>
-          <div className="error-actions">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void refresh()}
-            >
-              Try again
-            </button>
-          </div>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{error.detail}</pre>
-          </details>
-        </section>
+        <ErrorAlert
+          title="Could not load"
+          titleId="heading-error"
+          error={error}
+          onRetry={() => void refresh()}
+        />
       ) : (
-        selectScreen(route)
+        <>
+          {refreshError !== null ? (
+            <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
+          ) : null}
+          {selectScreen(route)}
+        </>
       )}
     </AppShell>
   );

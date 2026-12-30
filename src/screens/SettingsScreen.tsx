@@ -13,6 +13,7 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { HelpTip } from "../components/HelpTip";
 import {
   SegmentedControl,
@@ -112,12 +113,21 @@ export function SettingsForm({
   onOpenNvidiaSetup,
   onOpenAbout,
 }: SettingsFormProps) {
-  const [current, setCurrent] = useState<SettingsView>(settings);
-  const [folderDraft, setFolderDraft] = useState(settings.outputFolder ?? "");
+  const [localOverride, setLocalOverride] = useState<{
+    base: SettingsView;
+    value: SettingsView;
+  } | null>(null);
+  const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
 
+  const current =
+    localOverride !== null && localOverride.base === settings
+      ? localOverride.value
+      : settings;
+  const folderDraft =
+    folderEdit !== null ? folderEdit.draft : (current.outputFolder ?? "");
   const savedFolder = (current.outputFolder ?? "").trim();
   const folderDirty = folderDraft.trim() !== savedFolder;
   const isSaving = saveStatus.kind === "saving";
@@ -126,8 +136,10 @@ export function SettingsForm({
     setSaveStatus({ kind: "saving" });
     try {
       const updated = await onSave(patch);
-      setCurrent(updated);
-      setFolderDraft(updated.outputFolder ?? "");
+      setLocalOverride({ base: settings, value: updated });
+      if ("outputFolder" in patch) {
+        setFolderEdit(null);
+      }
       setSaveStatus({ kind: "saved" });
     } catch (caught: unknown) {
       const error: CommandError = isSaveError(caught)
@@ -137,6 +149,9 @@ export function SettingsForm({
             message: "Melomae could not save your settings. Try again.",
             detail: String(caught),
           };
+      if ("outputFolder" in patch) {
+        setFolderEdit(null);
+      }
       setSaveStatus({ kind: "failed", error });
     }
   };
@@ -152,7 +167,7 @@ export function SettingsForm({
   const handleFolderKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      setFolderDraft(current.outputFolder ?? "");
+      setFolderEdit(null);
     }
   };
 
@@ -191,13 +206,7 @@ export function SettingsForm({
       ) : null}
 
       {saveStatus.kind === "failed" ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{saveStatus.error.message}</p>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{saveStatus.error.detail}</pre>
-          </details>
-        </div>
+        <ErrorAlert error={saveStatus.error} />
       ) : null}
 
       <section className="panel settings-panel" aria-labelledby="sec-output">
@@ -229,7 +238,9 @@ export function SettingsForm({
                   aria-describedby="tip-output-folder"
                   value={folderDraft}
                   placeholder="Not set"
-                  onChange={(event) => setFolderDraft(event.target.value)}
+                  onChange={(event) =>
+                    setFolderEdit({ draft: event.target.value })
+                  }
                   onKeyDown={handleFolderKeyDown}
                 />
               </span>

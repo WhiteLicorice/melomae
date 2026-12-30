@@ -370,4 +370,84 @@ describe("SettingsForm", () => {
     );
     expect(screen.getByText("Installed")).toBeInTheDocument();
   });
+
+  it("restores the saved output folder value when saving fails while keeping the error visible (F1)", async () => {
+    const onSave = vi.fn(async () => {
+      throw {
+        code: "output_folder_unusable",
+        message: "Melomae cannot write to this folder. Choose another folder.",
+        detail: "Permission denied (os error 5)",
+      };
+    });
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    fireEvent.change(input, { target: { value: "D:\\Music\\Rejected" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+
+    expect(
+      await screen.findByText("Melomae cannot write to this folder. Choose another folder."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Permission denied (os error 5)")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Music\\Initial");
+  });
+
+  it("syncs with updated settings props without overwriting a dirty folder draft (F2)", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Old", outputFormat: "flac" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    // Not dirty: both format and folder update when props change.
+    rerender(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "E:\\Other", outputFormat: "opus" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    expect(within(formatGroup).getByRole("radio", { name: "Opus" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByLabelText("Default output folder")).toHaveValue("E:\\Other");
+
+    // Dirty folder draft: format still updates from props, but user's typed draft stays.
+    const input = screen.getByLabelText("Default output folder");
+    fireEvent.change(input, { target: { value: "F:\\Typing" } });
+    rerender(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "G:\\Remote", outputFormat: "wav" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    expect(within(formatGroup).getByRole("radio", { name: "WAV" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(input).toHaveValue("F:\\Typing");
+  });
 });

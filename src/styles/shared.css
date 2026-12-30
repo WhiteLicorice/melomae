@@ -83,6 +83,14 @@
   padding: var(--space-sm) var(--space-md) var(--space-2xs);
 }
 
+.error-banner > .screen-title {
+  margin-bottom: var(--space-xs);
+}
+
+.error-banner > .error-actions {
+  margin-top: var(--space-xs);
+}
+
 .warn-banner {
   border-color: var(--color-warn);
 }
