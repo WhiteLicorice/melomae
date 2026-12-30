@@ -82,7 +82,7 @@ impl<'w, 'a> StreamingSink<'w, 'a> {
     }
 
     fn flush_aligned(&mut self) -> Result<(), FlacSinkError> {
-        if self.buffer.len() % 8 == 0 && self.buffer.as_slice().len() >= FLUSH_BYTES {
+        if self.buffer.len().is_multiple_of(8) && self.buffer.as_slice().len() >= FLUSH_BYTES {
             self.writer
                 .write_all(self.buffer.as_slice())
                 .map_err(FlacSinkError::Io)?;

@@ -1670,7 +1670,7 @@ mod tests {
         ];
         for (state, result) in refused {
             let id = new_job(&store);
-            let given = result.map(|value| row(value));
+            let given = result.map(&row);
             let error = store
                 .finish_job(id, given.as_ref(), state, None)
                 .unwrap_err();
