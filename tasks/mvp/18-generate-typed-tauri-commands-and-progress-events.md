@@ -7,7 +7,7 @@
 **Stack:** §A, §B
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** —
+**Outcome:** Done on lane/commands. Tauri-specta 2.0.0-rc.30 generates `src/bindings.ts` with 22 commands and Channel progress. The fix round made every command async, gated recovery before the next batch after a panic, typed every view word as an enum, put the run kind on each envelope, listed every running kind, and set `default-run` so `tauri build` finds the main binary. Gates ran in parts in slots. Full `pnpm verify` did not run.
 
 ## Goal
 
@@ -39,10 +39,10 @@ Run the tests. They fail because the bridge does not exist.
 
 ## Acceptance criteria
 
-- [ ] The bindings are generated, committed, and checked by the gate.
-- [ ] A late event from an old attempt does not change the state.
-- [ ] Every command error carries a code, a user message, and a detail.
-- [ ] The new tests failed first for the expected reason.
+- [x] The bindings are generated, committed, and checked by the gate.
+- [x] A late event from an old attempt does not change the state.
+- [x] Every command error carries a code, a user message, and a detail.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
