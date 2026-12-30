@@ -289,6 +289,12 @@ impl BridgeService {
         resume: bool,
         retry: Option<i64>,
     ) -> Result<i64, CommandError> {
+        if self.benchmark_running() {
+            return Err(CommandError::new(
+                ErrorCode::BenchmarkRunning,
+                "a setup benchmark is running",
+            ));
+        }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {

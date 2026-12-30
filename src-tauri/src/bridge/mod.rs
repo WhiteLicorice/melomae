@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod hub;
 pub mod scan;
 pub mod settings;
+pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
@@ -332,6 +333,10 @@ pub struct BridgeService {
     last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<bool>>,
+    benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
+    link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
+    #[cfg(test)]
+    notice_root_for_test: Mutex<Option<PathBuf>>,
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -369,6 +374,10 @@ impl BridgeService {
             last_cuda_hub: Mutex::new(None),
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
+            benchmark_slot: Mutex::new(None),
+            link_opener: Mutex::new(None),
+            #[cfg(test)]
+            notice_root_for_test: Mutex::new(None),
         })
     }
 
