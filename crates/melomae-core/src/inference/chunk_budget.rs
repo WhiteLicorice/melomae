@@ -103,7 +103,14 @@ pub struct ChunkBudget {
     /// The whole-file reserve for this file, in bytes ([`file_reserve_bytes`]).
     pub reserve_bytes: u64,
     /// The predicted peak memory of one padded chunk, in bytes.
+    ///
+    /// On the CPU this is host memory. On the GPU this is video memory.
     pub predicted_peak_bytes: u64,
+    /// The predicted peak host memory of one padded chunk, in bytes.
+    ///
+    /// On the CPU this equals `predicted_peak_bytes`. On the GPU this is the
+    /// measured host cost of one chunk.
+    pub predicted_host_peak_bytes: u64,
     /// The budget the `kind` field names, in bytes.
     pub budget_bytes: u64,
     /// The available memory the `kind` field names, in bytes.
@@ -117,15 +124,21 @@ pub struct ChunkBudget {
 }
 
 impl ChunkBudget {
-    /// The whole-file reserve plus the predicted peak, in bytes.
+    /// The host total for this chunk, in bytes.
     ///
-    /// On the CPU both parts sit in host memory. The sum faces
-    /// `budget_bytes` there. On the GPU the reserve sits in host memory and
-    /// the peak sits in video memory. The sum is the host check total from
-    /// task 51. It faces `host_budget_bytes` there. It is not a footprint on
-    /// one device.
+    /// On the CPU the total is the reserve plus the predicted peak. Both
+    /// parts sit in host memory. The sum faces `budget_bytes` there. On the
+    /// GPU the total is the reserve plus the predicted host peak. Both parts
+    /// sit in host memory. The sum faces `host_budget_bytes` there. The GPU
+    /// predicted peak is video memory and faces the video memory budget in
+    /// the `VideoMemory` kind.
     pub fn total_bytes(&self) -> u64 {
-        self.reserve_bytes + self.predicted_peak_bytes
+        match self.kind {
+            ChunkBudgetKind::HostMemory => self.reserve_bytes + self.predicted_peak_bytes,
+            ChunkBudgetKind::VideoMemory | ChunkBudgetKind::VideoMemoryUnknown => {
+                self.reserve_bytes + self.predicted_host_peak_bytes
+            }
+        }
     }
 }
 
@@ -266,6 +279,55 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
     last.saturating_add(GPU_PEAK_EXTRAPOLATION_BYTES_PER_SECOND.saturating_mul(chunk_seconds - 8))
 }
 
+/// The measured host cost of a GPU chunk, in bytes by chunk seconds.
+///
+/// Each value is the peak working set of the shipping GPU process minus the
+/// whole-file reserve of the 60 s stereo fixture. Task 51 measured the
+/// values on an RTX 3060 Laptop GPU. The peaks occur during the run. The
+/// private bytes at the budget line stay near the load value for every
+/// chunk. The host budget derives from the available RAM. The SRS caps the
+/// peak restore memory at half the available RAM. Peak restore memory is
+/// resident memory. Private bytes counts committed pages with paged out and
+/// driver reserved pages. The available RAM does not measure that commit
+/// pool. The chooser therefore charges the working set cost. The task 51
+/// record holds the points for both measures and the method.
+const GPU_HOST_TABLE_BYTES: [(u64, u64); 7] = [
+    (4, 1_030_160_768),
+    (6, 1_063_612_800),
+    (8, 1_097_056_640),
+    (10, 2_069_639_552),
+    (12, 3_240_890_752),
+    (16, 5_372_252_544),
+    (20, 8_776_307_072),
+];
+
+/// The extrapolation growth per chunk second above 20 s, in bytes.
+///
+/// This value is an extrapolation. No run measured a chunk above 20 s for
+/// this table. It equals the largest measured step per second between two
+/// neighbor points in the table.
+pub const GPU_HOST_EXTRAPOLATION_BYTES_PER_SECOND: u64 = 851_013_632;
+
+/// The predicted peak host memory of one GPU chunk, in bytes.
+///
+/// At a measured chunk the value is the measured value of that chunk. At a
+/// chunk between two measured points the value is the next measured value.
+/// Below 4 s the value is the 4 s value. Above 20 s a line continues from
+/// the 20 s value with [`GPU_HOST_EXTRAPOLATION_BYTES_PER_SECOND`] per added
+/// chunk second. That part is an extrapolation. The function never
+/// decreases as the chunk grows.
+pub fn predicted_gpu_host_peak_bytes(chunk_seconds: u64) -> u64 {
+    for (chunk, bytes) in GPU_HOST_TABLE_BYTES {
+        if chunk_seconds <= chunk {
+            return bytes;
+        }
+    }
+    let (last_chunk, last) = GPU_HOST_TABLE_BYTES[GPU_HOST_TABLE_BYTES.len() - 1];
+    last.saturating_add(
+        GPU_HOST_EXTRAPOLATION_BYTES_PER_SECOND.saturating_mul(chunk_seconds - last_chunk),
+    )
+}
+
 /// Choose a GPU chunk from the VRAM the caller could read.
 ///
 /// `vram_bytes` is the free VRAM of the execution device, or `None` when the app
@@ -276,18 +338,18 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
 ///
 /// When `vram_bytes` is `Some`, the chooser picks the largest chunk whose
 /// predicted GPU peak fits the video memory budget and whose reserve plus
-/// predicted GPU peak fits the host budget. The whole-file reserve lives in
+/// measured host cost fits the host budget. The whole-file reserve lives in
 /// host RAM, so it does not charge the video memory budget (task 53). When
-/// the reserve plus the minimum peak exceeds the host budget, the chooser
-/// returns [`InferenceError::InsufficientMemory`] with the host numbers
-/// (task 51). When the video memory budget cannot fit the minimum chunk and
-/// the host check passes at the minimum chunk, the chooser returns the
-/// minimum chunk. The provider then runs that chunk or reports out of
-/// memory.
+/// the reserve plus the minimum host cost exceeds the host budget, the
+/// chooser returns [`InferenceError::InsufficientMemory`] with the host
+/// numbers (task 51). When the video memory budget cannot fit the minimum
+/// chunk and the host check passes at the minimum chunk, the chooser
+/// returns the minimum chunk. The provider then runs that chunk or reports
+/// out of memory.
 ///
 /// When `vram_bytes` is `None`, the chooser returns the fixed
-/// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk only when its reserve plus predicted
-/// GPU peak fits the host budget. Otherwise it returns the same host error.
+/// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk only when its reserve plus measured
+/// host cost fits the host budget. Otherwise it returns the same host error.
 /// A fixed chunk result carries the `VideoMemoryUnknown` kind and zero
 /// `available_bytes` and `budget_bytes` fields. Its display line names the
 /// unknown video memory and prints no zero budget.
@@ -300,7 +362,7 @@ pub fn choose_gpu_chunk(
     let host_budget_bytes = host_available_bytes / BUDGET_DIVISOR;
     let Some(vram) = vram_bytes else {
         let chunk_seconds = GPU_FALLBACK_CHUNK_SECONDS.clamp(MIN_CHUNK_SECONDS, MAX_CHUNK_SECONDS);
-        let needed = reserve_bytes + predicted_gpu_peak_bytes(chunk_seconds);
+        let needed = reserve_bytes + predicted_gpu_host_peak_bytes(chunk_seconds);
         if needed > host_budget_bytes {
             return Err(InferenceError::InsufficientMemory {
                 needed,
@@ -312,6 +374,7 @@ pub fn choose_gpu_chunk(
             chunk_seconds,
             reserve_bytes,
             predicted_peak_bytes: predicted_gpu_peak_bytes(chunk_seconds),
+            predicted_host_peak_bytes: predicted_gpu_host_peak_bytes(chunk_seconds),
             budget_bytes: 0,
             available_bytes: 0,
             host_budget_bytes,
@@ -321,13 +384,22 @@ pub fn choose_gpu_chunk(
     };
     let budget_bytes =
         (vram as u128 * GPU_BUDGET_NUMERATOR as u128 / GPU_BUDGET_DENOMINATOR as u128) as u64;
-    let host_peak_budget = host_budget_bytes.saturating_sub(reserve_bytes);
-    let peak_budget = budget_bytes.min(host_peak_budget);
-    let chunk_seconds = match largest_chunk_within_peak(peak_budget, 0, predicted_gpu_peak_bytes) {
+    let mut chosen = None;
+    for chunk in (MIN_CHUNK_SECONDS..=MAX_CHUNK_SECONDS).rev() {
+        if predicted_gpu_peak_bytes(chunk) <= budget_bytes
+            && reserve_bytes + predicted_gpu_host_peak_bytes(chunk) <= host_budget_bytes
+        {
+            chosen = Some(chunk);
+            break;
+        }
+    }
+    let chunk_seconds = match chosen {
         Some(chunk) => chunk,
-        None if reserve_bytes + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) > host_budget_bytes => {
+        None if reserve_bytes + predicted_gpu_host_peak_bytes(MIN_CHUNK_SECONDS)
+            > host_budget_bytes =>
+        {
             return Err(InferenceError::InsufficientMemory {
-                needed: reserve_bytes + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS),
+                needed: reserve_bytes + predicted_gpu_host_peak_bytes(MIN_CHUNK_SECONDS),
                 budget: host_budget_bytes,
                 available: host_available_bytes,
             });
@@ -338,6 +410,7 @@ pub fn choose_gpu_chunk(
         chunk_seconds,
         reserve_bytes,
         predicted_peak_bytes: predicted_gpu_peak_bytes(chunk_seconds),
+        predicted_host_peak_bytes: predicted_gpu_host_peak_bytes(chunk_seconds),
         budget_bytes,
         available_bytes: vram,
         host_budget_bytes,
@@ -368,6 +441,7 @@ pub fn choose_chunk(available_bytes: u64, shape: FileShape) -> Result<ChunkBudge
         chunk_seconds,
         reserve_bytes,
         predicted_peak_bytes: predicted_peak_bytes(chunk_seconds),
+        predicted_host_peak_bytes: predicted_peak_bytes(chunk_seconds),
         budget_bytes,
         available_bytes,
         host_budget_bytes: budget_bytes,
@@ -738,7 +812,7 @@ mod tests {
             .expect_err("the reserve must not fit the host budget");
         let message = error.to_string();
         let needed =
-            file_reserve_bytes(long) + predicted_gpu_peak_bytes(GPU_FALLBACK_CHUNK_SECONDS);
+            file_reserve_bytes(long) + predicted_gpu_host_peak_bytes(GPU_FALLBACK_CHUNK_SECONDS);
         assert!(
             message.contains(&needed.to_string()),
             "the message must name {needed}: {message}"
@@ -763,7 +837,7 @@ mod tests {
         let error = choose_gpu_chunk(Some(24 * GIB), host, long)
             .expect_err("the reserve must not fit the host budget");
         let message = error.to_string();
-        let needed = file_reserve_bytes(long) + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS);
+        let needed = file_reserve_bytes(long) + predicted_gpu_host_peak_bytes(MIN_CHUNK_SECONDS);
         assert!(
             message.contains(&needed.to_string()),
             "the message must name {needed}: {message}"
@@ -776,20 +850,95 @@ mod tests {
     }
 
     #[test]
+    fn gpu_host_peak_matches_the_measured_points_and_never_decreases() {
+        let measured = [
+            (4u64, 1_030_160_768u64),
+            (6, 1_063_612_800),
+            (8, 1_097_056_640),
+            (10, 2_069_639_552),
+            (12, 3_240_890_752),
+            (16, 5_372_252_544),
+            (20, 8_776_307_072),
+        ];
+        for (chunk, bytes) in measured {
+            assert_eq!(
+                predicted_gpu_host_peak_bytes(chunk),
+                bytes,
+                "chunk {chunk}s must sit on the measured point"
+            );
+        }
+        // Between points the next measured value applies.
+        assert_eq!(predicted_gpu_host_peak_bytes(5), 1_063_612_800);
+        assert_eq!(predicted_gpu_host_peak_bytes(9), 2_069_639_552);
+        let mut previous = predicted_gpu_host_peak_bytes(0);
+        for chunk in 1..=30u64 {
+            let current = predicted_gpu_host_peak_bytes(chunk);
+            assert!(current >= previous, "chunk {chunk}s must not drop");
+            previous = current;
+        }
+        assert_eq!(
+            predicted_gpu_host_peak_bytes(21) - predicted_gpu_host_peak_bytes(20),
+            GPU_HOST_EXTRAPOLATION_BYTES_PER_SECOND
+        );
+    }
+
+    #[test]
     fn gpu_chunk_shortens_for_the_host_budget_when_vram_is_known() {
-        // Both budgets bind at once. The host budget picks the smaller chunk
-        // even when the VRAM budget would allow the largest chunk.
+        // Both budgets bind at once. The measured host cost picks the smaller
+        // chunk even when the VRAM budget would allow the largest chunk.
         let short = shape(60, 2);
         let host = 8_000_000_000u64;
         let budget = choose_gpu_chunk(Some(24 * GIB), host, short)
             .expect("the minimum chunk must fit both budgets");
-        assert_eq!(budget.chunk_seconds, 4);
+        assert_eq!(budget.chunk_seconds, 12);
         assert!(
             budget.total_bytes() <= host / BUDGET_DIVISOR,
             "reserve plus peak {} must fit the host budget {}",
             budget.total_bytes(),
             host / BUDGET_DIVISOR
         );
+    }
+
+    #[test]
+    fn gpu_chunk_passes_the_host_check_with_8_gib_for_a_600_second_file() {
+        // The host check charges the measured host cost of a GPU chunk. It
+        // must not charge the video memory peak against host memory.
+        let long = shape(600, 2);
+        let host = 8 * GIB;
+        let unknown = choose_gpu_chunk(None, host, long)
+            .expect("the fixed chunk must fit the measured host cost");
+        assert_eq!(unknown.chunk_seconds, GPU_FALLBACK_CHUNK_SECONDS);
+        let known = choose_gpu_chunk(Some(24 * GIB), host, long)
+            .expect("a chunk must fit the measured host cost");
+        assert_eq!(known.chunk_seconds, 12);
+    }
+
+    #[test]
+    fn gpu_chunk_refuses_a_reserve_above_the_host_budget() {
+        let huge = shape(3600, 2);
+        let host = 8 * GIB;
+        let unknown_error = choose_gpu_chunk(None, host, huge)
+            .expect_err("the reserve must not fit the host budget");
+        assert!(
+            unknown_error.to_string().contains("4873852800"),
+            "{unknown_error}"
+        );
+        let known_error = choose_gpu_chunk(Some(24 * GIB), host, huge)
+            .expect_err("the reserve must not fit the host budget");
+        assert!(
+            known_error.to_string().contains("4840400768"),
+            "{known_error}"
+        );
+    }
+
+    #[test]
+    fn gpu_chunk_shortens_for_the_measured_host_cost_at_large_chunks() {
+        // The measured host cost grows above 8 s. A small host budget must
+        // shorten the chunk there even when the video memory would allow 24 s.
+        let short = shape(60, 2);
+        let budget = choose_gpu_chunk(Some(24 * GIB), 8 * GIB, short)
+            .expect("a chunk must fit the measured host cost");
+        assert_eq!(budget.chunk_seconds, 12);
     }
 
     #[test]
