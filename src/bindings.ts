@@ -768,13 +768,16 @@ export type Value = null | boolean | number | string | Value[] | { [key in strin
 
 /**  The triage verdict word. Task 24 maps each word to a plain label. */
 export type VerdictView = 
-/**  Below the cutoff. Restore gains nothing. */
+/**  Below the high-bitrate cutoff. Restore gains the most. */
 "restore" | 
-/**  Near the cutoff. Restore gains little. */
+/**  At or above the high-bitrate cutoff. Restore gains little. */
 "low-benefit" | 
-/**  Above the cutoff. The source may already hold restored audio. */
+/**
+ *  Below the suspect cutoff in a lossless file. The source may
+ *  already hold restored audio.
+ */
 "suspect-lossless" | 
-/**  At the ceiling. Nothing to restore. */
+/**  At or above the suspect cutoff in a lossless file. Nothing to restore. */
 "lossless" | 
 /**  The probe could not read the file. */
 "unreadable";
