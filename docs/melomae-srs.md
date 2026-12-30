@@ -94,7 +94,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 2. A failed file does not stop the batch.
 3. The user can cancel one job or the whole batch.
 4. The queue shows each job's stage, progress, ETA, and verdict.
-5. At the end, a batch report lists the restored, skipped, and failed files, and the fields from §5.5.
+5. At the end, a batch report lists the restored, skipped, failed, and cancelled files, and the fields from §5.5.
 
 ## §10 — Before and after compare
 
