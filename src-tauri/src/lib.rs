@@ -319,3 +319,141 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn temp_root(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "melomae-t-mock-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        root
+    }
+
+    fn mock_app_with_service(
+        label: &str,
+    ) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+        let root = temp_root(label);
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        let app = tauri::test::mock_builder()
+            .manage(AppBridge(service))
+            .invoke_handler(specta_builder::<tauri::test::MockRuntime>().invoke_handler())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        (app, root)
+    }
+
+    fn invoke_request(cmd: &str, body: serde_json::Value) -> tauri::webview::InvokeRequest {
+        tauri::webview::InvokeRequest {
+            cmd: cmd.to_string(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: if cfg!(any(windows, target_os = "android")) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        }
+    }
+
+    #[test]
+    fn mock_runtime_returns_typed_settings_and_a_typed_error() {
+        use tauri::Manager;
+        let (app, root) = mock_app_with_service("invoke");
+        let webview =
+            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke_request("get_settings", serde_json::Value::Null),
+            Ok(bridge::SettingsView {
+                output_folder: None,
+                output_format: "flac".to_string(),
+                restore_default: true,
+                device: "auto".to_string(),
+                volume_matching: true,
+            }),
+        );
+
+        let expected = CommandError::new(
+            bridge::ErrorCode::InvalidSettings,
+            "unknown setting `bogus_key`",
+        );
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke_request(
+                "set_settings",
+                serde_json::json!({ "patch": { "bogus_key": 1 } }),
+            ),
+            Err(expected),
+        );
+        drop(webview);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mock_channel_receives_the_scan_finished_event() {
+        use tauri::Manager;
+        let (app, root) = mock_app_with_service("channel");
+        let empty_dir = root.join("music");
+        std::fs::create_dir_all(&empty_dir).expect("music dir");
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let channel = Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
+            if let tauri::ipc::InvokeResponseBody::Json(text) = body {
+                let _ = tx.send(text);
+            }
+            Ok(())
+        });
+        let state: State<'_, AppBridge> = app.state();
+        let ack = start_scan(
+            state,
+            vec![empty_dir.to_string_lossy().into_owned()],
+            channel,
+        )
+        .expect("scan starts through the command");
+        assert!(ack.attempt_id >= 1);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut saw_finished = false;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(text) => {
+                    let value: serde_json::Value =
+                        serde_json::from_str(&text).expect("event is JSON");
+                    if value["payload"]["kind"] == "scanFinished" {
+                        saw_finished = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_finished, "scanFinished event must arrive on the Channel");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
