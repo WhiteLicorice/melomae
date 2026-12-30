@@ -319,6 +319,7 @@ pub fn scan_roots(
         has_proof_gone,
         progress,
         cancel,
+        |item| store.upsert_triage_item(item),
     )
 }
 
@@ -334,12 +335,21 @@ fn scan_roots_with(
 ) -> Result<ScanReport, TriageError> {
     let never = AtomicBool::new(false);
     let mut sink = |_: ScanProgress| {};
-    scan_roots_with_hooks(store, roots, visit, has_proof_gone, &mut sink, &never)
+    scan_roots_with_hooks(
+        store,
+        roots,
+        visit,
+        has_proof_gone,
+        &mut sink,
+        &never,
+        |item| store.upsert_triage_item(item),
+    )
 }
 
-/// The scan, with the proof question supplied by the caller.
+/// The scan, with the proof question and the held-row write supplied by the caller.
 ///
-/// The proof seam exists so a test can take a root away during the candidate pass. Nothing but
+/// The proof seam exists so a test can take a root away during the candidate pass. The write
+/// seam exists so a test can set the cancel flag inside a held write. Nothing but
 /// [`scan_roots_with`] and the tests calls it.
 fn scan_roots_with_hooks(
     store: &Store,
@@ -348,6 +358,7 @@ fn scan_roots_with_hooks(
     proof: impl Fn(&Path) -> bool,
     progress: &mut dyn FnMut(ScanProgress),
     cancel: &AtomicBool,
+    write_held: impl Fn(&TriageItem) -> Result<(), StoreError>,
 ) -> Result<ScanReport, TriageError> {
     // Each root takes its long path form before the walk. A short name and its long name then
     // collect the same file paths and share one row. A root that does not answer keeps its
@@ -502,6 +513,13 @@ fn scan_roots_with_hooks(
         }
     }
 
+    // A cancel that landed in the candidate pass stops here, before the root check and the
+    // held writes. The report counts hold only what the visits wrote.
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
+    }
+
     // Ask each root once, after the candidate pass. This check is the last question before the
     // store changes. A root that went away during the candidate pass (or at any earlier point)
     // answers here with an error, and its candidates drop below. A root that no longer answers
@@ -535,10 +553,6 @@ fn scan_roots_with_hooks(
     // Write each held row only when no dead root stands at or above its path. A stored row under
     // a dead root survives, and a new path there gets no row. The skip for that root already
     // stands in the report. The counts move only for a row that was written.
-    if cancel.load(Ordering::Relaxed) {
-        report.cancelled = true;
-        return Ok(report);
-    }
     for item in held {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -548,7 +562,7 @@ fn scan_roots_with_hooks(
         if dead_roots.iter().any(|root| key_starts_with(&key, root)) {
             continue;
         }
-        store.upsert_triage_item(&item)?;
+        write_held(&item)?;
         report.scanned += 1;
         report.unreadable += 1;
     }
@@ -2899,10 +2913,7 @@ mod tests {
             "the held row was not written"
         );
         assert!(
-            !second
-                .skipped_paths
-                .iter()
-                .any(|skip| skip.path == drive),
+            !second.skipped_paths.iter().any(|skip| skip.path == drive),
             "the before-held check stops before the root check adds its skip"
         );
         assert!(
@@ -3015,10 +3026,7 @@ mod tests {
         )
         .expect("a cancelled scan returns a report");
 
-        assert!(
-            report.cancelled,
-            "the cancel landed at the last held write"
-        );
+        assert!(report.cancelled, "the cancel landed at the last held write");
         assert_eq!(report.removed, 0, "the delete never ran");
         assert_eq!(report.unreadable, 2, "each held row stands written");
         assert!(
