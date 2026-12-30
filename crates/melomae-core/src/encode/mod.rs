@@ -441,6 +441,107 @@ mod publish_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Builds nested folders until the path is at least `wanted` characters long.
+    fn deep_dir(base: &Path, wanted: usize) -> PathBuf {
+        let mut dir = base.to_path_buf();
+        let mut step = 0;
+        while dir.to_string_lossy().len() < wanted {
+            step += 1;
+            dir.push(format!("segment-{step}-{}", "x".repeat(28)));
+        }
+        fs::create_dir_all(&dir).expect("create the deep folders");
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_verbatim_form_handles_unc_slashes_and_an_existing_prefix() {
+        let text = |wide: &[u16]| String::from_utf16_lossy(wide);
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"\\server\share\out.flac"))),
+            r"\\?\UNC\server\share\out.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new("//server/share/out.flac"))),
+            r"\\?\UNC\server\share\out.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"\\?\C:\music\out.flac"))),
+            r"\\?\C:\music\out.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new("C:/music/out.flac"))),
+            r"\\?\C:\music\out.flac"
+        );
+        let relative = verbatim_wide(Path::new("out.flac"));
+        assert!(
+            text(&relative).ends_with(r"\out.flac") && text(&relative).starts_with(r"\\?\"),
+            "a relative path becomes absolute verbatim: {}",
+            text(&relative)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_to_a_target_over_the_windows_path_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-long-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let dir = deep_dir(&base, 320);
+        let temporary = dir.join(".out.flac.melomae-1-1.tmp");
+        let target = dir.join("out.flac");
+        assert!(target.to_string_lossy().len() > 300, "the target is long");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+
+        publish(&temporary, &target).expect("publish over the classic path limit");
+
+        assert_eq!(fs::read(&target).expect("read the target"), b"finished");
+        assert!(
+            !temporary.exists(),
+            "the publish consumes the temporary name"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_when_only_the_temporary_name_is_over_the_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-longtemp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        // The target path stays under 259 characters. The temporary name in
+        // the same folder carries the encoder suffix and crosses the limit.
+        let dir = deep_dir(&base, 235);
+        let target = dir.join("out.flac");
+        let temporary = dir.join(".out.flac.melomae-99999-1798660000000000000.tmp");
+        assert!(
+            target.to_string_lossy().len() < 259,
+            "the target stays under the limit: {}",
+            target.to_string_lossy().len()
+        );
+        assert!(
+            temporary.to_string_lossy().len() > 259,
+            "the temporary crosses the limit: {}",
+            temporary.to_string_lossy().len()
+        );
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+
+        publish(&temporary, &target).expect("publish with a long temporary name");
+
+        assert_eq!(fs::read(&target).expect("read the target"), b"finished");
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn publish_refuses_a_target_that_sits_there() {
         let dir = std::env::temp_dir().join(format!(
@@ -482,7 +583,12 @@ enum NoReplace {
 /// the call fails when the destination exists. It works on FAT and exFAT.
 /// A destination error of `ERROR_FILE_EXISTS` or `ERROR_ALREADY_EXISTS`
 /// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
-/// system does not know the call, so the caller falls back.
+/// system does not know the call, so the caller falls back. Both paths go
+/// in the verbatim form (fix round 4): a raw Win32 call refuses a path
+/// over the classic limit unless the program carries the long-path
+/// manifest entry, and Melomae has none. The standard library adds the
+/// prefix by itself, which is why the hard link fallback already worked
+/// over the limit.
 ///
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
 /// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
@@ -490,25 +596,62 @@ enum NoReplace {
 /// so the caller falls back.
 ///
 /// Other systems report unsupported.
+/// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
+///
+/// A relative or rooted path first becomes absolute. Forward slashes
+/// become backslashes. A drive path gains the `\\?\` prefix. A UNC path
+/// `\\server\share` becomes `\\?\UNC\server\share`. A path that already
+/// carries the verbatim prefix, and a device path under `\\.\`, keeps its
+/// form.
 #[cfg(windows)]
-fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
+fn verbatim_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let wide: Vec<u16> = absolute
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == '/' as u16 {
+                '\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    let slash = '\\' as u16;
+    // Already verbatim (`\\?\...`) or a device path (`\\.\...`).
+    if wide.starts_with(&[slash, slash, '?' as u16])
+        || wide.starts_with(&[slash, slash, '.' as u16])
+    {
+        return wide;
+    }
+    let mut out = vec![slash, slash, '?' as u16, slash];
+    if wide.starts_with(&[slash, slash]) {
+        // UNC: `\\server\share` becomes `\\?\UNC\server\share`.
+        out.extend_from_slice(&['U' as u16, 'N' as u16, 'C' as u16, slash]);
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        out.extend_from_slice(&wide);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     extern "system" {
         fn MoveFileExW(existing: *const u16, new_file: *const u16, flags: u32) -> i32;
         fn GetLastError() -> u32;
     }
 
-    let from: Vec<u16> = temporary
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let to: Vec<u16> = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut from = verbatim_wide(temporary);
+    from.push(0);
+    let mut to = verbatim_wide(target);
+    to.push(0);
     let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
     if moved != 0 {
         return NoReplace::Done;

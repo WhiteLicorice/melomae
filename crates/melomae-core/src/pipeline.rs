@@ -321,10 +321,23 @@ impl BatchHandle {
 /// reason at once, and the caller runs on the CPU without a repeated failed
 /// start. Any other restore failure evicts without latching, so the next file
 /// tries the GPU again.
+///
+/// The free video memory is read once, right before a GPU session opens, and
+/// that figure stays with the cached session (fix round 4, Q8). The chunk
+/// chooser gets the snapshot for every file of the session, so its own
+/// arena does not shrink the next file's chunk. An eviction or a new
+/// session reads the memory again. Host memory is not part of the snapshot.
+/// The pipeline reads it for each file. Residual limit: another program
+/// that takes video memory during a batch leaves the snapshot too high.
+/// The chosen chunk can then run out of memory on the GPU, and the retry
+/// on the CPU covers the file.
 struct CachedOpener<'a> {
     inner: &'a dyn BackendOpener,
     cache: Mutex<HashMap<Device, Arc<dyn RestoreBackend>>>,
     gpu_failure: Mutex<Option<String>>,
+    /// The free video memory read before the current GPU session opened.
+    /// `None` outside `Some` means no session has read it yet.
+    gpu_free_snapshot: Mutex<Option<Option<u64>>>,
 }
 
 struct CachedBackend(Arc<dyn RestoreBackend>);
@@ -347,6 +360,7 @@ impl<'a> CachedOpener<'a> {
             inner,
             cache: Mutex::new(HashMap::new()),
             gpu_failure: Mutex::new(None),
+            gpu_free_snapshot: Mutex::new(None),
         }
     }
 
@@ -355,6 +369,14 @@ impl<'a> CachedOpener<'a> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&device);
+        if device == Device::Gpu {
+            // The snapshot belongs to the session. A dropped session takes
+            // its figure with it, so the next open reads the memory again.
+            *self
+                .gpu_free_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
     }
 
     fn latch_from(&self, error: &InferenceError) {
@@ -377,7 +399,14 @@ impl BackendOpener for CachedOpener<'_> {
     }
 
     fn gpu_vram_bytes(&self) -> Option<u64> {
-        self.inner.gpu_vram_bytes()
+        let snapshot = *self
+            .gpu_free_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match snapshot {
+            Some(value) => value,
+            None => self.inner.gpu_vram_bytes(),
+        }
     }
 
     fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
@@ -400,10 +429,21 @@ impl BackendOpener for CachedOpener<'_> {
         if let Some(backend) = cached {
             return Ok(Box::new(CachedBackend(backend)));
         }
+        if device == Device::Gpu {
+            // Read the free video memory right before the session opens.
+            // The figure stays with this session until it is evicted.
+            let free = self.inner.gpu_vram_bytes();
+            *self
+                .gpu_free_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(free);
+        }
         let backend = match self.inner.open(device) {
             Ok(backend) => backend,
             Err(error) => {
                 if device == Device::Gpu {
+                    // No session opened, so no snapshot stays behind.
+                    self.evict(Device::Gpu);
                     self.latch_from(&error);
                 }
                 return Err(error);
@@ -1788,5 +1828,128 @@ mod tests {
             start + Duration::from_secs(9),
         );
         assert_eq!(restarted, None, "the clock starts again after a fallback");
+    }
+
+    /// A backend that completes at once, for the snapshot tests.
+    struct OkBackend;
+
+    impl RestoreBackend for OkBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            _progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    /// An opener with a scripted free-VRAM sequence (fix round 3, Q8).
+    struct VramFake {
+        vram: Mutex<std::collections::VecDeque<Option<u64>>>,
+        reads: Mutex<usize>,
+        opens: Mutex<Vec<Device>>,
+        gpu_open_error: Mutex<Option<InferenceError>>,
+    }
+
+    impl VramFake {
+        fn new(values: Vec<Option<u64>>) -> Self {
+            Self {
+                vram: Mutex::new(values.into()),
+                reads: Mutex::new(0),
+                opens: Mutex::new(Vec::new()),
+                gpu_open_error: Mutex::new(None),
+            }
+        }
+
+        fn read_count(&self) -> usize {
+            *self.reads.lock().expect("the read count")
+        }
+    }
+
+    impl BackendOpener for VramFake {
+        fn gpu_available(&self) -> bool {
+            true
+        }
+
+        fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            self.opens.lock().expect("the open list").push(device);
+            if device == Device::Gpu {
+                if let Some(error) = self.gpu_open_error.lock().expect("the open error").clone() {
+                    return Err(error);
+                }
+            }
+            Ok(Box::new(OkBackend))
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            *self.reads.lock().expect("the read count") += 1;
+            self.vram
+                .lock()
+                .expect("the vram script")
+                .pop_front()
+                .unwrap_or(None)
+        }
+    }
+
+    #[test]
+    fn gpu_vram_snapshot_stays_with_the_cached_session() {
+        let fake = VramFake::new(vec![Some(100), Some(50)]);
+        let cached = CachedOpener::new(&fake);
+
+        cached.open(Device::Gpu).expect("open the session");
+        assert_eq!(cached.gpu_vram_bytes(), Some(100));
+        cached.open(Device::Gpu).expect("reuse the session");
+        assert_eq!(
+            cached.gpu_vram_bytes(),
+            Some(100),
+            "the second file reads the snapshot, not the live value"
+        );
+        assert_eq!(fake.read_count(), 1, "memory is read once, before the open");
+        assert_eq!(
+            *fake.opens.lock().expect("the open list"),
+            vec![Device::Gpu]
+        );
+    }
+
+    #[test]
+    fn gpu_vram_is_read_again_for_a_new_session() {
+        let fake = VramFake::new(vec![Some(100), Some(60)]);
+        let cached = CachedOpener::new(&fake);
+
+        cached.open(Device::Gpu).expect("open the first session");
+        assert_eq!(cached.gpu_vram_bytes(), Some(100));
+        cached.evict(Device::Gpu);
+        cached.open(Device::Gpu).expect("open the new session");
+        assert_eq!(cached.gpu_vram_bytes(), Some(60));
+        assert_eq!(fake.read_count(), 2);
+    }
+
+    #[test]
+    fn a_cpu_eviction_keeps_the_gpu_snapshot() {
+        let fake = VramFake::new(vec![Some(100)]);
+        let cached = CachedOpener::new(&fake);
+
+        cached.open(Device::Gpu).expect("open the session");
+        cached.evict(Device::Cpu);
+        assert_eq!(cached.gpu_vram_bytes(), Some(100));
+        assert_eq!(fake.read_count(), 1);
+    }
+
+    #[test]
+    fn a_failed_gpu_open_leaves_no_snapshot() {
+        let fake = VramFake::new(vec![Some(100), Some(70)]);
+        *fake.gpu_open_error.lock().expect("the open error") =
+            Some(InferenceError::ProviderStart("no provider".to_string()));
+        let cached = CachedOpener::new(&fake);
+
+        assert!(cached.open(Device::Gpu).is_err());
+        assert_eq!(
+            cached.gpu_vram_bytes(),
+            Some(70),
+            "with no session the value is read live again"
+        );
+        assert_eq!(fake.read_count(), 2);
     }
 }

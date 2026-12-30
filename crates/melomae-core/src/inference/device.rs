@@ -56,7 +56,9 @@ pub trait BackendOpener {
     /// cannot be read through this opener.
     ///
     /// The pipeline GPU chunk chooser reads it through the opener it was
-    /// given, so an opener that wraps another one must pass the value on. The
+    /// given, so an opener that wraps another one must pass the value on. A
+    /// caching wrapper returns the figure it read right before the session
+    /// opened, for every file of that session (fix round 4, Q8). The
     /// default is `None`. The chooser then uses its fixed conservative chunk.
     fn gpu_vram_bytes(&self) -> Option<u64> {
         None
