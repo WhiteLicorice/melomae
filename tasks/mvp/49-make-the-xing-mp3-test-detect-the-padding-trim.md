@@ -6,8 +6,8 @@
 **SRS:** §6
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 at `423b47f`, clean tree.
+**Outcome:** The Xing test in `crates/melomae-core/tests/decode_formats.rs` now compares the interleaved decoded samples with the ffmpeg reference. The maximum absolute difference must stay at or below 1.0e-4. Green measured 4.455447e-6 with 264600 frames on both sides. Red with `let gapless = false` at `crates/melomae-core/src/decode/mod.rs:372` (`49-red.txt` in the run records): the count stayed 264600 and the sample check failed with 8.805828e-1. The decoder file is unchanged in the commit. Green: the full `decode_formats` module in a build slot gave 13 passed.
 
 ## Goal
 
@@ -34,6 +34,6 @@ Make the Xing-header MP3 control test fail when the decoder stops trimming the e
 
 ## Acceptance criteria
 
-- [ ] The Xing control test compares samples against the ffmpeg reference.
-- [ ] It fails with the gapless trim disabled.
+- [x] The Xing control test compares samples against the ffmpeg reference.
+- [x] It fails with the gapless trim disabled.
 - [ ] `pnpm verify` passes.

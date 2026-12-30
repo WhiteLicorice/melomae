@@ -1025,6 +1025,74 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_before_the_last_stops_at_the_file_end() {
+        // Task 48: 850 samples with 400-sample chunks, 100 samples of overlap,
+        // and 200 samples of pad. The padded chunk is 800 samples. The chunk
+        // before the last starts at 300, so its padded segment would run to
+        // sample 900. The segment must stop at the file end instead. The
+        // first and last segments keep the full padded length, so this case
+        // isolates the clamp on the chunk before the last.
+        let samples = ramp(850);
+        let mut model = RecordingModel {
+            identity: IdentityModel,
+            lengths: Vec::new(),
+        };
+        let sizes = settings(400, 100, 200)
+            .resolve_chunking()
+            .expect("valid settings")
+            .expect("chunking is on");
+        let result = run_channel(
+            &mut model,
+            &samples,
+            Some(sizes),
+            0,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the run must succeed");
+        assert_eq!(
+            model.lengths,
+            vec![800, 750, 800],
+            "the segment of the chunk before the last must stop at the file end"
+        );
+        let restored = result.expect("the run must return a channel");
+        assert_close(&restored, &samples, 1e-6);
+    }
+
+    #[test]
+    fn the_last_segment_stops_at_the_file_end_when_pad_is_zero() {
+        // Task 48: 1000 samples with 600-sample chunks, 100 samples of
+        // overlap, and no pad. The last chunk starts at 500 and holds 500
+        // valid samples. Its segment is those 500 samples. No zero fill may
+        // extend it to the 600 sample chunk length.
+        let samples = ramp(1_000);
+        let mut model = RecordingModel {
+            identity: IdentityModel,
+            lengths: Vec::new(),
+        };
+        let sizes = settings(600, 100, 0)
+            .resolve_chunking()
+            .expect("valid settings")
+            .expect("chunking is on");
+        let result = run_channel(
+            &mut model,
+            &samples,
+            Some(sizes),
+            0,
+            &mut |_, _| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the run must succeed");
+        assert_eq!(
+            model.lengths,
+            vec![600, 500],
+            "with no pad the last segment must stop at the file end"
+        );
+        let restored = result.expect("the run must return a channel");
+        assert_close(&restored, &samples, 1e-6);
+    }
+
+    #[test]
     fn cancel_during_chunk_two_stops_the_run() {
         let samples = ramp(80_000);
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
