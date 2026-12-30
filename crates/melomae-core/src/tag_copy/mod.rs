@@ -92,8 +92,9 @@ impl TagSet {
     /// ID3 `TXXX` description is case sensitive, so a field whose name differs only in case
     /// stays apart and a new field `name` holds the value. A FLAC or Opus output joins every
     /// field whose name matches ignoring case into the first such field, because Vorbis
-    /// comment keys ignore case. The joined field keeps the first field name. Its values keep
-    /// source order, and `value` comes last. With no match, a new field `name` holds the value.
+    /// comment keys ignore case. The joined field keeps the first field name. Values under
+    /// one name keep their order. The names follow in the order in which they first appear.
+    /// `value` comes last. With no match, a new field `name` holds the value.
     pub(crate) fn push_custom_value(&mut self, name: &str, value: &str, format: OutputFormat) {
         match format {
             OutputFormat::Wav => match self.custom.iter_mut().find(|field| field.name == name) {

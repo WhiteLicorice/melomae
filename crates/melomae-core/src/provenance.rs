@@ -71,8 +71,8 @@ impl Provenance {
 /// `format` decides how the field name matches. A WAV output holds the value under the exact
 /// name [`FIELD`], so a field whose name differs only in case keeps its values apart from the
 /// new one. A FLAC or Opus output joins every case variant of the field into one field,
-/// because Vorbis comment keys ignore case. The earlier values keep source order, and the
-/// new value comes last.
+/// because Vorbis comment keys ignore case. Values under one name keep their order. The
+/// names follow in the order in which they first appear. The new value comes last.
 ///
 /// No other field changes. The encoder writes the tag set into the output.
 pub fn stamp(tags: &mut TagSet, value: &str, format: OutputFormat) {

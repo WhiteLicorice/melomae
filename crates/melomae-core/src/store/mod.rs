@@ -305,7 +305,9 @@ pub struct TriageItem {
 /// One restore recorded in the history (SRS §8.8).
 ///
 /// `input_sha256` is `None` only for a `failed` row whose file had no
-/// readable hash. No row holds an empty string in place of a hash.
+/// readable hash. `insert_history` refuses an empty string in place of a
+/// hash. The schema CHECK does not refuse one. Migration 3 keeps a version
+/// 2 row that holds one. No shipped code wrote such a row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {
     pub input_path: String,
@@ -573,9 +575,11 @@ impl Store {
     /// Appends one history row and returns its id.
     ///
     /// A row with no input hash needs the `failed` result. An empty string
-    /// is not a hash, so no row holds one in place of a hash. Both cases
-    /// return [`StoreError::MissingInputHash`]. The schema CHECK enforces
-    /// the same rule for writers that bypass this method.
+    /// is not a hash, so this method refuses one under any result. Both
+    /// cases return [`StoreError::MissingInputHash`]. The schema CHECK
+    /// refuses only a NULL hash outside a `failed` row. It does not refuse
+    /// an empty string. Migration 3 keeps a version 2 row that holds one.
+    /// No shipped code wrote such a row.
     pub fn insert_history(&self, row: &HistoryRow) -> Result<i64, StoreError> {
         let empty_hash = row.input_sha256.as_deref() == Some("");
         if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
@@ -1077,7 +1081,7 @@ mod tests {
                 other => panic!("expected a MissingInputHash error, got {other:?}"),
             }
         }
-        // An empty string is not a hash. No row may hold it in place of one.
+        // An empty string is not a hash. This method refuses it in place of one.
         let row = HistoryRow {
             input_path: "/music/a.mp3".to_string(),
             input_sha256: Some(String::new()),

@@ -555,8 +555,9 @@ fn provenance_joins_every_case_variant_for_a_vorbis_output() {
     ];
     // Each source holds both case variants. The WAV source holds the lowercase
     // variant first. The FLAC source holds the canonical variant first. The
-    // joined field keeps the first variant name. Its values keep source order,
-    // and the new value comes last.
+    // joined field keeps the first variant name. Values under one name keep
+    // their order. The names follow in the order in which they first appear.
+    // The new value comes last.
     let sources = [
         (
             "wav",
@@ -640,7 +641,7 @@ fn provenance_joins_every_case_variant_for_a_vorbis_output() {
             assert_eq!(
                 raw_values,
                 merged.iter().map(String::as_str).collect::<Vec<_>>(),
-                "{source_name} to {extension}: raw values in source order, new value last"
+                "{source_name} to {extension}: raw values grouped by name, new value last"
             );
         }
     }
