@@ -483,6 +483,123 @@ mod publish_tests {
 
     #[cfg(windows)]
     #[test]
+    fn the_verbatim_form_resolves_dot_components() {
+        let text = |wide: &[u16]| String::from_utf16_lossy(wide);
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"D:\music\..\out\a.flac"))),
+            r"\\?\D:\out\a.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"C:\music\.\sub\..\a.flac"))),
+            r"\\?\C:\music\a.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"C:\music\sub\..\..\a.flac"))),
+            r"\\?\C:\a.flac"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_through_a_dotdot_component() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-dotdot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let out_dir = base.join("out");
+        fs::create_dir_all(out_dir.join("deep")).expect("create the folders");
+        let temporary = out_dir.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = out_dir.join("deep").join("..").join("out.flac");
+
+        publish(&temporary, &target).expect("publish through a .. component");
+
+        assert_eq!(
+            fs::read(out_dir.join("out.flac")).expect("read the target"),
+            b"finished"
+        );
+        assert!(
+            !temporary.exists(),
+            "the publish consumes the temporary name"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_through_a_dot_component() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-dot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("create the folder");
+        let temporary = base.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = base.join(".").join("out.flac");
+
+        publish(&temporary, &target).expect("publish through a . component");
+
+        assert_eq!(
+            fs::read(base.join("out.flac")).expect("read the target"),
+            b"finished"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_with_trailing_dots_and_spaces_matches_the_standard_library() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-trailing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let real_dir = base.join("realdir");
+        fs::create_dir_all(&real_dir).expect("create the folder");
+        // The standard library itself strips a trailing dot or space when
+        // it opens the path. The publish must land in the same place.
+        fs::write(base.join("realdir.").join("probe.txt"), b"probe")
+            .expect("write through the dotted spelling");
+        assert!(
+            real_dir.join("probe.txt").is_file(),
+            "the standard library reads the dotted spelling as the real folder"
+        );
+
+        let temporary = real_dir.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = base.join("realdir.").join("out.flac ");
+
+        publish(&temporary, &target).expect("publish with trailing dot and space");
+
+        assert_eq!(
+            fs::read(real_dir.join("out.flac")).expect("read the target"),
+            b"finished",
+            "the file lands where the standard library reads it"
+        );
+        for entry in fs::read_dir(&base).expect("list the base folder") {
+            let name = entry.expect("read the entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with('.') && !name.ends_with(' '),
+                "no literal trailing-dot folder was created: {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn publish_to_a_target_over_the_windows_path_limit() {
         let base = std::env::temp_dir().join(format!(
             "melomae-publish-long-{}-{}",
@@ -577,6 +694,96 @@ enum NoReplace {
     Io(std::io::Error),
 }
 
+/// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
+///
+/// A raw Win32 call refuses a path over the classic limit unless the
+/// program carries the long-path manifest entry, and Melomae has none.
+/// The verbatim form has no limit. It also turns off the normalization the
+/// Win32 layer usually does, so this form resolves dot components itself
+/// and trims trailing dots and spaces the way the standard library does
+/// when it opens a path.
+///
+/// A relative or rooted path first becomes absolute. The dot components
+/// then resolve by segments: `.` drops out, `..` pops one segment, and a
+/// segment of only dots and spaces drops out after its trailing dots and
+/// spaces trim away. Forward slashes become backslashes. A drive path
+/// gains the `\\?\` prefix. A UNC path `\\server\share` becomes
+/// `\\?\UNC\server\share`. A path that already carries the verbatim
+/// prefix, and a device path under `\\.\`, keeps its form untouched.
+#[cfg(windows)]
+fn verbatim_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let slash = '\\' as u16;
+    let spelled: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| if unit == '/' as u16 { slash } else { unit })
+        .collect();
+    // Already verbatim (`\\?\...`) or a device path (`\\.\...`).
+    if spelled.starts_with(&[slash, slash, '?' as u16])
+        || spelled.starts_with(&[slash, slash, '.' as u16])
+    {
+        return spelled;
+    }
+
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let wide: Vec<u16> = absolute
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| if unit == '/' as u16 { slash } else { unit })
+        .collect();
+    let segments: Vec<&[u16]> = wide.split(|unit| *unit == slash).collect();
+    // The head segments carry the shape and never pop: the two leading
+    // empties of a UNC path plus its server and share, the drive letter,
+    // or the empty segment of a rooted path.
+    let head = if segments.len() > 3 && segments[0].is_empty() && segments[1].is_empty() {
+        4
+    } else if !segments.is_empty() && segments[0].len() == 2 && segments[0][1] == ':' as u16 {
+        1
+    } else if !segments.is_empty() && segments[0].is_empty() {
+        1
+    } else {
+        0
+    };
+    let mut stack: Vec<&[u16]> = segments[..head].to_vec();
+    for segment in &segments[head..] {
+        if segment.is_empty() || *segment == ['.' as u16] {
+            continue;
+        }
+        if *segment == ['.' as u16, '.' as u16] {
+            if stack.len() > head {
+                stack.pop();
+            }
+            continue;
+        }
+        let mut end = segment.len();
+        while end > 0 && (segment[end - 1] == '.' as u16 || segment[end - 1] == ' ' as u16) {
+            end -= 1;
+        }
+        if end > 0 {
+            stack.push(&segment[..end]);
+        }
+    }
+    let mut normalized: Vec<u16> = Vec::with_capacity(wide.len());
+    for (index, segment) in stack.iter().enumerate() {
+        if index > 0 {
+            normalized.push(slash);
+        }
+        normalized.extend_from_slice(segment);
+    }
+
+    let mut out = vec![slash, slash, '?' as u16, slash];
+    if stack.len() >= 2 && stack[0].is_empty() && stack[1].is_empty() {
+        // UNC: `\\server\share` becomes `\\?\UNC\server\share`.
+        out.extend_from_slice(&['U' as u16, 'N' as u16, 'C' as u16, slash]);
+        out.extend_from_slice(&normalized[2..]);
+    } else {
+        out.extend_from_slice(&normalized);
+    }
+    out
+}
+
 /// Rename `temporary` to `target` in one step, without replacing.
 ///
 /// Windows: `MoveFileExW` with no flags. Without `MOVEFILE_REPLACE_EXISTING`
@@ -584,62 +791,7 @@ enum NoReplace {
 /// A destination error of `ERROR_FILE_EXISTS` or `ERROR_ALREADY_EXISTS`
 /// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
 /// system does not know the call, so the caller falls back. Both paths go
-/// in the verbatim form (fix round 4): a raw Win32 call refuses a path
-/// over the classic limit unless the program carries the long-path
-/// manifest entry, and Melomae has none. The standard library adds the
-/// prefix by itself, which is why the hard link fallback already worked
-/// over the limit.
-///
-/// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
-/// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
-/// `EOPNOTSUPP` mean the kernel or file system does not know the flag,
-/// so the caller falls back.
-///
-/// Other systems report unsupported.
-/// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
-///
-/// A relative or rooted path first becomes absolute. Forward slashes
-/// become backslashes. A drive path gains the `\\?\` prefix. A UNC path
-/// `\\server\share` becomes `\\?\UNC\server\share`. A path that already
-/// carries the verbatim prefix, and a device path under `\\.\`, keeps its
-/// form.
-#[cfg(windows)]
-fn verbatim_wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-    };
-    let wide: Vec<u16> = absolute
-        .as_os_str()
-        .encode_wide()
-        .map(|unit| {
-            if unit == '/' as u16 {
-                '\\' as u16
-            } else {
-                unit
-            }
-        })
-        .collect();
-    let slash = '\\' as u16;
-    // Already verbatim (`\\?\...`) or a device path (`\\.\...`).
-    if wide.starts_with(&[slash, slash, '?' as u16])
-        || wide.starts_with(&[slash, slash, '.' as u16])
-    {
-        return wide;
-    }
-    let mut out = vec![slash, slash, '?' as u16, slash];
-    if wide.starts_with(&[slash, slash]) {
-        // UNC: `\\server\share` becomes `\\?\UNC\server\share`.
-        out.extend_from_slice(&['U' as u16, 'N' as u16, 'C' as u16, slash]);
-        out.extend_from_slice(&wide[2..]);
-    } else {
-        out.extend_from_slice(&wide);
-    }
-    out
-}
+/// in the verbatim form of [`verbatim_wide`].
 
 #[cfg(windows)]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
@@ -663,6 +815,10 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     }
 }
 
+/// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
+/// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
+/// `EOPNOTSUPP` mean the kernel or file system does not know the flag,
+/// so the caller falls back.
 #[cfg(target_os = "linux")]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     use std::ffi::CString;
@@ -708,6 +864,7 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     }
 }
 
+/// Other systems have no no-replace rename. The caller falls back.
 #[cfg(not(any(windows, target_os = "linux")))]
 fn rename_no_replace(_temporary: &Path, _target: &Path) -> NoReplace {
     NoReplace::Unsupported
