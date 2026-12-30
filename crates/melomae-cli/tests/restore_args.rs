@@ -276,12 +276,16 @@ fn restore_rejects_the_output_equal_to_the_input() {
     fs::write(&input, &bytes).expect("write the input");
 
     // The same path, a "." prefix spelling of it, and (on Windows) a different case.
-    let mut spellings = vec![
+    let spellings = vec![
         input.clone(),
         input.parent().unwrap().join(".").join("input.wav"),
     ];
     #[cfg(windows)]
-    spellings.push(input.parent().unwrap().join("INPUT.WAV"));
+    let spellings = {
+        let mut spellings = spellings;
+        spellings.push(input.parent().unwrap().join("INPUT.WAV"));
+        spellings
+    };
 
     for output in spellings {
         let result = run_owned(&restore_arguments(&input, &output));

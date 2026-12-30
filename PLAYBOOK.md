@@ -8,7 +8,9 @@ Lessons and conventions of this repository that the code does not show. `AGENTS.
 - Set `UV_PYTHON=3.14`. CI also runs Python 3.14, through `actions/setup-python`. With Python 3.15, pytest cannot start, because the locked `onnxruntime` 1.30.0 has no wheel for it (task 64).
 - Remove `NODE_ENV` from the shell before Vitest. `NODE_ENV=production` fails with `React.act is not a function` (B-014).
 - `cargo test` stops at the first failed test target, and it skips every later target. After a failure, run the skipped targets with `--no-fail-fast` before you report a result.
+- A short temp root breaks path lookups. The GitHub Windows runner sets `TEMP` to an 8.3 path such as `RUNNER~1`, and the scan stores the long path form, so a temp helper must return the long form. Set `TEMP` and `TMP` to `(New-Object -ComObject Scripting.FileSystemObject).GetFolder($long).ShortPath` for a folder with a long name, and run the tests with `--no-fail-fast` to prove it.
 - `pnpm verify` runs Clippy without `--all-targets`, so a warning in a test passes the gate. Also run `cargo clippy --workspace --all-targets -- -D warnings`.
+- Run that Clippy command on Linux in WSL (Ubuntu, rustup), with `-j 4` under a build slot. Windows-only code can be dead on Linux and pass every local gate. `src-tauri` needs system libraries such as `libsoup-3.0` that WSL lacks, so run the other packages there.
 - `node_modules` must be complete before the gate starts. If it is not, `tsc`, `eslint`, `vitest`, and `vite` fail in less than one second with `not recognized as an internal or external command`.
 
 ## Memory and time
