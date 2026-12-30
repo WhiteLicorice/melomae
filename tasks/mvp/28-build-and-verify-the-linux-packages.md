@@ -36,6 +36,7 @@ Add a build check that fails when `apollo.onnx` or the ONNX Runtime library is m
 ## Acceptance criteria
 
 - [ ] The AppImage and the .deb build.
+- [ ] `python tools/check_no_nvidia.py <extracted AppImage payload> <extracted .deb payload>` passes. The payloads hold no NVIDIA file by name pattern or by company name. The same check passes on each GitHub release asset before it is published.
 - [ ] The WSLg smoke run passes. `Outcome` records the steps.
 - [ ] `Outcome` names what stays unverified: X11 and Wayland on real hardware, and GPU on a native Linux install.
 - [ ] The new check failed first for the expected reason.
