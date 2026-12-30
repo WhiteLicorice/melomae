@@ -2365,13 +2365,59 @@ mod tests {
     }
 
     #[test]
-    fn progress_reports_the_first_and_every_1024th_item() {
-        assert!(progress_due(1));
-        assert!(!progress_due(0));
-        assert!(!progress_due(2));
-        assert!(!progress_due(1023));
-        assert!(progress_due(1024));
-        assert!(progress_due(2048));
+    fn progress_reports_by_count_or_elapsed_time() {
+        use std::time::Duration;
+        assert!(progress_due(1, Duration::ZERO));
+        assert!(!progress_due(0, Duration::ZERO));
+        assert!(!progress_due(2, Duration::ZERO));
+        assert!(!progress_due(2, Duration::from_millis(249)));
+        assert!(progress_due(2, Duration::from_millis(250)));
+        assert!(progress_due(3, Duration::from_secs(5)));
+        assert!(!progress_due(1023, Duration::ZERO));
+        assert!(progress_due(1024, Duration::ZERO));
+        assert!(!progress_due(1025, Duration::from_millis(249)));
+        assert!(progress_due(1025, Duration::from_millis(250)));
+        assert!(progress_due(2048, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_scan_of_slow_files_reports_between_the_first_and_the_last() {
+        let dir = temp_dir("progressslow");
+        let block: Vec<f32> = (0..48_000usize)
+            .map(|n| 0.2 * (n as f32 * 0.01).sin())
+            .collect();
+        let samples: Vec<f32> = block.repeat(12);
+        for name in ["a.wav", "b.wav", "c.wav"] {
+            write_guard_wav(&dir.join(name), &samples);
+        }
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| events.borrow_mut().push(event),
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(report.scanned, 3);
+
+        let visiting: Vec<(usize, usize)> = events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Visiting { done, total } => Some((*done, *total)),
+                ScanProgress::Found(_) => None,
+            })
+            .collect();
+        assert!(
+            visiting.contains(&(2, 3)),
+            "a report between the first and the last file: {visiting:?}"
+        );
+        assert_eq!(visiting.last(), Some(&(3, 3)));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
