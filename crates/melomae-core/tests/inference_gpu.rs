@@ -271,7 +271,7 @@ fn read_float_wav(bytes: &[u8]) -> Vec<Vec<f32>> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect();
     common::planar_from_interleaved(&interleaved, channels as usize)
 }
