@@ -2670,6 +2670,238 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_in_the_candidate_pass_deletes_no_row() {
+        let dir = temp_dir("cancelcandidate");
+        let keep = dir.join("keep.wav");
+        let gone1 = dir.join("gone1.wav");
+        let gone2 = dir.join("gone2.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone1);
+        write_tone_wav(&gone2);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(
+            &store,
+            &roots,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the first scan");
+        assert_eq!(first.scanned, 3);
+        fs::remove_file(&gone1).expect("delete the first file");
+        fs::remove_file(&gone2).expect("delete the second file");
+
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            |path| {
+                if path == gone1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                has_proof_gone(path)
+            },
+            &mut |_| {},
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed in the candidate pass");
+        assert_eq!(second.removed, 0, "a cancelled scan deletes no row");
+        assert_eq!(second.unreadable, 0);
+        for gone in [&gone1, &gone2] {
+            assert!(
+                store
+                    .triage_item(&gone.to_string_lossy())
+                    .expect("read the row")
+                    .is_some(),
+                "the deleted file keeps its row"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_before_the_held_writes_writes_no_held_row() {
+        let dir = temp_dir("cancelbeforeheld");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(
+            &store,
+            &roots,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        fs::remove_file(&gone).expect("delete one file");
+        let corrupt = dir.join("corrupt.wav");
+        fs::write(&corrupt, b"not an audio stream").expect("write a corrupt file");
+
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            |path| {
+                if path == gone {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                has_proof_gone(path)
+            },
+            &mut |_| {},
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed before the held writes");
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.unreadable, 0, "no held row was written");
+        assert!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the deleted file keeps its row"
+        );
+        assert!(
+            store
+                .triage_item(&corrupt.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the held row was not written"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Poll the store file until the unreadable row count reaches `at_least`, then set the flag.
+    fn spawn_flag_at_unreadable_count(
+        db_path: PathBuf,
+        at_least: i64,
+        cancel: std::sync::Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let connection = rusqlite::Connection::open(&db_path).expect("open the poll store");
+            connection
+                .pragma_update(None, "busy_timeout", 50)
+                .expect("set the busy timeout");
+            loop {
+                let count: Result<i64, _> = connection.query_row(
+                    "SELECT COUNT(*) FROM triage_items WHERE verdict = 'unreadable'",
+                    [],
+                    |row| row.get(0),
+                );
+                match count {
+                    Ok(count) if count >= at_least => break,
+                    _ => std::thread::sleep(std::time::Duration::from_micros(200)),
+                }
+            }
+            cancel.store(true, Ordering::Relaxed);
+        })
+    }
+
+    #[test]
+    fn a_cancel_in_the_held_writes_stops_with_true_counts() {
+        let dir = temp_dir("cancelheldloop");
+        let total = 250usize;
+        for index in 0..total {
+            fs::write(dir.join(format!("c{index:03}.wav")), b"not audio")
+                .expect("write a corrupt file");
+        }
+        let db_path = dir.join("rows.db");
+        let store = Store::open(&db_path).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let poller = spawn_flag_at_unreadable_count(db_path.clone(), 1, cancel.clone());
+        let report = scan_roots(&store, &roots, &mut |_| {}, &cancel)
+            .expect("a cancelled scan returns a report");
+        poller.join().expect("the poller thread");
+
+        assert!(report.cancelled, "the cancel landed in the held writes");
+        assert_eq!(report.removed, 0);
+        assert!(
+            report.unreadable >= 1 && report.unreadable < total,
+            "some held rows stand written and the rest do not: {}",
+            report.unreadable
+        );
+        let written = store
+            .triage_items()
+            .expect("read the rows")
+            .into_iter()
+            .filter(|row| row.verdict == Verdict::Unreadable)
+            .count();
+        assert_eq!(written, report.unreadable, "the count holds only written rows");
+
+        let repair = scan_roots(
+            &store,
+            &roots,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the repair scan");
+        assert_eq!(repair.unreadable, total, "the repair scan writes each held row");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_at_the_last_held_write_deletes_no_row() {
+        let dir = temp_dir("cancelbeforedelete");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let db_path = dir.join("rows.db");
+        let store = Store::open(&db_path).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(
+            &store,
+            &roots,
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        fs::remove_file(&gone).expect("delete one file");
+        let total = 250usize;
+        for index in 0..total {
+            fs::write(dir.join(format!("c{index:03}.wav")), b"not audio")
+                .expect("write a corrupt file");
+        }
+
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let poller =
+            spawn_flag_at_unreadable_count(db_path.clone(), (total - 1) as i64, cancel.clone());
+        let report = scan_roots(&store, &roots, &mut |_| {}, &cancel)
+            .expect("a cancelled scan returns a report");
+        poller.join().expect("the poller thread");
+
+        assert!(report.cancelled, "the cancel landed at the last held writes");
+        assert_eq!(report.removed, 0, "the delete never ran");
+        assert!(
+            report.unreadable >= total - 1,
+            "each held row but at most one stands written: {}",
+            report.unreadable
+        );
+        assert!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the deleted file keeps its row"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn is_gone_decides_by_kind_or_absence() {
         use std::io::ErrorKind;
 
