@@ -576,7 +576,7 @@ fn assert_no_partial_set(cache: &Path) {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn accepted_download_installs_a_flat_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -608,7 +608,7 @@ fn accepted_download_installs_a_flat_library_set() {
     assert!(tag_dir(cache.path()).join(".complete").is_file());
 }
 
-/// Off Windows the download refuses at once. It makes no request and installs nothing. This stub contract holds until B-069.
+/// Off Windows the download refuses at once. It makes no request and installs nothing. This stub contract holds until B-071.
 #[cfg(not(windows))]
 #[test]
 fn an_accepted_download_off_windows_refuses_without_a_request() {
@@ -636,7 +636,7 @@ fn an_accepted_download_off_windows_refuses_without_a_request() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn second_run_reuses_the_cache_without_requests() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -672,7 +672,7 @@ fn second_run_reuses_the_cache_without_requests() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn wrong_hash_leaves_no_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -728,7 +728,7 @@ fn cut_connection_leaves_no_library_set() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_during_download_leaves_no_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -753,7 +753,7 @@ fn cancel_during_download_leaves_no_library_set() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_at_verify_leaves_no_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -778,7 +778,7 @@ fn cancel_at_verify_leaves_no_library_set() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_at_extract_leaves_no_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -1048,7 +1048,7 @@ fn run_with_delayed_cancel(
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn stall_mid_body_cancel_ends_promptly() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1070,7 +1070,7 @@ fn stall_mid_body_cancel_ends_promptly() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn stall_no_response_cancel_ends_promptly() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1089,7 +1089,7 @@ fn stall_no_response_cancel_ends_promptly() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn dropped_connection_is_retried_and_succeeds() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1214,7 +1214,7 @@ fn unsupported_compute_capability_reports_a_typed_reason() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn a_second_writer_is_refused_while_a_download_runs() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1273,7 +1273,7 @@ fn a_second_writer_is_refused_while_a_download_runs() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_mid_extract_of_a_large_member_leaves_no_library_set() {
     let small = synthetic_archives();
     let big_body = vec![7u8; 512 * 1024 * 1024];
@@ -1330,7 +1330,7 @@ fn cancel_mid_extract_of_a_large_member_leaves_no_library_set() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cuts_with_bytes_each_time_eventually_succeed() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = archives
@@ -1392,7 +1392,7 @@ fn never_answers_fails_after_the_stall_limit() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn fatal_status_fails_without_a_long_wait() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1427,7 +1427,7 @@ fn fatal_status_fails_without_a_long_wait() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn server_error_status_is_retried() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = archives
@@ -1482,7 +1482,7 @@ fn kept_bytes_reduce_the_disk_need() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn wrong_content_range_restarts_the_archive() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = archives
@@ -1512,7 +1512,7 @@ fn wrong_content_range_restarts_the_archive() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn stale_tag_downloads_are_cleaned_but_locked_ones_stay() {
     use fs2::FileExt;
     let archives = synthetic_archives();
@@ -1606,7 +1606,7 @@ fn blackwell_on_an_old_driver_reports_the_blackwell_minimum() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn blackwell_on_the_new_driver_downloads() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -1626,7 +1626,7 @@ fn blackwell_on_the_new_driver_downloads() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn unsolicited_206_on_a_fresh_download_installs() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = archives
@@ -1678,7 +1678,7 @@ fn leftover_staging_is_swept_on_the_next_run() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn replace_installs_over_a_seeded_old_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -1763,7 +1763,7 @@ fn replace_with_a_loaded_library_in_the_old_set_installs() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn traversing_tag_and_file_names_are_rejected() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -1814,7 +1814,7 @@ fn traversing_tag_and_file_names_are_rejected() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn archive_license_texts_stay_beside_the_libraries() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -1847,7 +1847,7 @@ fn archive_license_texts_stay_beside_the_libraries() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn archive_without_a_license_file_is_an_extraction_error() {
     let zip = zip_stored(&[
         ("runtimes/win-x64/native/onnxruntime.dll", b"fake runtime"),
@@ -1885,7 +1885,7 @@ fn seed_partial(cache: &Path, file_name: &str, prefix: &[u8]) {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn resume_continues_a_partial_archive_with_range() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1919,7 +1919,7 @@ fn resume_continues_a_partial_archive_with_range() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn resume_restarts_when_the_server_ignores_range() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1944,7 +1944,7 @@ fn resume_restarts_when_the_server_ignores_range() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn resume_recovers_from_a_416_answer() {
     let archives = synthetic_archives();
     let mut routes: HashMap<String, Reply> = HashMap::new();
@@ -1969,7 +1969,7 @@ fn resume_recovers_from_a_416_answer() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_keeps_progress_and_the_rerun_skips_verified_archives() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -2018,7 +2018,7 @@ fn cancel_keeps_progress_and_the_rerun_skips_verified_archives() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn wrong_hash_first_archive_stops_before_the_second() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
@@ -2054,7 +2054,7 @@ fn wrong_hash_first_archive_stops_before_the_second() {
 }
 
 #[test]
-#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn oversized_body_stops_at_once() {
     let archives = synthetic_archives();
     let server = full_server(&archives);

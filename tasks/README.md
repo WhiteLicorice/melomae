@@ -279,6 +279,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-068 | [Put a timeout on the pinned downloads](backlog/B-068-put-a-timeout-on-the-pinned-downloads.md) | TODO | 00 |
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | TODO | 46, 63 |
+| B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 

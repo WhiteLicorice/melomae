@@ -25,7 +25,7 @@ The MVP GPU target is Windows. Linux keeps the CPU path, which task 08 proves as
 
 ## Expected behavior
 
-`--device gpu` on Linux with CUDA uses the CUDA provider and falls back to the CPU as on Windows. When the Linux download exists, remove every `cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-069")` mark from `crates/melomae-core/tests/cuda_download.rs`.
+`--device gpu` on Linux with CUDA uses the CUDA provider and falls back to the CPU as on Windows.
 
 ## Promotion condition
 

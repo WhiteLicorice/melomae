@@ -10,9 +10,9 @@ A Linux user gets no CUDA download from the app. The GPU engine path works on Li
 
 ## Evidence
 
-- `crates/melomae-core/src/cuda_download.rs:479` returns an empty archive list off Windows. `download_archive` off Windows returns a Windows-only error. Lane `fix/ci` owns the Linux dead-code warnings in this file.
-- `crates/melomae-core/src/cuda_download.rs:39` fixes the runtime and provider names to `.dll` names. Extraction at `:1668` accepts `.dll` members only.
-- `crates/melomae-core/Cargo.toml:24` enables the download client on Windows only. The same file pins `zip` with the `deflate` feature only.
+- `default_plan` in `crates/melomae-core/src/cuda_download.rs` returns an empty archive list off Windows. `download_archive` off Windows returns a Windows-only error. The hash helpers carry `cfg(windows)` gates.
+- The `RUNTIME_NAME` and `PROVIDER_NAME` constants in `crates/melomae-core/src/cuda_download.rs` fix the runtime and provider names to `.dll` names. Extraction in `extract_archive` accepts `.dll` members only.
+- The `[target.'cfg(windows)'.dependencies]` table in `crates/melomae-core/Cargo.toml` enables the download client on Windows only. The same file pins `zip` with the `deflate` feature only.
 - The NVIDIA CUDA manifest `redistrib_12.9.1.json` (read 2026-12-31) serves each component under the platform key `linux-x86_64`, not `linux-x64`. Each entry gives a relative path, a SHA-256, and a size. The Linux archives are `.tar.xz` files.
 - The NVIDIA cuDNN manifest `redistrib_9.27.0.json` (read 2026-12-31) gives a `cuda12` variant under `linux-x86_64` with a SHA-256 and a size. Its archive is also `.tar.xz`.
 - The Microsoft GitHub release `v1.31.1` assets include `onnxruntime-linux-x64-gpu_cuda12-1.31.1.tgz`. The release API digest for that asset reads `57cd51f677eca19a269cdba31b0c16c15d73a8feea41f170aa8b750447ab1f70`.
@@ -26,7 +26,7 @@ The MVP GPU target is Windows (task 08). A Linux user keeps the CPU path today. 
 
 ## Expected behavior
 
-With accepted consent, the app downloads the pinned Linux archives from their original sources, checks each SHA-256 against the official manifest, extracts the libraries with their soname links, and points the GPU engine at the folder. On decline, the app downloads nothing and the job runs on the CPU.
+With accepted consent, the app downloads the pinned Linux archives from their original sources, checks each SHA-256 against the official manifest, extracts the libraries with their soname links, and points the GPU engine at the folder. On decline, the app downloads nothing and the job runs on the CPU. When the Linux download exists, remove every `cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")` mark from `crates/melomae-core/tests/cuda_download.rs`.
 
 ## What the Linux download still needs
 
