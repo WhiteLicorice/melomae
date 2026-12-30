@@ -18,6 +18,7 @@ Produce a Windows installer that a non-technical user can run, and prove it work
 - The dev machine runs Windows 11 Home. Home has no Windows Sandbox and no Hyper-V.
 - WebView2 153.0 is installed on the dev machine.
 - Bootstrap items 3 (the app identifier) and 4 (code signing) apply.
+- Bootstrap item 4 stands decided on 2026-12-31. Code signing comes later. The first Windows release ships unsigned.
 
 ## Scope
 
@@ -26,7 +27,7 @@ Produce a Windows installer that a non-technical user can run, and prove it work
 3. Bundle the ONNX Runtime libraries, the chosen GPU provider files (task 08), `apollo.onnx`, `THIRD_PARTY_NOTICES.md`, and `models/NOTICE.md` as resources. Task 26 leaves the resources list empty.
 4. Build `apollo.onnx` in the release path from the pinned checkpoint with `tools/export`. Verify the checkpoint SHA-256.
 5. Keep the installer at 150 MB or less.
-6. Apply the signing decision from bootstrap item 4.
+6. Ship the first Windows release unsigned (bootstrap item 4, decided 2026-12-31). Publish a SHA-256 checksum for the installer beside the download. The release docs tell the user that Windows shows a warning for an unsigned installer and how to verify the checksum before they continue.
 
 ## Out of scope
 
@@ -40,6 +41,7 @@ Add a build check that fails when the installer exceeds 150 MB or when `apollo.o
 
 - [ ] Under a fresh local standard user account, with no conda, Python, or ffmpeg on PATH, the app installs and completes a CPU restore. `Outcome` records the steps and times.
 - [ ] `Outcome` records the installer size.
+- [ ] The installer ships unsigned. A SHA-256 checksum for the installer stands published beside the download. The release docs name the Windows warning and the checksum check.
 - [ ] `python tools/check_no_nvidia.py <extracted installer payload>` passes. The payload holds no NVIDIA file by name pattern or by company name. The same check passes on each GitHub release asset before it is published.
 - [ ] A clean VM run is optional and human-owned. Record whether it happened.
 - [ ] The new check failed first for the expected reason.
