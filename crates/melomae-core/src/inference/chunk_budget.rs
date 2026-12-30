@@ -283,14 +283,26 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
 ///
 /// Each value is the peak working set of the shipping GPU process minus the
 /// whole-file reserve of the 60 s stereo fixture. Task 51 measured the
-/// values on an RTX 3060 Laptop GPU. The peaks occur during the run. The
-/// private bytes at the budget line stay near the load value for every
-/// chunk. The host budget derives from the available RAM. The SRS caps the
-/// peak restore memory at half the available RAM. Peak restore memory is
-/// resident memory. Private bytes counts committed pages with paged out and
-/// driver reserved pages. The available RAM does not measure that commit
-/// pool. The chooser therefore charges the working set cost. The task 51
-/// record holds the points for both measures and the method.
+/// values on an RTX 3060 Laptop GPU with 6 GB of video memory. The 4 s to
+/// 8 s values were measured with each chunk fitting in dedicated video
+/// memory. The 10 s to 20 s values were measured on that full card. The
+/// predicted peak there exceeds the card. Windows then backs the excess
+/// with shared host memory. Those values are an upper limit that charges
+/// spill on a full card. They are not the host cost of the same chunk on a
+/// larger GPU. On a larger GPU the cost is probably lower. Nobody measured
+/// it. A large GPU on a computer with little free RAM gets a shorter chunk
+/// than it could run. The peaks occur during the run. The private bytes at
+/// the budget line stay near the load value for every chunk. The host
+/// budget derives from the available RAM. The SRS caps the peak restore
+/// memory at half the available RAM. Peak restore memory is resident
+/// memory. Private bytes is the commit charge. It counts committed private
+/// pages whether or not they are resident. In this process it also counts
+/// the committed mappings of GPU allocations. The available RAM measures
+/// physical memory and does not measure the commit charge. The chooser
+/// therefore charges the working set cost. A small page file stays an open
+/// risk. The commit limit is the RAM plus the page file. Nobody measured
+/// that limit here. The task 51 record holds the points for both measures
+/// and the method.
 const GPU_HOST_TABLE_BYTES: [(u64, u64); 7] = [
     (4, 1_030_160_768),
     (6, 1_063_612_800),
