@@ -39,13 +39,16 @@ pnpm install
 
 `pnpm verify` runs these checks in order:
 
-1. `python tasks/validate_board.py`
-2. `python -m unittest discover -s tasks -p "test_*.py"`
-3. Frontend typecheck, lint, Vitest, and build
-4. `cargo fmt --check`
-5. `cargo clippy --workspace -- -D warnings`
-6. `cargo test --workspace`
-7. `uv run --project tools pytest`
+1. `python tools/fetch_ffmpeg.py` and `python tools/fetch_onnxruntime.py`
+2. `python tasks/validate_board.py`
+3. `python -m unittest discover -s tasks -p "test_*.py"`
+4. Frontend typecheck, lint, Vitest, and build
+5. `cargo fmt --check`
+6. `cargo clippy --workspace -- -D warnings`
+7. `cargo test --workspace`
+8. `python tools/generate_notices.py --check`
+9. `python tools/cargo_deny.py check licenses`
+10. `uv run --project tools pytest`
 
 ## Repository layout
 

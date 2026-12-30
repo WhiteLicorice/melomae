@@ -83,15 +83,18 @@ Melomae does not acquire audio (SRS §1.5). On 2026-10-10 the owner removed YouT
 
 `pnpm verify` is the gate from ticket 00 onward. It runs these checks in this order:
 
-1. `python tasks/validate_board.py`
-2. `python -m unittest discover -s tasks -p "test_*.py"`
-3. The frontend typecheck, lint, Vitest, and build
-4. `cargo fmt --check`
-5. `cargo clippy --workspace -- -D warnings`
-6. `cargo test --workspace`
-7. `uv run --project tools pytest`
+1. `python tools/fetch_ffmpeg.py` and `python tools/fetch_onnxruntime.py`
+2. `python tasks/validate_board.py`
+3. `python -m unittest discover -s tasks -p "test_*.py"`
+4. The frontend typecheck, lint, Vitest, and build
+5. `cargo fmt --check`
+6. `cargo clippy --workspace -- -D warnings`
+7. `cargo test --workspace`
+8. `python tools/generate_notices.py --check`
+9. `python tools/cargo_deny.py check licenses`
+10. `uv run --project tools pytest`
 
-Ticket 18 adds `pnpm bindings:check`. Ticket 26 adds `cargo deny check licenses`. Before ticket 00 is `DONE`, the gate is steps 1 and 2.
+Ticket 18 adds `pnpm bindings:check`.
 
 ## §J — Packaging
 
