@@ -253,7 +253,8 @@ fn triage_file_with(
 /// Walk `roots` and triage every audio file into `store`.
 ///
 /// `progress` receives the walk count and then the visit count. `cancel` stops the scan at
-/// the next root, folder entry, file visit, decode packet, or resample chunk. A cancelled
+/// the next root, folder entry, file visit, candidate row, held write, decode packet, or
+/// resample chunk. A cancelled
 /// scan returns a [`ScanReport`] with `cancelled` set, not an error. It keeps each row it
 /// already wrote. It writes no held row and deletes no row, so the next scan finishes the
 /// work and skips each file with a current row. A panic in `progress` unwinds the scan. Each
@@ -432,6 +433,10 @@ fn scan_roots_with_hooks(
     let mut to_remove: Vec<String> = Vec::new();
     let mut duplicates: Vec<String> = Vec::new();
     for item in &stored {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let path = Path::new(&item.path);
         let key = path_key(path);
         if let Some(winner) = present.get(&key) {
@@ -496,7 +501,15 @@ fn scan_roots_with_hooks(
     // Write each held row only when no dead root stands at or above its path. A stored row under
     // a dead root survives, and a new path there gets no row. The skip for that root already
     // stands in the report. The counts move only for a row that was written.
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
+    }
     for item in held {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let key = path_key(Path::new(&item.path));
         if dead_roots.iter().any(|root| key_starts_with(&key, root)) {
             continue;
@@ -524,6 +537,10 @@ fn scan_roots_with_hooks(
     }
     to_remove.extend(duplicates);
 
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
+    }
     store.delete_triage_items(&to_remove)?;
     report.removed = to_remove.len();
 
@@ -2681,13 +2698,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(
-            &store,
-            &roots,
-            &mut |_| {},
-            &AtomicBool::new(false),
-        )
-        .expect("the first scan");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
         assert_eq!(first.scanned, 3);
         fs::remove_file(&gone1).expect("delete the first file");
         fs::remove_file(&gone2).expect("delete the second file");
@@ -2733,13 +2745,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(
-            &store,
-            &roots,
-            &mut |_| {},
-            &AtomicBool::new(false),
-        )
-        .expect("the first scan");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
         assert_eq!(first.scanned, 2);
         fs::remove_file(&gone).expect("delete one file");
         let corrupt = dir.join("corrupt.wav");
@@ -2800,7 +2807,7 @@ mod tests {
                 );
                 match count {
                     Ok(count) if count >= at_least => break,
-                    _ => std::thread::sleep(std::time::Duration::from_micros(200)),
+                    _ => std::thread::yield_now(),
                 }
             }
             cancel.store(true, Ordering::Relaxed);
@@ -2838,16 +2845,17 @@ mod tests {
             .into_iter()
             .filter(|row| row.verdict == Verdict::Unreadable)
             .count();
-        assert_eq!(written, report.unreadable, "the count holds only written rows");
+        assert_eq!(
+            written, report.unreadable,
+            "the count holds only written rows"
+        );
 
-        let repair = scan_roots(
-            &store,
-            &roots,
-            &mut |_| {},
-            &AtomicBool::new(false),
-        )
-        .expect("the repair scan");
-        assert_eq!(repair.unreadable, total, "the repair scan writes each held row");
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert_eq!(
+            repair.unreadable, total,
+            "the repair scan writes each held row"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2862,13 +2870,8 @@ mod tests {
         let store = Store::open(&db_path).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(
-            &store,
-            &roots,
-            &mut |_| {},
-            &AtomicBool::new(false),
-        )
-        .expect("the first scan");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
         assert_eq!(first.scanned, 2);
         fs::remove_file(&gone).expect("delete one file");
         let total = 250usize;
@@ -2884,7 +2887,10 @@ mod tests {
             .expect("a cancelled scan returns a report");
         poller.join().expect("the poller thread");
 
-        assert!(report.cancelled, "the cancel landed at the last held writes");
+        assert!(
+            report.cancelled,
+            "the cancel landed at the last held writes"
+        );
         assert_eq!(report.removed, 0, "the delete never ran");
         assert!(
             report.unreadable >= total - 1,
