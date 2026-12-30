@@ -686,6 +686,69 @@ fn e2e_opus_encode_stops_promptly_on_cancel() {
     );
 }
 
+/// Fix round 5 (point 7): a verbatim-prefixed target encodes normally. The
+/// parent folder creation and the publish both see the resolved plain path.
+#[cfg(windows)]
+#[test]
+fn e2e_encode_to_a_verbatim_prefixed_target() {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+
+    let dir = TempDir::new("melomae-verbatim-target");
+    let audio = AudioBuffer::new(44_100, vec![vec![0.25; 512]]);
+    let plain_parent = dir.path().join("made").join("deep");
+    let mut wide: Vec<u16> = Vec::new();
+    wide.extend([0x5C, 0x5C, 0x3F, 0x5C]);
+    wide.extend(
+        plain_parent
+            .join("song.wav")
+            .as_os_str()
+            .encode_wide()
+            .collect::<Vec<u16>>(),
+    );
+    let target = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+
+    let (result, _) = encode(&audio, &target, OutputFormat::Wav, None, None)
+        .expect("encode to a verbatim target");
+    assert!(matches!(result, EncodeResult::Complete(_)), "{result:?}");
+    assert!(plain_parent.join("song.wav").is_file(), "the output lands");
+}
+
+#[cfg(windows)]
+#[test]
+fn e2e_encode_to_a_verbatim_target_with_dotdot_and_slashes() {
+    use std::fs;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+
+    let dir = TempDir::new("melomae-verbatim-dotdot");
+    fs::create_dir_all(dir.path().join("sub")).expect("create sub");
+    let audio = AudioBuffer::new(44_100, vec![vec![0.25; 512]]);
+    let dotted = dir.path().join("sub").join("..").join("song.wav");
+    let mut wide: Vec<u16> = vec![0x5C, 0x5C, 0x3F, 0x5C];
+    wide.extend(dotted.as_os_str().encode_wide().collect::<Vec<u16>>());
+    let target = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+
+    let (result, _) = encode(&audio, &target, OutputFormat::Wav, None, None)
+        .expect("encode through a verbatim dot-dot target");
+    assert!(matches!(result, EncodeResult::Complete(_)), "{result:?}");
+    assert!(
+        dir.path().join("song.wav").is_file(),
+        "the output lands resolved"
+    );
+
+    // Mixed slashes after the prefix.
+    let slashed_text = format!("\\\\?\\{}", dotted.display().to_string().replace('\\', "/"));
+    let slashed_target = PathBuf::from(slashed_text.replace("song.wav", "slashes.wav"));
+    let (result, _) = encode(&audio, &slashed_target, OutputFormat::Wav, None, None)
+        .expect("encode to a verbatim target with forward slashes");
+    assert!(matches!(result, EncodeResult::Complete(_)), "{result:?}");
+    assert!(
+        dir.path().join("slashes.wav").is_file(),
+        "the slashed output lands"
+    );
+}
+
 /// Ticket 17: an encode never replaces a file that already sits at the target. The publish
 /// reports the appeared file and removes its temporary file.
 #[test]

@@ -237,6 +237,13 @@ fn encode_transaction(
         Err(EncodeFailure::Io(error)) => return Err(EncodeError::new(target, error.to_string())),
     }
 
+    // A caller-supplied verbatim target loses its prefix here (fix round 5,
+    // point 7). Folder creation and the publish then see one resolved plain
+    // path. The publish re-adds the prefix for the rename itself.
+    let normalized =
+        normalize_target(target).map_err(|reason| EncodeError::new(target, reason.to_string()))?;
+    let target = normalized.as_path();
+
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -738,6 +745,58 @@ enum NoReplace {
     Exists,
     Unsupported,
     Io(std::io::Error),
+}
+
+/// The encode target with any verbatim prefix removed and dots resolved.
+///
+/// Folder creation rejects a verbatim spelling (error 53 or 123), and the
+/// verbatim form turns off dot resolution, so a caller-supplied `\\?\` target
+/// becomes one plain absolute path here. The publish adds the prefix again
+/// for the rename itself. A device path under `\\.\` is refused, because it
+/// names a device and not a file Melomae may write.
+fn normalize_target(target: &Path) -> Result<PathBuf, EncodeFailure> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let is_sep = |unit: u16| unit == '\\' as u16 || unit == '/' as u16;
+        if wide.len() >= 4
+            && is_sep(wide[0])
+            && is_sep(wide[1])
+            && wide[2] == '?' as u16
+            && is_sep(wide[3])
+        {
+            let rest = &wide[4..];
+            let is_unc = rest.len() >= 4
+                && (rest[0] == 'U' as u16 || rest[0] == 'u' as u16)
+                && (rest[1] == 'N' as u16 || rest[1] == 'n' as u16)
+                && (rest[2] == 'C' as u16 || rest[2] == 'c' as u16)
+                && is_sep(rest[3]);
+            let plain: Vec<u16> = if is_unc {
+                let mut owned = vec!['\\' as u16, '\\' as u16];
+                owned.extend_from_slice(&rest[4..]);
+                owned
+            } else {
+                rest.to_vec()
+            };
+            let plain_path = PathBuf::from(OsString::from_wide(&plain));
+            return Ok(std::path::absolute(&plain_path)?);
+        }
+        if wide.len() >= 4
+            && is_sep(wide[0])
+            && is_sep(wide[1])
+            && wide[2] == '.' as u16
+            && is_sep(wide[3])
+        {
+            return Err(EncodeFailure::Message(
+                "the target is a device path, not a file. Choose a regular output file."
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(target.to_path_buf())
 }
 
 /// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
