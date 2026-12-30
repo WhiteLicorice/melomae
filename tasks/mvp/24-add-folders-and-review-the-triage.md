@@ -6,8 +6,8 @@
 **SRS:** §4, §8, §9
 **Stack:** §A, §D, §F
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31
+**Outcome:** Implemented the Restore screen (`src/screens/RestoreScreen.tsx`, `src/screens/RestoreScreen.css`, `src/screens/restore/{triageModel,VerdictShape,CutoffMeter,EstimateLegendTip}.tsx`), pinned `@tanstack/react-virtual@3.15.6`, `@tauri-apps/plugin-dialog@2.9.0`, and `tauri-plugin-dialog = "=2.9.0"` with `"dialog:allow-open"`, regenerated `THIRD_PARTY_NOTICES.md`, amended SRS §9.5 (`docs/melomae-srs.md:97`) to list `cancelled`, and added `src/screens/RestoreScreen.test.tsx` (15 tests) plus `tests/e2e/restore-e2e.mjs`. Drop path (scope item 10): Tauri native webview event via `getCurrentWebview().onDragDropEvent` (`tauri://drag-enter`, `tauri://drag-over`, `tauri://drag-drop`, `tauri://drag-leave`); HTML5 `drop` is not used. Confirmed in installed Tauri 2.13 `node_modules/@tauri-apps/api/webview.d.ts` ("Whether the drag and drop is enabled or not on the webview. By default it is enabled. Disabling it is required to use HTML5 drag and drop on the frontend on Windows." and "Listen to a file drop event. The listener is triggered when the user hovers the selected files on the webview, drops the files or cancels the operation.") and `webview.js:670-711`. E2E passed (`RESTORE_E2E_OK`) against the real bridge for a 4-file scan (`lossless`, `restore`, `low-benefit`, `unreadable` with decode reason), real batch Start (`Encode 2` -> 2 jobs and 2 `.flac` outputs in `task-409`; job 2 still encoding under shared CPU at 2.5 s in `task-426`), 5,000 real SQLite rows loaded via `list_triage_items` (20 DOM rows rendered), legend bounds at `1100x720` and `400x300`, and zero scan-bar layout shift (`deltaDuring: 0`, `deltaAfter: 0`). Native OS drag-drop and native file/folder dialogs cannot be driven through WebDriver. Red test run saved at `.claygo/rep/24-red.txt`. Targeted Vitest passed (28/28), full Vitest had 108/116 passed (8 failures in lane U's `src/App.test.tsx` and `src/AppShell.test.tsx`, which do not mock `list_triage_items` as an array). `typecheck`, `lint`, `build`, `cargo check`, `cargo fmt --check`, `cargo clippy`, notices, and license checks passed. `pnpm verify` is left unchecked for integration.
 
 ## Goal
 
@@ -55,8 +55,8 @@ Run the tests. They fail because the screen does not exist.
 - [ ] A batch of three fixtures produces three outputs at their mirrored paths, with their tags.
 - [ ] A batch with one failed file still shows the other outputs and the failed row.
 - [ ] A batch with one cancelled file reports it as cancelled, and SRS §9.5 names that result.
-- [ ] `Outcome` records the drop path and the source that confirmed it.
-- [ ] The new tests failed first for the expected reason.
+- [x] `Outcome` records the drop path and the source that confirmed it.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
