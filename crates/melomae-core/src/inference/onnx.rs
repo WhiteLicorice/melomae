@@ -176,6 +176,16 @@ pub(crate) const CUDA_DYLIBS: &[&str] = &[
 /// [`preload_library_names`] order and before ONNX Runtime loads its CUDA
 /// provider. The global load makes the libraries available to that provider
 /// with no `LD_LIBRARY_PATH` entry.
+///
+/// The folder must hold every name in [`preload_library_names`] under
+/// exactly that name. The preload loads by full path and stops at the first
+/// missing name. On Linux those names are the soname names
+/// `libcudart.so.12`, `libcublasLt.so.12`, `libcublas.so.12`,
+/// `libnvrtc.so.12`, `libcurand.so.10`, and `libcufft.so.11`, then the
+/// `libcudnn` names ending in `.so.9` from `ort::ep::cuda::CUDNN_DYLIBS`.
+/// A soname symlink to the versioned file satisfies a name. A folder with
+/// only the versioned real files and no soname links fails at the first
+/// missing name. The error names the full missing path.
 pub(crate) fn preload_cuda_dylibs(folder: &Path) -> Result<(), InferenceError> {
     add_to_dll_search_path(folder);
     for name in preload_library_names() {
@@ -654,6 +664,25 @@ mod tests {
                 .all(|name| !name.contains("_13") && !name.contains(".so.13")),
             "the preload list must stay on CUDA 12, not CUDA 13: {names:?}"
         );
+    }
+
+    #[test]
+    fn a_missing_preload_library_names_the_missing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-preload-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the empty preload folder");
+        let error = preload_cuda_dylibs(&dir).expect_err("an empty folder must fail");
+        let missing = dir.join(preload_library_names()[0]);
+        assert!(
+            matches!(error, InferenceError::ProviderStart(_)),
+            "a missing library must be a provider start failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "the error must name the missing file {}, got: {error}",
+            missing.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
