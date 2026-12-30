@@ -135,9 +135,10 @@ describe("App", () => {
     expect(warning).toBeInTheDocument();
     expect(warning).toHaveTextContent(/Output format/);
 
-    fireEvent.change(screen.getByLabelText("Output format"), {
-      target: { value: "opus" },
+    const formatGroup = screen.getByRole("radiogroup", {
+      name: "Output format",
     });
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith(
         "set_settings",

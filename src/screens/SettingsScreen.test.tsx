@@ -42,7 +42,7 @@ describe("SettingsForm", () => {
     cleanup();
   });
 
-  it("renders all MVP settings, device state, and model state with no theme switch", () => {
+  it("renders single-row settings with segmented controls, GPU state beside Device, Model row, and no System status panel", () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,
       ...patch,
@@ -60,22 +60,35 @@ describe("SettingsForm", () => {
     const heading = screen.getByRole("heading", { level: 1, name: "Settings" });
     expect(heading).toBeInTheDocument();
     expect(heading).toHaveAttribute("tabindex", "-1");
+    expect(screen.queryByRole("region", { name: "System status" })).not.toBeInTheDocument();
     expect(screen.getByLabelText("Default output folder")).toHaveValue("");
-    expect(screen.getByLabelText("Output format")).toHaveValue("flac");
+
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    expect(within(formatGroup).getByRole("radio", { name: "FLAC" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(formatGroup).getByRole("radio", { name: "WAV" })).toBeInTheDocument();
+    expect(within(formatGroup).getByRole("radio", { name: "Opus" })).toBeInTheDocument();
+    expect(screen.getByText("24-bit, 44.1 kHz")).toBeInTheDocument();
+
     expect(
       screen.getByRole("switch", { name: "Restore by default" }),
     ).toBeChecked();
-    expect(screen.getByLabelText("Device")).toHaveValue("auto");
-    expect(
-      screen.getByRole("switch", { name: "Match compare volume" }),
-    ).toBeChecked();
 
-    const statusSection = screen.getByRole("region", { name: "System status" });
-    expect(within(statusSection).getByText("Model ready")).toBeInTheDocument();
-    expect(within(statusSection).getByText("Auto")).toBeInTheDocument();
+    const deviceGroup = screen.getByRole("radiogroup", { name: "Device" });
+    expect(within(deviceGroup).getByRole("radio", { name: "Auto" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(deviceGroup).getByRole("radio", { name: "CPU" })).toBeEnabled();
+    expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeDisabled();
+    expect(screen.getByText("No GPU")).toBeInTheDocument();
+
+    expect(screen.getByText("Model ready")).toBeInTheDocument();
     expect(
-      within(statusSection).getByText(/No GPU/i),
-    ).toBeInTheDocument();
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    ).toBeChecked();
     expect(screen.queryByLabelText(/theme/i)).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Help: Default output folder" }),
@@ -90,9 +103,15 @@ describe("SettingsForm", () => {
     expect(
       screen.getByRole("switch", { name: "Restore by default" }),
     ).toHaveAttribute("aria-describedby", "tip-restore-default");
+
+    // Save folder is secondary and disabled when nothing changed.
+    const saveBtn = screen.getByRole("button", { name: "Save folder" });
+    expect(saveBtn).toHaveClass("btn");
+    expect(saveBtn).not.toHaveClass("btn-primary");
+    expect(saveBtn).toBeDisabled();
   });
 
-  it("persists output format, device, and switch changes through onSave", async () => {
+  it("persists format, device, and switch changes and shows Saved in the header", async () => {
     let current: SettingsView = { ...baseSettings };
     const onSave = vi.fn(async (patch: SettingsPatch) => {
       current = { ...current, ...patch } as SettingsView;
@@ -108,31 +127,35 @@ describe("SettingsForm", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Output format"), {
-      target: { value: "opus" },
-    });
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "opus" });
     });
-    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    const header = screen.getByRole("heading", { level: 1, name: "Settings" }).closest("header")!;
+    expect(await within(header).findByText("Saved")).toBeInTheDocument();
+    expect(screen.getByText("Ogg, 48 kHz, 256 kb/s")).toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("switch", { name: "Match compare volume" }),
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
     );
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ volumeMatching: false });
     });
 
-    fireEvent.change(screen.getByLabelText("Device"), {
-      target: { value: "cpu" },
-    });
+    const deviceGroup = screen.getByRole("radiogroup", { name: "Device" });
+    fireEvent.click(within(deviceGroup).getByRole("radio", { name: "CPU" }));
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ device: "cpu" });
     });
+
+    // Disabled GPU must not trigger onSave.
+    fireEvent.click(within(deviceGroup).getByRole("radio", { name: "GPU" }));
+    expect(onSave).toHaveBeenCalledTimes(3);
   });
 
-  it("saves a non-empty folder and sends an empty string to clear it", async () => {
-    let current: SettingsView = { ...baseSettings };
+  it("enables Save folder only after a change, saves on Enter, restores on Escape, and clears with empty string", async () => {
+    let current: SettingsView = { ...baseSettings, outputFolder: "D:\\Music\\Initial" };
     const onSave = vi.fn(async (patch: SettingsPatch) => {
       const nextFolder =
         typeof patch.outputFolder === "string"
@@ -146,7 +169,7 @@ describe("SettingsForm", () => {
 
     render(
       <SettingsForm
-        settings={baseSettings}
+        settings={current}
         device={baseDevice}
         model={baseModel}
         onSave={onSave}
@@ -154,16 +177,33 @@ describe("SettingsForm", () => {
     );
 
     const input = screen.getByLabelText("Default output folder");
+    const saveBtn = screen.getByRole("button", { name: "Save folder" });
+    expect(input).toHaveValue("D:\\Music\\Initial");
+    expect(saveBtn).toBeDisabled();
+
+    // Edit then press Escape to restore old value without saving.
+    fireEvent.change(input, { target: { value: "D:\\Music\\Temp" } });
+    expect(saveBtn).toBeEnabled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).toHaveValue("D:\\Music\\Initial");
+    expect(saveBtn).toBeDisabled();
+    expect(onSave).not.toHaveBeenCalled();
+
+    // Edit then press Enter to save.
     fireEvent.change(input, { target: { value: "D:\\Music\\Restored" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(saveBtn).toBeEnabled();
+    fireEvent.submit(input.closest("form")!);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({
         outputFolder: "D:\\Music\\Restored",
       });
     });
+    expect(saveBtn).toBeDisabled();
 
+    // Clear with whitespace and click Save folder.
     fireEvent.change(input, { target: { value: "   " } });
-    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(saveBtn).toBeEnabled();
+    fireEvent.click(saveBtn);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFolder: "" });
     });
@@ -191,9 +231,8 @@ describe("SettingsForm", () => {
     expect(screen.getByText(/Stored value invalid/i)).toBeInTheDocument();
     expect(screen.getByText(/Output format, Device/)).toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Output format"), {
-      target: { value: "wav" },
-    });
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "WAV" }));
     expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(screen.queryByText(/Stored value invalid/i)).not.toBeInTheDocument();
   });
@@ -216,19 +255,21 @@ describe("SettingsForm", () => {
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Output format"), {
-      target: { value: "wav" },
-    });
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "WAV" }));
 
     expect(
       await screen.findByText("Melomae could not save your settings. Try again."),
     ).toBeInTheDocument();
     expect(screen.getByText("Details")).toBeInTheDocument();
     expect(screen.getByText("database is locked")).toBeInTheDocument();
-    expect(screen.getByLabelText("Output format")).toHaveValue("flac");
+    expect(within(formatGroup).getByRole("radio", { name: "FLAC" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
   });
 
-  it("labels missing and wrong-hash model states with details", () => {
+  it("labels ready GPU, missing model, and wrong-hash model states with details", () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,
       ...patch,
@@ -248,8 +289,10 @@ describe("SettingsForm", () => {
       />,
     );
 
+    const deviceGroup = screen.getByRole("radiogroup", { name: "Device" });
+    expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeEnabled();
     expect(screen.getByText("Model missing")).toBeInTheDocument();
-    expect(screen.getByText(/GPU ready/i)).toBeInTheDocument();
+    expect(screen.getByText("GPU ready")).toBeInTheDocument();
     expect(screen.getByText(/models\/apollo\.onnx/)).toBeInTheDocument();
 
     rerender(

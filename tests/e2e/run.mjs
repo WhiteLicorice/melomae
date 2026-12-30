@@ -366,6 +366,10 @@ async function measureFocusRings(browser, suffix, measurements) {
     assertFocusRing(`${suffix} input`, measurements.focusStyles[`${keyPrefix}input`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-input${fileSuffix}.png`));
 
+    // Type a draft so the secondary Save folder button becomes enabled, verify its focus ring, then restore via Escape.
+    const folderInput = await browser.$("#setting-output-folder");
+    const originalFolder = await folderInput.getValue();
+    await folderInput.setValue(`${originalFolder}x`);
     if (
       !(await tabUntil(
         browser,
@@ -374,20 +378,30 @@ async function measureFocusRings(browser, suffix, measurements) {
           document.activeElement.classList.contains("btn"),
       ))
     ) {
-      throw new Error(`Could not reach Settings button with Tab (${suffix})`);
+      throw new Error(`Could not reach Settings Save folder button with Tab (${suffix})`);
     }
     measurements.focusStyles[`${keyPrefix}button`] = await readFocusRing(browser);
     assertFocusRing(`${suffix} button`, measurements.focusStyles[`${keyPrefix}button`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-button${fileSuffix}.png`));
 
+    // Restore original draft with Escape on the folder input.
+    await folderInput.click();
+    await browser.keys(["Escape"]);
+    await sleep(60);
+
     if (
-      !(await tabUntil(browser, () => document.activeElement?.id === "setting-output-format"))
+      !(await tabUntil(
+        browser,
+        () =>
+          document.activeElement?.getAttribute("role") === "radio" &&
+          document.activeElement.closest("#setting-output-format") !== null,
+      ))
     ) {
-      throw new Error(`Could not reach Settings select with Tab (${suffix})`);
+      throw new Error(`Could not reach Settings segmented control with Tab (${suffix})`);
     }
-    measurements.focusStyles[`${keyPrefix}select`] = await readFocusRing(browser);
-    assertFocusRing(`${suffix} select`, measurements.focusStyles[`${keyPrefix}select`]);
-    await browser.saveScreenshot(join(SHOT_DIR, `focus-select${fileSuffix}.png`));
+    measurements.focusStyles[`${keyPrefix}segmented`] = await readFocusRing(browser);
+    assertFocusRing(`${suffix} segmented`, measurements.focusStyles[`${keyPrefix}segmented`]);
+    await browser.saveScreenshot(join(SHOT_DIR, `focus-segmented${fileSuffix}.png`));
 
     if (
       !(await tabUntil(
@@ -403,18 +417,94 @@ async function measureFocusRings(browser, suffix, measurements) {
   }
 }
 
-async function captureTooltip(browser, width, height, fileName, measurements) {
+async function measureSettingsHitAreas(browser, measurements) {
+  await browser.setWindowSize(1100, 720);
+  await sleep(150);
+  await (await navButton(browser, "Settings")).click();
+  await sleep(150);
+  const result = await browser.execute(() => {
+    const rows = [...document.querySelectorAll(".setting-row")];
+    const items = [];
+    const overlaps = [];
+    const hitRect = (el) => {
+      const r = el.getBoundingClientRect();
+      let top = r.top;
+      let bottom = r.bottom;
+      let left = r.left;
+      let right = r.right;
+      if (el.classList.contains("btn") || el.classList.contains("segmented-option")) {
+        top -= 6;
+        bottom += 6;
+      } else if (el.classList.contains("switch-input")) {
+        top -= 12;
+        bottom += 12;
+        left -= 2;
+        right += 2;
+      } else if (el.classList.contains("help-tip-trigger")) {
+        top -= 12;
+        bottom += 12;
+        left -= 12;
+        right += 12;
+      }
+      return {
+        label:
+          el.getAttribute("aria-label") ||
+          el.id ||
+          (el.textContent ?? "").trim().slice(0, 30),
+        top: Number(top.toFixed(1)),
+        bottom: Number(bottom.toFixed(1)),
+        left: Number(left.toFixed(1)),
+        right: Number(right.toFixed(1)),
+        height: Number((bottom - top).toFixed(1)),
+        width: Number((right - left).toFixed(1)),
+      };
+    };
+    const intersects = (a, b) =>
+      a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+
+    for (const row of rows) {
+      const controls = [...row.querySelectorAll("button, input, select")].map(hitRect);
+      items.push(...controls);
+      for (let i = 0; i < controls.length; i++) {
+        for (let j = i + 1; j < controls.length; j++) {
+          if (intersects(controls[i], controls[j])) {
+            overlaps.push([controls[i], controls[j]]);
+          }
+        }
+      }
+    }
+    const undersized = items.filter((c) => c.height < 43.5);
+    return { count: items.length, undersized, overlaps, items };
+  });
+  measurements.hitAreaCheck = result;
+  if (result.undersized.length > 0) {
+    throw new Error(`Controls below 44 px hit height: ${JSON.stringify(result.undersized)}`);
+  }
+  if (result.overlaps.length > 0) {
+    throw new Error(`Overlapping hit areas in Settings: ${JSON.stringify(result.overlaps)}`);
+  }
+}
+
+async function captureTooltip(
+  browser,
+  width,
+  height,
+  fileName,
+  measurements,
+  triggerSelector = "button[aria-label='Help: Default output folder']",
+  popupId = "tip-output-folder",
+) {
   await browser.setWindowSize(width, height);
   await sleep(150);
   await (await navButton(browser, "Settings")).click();
   await sleep(150);
-  const trigger = await browser.$("button[aria-label='Help: Default output folder']");
+  const trigger = await browser.$(triggerSelector);
   await trigger.scrollIntoView();
   await sleep(100);
   await trigger.click();
   await sleep(150);
-  const bounds = await browser.execute(() => {
-    const popup = document.getElementById("tip-output-folder");
+  const bounds = await browser.execute((id) => {
+    const popup = document.getElementById(id);
     if (!popup || popup.hidden) {
       return null;
     }
@@ -427,7 +517,7 @@ async function captureTooltip(browser, width, height, fileName, measurements) {
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
     };
-  });
+  }, popupId);
   if (
     !bounds ||
     bounds.left < 8 ||
@@ -440,7 +530,7 @@ async function captureTooltip(browser, width, height, fileName, measurements) {
   const file = join(SHOT_DIR, fileName);
   await browser.saveScreenshot(file);
   measurements.tooltips = measurements.tooltips ?? [];
-  measurements.tooltips.push({ file, bounds });
+  measurements.tooltips.push({ file, popupId, bounds });
   await browser.keys(["Escape"]);
   await sleep(100);
 }
@@ -463,9 +553,13 @@ async function captureSuite(browser, themeLabel, measurements) {
           range.selectNodeContents(node);
           return Number(range.getBoundingClientRect().left.toFixed(2));
         };
+        const main = document.querySelector("#main-content");
         return {
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
+          mainScrollHeight: main ? main.scrollHeight : null,
+          mainClientHeight: main ? main.clientHeight : null,
+          hasVerticalScroll: main ? main.scrollHeight > main.clientHeight : false,
           navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
           brandLeft: textLeft(document.querySelector(".rail-title")),
           headingLeft: textLeft(document.querySelector("h1")),
@@ -474,6 +568,11 @@ async function captureSuite(browser, themeLabel, measurements) {
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
           `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      if (route === "Settings" && size.name === "1100x720" && layout.hasVerticalScroll) {
+        throw new Error(
+          `Settings scrolled at 1100x720 (${themeLabel}): scrollHeight=${layout.mainScrollHeight} > clientHeight=${layout.mainClientHeight}`,
         );
       }
       if (layout.navDirection !== size.expectNavDir) {
@@ -710,10 +809,20 @@ async function run() {
     // 5. Real :focus-visible ring checks and screenshots in light theme via WebDriver Tab.
     await measureFocusRings(browser, "light", measurements);
 
-    // 6. Light-theme screenshots, open tooltip, and contrast verification.
+    // 6. Light-theme screenshots, hit-area checks, open tooltips, and contrast verification.
     await captureSuite(browser, "light", measurements);
+    await measureSettingsHitAreas(browser, measurements);
     await captureTooltip(browser, 1100, 720, "tooltip-light-1100x720.png", measurements);
     await captureTooltip(browser, 400, 300, "tooltip-light-800x600-200pct.png", measurements);
+    await captureTooltip(
+      browser,
+      400,
+      300,
+      "tooltip-restore-light-800x600-200pct.png",
+      measurements,
+      "button[aria-label='Help: Restore by default']",
+      "tip-restore-default",
+    );
     await browser.setWindowSize(1100, 720);
     await sleep(150);
     measurements.contrastSamples.light = await readContrastSample(browser);
@@ -766,16 +875,18 @@ async function run() {
     await (await navButton(browser, "Settings")).click();
     await sleep(150);
     if ((await browser.$$("#setting-output-format")).length > 0) {
-      const select = await browser.$("#setting-output-format");
-      await select.selectByAttribute("value", "opus");
+      const opusRadio = await browser.$(
+        "//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='Opus']",
+      );
+      await opusRadio.click();
       await browser.waitUntil(
         async () =>
           (
             await browser.$$(
-              "//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
+              "//header//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
             )
           ).length > 0,
-        { timeout: 10000, timeoutMsg: "Settings did not show Saved status after change" },
+        { timeout: 10000, timeoutMsg: "Settings did not show Saved status in header after change" },
       );
 
       await browser.deleteSession();
@@ -796,16 +907,24 @@ async function run() {
       await (await navButton(browser, "Settings")).click();
       await browser.waitUntil(
         async () => (await browser.$$("#setting-output-format")).length > 0,
-        { timeout: 15000, timeoutMsg: "Settings select did not render after restart" },
+        { timeout: 15000, timeoutMsg: "Settings segmented control did not render after restart" },
       );
-      const persisted = await (await browser.$("#setting-output-format")).getValue();
+      const checkedAfter = await (
+        await browser.$(
+          "//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='Opus']",
+        )
+      ).getAttribute("aria-checked");
+      const metaAfter = await (await browser.$("#meta-output-format")).getText();
       measurements.settingsPersistence = {
         expected: "opus",
-        actual: persisted,
+        ariaChecked: checkedAfter,
+        meta: metaAfter,
         verifiedAcrossRestart: true,
       };
-      if (persisted !== "opus") {
-        throw new Error(`Expected output format 'opus' after app restart, got '${persisted}'`);
+      if (checkedAfter !== "true") {
+        throw new Error(
+          `Expected Opus radio aria-checked='true' after app restart, got '${checkedAfter}'`,
+        );
       }
     }
 
