@@ -7,13 +7,15 @@
 mod common;
 mod setup;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use melomae_core::store::{Store, Verdict};
-use melomae_core::triage::{scan_roots, triage_file};
+use melomae_core::triage::{scan_roots, triage_file, ScanProgress, ANALYSIS_VERSION};
 
 use common::{log_sweep, sine, write_wav_f32};
 use setup::{Calibration, TempDir};
@@ -109,7 +111,13 @@ fn triage_scan_leaves_every_input_file_unchanged() {
 
     let db = TempDb::new("nowrite");
     let store = Store::open(db.path()).unwrap();
-    let report = scan_roots(&store, &[dir.path().to_path_buf()]).unwrap();
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(report.scanned, 3, "the walk must find all three files");
 
     let after = snapshot(dir.path());
@@ -141,7 +149,7 @@ fn triage_scan_reads_only_changed_files_on_a_rescan() {
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
 
-    let first = scan_roots(&store, &roots).unwrap();
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(first.scanned, 3);
     assert_eq!(first.skipped, 0);
 
@@ -155,13 +163,112 @@ fn triage_scan_reads_only_changed_files_on_a_rescan() {
         .set_modified(ahead)
         .unwrap();
 
-    let second = scan_roots(&store, &roots).unwrap();
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(
         second.scanned, 1,
         "only the changed file is read on a rescan"
     );
     assert_eq!(second.skipped, 2, "the unchanged files are skipped");
     assert_eq!(second.removed, 0);
+}
+
+/// A row with an old analysis version reads again at the next scan, even with no file change.
+#[test]
+fn triage_scan_reads_a_file_again_when_its_stored_version_is_old() {
+    let dir = TempDir::new("melomae-triage-oldversion");
+    write_fixture(&dir, "a.wav", 44_100, 0.5);
+
+    let db = TempDb::new("oldversion");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(first.scanned, 1);
+    let path = dir.join("a.wav").to_string_lossy().into_owned();
+    let current = store
+        .triage_item(&path)
+        .unwrap()
+        .expect("the file has a row");
+    assert_eq!(
+        current.analysis_version, ANALYSIS_VERSION,
+        "a fresh row holds the current version"
+    );
+
+    let mut old = current.clone();
+    old.analysis_version = ANALYSIS_VERSION - 1;
+    store.upsert_triage_item(&old).unwrap();
+
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        second.scanned, 1,
+        "an old version reads the file again with no file change"
+    );
+    assert_eq!(second.skipped, 0);
+    let row = store
+        .triage_item(&path)
+        .unwrap()
+        .expect("the file has a row");
+    assert_eq!(
+        row.analysis_version, ANALYSIS_VERSION,
+        "the rescan stores the current version"
+    );
+    assert_eq!(row.verdict, current.verdict);
+
+    let third = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(
+        third.scanned, 0,
+        "the current version skips an unchanged file"
+    );
+    assert_eq!(third.skipped, 1);
+}
+
+/// The public scan reports both phases and stops between files on a cancel.
+#[test]
+fn triage_scan_reports_progress_and_cancels_between_files() {
+    let dir = TempDir::new("melomae-triage-progress");
+    write_fixture(&dir, "a.wav", 44_100, 0.5);
+    write_fixture(&dir, "b.wav", 44_100, 0.5);
+    write_fixture(&dir, "c.wav", 44_100, 0.5);
+
+    let db = TempDb::new("progress");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    let events = RefCell::new(Vec::new());
+    let cancel = AtomicBool::new(false);
+    let report = scan_roots(
+        &store,
+        &roots,
+        &mut |event| {
+            let stop = matches!(event, ScanProgress::Visiting { done: 1, .. });
+            events.borrow_mut().push(event);
+            if stop {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        },
+        &cancel,
+    )
+    .unwrap();
+
+    assert!(report.cancelled);
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.removed, 0);
+    let events = events.borrow();
+    assert_eq!(
+        events.last(),
+        Some(&ScanProgress::Visiting { done: 1, total: 3 }),
+        "events: {events:?}"
+    );
+    assert!(
+        events.contains(&ScanProgress::Found(3)),
+        "the walk reports the total: {events:?}"
+    );
+    drop(events);
+
+    let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+    assert!(!repair.cancelled);
+    assert_eq!(repair.scanned, 2);
+    assert_eq!(repair.skipped, 1);
 }
 
 #[test]
@@ -173,10 +280,10 @@ fn triage_scan_removes_rows_for_deleted_files() {
     let db = TempDb::new("remove");
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
-    scan_roots(&store, &roots).unwrap();
+    scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
 
     fs::remove_file(dir.join("gone.wav")).unwrap();
-    let report = scan_roots(&store, &roots).unwrap();
+    let report = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
 
     assert_eq!(report.removed, 1);
     assert_eq!(report.scanned, 0);
@@ -197,7 +304,13 @@ fn e2e_triage_scan_a_folder_into_the_store() {
     let db = TempDb::new("e2e");
     let store = Store::open(db.path()).unwrap();
 
-    let report = scan_roots(&store, &[calibration.dir().to_path_buf()]).unwrap();
+    let report = scan_roots(
+        &store,
+        &[calibration.dir().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     assert_eq!(
         report.scanned, 9,
         "the folder holds the source and the eight fixtures"
@@ -259,7 +372,13 @@ fn triage_scan_of_1000_files_stays_within_the_time_budget() {
     let store = Store::open(db.path()).unwrap();
 
     let started = Instant::now();
-    let report = scan_roots(&store, &[dir.path().to_path_buf()]).unwrap();
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     let elapsed = started.elapsed();
 
     eprintln!(
@@ -425,7 +544,13 @@ fn triage_scan_gives_a_corrupt_file_an_unreadable_row() {
 
     let db = TempDb::new("corrupt");
     let store = Store::open(db.path()).unwrap();
-    let report = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the scan must not fail");
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the scan must not fail");
 
     assert_eq!(report.scanned, 2, "both files get a row");
     assert_eq!(
@@ -463,7 +588,13 @@ fn triage_scan_gives_an_unopenable_file_an_unreadable_row() {
 
     let db = TempDb::new("noread");
     let store = Store::open(db.path()).unwrap();
-    let report = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the scan must not fail");
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the scan must not fail");
 
     assert_eq!(report.scanned, 2, "both files get a row");
     assert_eq!(
@@ -495,7 +626,8 @@ fn triage_scan_retries_a_file_that_is_readable_again() {
 
     // The guard drops on unwind, so a failed assert still lifts the deny.
     let denied = deny::DeniedPath::read(&locked);
-    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the first scan must not fail");
     assert_eq!(first.scanned, 1, "the denied file gets a row");
     assert_eq!(first.unreadable, 1, "the denied file is unreadable");
     let row = store
@@ -505,7 +637,8 @@ fn triage_scan_retries_a_file_that_is_readable_again() {
     assert_eq!(row.verdict, Verdict::Unreadable);
 
     drop(denied);
-    let second = scan_roots(&store, &roots).expect("the second scan must not fail");
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the second scan must not fail");
     assert_eq!(
         second.scanned, 1,
         "a file that is readable again is read on the next scan"
@@ -535,7 +668,13 @@ fn triage_scan_records_an_unopenable_folder_and_continues() {
 
     let db = TempDb::new("nolist");
     let store = Store::open(db.path()).unwrap();
-    let report = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the scan must not fail");
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the scan must not fail");
 
     assert_eq!(report.scanned, 1, "the readable file is still triaged");
     assert_eq!(
@@ -569,14 +708,16 @@ fn triage_scan_keeps_the_rows_of_an_unopenable_folder() {
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
 
-    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the first scan must not fail");
     assert_eq!(
         first.scanned, 2,
         "both files are triaged while the folder opens"
     );
 
     let _denied = deny::DeniedPath::listing(&dir.join("locked"));
-    let second = scan_roots(&store, &roots).expect("the second scan must not fail");
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the second scan must not fail");
 
     assert_eq!(second.scanned, 0, "the readable file is unchanged");
     assert_eq!(second.skipped, 1);
@@ -604,8 +745,13 @@ fn triage_scan_fails_when_no_root_opens() {
     let db = TempDb::new("no-root");
     let store = Store::open(db.path()).unwrap();
 
-    let error = scan_roots(&store, &[dir.join("absent")])
-        .expect_err("a scan with no openable root must fail");
+    let error = scan_roots(
+        &store,
+        &[dir.join("absent")],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect_err("a scan with no openable root must fail");
     assert!(
         error.to_string().contains("absent"),
         "the error names the root: {error}"
@@ -621,8 +767,13 @@ fn triage_scan_records_a_missing_root_beside_a_readable_one() {
     let store = Store::open(db.path()).unwrap();
     let missing = dir.join("absent");
 
-    let report = scan_roots(&store, &[dir.path().to_path_buf(), missing.clone()])
-        .expect("one openable root is enough");
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf(), missing.clone()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("one openable root is enough");
 
     assert_eq!(report.scanned, 1, "the readable root is still triaged");
     assert_eq!(report.skipped_paths.len(), 1);
@@ -657,14 +808,16 @@ fn triage_scan_reports_the_files_of_a_folder_it_cannot_traverse() {
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
 
-    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the first scan must not fail");
     assert_eq!(
         first.scanned, 2,
         "both files are triaged while the folder opens"
     );
 
     let _denied = deny::DeniedPath::traversal(&dir.join("locked"));
-    let second = scan_roots(&store, &roots).expect("the scan must not fail");
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the scan must not fail");
 
     assert_eq!(
         second.removed, 0,
@@ -718,14 +871,16 @@ fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
 
-    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the first scan must not fail");
     assert_eq!(
         first.scanned, 4,
         "every file is triaged while the folder opens"
     );
 
     let _denied = deny::DeniedPath::traversal(&dir.join("locked"));
-    let second = scan_roots(&store, &roots).expect("the second scan must not fail");
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the second scan must not fail");
 
     assert_eq!(
         second.removed, 0,
@@ -770,11 +925,13 @@ fn triage_scan_removes_the_row_of_a_deleted_file_root() {
     let store = Store::open(db.path()).unwrap();
     let roots = [gone.clone(), ok.clone()];
 
-    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("the first scan must not fail");
     assert_eq!(first.scanned, 2);
 
     fs::remove_file(&gone).unwrap();
-    let second = scan_roots(&store, &roots).expect("one readable root is enough");
+    let second = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+        .expect("one readable root is enough");
 
     assert_eq!(
         second.removed, 1,
@@ -810,7 +967,13 @@ fn triage_scan_keeps_rows_under_a_missing_folder_root() {
 
     let db = TempDb::new("missing-root");
     let store = Store::open(db.path()).unwrap();
-    let first = scan_roots(&store, &[music.clone(), other.clone()]).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        &[music.clone(), other.clone()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 2);
 
     fs::rename(&music, dir.join("music-moved")).unwrap();
@@ -820,8 +983,13 @@ fn triage_scan_keeps_rows_under_a_missing_folder_root() {
         "the moved root gives NotFound"
     );
 
-    let second =
-        scan_roots(&store, &[music.clone(), other.clone()]).expect("one readable root is enough");
+    let second = scan_roots(
+        &store,
+        &[music.clone(), other.clone()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("one readable root is enough");
     assert_eq!(
         second.removed, 0,
         "a missing folder root is not proof that the files under it are gone"
@@ -890,11 +1058,17 @@ fn triage_scan_keeps_rows_under_a_missing_drive_root() {
             verdict: Verdict::Restore,
             reason: None,
             scanned_at: now,
+            analysis_version: 0,
         })
         .unwrap();
 
-    let report = scan_roots(&store, &[dir.path().to_path_buf(), drive])
-        .expect("one readable root is enough");
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf(), drive],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("one readable root is enough");
     assert_eq!(
         report.removed, 0,
         "a missing drive root deletes no row under it"
@@ -915,7 +1089,13 @@ fn triage_scan_keeps_a_non_audio_file_root_row_on_a_folder_scan() {
     let db = TempDb::new("nonaudio");
     let store = Store::open(db.path()).unwrap();
 
-    let first = scan_roots(&store, std::slice::from_ref(&note)).expect("the file root scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&note),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the file root scan");
     assert_eq!(
         first.scanned, 1,
         "a file root is triaged whatever its extension"
@@ -925,7 +1105,13 @@ fn triage_scan_keeps_a_non_audio_file_root_row_on_a_folder_scan() {
         .unwrap()
         .is_some());
 
-    let second = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the folder scan");
+    let second = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the folder scan");
     assert_eq!(
         second.removed, 0,
         "the walk did not collect the file only because of its extension"
@@ -939,7 +1125,13 @@ fn triage_scan_keeps_a_non_audio_file_root_row_on_a_folder_scan() {
     );
 
     fs::remove_file(&note).unwrap();
-    let third = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the scan after deletion");
+    let third = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the scan after deletion");
     assert_eq!(
         third.removed, 1,
         "the deleted file has proof, so its row goes"
@@ -961,11 +1153,18 @@ fn triage_scan_treats_a_case_differing_root_as_the_same_folder() {
     let db = TempDb::new("pathcase");
     let store = Store::open(db.path()).unwrap();
     let original = dir.path().to_path_buf();
-    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&original),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 2);
 
     let upper = PathBuf::from(original.to_string_lossy().to_uppercase());
-    let second = scan_roots(&store, &[upper]).expect("the upper-case root scan");
+    let second = scan_roots(&store, &[upper], &mut |_| {}, &AtomicBool::new(false))
+        .expect("the upper-case root scan");
     assert_eq!(
         second.skipped, 2,
         "an unchanged file keeps its row under any case"
@@ -989,11 +1188,18 @@ fn triage_scan_treats_a_separator_differing_root_as_the_same_folder() {
     let db = TempDb::new("pathsep");
     let store = Store::open(db.path()).unwrap();
     let original = dir.path().to_path_buf();
-    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&original),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 2);
 
     let slashes = PathBuf::from(original.to_string_lossy().replace('\\', "/"));
-    let second = scan_roots(&store, &[slashes]).expect("the slash root scan");
+    let second = scan_roots(&store, &[slashes], &mut |_| {}, &AtomicBool::new(false))
+        .expect("the slash root scan");
     assert_eq!(second.skipped, 2, "unchanged files are not read again");
     assert_eq!(second.removed, 0);
     assert_eq!(store.triage_items().unwrap().len(), 2);
@@ -1012,12 +1218,14 @@ fn triage_scan_reports_a_dangling_link_and_keeps_its_row() {
     let db = TempDb::new("dangling");
     let store = Store::open(db.path()).unwrap();
     let roots = [dir.path().to_path_buf()];
-    let first = scan_roots(&store, &roots).expect("the first scan");
+    let first =
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).expect("the first scan");
     assert_eq!(first.scanned, 1);
 
     fs::remove_file(&real).unwrap();
     symlink(dir.join("missing.wav"), &real).unwrap();
-    let second = scan_roots(&store, &roots).expect("the second scan");
+    let second =
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).expect("the second scan");
     assert_eq!(
         second.removed, 0,
         "a dangling link is not proof that the file is gone"
@@ -1095,10 +1303,17 @@ fn triage_scan_treats_a_short_name_root_as_the_same_folder() {
 
     let db = TempDb::new("shortname");
     let store = Store::open(db.path()).unwrap();
-    let first = scan_roots(&store, std::slice::from_ref(&long_root)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&long_root),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 1);
 
-    let second = scan_roots(&store, &[short_root]).expect("the second scan");
+    let second = scan_roots(&store, &[short_root], &mut |_| {}, &AtomicBool::new(false))
+        .expect("the second scan");
     assert_eq!(
         second.scanned, 0,
         "the short-name root must not decode again"
