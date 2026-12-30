@@ -2800,6 +2800,8 @@ mod tests {
                 .pragma_update(None, "busy_timeout", 50)
                 .expect("set the busy timeout");
             loop {
+                // A fresh query each time. A reused statement holds its read snapshot and
+                // never sees the new rows.
                 let count: Result<i64, _> = connection.query_row(
                     "SELECT COUNT(*) FROM triage_items WHERE verdict = 'unreadable'",
                     [],
@@ -2807,7 +2809,7 @@ mod tests {
                 );
                 match count {
                     Ok(count) if count >= at_least => break,
-                    _ => std::thread::yield_now(),
+                    _ => {}
                 }
             }
             cancel.store(true, Ordering::Relaxed);
@@ -2878,6 +2880,23 @@ mod tests {
         for index in 0..total {
             fs::write(dir.join(format!("c{index:03}.wav")), b"not audio")
                 .expect("write a corrupt file");
+        }
+
+        // A trigger makes the last held write take long enough for the poller to set the
+        // flag inside it. The flag then lands after the last held iteration check and
+        // before the delete check.
+        {
+            let connection = rusqlite::Connection::open(&db_path).expect("open the trigger store");
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER slow_last_held BEFORE INSERT ON triage_items \
+                     WHEN NEW.path LIKE '%c249.wav' \
+                     BEGIN \
+                     WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 8000000) \
+                     SELECT count(*) FROM cnt; \
+                     END",
+                )
+                .expect("create the slow trigger");
         }
 
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
