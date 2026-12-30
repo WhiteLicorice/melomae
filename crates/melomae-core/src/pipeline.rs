@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::decode::{decode_file_with_sha256, hash_file};
+use crate::decode::{decode_file_with_sha256_cancel, hash_file, DecodeErrorKind};
 use crate::encode::{encode, EncodeResult, OutputFormat};
 use crate::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
@@ -981,12 +981,16 @@ fn run_one_job(
         None if output.exists() => Some("exists already".to_string()),
         None => None,
     };
+    let job_token = handle.register_job(spec.job_id);
     if let Some(reason) = skip_reason {
         if handle.cancelled(spec.job_id) {
             return finish_cancelled(store, spec, events, &base);
         }
-        return match hash_file(&spec.input_path) {
+        return match hash_file(&spec.input_path, &job_token) {
             Ok(hash) => finish_skipped(store, spec, hash, reason, events, &base),
+            Err(error) if error.kind() == DecodeErrorKind::Cancelled => {
+                finish_cancelled(store, spec, events, &base)
+            }
             Err(error) => finish_failed(
                 store,
                 spec,
@@ -1002,11 +1006,11 @@ fn run_one_job(
         return finish_cancelled(store, spec, events, &base);
     }
 
-    let (audio, hash) = match decode_file_with_sha256(&spec.input_path) {
+    let (audio, hash) = match decode_file_with_sha256_cancel(&spec.input_path, &job_token) {
         Ok(decoded) => decoded,
         Err(error) => {
             let (decode_error, hash) = error.into_parts();
-            if handle.cancelled(spec.job_id) {
+            if decode_error.kind() == DecodeErrorKind::Cancelled || handle.cancelled(spec.job_id) {
                 return finish_cancelled(store, spec, events, &base);
             }
             return finish_failed(
@@ -1613,7 +1617,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         let Some(value) = fitting_provenance(job, &output) else {
             continue;
         };
-        let Ok(hash) = hash_file(&job.input_path) else {
+        let Ok(hash) = hash_file(&job.input_path, &AtomicBool::new(false)) else {
             continue;
         };
         let row = HistoryRow {

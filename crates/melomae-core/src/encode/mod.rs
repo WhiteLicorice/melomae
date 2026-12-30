@@ -175,7 +175,9 @@ static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// never reaches `target`, and the temporary file is removed on any error or cancel. The tags
 /// land in the temporary file, so `target` never appears without its tags.
 ///
-/// `cancel` is checked while the stream is written, after the audio, after the
+/// `cancel` is checked while the stream is written. The FLAC writer checks
+/// it on every bit write, so a long FLAC stream stops inside the encode and
+/// not only after it. The flag is also checked after the audio, after the
 /// tags, and once more before the publish. The publish is the
 /// completion boundary. A cancel before it returns [`EncodeResult::Cancelled`]
 /// with an empty list. It removes the temporary file and leaves `target`
@@ -329,7 +331,7 @@ fn write_stream(
     let file = fs::File::create(path)?;
     let mut writer = BufWriter::new(CancellableWriter::new(file, cancel));
     let outcome = match format {
-        OutputFormat::Flac => flac::write(&mut writer, source),
+        OutputFormat::Flac => flac::write(&mut writer, source, cancel),
         OutputFormat::Wav => wav::write(&mut writer, source),
         OutputFormat::Opus => opus::write(&mut writer, source),
     }?;

@@ -134,7 +134,8 @@ fn pipeline_e2e_real_tag_fixture_restores_to_the_mirrored_flac() {
     let input = nested.join("tags.mp3");
     fs::copy(fixtures.path(Source::Mp3), &input).expect("copy the fixture into the tree");
     let bytes_before = fs::read(&input).expect("read the fixture bytes");
-    let expected_hash = hash_file(&input).expect("hash the fixture");
+    let expected_hash =
+        hash_file(&input, &std::sync::atomic::AtomicBool::new(false)).expect("hash the fixture");
 
     let db = TempDb::new("e2e");
     let store = Store::open(&db.path).expect("open the store");

@@ -499,6 +499,140 @@ fn e2e_encode_cancel_keeps_an_older_target() {
     );
 }
 
+/// Fix round 3 (F1): the streamed FLAC writer emits the same bytes as the whole-stream
+/// writer did. The hashes were captured from the pre-change encoder for mono, stereo, and
+/// six channel buffers around the encoder block size.
+#[test]
+fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
+    use sha2::{Digest, Sha256};
+
+    let dir = TempDir::new("melomae-flac-golden");
+    let golden: [(usize, usize, &str); 12] = [
+        (
+            1,
+            4095,
+            "9eaab221d43db71750846468bbc14c8dc3aa20e9db98ded9c748495d8cf2cb9e",
+        ),
+        (
+            1,
+            4096,
+            "121b2c28360a98a83ee7acab0a8bda0c37d01f4c1b0d790cf71b007c8cc34796",
+        ),
+        (
+            1,
+            4097,
+            "80975a9356ede10faf3e9fd51ec15a24e60b0cabaadb71c833f492151eafe94b",
+        ),
+        (
+            1,
+            10000,
+            "9720635820cd0fbef4c76e7ae19388aadb9bfe53e7858f49fe3eb967fd86f09b",
+        ),
+        (
+            2,
+            4095,
+            "2935583fa2e5e1ca33dc8d5078ee69f9d8575df399c32904d4223bed91686b40",
+        ),
+        (
+            2,
+            4096,
+            "962d0267925b53582895675657f4c37e6970a13f5ad078a37b45000e99e0f6db",
+        ),
+        (
+            2,
+            4097,
+            "3b82307dd4e47a63ccd7357fcc8a76209a8fcbae04b87e1d48367a62c5cdf912",
+        ),
+        (
+            2,
+            10000,
+            "c228778c1be72df1af4c8ce58806de15010e0e767e6411a9a62f2d6682669172",
+        ),
+        (
+            6,
+            4095,
+            "693e728123f9096d90369e95e7569dd05c73bef7288eb91cf3503482bc0f270b",
+        ),
+        (
+            6,
+            4096,
+            "aec3ea23a1ae99c653c8c3b1085f6b667d52d1380ec9005ceb32b38211ee2f04",
+        ),
+        (
+            6,
+            4097,
+            "a5fc9a61f4bd4b1f4bb1d083af138d479ba148de56c285e7f07e1bb8b4e81e94",
+        ),
+        (
+            6,
+            10000,
+            "1ced3c77654e7e67cc3b9062b64faa1c9e06fad4a18d1ad11b41f5bcbbb7eafe",
+        ),
+    ];
+    for (channels, frames, expected) in golden {
+        let planes: Vec<Vec<f32>> = (0..channels)
+            .map(|channel| sine(44_100, 220.0 + 110.0 * channel as f64, 0.4, frames))
+            .collect();
+        let audio = AudioBuffer::new(44_100, planes);
+        let name = format!("g{channels}-{frames}.flac");
+        let target = dir.join(&name);
+        let (result, _) = encode(&audio, &target, OutputFormat::Flac, None, None)
+            .expect("encode the golden buffer");
+        assert!(matches!(result, EncodeResult::Complete(_)));
+        let bytes = std::fs::read(&target).expect("read the golden output");
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let hash = hasher.finalize();
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, expected, "channels={channels} frames={frames}");
+    }
+}
+
+/// Fix round 3 (F1): a cancel during the FLAC stream stops the encode promptly. It does
+/// not wait for the whole stream to encode first.
+#[test]
+fn e2e_flac_encode_stops_promptly_on_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("melomae-flac-cancel-latency");
+    let target = dir.join("restored.flac");
+    let frames = 44_100 * 120;
+    let planes = vec![
+        sine(44_100, 440.0, 0.4, frames),
+        sine(44_100, 660.0, 0.4, frames),
+    ];
+    let audio = AudioBuffer::new(44_100, planes);
+    let flag = Arc::new(AtomicBool::new(false));
+    let canceller = Arc::clone(&flag);
+    let target_in_thread = target.clone();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || {
+        encode(
+            &audio,
+            &target_in_thread,
+            OutputFormat::Flac,
+            None,
+            Some(&canceller),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    flag.store(true, Ordering::Relaxed);
+    let (result, _) = worker
+        .join()
+        .expect("join the encode thread")
+        .expect("encode");
+    let elapsed = started.elapsed();
+    eprintln!("FLAC_CANCEL elapsed={elapsed:?}");
+    assert_eq!(result, EncodeResult::Cancelled);
+    assert!(!target.exists(), "a cancelled encode publishes nothing");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the cancel took {elapsed:?} for a 120 second stream"
+    );
+}
+
 /// Ticket 17: an encode never replaces a file that already sits at the target. The publish
 /// reports the appeared file and removes its temporary file.
 #[test]

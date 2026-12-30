@@ -14,7 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use melomae_core::decode::{decode_file_with_sha256, hash_file, AudioBuffer};
+use melomae_core::decode::{decode_file_with_sha256, AudioBuffer};
+
+/// Hash a file with no cancel flag, for the fixture assertions.
+fn hash_file(path: &Path) -> Result<String, melomae_core::decode::DecodeError> {
+    melomae_core::decode::hash_file(path, &AtomicBool::new(false))
+}
 use melomae_core::encode::{encode, OutputFormat};
 use melomae_core::inference::{
     BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
@@ -1456,6 +1461,68 @@ fn pipeline_mixed_batch_report_counts_match_the_history_rows() {
         history.iter().all(|row| !row.input_path.ends_with("d.wav")),
         "the cancelled job has no row"
     );
+}
+
+#[test]
+fn pipeline_cancel_during_decode_stops_without_output_or_history() {
+    let dir = TempDir::new("melomae-pipeline-cancel-decode");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("long.wav");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    // Two minutes at 48 kHz. The decode and the resample take long enough
+    // that a cancel from another thread lands inside the decode.
+    let frames = 48_000 * 120;
+    write_wav_f32(
+        &input,
+        48_000,
+        &[
+            sine(48_000, 440.0, 0.4, frames),
+            sine(48_000, 660.0, 0.4, frames),
+        ],
+    );
+
+    let db = TempDb::new("cancel-decode");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut spawned = false;
+    let started = std::time::Instant::now();
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &handle,
+        &mut move |event| {
+            if !spawned && event.stage == Stage::Decoding {
+                spawned = true;
+                let job_id = event.job_id;
+                let handle = cancelling.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    handle.cancel_job(job_id);
+                });
+            }
+        },
+    )
+    .expect("the batch must run");
+    let elapsed = started.elapsed();
+    eprintln!("DECODE_CANCEL elapsed={elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "the decode ran {elapsed:?} after a cancel at 30 ms"
+    );
+
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    assert!(!output_root.join("long.flac").exists());
+    assert!(
+        store.history().expect("read the history").is_empty(),
+        "a decode cancelled job writes no history row"
+    );
+    let job = store.job(report.outcomes[0].job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
 }
 
 #[test]
