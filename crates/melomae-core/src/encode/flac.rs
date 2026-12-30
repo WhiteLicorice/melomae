@@ -52,11 +52,12 @@ const OFFSET_MIN_FRAME_SIZE: u64 = 12;
 const OFFSET_MAX_FRAME_SIZE: u64 = 15;
 const OFFSET_MD5: u64 = 26;
 
-/// Why the streaming sink stopped.
+/// Why the streaming sink stopped. A cancel never appears here: the sink
+/// discards bits on a cancel instead of erroring, because the frame writer
+/// unwraps a destination error and would panic. The writer checks the flag
+/// itself between frames.
 #[derive(Debug)]
 enum FlacSinkError {
-    /// The caller cancelled. Checked on every bit write.
-    Cancelled,
     /// The output writer failed.
     Io(std::io::Error),
 }
@@ -64,7 +65,6 @@ enum FlacSinkError {
 impl fmt::Display for FlacSinkError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => formatter.write_str("the caller cancelled the encode"),
             Self::Io(error) => write!(formatter, "{error}"),
         }
     }
@@ -73,7 +73,6 @@ impl fmt::Display for FlacSinkError {
 impl std::error::Error for FlacSinkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Cancelled => None,
             Self::Io(error) => Some(error),
         }
     }
@@ -90,22 +89,27 @@ struct StreamingSink<'w, 'a> {
     writer: &'w mut dyn Write,
     cancel: &'a AtomicBool,
     buffer: ByteSink,
+    /// Set when the flag was seen. Bits after that point are discarded, so
+    /// the frame writer finishes the current frame into the void. The
+    /// caller checks the flag between frames and stops there.
+    cancelled: bool,
 }
 
 impl<'w, 'a> StreamingSink<'w, 'a> {
-    fn check(&self) -> Result<(), FlacSinkError> {
+    fn check(&mut self) -> bool {
         if self.cancel.load(Ordering::Relaxed) {
-            Err(FlacSinkError::Cancelled)
-        } else {
-            Ok(())
+            self.cancelled = true;
         }
+        self.cancelled
     }
 
     fn flush_aligned(&mut self) -> Result<(), FlacSinkError> {
         if self.buffer.len().is_multiple_of(8) && self.buffer.as_slice().len() >= FLUSH_BYTES {
-            self.writer
-                .write_all(self.buffer.as_slice())
-                .map_err(FlacSinkError::Io)?;
+            if !self.cancelled {
+                self.writer
+                    .write_all(self.buffer.as_slice())
+                    .map_err(FlacSinkError::Io)?;
+            }
             self.buffer.clear();
         }
         Ok(())
@@ -123,7 +127,9 @@ impl BitSink for StreamingSink<'_, '_> {
     type Error = FlacSinkError;
 
     fn align_to_byte(&mut self) -> Result<usize, Self::Error> {
-        self.check()?;
+        if self.check() {
+            return Ok(0);
+        }
         let pads = infallible(self.buffer.align_to_byte());
         self.flush_aligned()?;
         Ok(pads)
@@ -134,8 +140,9 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write_lsbs(val, n));
+        if !self.check() {
+            infallible(self.buffer.write_lsbs(val, n));
+        }
         Ok(())
     }
 
@@ -144,21 +151,22 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write_msbs(val, n));
+        if !self.check() {
+            infallible(self.buffer.write_msbs(val, n));
+        }
         Ok(())
     }
 
     fn write<T: flacenc::bitsink::Bits>(&mut self, val: T) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write(val));
+        if !self.check() {
+            infallible(self.buffer.write(val));
+        }
         Ok(())
     }
 }
 
 fn map_sink_error(error: OutputError<StreamingSink<'_, '_>>) -> EncodeFailure {
     match error {
-        OutputError::Sink(FlacSinkError::Cancelled) => EncodeFailure::Cancelled,
         OutputError::Sink(FlacSinkError::Io(io)) => EncodeFailure::Io(io),
         other => EncodeFailure::Message(format!("the FLAC stream is malformed: {other}")),
     }
@@ -204,6 +212,7 @@ pub(super) fn write<W: Write + Seek>(
             writer,
             cancel,
             buffer: ByteSink::new(),
+            cancelled: false,
         };
         // The magic and the STREAMINFO block header. The sink buffer is empty, so the bytes go to
         // the writer directly. No metadata block follows, so STREAMINFO is the last block (0x80).
@@ -275,6 +284,9 @@ pub(super) fn write<W: Write + Seek>(
                 });
 
             for frame in encoded {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EncodeFailure::Cancelled);
+                }
                 let frame = frame.map_err(|error| {
                     EncodeFailure::Message(format!("the FLAC encoder failed: {error}"))
                 })?;
@@ -286,7 +298,12 @@ pub(super) fn write<W: Write + Seek>(
             block_start += window.len() * block_size;
         }
 
-        sink.writer.write_all(sink.buffer.as_slice())?;
+        if !sink.cancelled {
+            sink.writer.write_all(sink.buffer.as_slice())?;
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EncodeFailure::Cancelled);
     }
     // Patch the header fields that only the finished frames decide.
     let patch = |writer: &mut W, offset: u64, bytes: &[u8]| -> Result<(), EncodeFailure> {
@@ -372,16 +389,17 @@ mod tests {
     }
 
     #[test]
-    fn the_streaming_sink_refuses_a_write_when_the_flag_is_set() {
+    fn the_streaming_sink_discards_bits_when_the_flag_is_set() {
         let mut bytes = Vec::new();
         let mut sink = StreamingSink {
             writer: &mut bytes,
             cancel: &AtomicBool::new(true),
             buffer: ByteSink::new(),
+            cancelled: false,
         };
-        let error = sink
-            .write_lsbs(7u8, 3)
-            .expect_err("a set flag refuses the write");
-        assert!(matches!(error, FlacSinkError::Cancelled), "{error:?}");
+        sink.write_lsbs(7u8, 3)
+            .expect("a set flag discards instead of erroring, so the frame writer cannot panic");
+        assert!(sink.cancelled, "the sink records the cancel");
+        assert!(bytes.is_empty(), "a discarded write reaches no writer");
     }
 }

@@ -618,18 +618,22 @@ fn e2e_flac_encode_stops_promptly_on_cancel() {
         )
     });
     std::thread::sleep(Duration::from_millis(200));
+    let flag_set = Instant::now();
     flag.store(true, Ordering::Relaxed);
     let (result, _) = worker
         .join()
         .expect("join the encode thread")
         .expect("encode");
-    let elapsed = started.elapsed();
-    eprintln!("FLAC_CANCEL elapsed={elapsed:?}");
+    let elapsed = flag_set.elapsed();
+    eprintln!(
+        "FLAC_CANCEL from_flag={elapsed:?} from_start={:?}",
+        started.elapsed()
+    );
     assert_eq!(result, EncodeResult::Cancelled);
     assert!(!target.exists(), "a cancelled encode publishes nothing");
     assert!(
-        elapsed < Duration::from_secs(2),
-        "the cancel took {elapsed:?} for a 120 second stream"
+        elapsed < Duration::from_millis(500),
+        "the cancel took {elapsed:?} from the flag for a 120 second stream"
     );
 }
 
@@ -663,18 +667,22 @@ fn e2e_opus_encode_stops_promptly_on_cancel() {
         )
     });
     std::thread::sleep(Duration::from_millis(200));
+    let flag_set = Instant::now();
     flag.store(true, Ordering::Relaxed);
     let (result, _) = worker
         .join()
         .expect("join the encode thread")
         .expect("encode");
-    let elapsed = started.elapsed();
-    eprintln!("OPUS_CANCEL elapsed={elapsed:?}");
+    let elapsed = flag_set.elapsed();
+    eprintln!(
+        "OPUS_CANCEL from_flag={elapsed:?} from_start={:?}",
+        started.elapsed()
+    );
     assert_eq!(result, EncodeResult::Cancelled);
     assert!(!target.exists(), "a cancelled encode publishes nothing");
     assert!(
-        elapsed < Duration::from_secs(2),
-        "the cancel took {elapsed:?} for a 120 second stream"
+        elapsed < Duration::from_millis(500),
+        "the cancel took {elapsed:?} from the flag for a 120 second stream"
     );
 }
 
