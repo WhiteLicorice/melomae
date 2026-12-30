@@ -311,10 +311,11 @@ pub struct CudaAgreement {
 /// - cuRAND links the redist `LICENSE.txt` named by the manifest. Its
 ///   text equals the archive text after line-end normalization. Both
 ///   read January 12, 2024.
-/// - cuDNN links the same 12.9.1 page. Its redist text differs from
-///   the archive text after line-end normalization. The texts share
-///   305 lines. The difference is quote glyphs only. The archive text
-///   reads v. February 22, 2022.
+/// - cuDNN links the redist `LICENSE.txt` named by the manifest. Its
+///   text differs from the archive text after line-end normalization
+///   in quote glyphs only. Both texts share 305 lines and read
+///   v. February 22, 2022. It is the same agreement text in a
+///   different quote encoding, so the redist link stays for cuDNN.
 ///
 /// The exact license text of each archive also stays beside the
 /// installed libraries, at `licenses/<component>-LICENSE.txt`. No
@@ -345,8 +346,8 @@ pub fn agreements() -> &'static [CudaAgreement] {
         },
         CudaAgreement {
             component: "cuDNN 9.27.0.42 (cuda12)",
-            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement (linked page Last updated: January 7, 2025)",
-            url: EULA_12_9_1,
+            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement (v. February 22, 2022)",
+            url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
         },
     ]
 }
@@ -364,9 +365,9 @@ pub struct PinnedArchive {
     pub sha256: String,
     /// The expected archive size in bytes.
     pub size: u64,
-    /// The bytes this archive extracts into the install folder. The
-    /// values in [`default_plan`] are measured from the pinned archives.
-    /// They count the libraries and the kept license file.
+    /// The bytes this archive extracts into the install folder. These
+    /// values, measured from the pinned archives, count the libraries
+    /// and the kept license file.
     pub extracted_size: u64,
 }
 

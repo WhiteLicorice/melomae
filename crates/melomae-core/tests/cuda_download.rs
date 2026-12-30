@@ -937,13 +937,15 @@ fn agreements_name_each_nvidia_agreement_with_a_link() {
     );
     for agreement in list {
         assert!(
-            agreement.agreement.contains("2024") || agreement.agreement.contains("2025"),
+            agreement.agreement.contains("2024")
+                || agreement.agreement.contains("2025")
+                || agreement.agreement.contains("2022"),
             "the agreement name must show its date: {}",
             agreement.agreement
         );
     }
     let eula_page = "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html";
-    for part in ["Runtime", "cuBLAS", "cuFFT", "cuDNN"] {
+    for part in ["Runtime", "cuBLAS", "cuFFT"] {
         let entry = list
             .iter()
             .find(|a| a.component.contains(part))
@@ -966,6 +968,19 @@ fn agreements_name_each_nvidia_agreement_with_a_link() {
         curand.url,
         "https://developer.download.nvidia.com/compute/cuda/redist/libcurand/LICENSE.txt",
         "the cuRAND link keeps the manifest text"
+    );
+    let cudnn = list
+        .iter()
+        .find(|a| a.component.contains("cuDNN"))
+        .expect("the cuDNN agreement");
+    assert_eq!(
+        cudnn.url, "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+        "the cuDNN link keeps the manifest text"
+    );
+    assert!(
+        cudnn.agreement.contains("v. February 22, 2022"),
+        "the cuDNN name must show its version: {}",
+        cudnn.agreement
     );
 }
 
