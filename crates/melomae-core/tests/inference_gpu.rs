@@ -109,11 +109,49 @@ fn cuda_lib_dir() -> PathBuf {
 }
 
 /// The pinned CUDA runtime in `lib_dir`, when it is installed there.
+///
+/// The exact names come first. A Linux install may keep only the
+/// versioned name `libonnxruntime.so.<version>`, so a
+/// `libonnxruntime.so.` prefix search follows.
 fn find_cuda_runtime(lib_dir: &Path) -> Option<PathBuf> {
-    ["onnxruntime.dll", "libonnxruntime.so"]
+    if let Some(path) = ["onnxruntime.dll", "libonnxruntime.so"]
         .iter()
         .map(|name| lib_dir.join(name))
         .find(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    let mut versioned: Vec<PathBuf> = fs::read_dir(lib_dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("libonnxruntime.so."))
+        })
+        .collect();
+    versioned.sort();
+    versioned.into_iter().next()
+}
+
+#[test]
+fn find_cuda_runtime_finds_the_versioned_linux_library() {
+    let dir = env::temp_dir().join(format!(
+        "melomae-cuda-runtime-search-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create the search folder");
+    let versioned = dir.join("libonnxruntime.so.1.31.1");
+    fs::write(&versioned, b"").expect("write the versioned library name");
+    assert_eq!(
+        find_cuda_runtime(&dir),
+        Some(versioned),
+        "the search must find the versioned Linux library name"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The GPU runtime library and the CUDA library folder from the pinned cache.

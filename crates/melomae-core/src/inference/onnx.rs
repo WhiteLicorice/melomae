@@ -171,20 +171,63 @@ pub(crate) const CUDA_DYLIBS: &[&str] = &[
 /// function builds an `ort::Error` when a library fails to load, and building an
 /// `ort::Error` touches `ort`'s global API, which loads a default ONNX Runtime and
 /// panics when no runtime is set up yet.
+///
+/// On Unix the load uses `RTLD_NOW | RTLD_GLOBAL` ([`cuda_preload_flags`]), in
+/// [`preload_library_names`] order and before ONNX Runtime loads its CUDA
+/// provider. The global load makes the libraries available to that provider
+/// with no `LD_LIBRARY_PATH` entry.
 pub(crate) fn preload_cuda_dylibs(folder: &Path) -> Result<(), InferenceError> {
     add_to_dll_search_path(folder);
-    for name in CUDA_DYLIBS.iter().chain(ort::ep::cuda::CUDNN_DYLIBS) {
+    for name in preload_library_names() {
         let path = folder.join(name);
-        let library = unsafe { libloading::Library::new(path.as_os_str()) }.map_err(|error| {
+        preload_one(&path).map_err(|error| {
             InferenceError::ProviderStart(format!(
                 "the CUDA library `{}` did not load: {error}",
                 path.display()
             ))
         })?;
-        // Do not drop the handle: an unloaded library would leave the list again.
-        std::mem::forget(library);
     }
     Ok(())
+}
+
+/// The libraries [`preload_cuda_dylibs`] loads, in load order.
+///
+/// The CUDA runtime comes first, then cuBLAS Lt, then cuBLAS. The cuDNN
+/// libraries follow the CUDA libraries.
+fn preload_library_names() -> Vec<&'static str> {
+    CUDA_DYLIBS
+        .iter()
+        .chain(ort::ep::cuda::CUDNN_DYLIBS)
+        .copied()
+        .collect()
+}
+
+/// Load one library and keep it loaded for the rest of the process.
+#[cfg(unix)]
+fn preload_one(path: &Path) -> Result<(), libloading::Error> {
+    let library = unsafe { libloading::os::unix::Library::open(Some(path), cuda_preload_flags()) }?;
+    // Do not drop the handle: an unloaded library would leave the list again.
+    std::mem::forget(library);
+    Ok(())
+}
+
+/// Load one library and keep it loaded for the rest of the process.
+#[cfg(not(unix))]
+fn preload_one(path: &Path) -> Result<(), libloading::Error> {
+    let library = unsafe { libloading::Library::new(path.as_os_str()) }?;
+    // Do not drop the handle: an unloaded library would leave the list again.
+    std::mem::forget(library);
+    Ok(())
+}
+
+/// The flags of the Unix preload. Eager binding makes a missing dependency
+/// fail at preload time. Global symbols let the CUDA provider, which
+/// ONNX Runtime loads after the preload, resolve the preloaded libraries
+/// with no `LD_LIBRARY_PATH` entry. That variable takes effect only at
+/// process start, so a running process cannot use it for this folder.
+#[cfg(unix)]
+fn cuda_preload_flags() -> std::ffi::c_int {
+    libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_GLOBAL
 }
 
 /// The CUDA device 0 properties the engine reads (tasks 65 and 53).
@@ -254,9 +297,11 @@ pub fn cuda_device_info(cuda_folder: &Path) -> Option<CudaDeviceInfo> {
 /// first `ConvTranspose` node with `CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED` (measured
 /// 2026-11-18).
 ///
-/// Linux resolves a library this way through `LD_LIBRARY_PATH`, which only takes
-/// effect at process start, so this helper does nothing there. The Linux GPU path is
-/// backlog work.
+/// Linux makes this helper unnecessary. The Unix preload in
+/// [`preload_cuda_dylibs`] loads each library by full path with
+/// `RTLD_GLOBAL` before the provider loads, so no search path entry is
+/// needed. `LD_LIBRARY_PATH` takes effect only at process start and cannot
+/// serve a folder that the caller gives at run time.
 #[cfg(windows)]
 fn add_to_dll_search_path(folder: &Path) {
     let current = std::env::var_os("PATH").unwrap_or_default();
@@ -574,5 +619,50 @@ mod tests {
     #[test]
     fn cuda_device_info_is_none_without_a_cudart_library() {
         assert!(cuda_device_info(Path::new("no-such-cuda-folder")).is_none());
+    }
+
+    #[test]
+    fn the_preload_list_puts_cudart_and_cudnn_first() {
+        let names = preload_library_names();
+        let cudart = names
+            .iter()
+            .position(|name| name.contains("cudart"))
+            .expect("the preload list must hold the CUDA runtime");
+        let cublas_lt = names
+            .iter()
+            .position(|name| name.contains("cublasLt"))
+            .expect("the preload list must hold cuBLAS Lt");
+        let cublas = names
+            .iter()
+            .position(|name| name.contains("cublas") && !name.contains("cublasLt"))
+            .expect("the preload list must hold cuBLAS");
+        assert!(
+            cudart < cublas_lt && cublas_lt < cublas,
+            "the preload list must load cudart before cublasLt before cublas: {names:?}"
+        );
+        let cudnn = names
+            .iter()
+            .position(|name| name.contains("cudnn") && !name.contains("cudnn_"))
+            .expect("the preload list must hold the cuDNN main library");
+        assert!(
+            cudnn > cublas,
+            "the preload list must load the CUDA libraries before cuDNN: {names:?}"
+        );
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.contains("_13") && !name.contains(".so.13")),
+            "the preload list must stay on CUDA 12, not CUDA 13: {names:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_unix_preload_flags_are_global_and_eager() {
+        use libloading::os::unix::{RTLD_GLOBAL, RTLD_LOCAL, RTLD_NOW};
+        let flags = cuda_preload_flags();
+        assert_ne!(flags & RTLD_GLOBAL, 0, "the Unix preload must be global");
+        assert_ne!(flags & RTLD_NOW, 0, "the Unix preload must be eager");
+        assert_eq!(flags & RTLD_LOCAL, 0, "the Unix preload must not be local");
     }
 }
