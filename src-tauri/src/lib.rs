@@ -13,9 +13,10 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use bridge::{
-    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError, CudaAck,
-    CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView, RetryAck,
-    ScanAck, SettingsPatch, SettingsView, TriageView,
+    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
+    BridgeService, CommandError, CudaAck, CudaView, Envelope, ErrorCode, EventSink,
+    HistoryPageView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck, SettingsPatch,
+    SettingsView, SetupStep, SetupView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -253,6 +254,70 @@ async fn attach_cuda_download(
     blocking(move || service.attach_cuda_download(channel_sink(on_event))).await
 }
 
+/// Read the stored first-run setup state.
+#[tauri::command]
+async fn get_setup(state: State<'_, AppBridge>) -> Result<SetupView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.get_setup()).await
+}
+
+/// Store one completed setup step and return the setup state.
+#[tauri::command]
+async fn complete_setup_step(
+    state: State<'_, AppBridge>,
+    step: SetupStep,
+) -> Result<SetupView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.complete_setup_step(step)).await
+}
+
+/// Run the 2 s restore benchmark and send each stage on the Channel.
+#[tauri::command]
+async fn run_benchmark(
+    state: State<'_, AppBridge>,
+    channel: Channel<BenchmarkStage>,
+) -> Result<BenchmarkView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || {
+        let on_stage = Arc::new(move |stage: BenchmarkStage| {
+            let _ = channel.send(stage);
+        });
+        service.run_benchmark(on_stage)
+    })
+    .await
+}
+
+/// Cancel the running benchmark at its next chunk.
+#[tauri::command]
+async fn cancel_benchmark(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.cancel_benchmark()).await
+}
+
+/// Open one fixed link or notice file.
+#[tauri::command]
+async fn open_link(state: State<'_, AppBridge>, link: LinkId) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.open_link(link)).await
+}
+
+/// Open one NVIDIA agreement link.
+#[tauri::command]
+async fn open_cuda_agreement(
+    state: State<'_, AppBridge>,
+    index: usize,
+) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.open_cuda_agreement(index)).await
+}
+
+/// Open the licenses folder of the installed CUDA library set.
+#[tauri::command]
+async fn open_cuda_licenses(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.open_cuda_licenses()).await
+}
+
 /// The Specta builder with every command. The export binary and the app
 /// share this one list, so the generated bindings cannot drift from the
 /// registered handler.
@@ -282,7 +347,14 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             set_cuda_consent,
             start_cuda_download,
             cancel_cuda_download,
-            attach_cuda_download
+            attach_cuda_download,
+            get_setup,
+            complete_setup_step,
+            run_benchmark,
+            cancel_benchmark,
+            open_link,
+            open_cuda_agreement,
+            open_cuda_licenses
         ])
 }
 
