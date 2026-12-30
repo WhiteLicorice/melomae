@@ -317,7 +317,9 @@ describe("stylesheet contract", () => {
       /@media\s*\(\s*max-width\s*:\s*639px\s*\)\s*\{/,
     );
     expect(blocks.length).toBeGreaterThan(0);
-    expect(blocks.join("\n")).toMatch(/\.rail-list\s*\{[^}]*flex-direction\s*:\s*row\s*;/);
+    const body = blocks.join("\n");
+    expect(body).toMatch(/\.rail-list\s*\{[^}]*flex-direction\s*:\s*row\s*;/);
+    expect(body).toMatch(/\.rail-brand\s*\{[^}]*padding\s*:\s*var\(--space-2xs\)\s+0\s*;/);
   });
 
   it("gives every control a 44 px hit area", () => {

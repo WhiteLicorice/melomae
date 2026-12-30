@@ -519,7 +519,7 @@ textarea {
   }
 
   .rail-brand {
-    padding: var(--space-2xs) var(--space-xs);
+    padding: var(--space-2xs) 0;
   }
 
   .rail-list {

@@ -322,6 +322,78 @@ function assertFocusRing(name, info) {
   }
 }
 
+async function measureFocusRings(browser, suffix, measurements) {
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000 },
+  );
+  await browser.setWindowSize(1100, 720);
+  await sleep(150);
+  if (suffix === "dark") {
+    const stillDark = await browser.execute(
+      () => window.matchMedia("(prefers-color-scheme: dark)").matches,
+    );
+    if (!stillDark) {
+      throw new Error("Dark theme emulation was lost after browser.refresh()");
+    }
+  }
+  if (
+    !(await tabUntil(
+      browser,
+      () =>
+        document.activeElement?.tagName === "BUTTON" &&
+        document.activeElement.closest("nav[aria-label='Primary']") !== null,
+    ))
+  ) {
+    throw new Error(`Could not reach sidebar button with Tab (${suffix})`);
+  }
+  const keyPrefix = suffix === "light" ? "" : `${suffix}_`;
+  const fileSuffix = suffix === "light" ? "" : `-${suffix}`;
+  measurements.focusStyles[`${keyPrefix}sidebar`] = await readFocusRing(browser);
+  assertFocusRing(`${suffix} sidebar`, measurements.focusStyles[`${keyPrefix}sidebar`]);
+  await browser.saveScreenshot(join(SHOT_DIR, `focus-sidebar${fileSuffix}.png`));
+
+  await (await navButton(browser, "Settings")).click();
+  await sleep(150);
+  if ((await browser.$$("#setting-output-folder")).length > 0) {
+    if (
+      !(await tabUntil(browser, () => document.activeElement?.id === "setting-output-folder"))
+    ) {
+      throw new Error(`Could not reach output folder input with Tab (${suffix})`);
+    }
+    measurements.focusStyles[`${keyPrefix}input`] = await readFocusRing(browser);
+    assertFocusRing(`${suffix} input`, measurements.focusStyles[`${keyPrefix}input`]);
+    await browser.saveScreenshot(join(SHOT_DIR, `focus-input${fileSuffix}.png`));
+
+    if (
+      !(await tabUntil(
+        browser,
+        () =>
+          document.activeElement?.tagName === "BUTTON" &&
+          document.activeElement.classList.contains("btn"),
+      ))
+    ) {
+      throw new Error(`Could not reach Settings button with Tab (${suffix})`);
+    }
+    measurements.focusStyles[`${keyPrefix}button`] = await readFocusRing(browser);
+    assertFocusRing(`${suffix} button`, measurements.focusStyles[`${keyPrefix}button`]);
+    await browser.saveScreenshot(join(SHOT_DIR, `focus-button${fileSuffix}.png`));
+
+    if (
+      !(await tabUntil(
+        browser,
+        () => document.activeElement?.getAttribute("role") === "switch",
+      ))
+    ) {
+      throw new Error(`Could not reach Settings switch with Tab (${suffix})`);
+    }
+    measurements.focusStyles[`${keyPrefix}switch`] = await readFocusRing(browser);
+    assertFocusRing(`${suffix} switch`, measurements.focusStyles[`${keyPrefix}switch`]);
+    await browser.saveScreenshot(join(SHOT_DIR, `focus-switch${fileSuffix}.png`));
+  }
+}
+
 async function captureSuite(browser, themeLabel, measurements) {
   for (const size of SIZES) {
     await browser.setWindowSize(size.width, size.height);
@@ -330,11 +402,24 @@ async function captureSuite(browser, themeLabel, measurements) {
     for (const route of ROUTES) {
       await (await navButton(browser, route)).click();
       await sleep(150);
-      const layout = await browser.execute(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-        navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
-      }));
+      const layout = await browser.execute(() => {
+        const textLeft = (el) => {
+          if (!el) return null;
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+          const node = walker.nextNode();
+          if (!node) return null;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          return Number(range.getBoundingClientRect().left.toFixed(2));
+        };
+        return {
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+          navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
+          brandLeft: textLeft(document.querySelector(".rail-title")),
+          headingLeft: textLeft(document.querySelector("h1")),
+        };
+      });
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
           `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
@@ -343,6 +428,16 @@ async function captureSuite(browser, themeLabel, measurements) {
       if (layout.navDirection !== size.expectNavDir) {
         throw new Error(
           `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection}`,
+        );
+      }
+      if (
+        size.expectNavDir === "row" &&
+        (layout.brandLeft === null ||
+          layout.headingLeft === null ||
+          Math.abs(layout.brandLeft - layout.headingLeft) > 0.5)
+      ) {
+        throw new Error(
+          `Narrow brand/title misaligned on ${route} (${themeLabel} ${size.name}): brand=${layout.brandLeft}, title=${layout.headingLeft}`,
         );
       }
       const suffix = themeLabel === "light" ? size.name : `${themeLabel}-${size.name}`;
@@ -561,66 +656,8 @@ async function run() {
       );
     }
 
-    // 5. Real :focus-visible ring checks and screenshots via WebDriver Tab.
-    await browser.refresh();
-    await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000 },
-    );
-    await browser.setWindowSize(1100, 720);
-    await sleep(150);
-    if (
-      !(await tabUntil(
-        browser,
-        () =>
-          document.activeElement?.tagName === "BUTTON" &&
-          document.activeElement.closest("nav[aria-label='Primary']") !== null,
-      ))
-    ) {
-      throw new Error("Could not reach sidebar button with Tab");
-    }
-    measurements.focusStyles.sidebar = await readFocusRing(browser);
-    assertFocusRing("sidebar", measurements.focusStyles.sidebar);
-    await browser.saveScreenshot(join(SHOT_DIR, "focus-sidebar.png"));
-
-    await (await navButton(browser, "Settings")).click();
-    await sleep(150);
-    if ((await browser.$$("#setting-output-folder")).length > 0) {
-      if (
-        !(await tabUntil(browser, () => document.activeElement?.id === "setting-output-folder"))
-      ) {
-        throw new Error("Could not reach output folder input with Tab");
-      }
-      measurements.focusStyles.input = await readFocusRing(browser);
-      assertFocusRing("input", measurements.focusStyles.input);
-      await browser.saveScreenshot(join(SHOT_DIR, "focus-input.png"));
-
-      if (
-        !(await tabUntil(
-          browser,
-          () =>
-            document.activeElement?.tagName === "BUTTON" &&
-            document.activeElement.classList.contains("btn"),
-        ))
-      ) {
-        throw new Error("Could not reach Settings button with Tab");
-      }
-      measurements.focusStyles.button = await readFocusRing(browser);
-      assertFocusRing("button", measurements.focusStyles.button);
-      await browser.saveScreenshot(join(SHOT_DIR, "focus-button.png"));
-
-      if (
-        !(await tabUntil(
-          browser,
-          () => document.activeElement?.getAttribute("role") === "switch",
-        ))
-      ) {
-        throw new Error("Could not reach Settings switch with Tab");
-      }
-      measurements.focusStyles.switch = await readFocusRing(browser);
-      assertFocusRing("switch", measurements.focusStyles.switch);
-      await browser.saveScreenshot(join(SHOT_DIR, "focus-switch.png"));
-    }
+    // 5. Real :focus-visible ring checks and screenshots in light theme via WebDriver Tab.
+    await measureFocusRings(browser, "light", measurements);
 
     // 6. Light-theme screenshots and contrast verification.
     await captureSuite(browser, "light", measurements);
@@ -629,28 +666,7 @@ async function run() {
     measurements.contrastSamples.light = await readContrastSample(browser);
     assertContrastSample("light", measurements.contrastSamples.light);
 
-    // 7. Settings persistence check when Settings controls are present.
-    await (await navButton(browser, "Settings")).click();
-    await sleep(150);
-    if ((await browser.$$("#setting-output-format")).length > 0) {
-      const select = await browser.$("#setting-output-format");
-      await select.selectByAttribute("value", "opus");
-      await sleep(300);
-      await browser.refresh();
-      await browser.waitUntil(
-        async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-        { timeout: 15000 },
-      );
-      await (await navButton(browser, "Settings")).click();
-      await sleep(200);
-      const persisted = await (await browser.$("#setting-output-format")).getValue();
-      measurements.settingsPersistence = { expected: "opus", actual: persisted };
-      if (persisted !== "opus") {
-        throw new Error(`Expected output format 'opus' after reload, got '${persisted}'`);
-      }
-    }
-
-    // 8. Dark-theme screenshots via msedgedriver CDP Emulation.setEmulatedMedia.
+    // 7. Dark-theme screenshots, focus rings, and contrast via msedgedriver CDP.
     const cdpAttempts = [];
     let darkActive = false;
     for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
@@ -679,6 +695,7 @@ async function run() {
       if (darkSample.prefersDark) {
         measurements.contrastSamples.dark = darkSample;
         assertContrastSample("dark", darkSample);
+        await measureFocusRings(browser, "dark", measurements);
         await captureSuite(browser, "dark", measurements);
         darkActive = true;
         break;
@@ -689,6 +706,45 @@ async function run() {
       throw new Error(
         `Could not enable prefers-color-scheme: dark via CDP: ${JSON.stringify(cdpAttempts)}`,
       );
+    }
+
+    // 8. Settings persistence across a full app restart (same e2e-data folder).
+    await (await navButton(browser, "Settings")).click();
+    await sleep(150);
+    if ((await browser.$$("#setting-output-format")).length > 0) {
+      const select = await browser.$("#setting-output-format");
+      await select.selectByAttribute("value", "opus");
+      await sleep(400);
+
+      await browser.deleteSession();
+      browser = null;
+      await stopProcessTree(driver);
+      driver = null;
+
+      driver = spawnDriver();
+      driver.stderr.on("data", (chunk) => {
+        driverStderr += chunk.toString();
+      });
+      await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+      browser = await startSession();
+      await browser.waitUntil(
+        async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+        { timeout: 15000, timeoutMsg: "Primary nav did not render after restart" },
+      );
+      await (await navButton(browser, "Settings")).click();
+      await browser.waitUntil(
+        async () => (await browser.$$("#setting-output-format")).length > 0,
+        { timeout: 15000, timeoutMsg: "Settings select did not render after restart" },
+      );
+      const persisted = await (await browser.$("#setting-output-format")).getValue();
+      measurements.settingsPersistence = {
+        expected: "opus",
+        actual: persisted,
+        verifiedAcrossRestart: true,
+      };
+      if (persisted !== "opus") {
+        throw new Error(`Expected output format 'opus' after app restart, got '${persisted}'`);
+      }
     }
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
