@@ -1089,7 +1089,13 @@ fn triage_scan_keeps_a_non_audio_file_root_row_on_a_folder_scan() {
     let db = TempDb::new("nonaudio");
     let store = Store::open(db.path()).unwrap();
 
-    let first = scan_roots(&store, std::slice::from_ref(&note)).expect("the file root scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&note),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the file root scan");
     assert_eq!(
         first.scanned, 1,
         "a file root is triaged whatever its extension"
@@ -1147,7 +1153,13 @@ fn triage_scan_treats_a_case_differing_root_as_the_same_folder() {
     let db = TempDb::new("pathcase");
     let store = Store::open(db.path()).unwrap();
     let original = dir.path().to_path_buf();
-    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&original),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 2);
 
     let upper = PathBuf::from(original.to_string_lossy().to_uppercase());
@@ -1176,7 +1188,13 @@ fn triage_scan_treats_a_separator_differing_root_as_the_same_folder() {
     let db = TempDb::new("pathsep");
     let store = Store::open(db.path()).unwrap();
     let original = dir.path().to_path_buf();
-    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&original),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 2);
 
     let slashes = PathBuf::from(original.to_string_lossy().replace('\\', "/"));
@@ -1285,7 +1303,13 @@ fn triage_scan_treats_a_short_name_root_as_the_same_folder() {
 
     let db = TempDb::new("shortname");
     let store = Store::open(db.path()).unwrap();
-    let first = scan_roots(&store, std::slice::from_ref(&long_root)).expect("the first scan");
+    let first = scan_roots(
+        &store,
+        std::slice::from_ref(&long_root),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("the first scan");
     assert_eq!(first.scanned, 1);
 
     let second = scan_roots(&store, &[short_root], &mut |_| {}, &AtomicBool::new(false))
