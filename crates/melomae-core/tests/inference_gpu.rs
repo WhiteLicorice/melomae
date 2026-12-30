@@ -2,9 +2,11 @@
 //!
 //! The GPU path loads the CUDA ONNX Runtime build and the NVIDIA CUDA and cuDNN
 //! libraries that `tools/fetch_cuda.py` fetches into `.cache/cuda/<tag>/lib/`. The
-//! tests run when an NVIDIA GPU is present; they skip only when none is, and the
+//! GPU tests run when an NVIDIA GPU is present; they skip only when none is, and the
 //! skip message says so. When a GPU is present but the cache is missing, they fail
-//! and name the fetch command, so a green run means the GPU path really ran.
+//! and name the fetch command, so a green run means the GPU path really ran. The
+//! damaged and missing model tests follow the cache gate instead. They run when
+//! the pinned build is installed, with or without a GPU.
 //!
 //! The parity test uses the committed `tools/parity` fixtures: the 18 s input (three
 //! copies of the committed 6 s input) and the stock Apollo golden. It compares the
@@ -92,29 +94,63 @@ fn nvidia_gpu_present() -> bool {
         .unwrap_or(false)
 }
 
+/// The folder that holds the pinned CUDA build. The environment variable
+/// `MELOMAE_CUDA_LIB_DIR` overrides it. A proof run points it at an empty
+/// folder to show the not-installed states without touching the real cache.
+fn cuda_lib_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("MELOMAE_CUDA_LIB_DIR") {
+        return PathBuf::from(dir);
+    }
+    repo_root()
+        .join(".cache")
+        .join("cuda")
+        .join(CUDA_TAG)
+        .join("lib")
+}
+
+/// The pinned CUDA runtime in `lib_dir`, when it is installed there.
+fn find_cuda_runtime(lib_dir: &Path) -> Option<PathBuf> {
+    ["onnxruntime.dll", "libonnxruntime.so"]
+        .iter()
+        .map(|name| lib_dir.join(name))
+        .find(|path| path.is_file())
+}
+
 /// The GPU runtime library and the CUDA library folder from the pinned cache.
 ///
 /// This fails and names the fetch command when the pinned CUDA build is not
 /// installed. It asks for no GPU. A test that only loads a bad model file
 /// through the GPU path needs these paths and no hardware.
 fn cuda_cache_paths() -> (PathBuf, PathBuf) {
-    let lib_dir = repo_root()
-        .join(".cache")
-        .join("cuda")
-        .join(CUDA_TAG)
-        .join("lib");
-    let runtime = ["onnxruntime.dll", "libonnxruntime.so"]
-        .iter()
-        .map(|name| lib_dir.join(name))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "the pinned CUDA build is not installed at {}.\n\
-                 Run: python tools/fetch_cuda.py",
-                lib_dir.display()
-            )
-        });
+    let lib_dir = cuda_lib_dir();
+    let runtime = find_cuda_runtime(&lib_dir).unwrap_or_else(|| {
+        panic!(
+            "the pinned CUDA build is not installed at {}.\n\
+             Run: python tools/fetch_cuda.py",
+            lib_dir.display()
+        )
+    });
     (runtime, lib_dir)
+}
+
+/// The cache gate for a test that needs the pinned build but no GPU hardware.
+///
+/// Three states. Installed: the test runs, with or without a GPU. Not
+/// installed with a GPU present: an error that names the fetch command, so
+/// the failure stays loud on a GPU machine. Not installed with no GPU: no
+/// paths, so the caller skips with a message. A contributor without a GPU
+/// and CI without the fetch step both land in the skip state.
+fn cuda_cache_for_tests() -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let lib_dir = cuda_lib_dir();
+    match find_cuda_runtime(&lib_dir) {
+        Some(runtime) => Ok(Some((runtime, lib_dir))),
+        None if nvidia_gpu_present() => Err(format!(
+            "an NVIDIA GPU is present, but the pinned CUDA build is not installed at {}.\n\
+             Run: python tools/fetch_cuda.py",
+            lib_dir.display()
+        )),
+        None => Ok(None),
+    }
 }
 
 /// The GPU runtime library and the CUDA library folder, or `None` when no NVIDIA GPU
@@ -496,7 +532,19 @@ fn load_error(runtime: &Path, model: &Path, device: Device, cuda: Option<&Path>)
 #[test]
 fn a_damaged_model_file_stays_a_model_error_on_gpu_and_cpu() {
     // No GPU hardware needed. The bad file fails at load, before any run.
-    let (runtime, cuda) = cuda_cache_paths();
+    // The test runs when the pinned build is installed, with or without a
+    // GPU. See cuda_cache_for_tests for the three states.
+    let (runtime, cuda) = match cuda_cache_for_tests() {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            eprintln!(
+                "skipping: no NVIDIA GPU and no pinned CUDA build at {}. Run: python tools/fetch_cuda.py to enable.",
+                cuda_lib_dir().display()
+            );
+            return;
+        }
+        Err(message) => panic!("{message}"),
+    };
     let damaged =
         env::temp_dir().join(format!("melomae-damaged-model-{}.onnx", std::process::id()));
     fs::write(&damaged, b"not an onnx model").expect("write the damaged model file");
@@ -527,7 +575,19 @@ fn a_damaged_model_file_stays_a_model_error_on_gpu_and_cpu() {
 #[test]
 fn a_missing_model_file_stays_a_model_error_on_the_gpu() {
     // No GPU hardware needed. The missing file fails at load, before any run.
-    let (runtime, cuda) = cuda_cache_paths();
+    // The test runs when the pinned build is installed, with or without a
+    // GPU. See cuda_cache_for_tests for the three states.
+    let (runtime, cuda) = match cuda_cache_for_tests() {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            eprintln!(
+                "skipping: no NVIDIA GPU and no pinned CUDA build at {}. Run: python tools/fetch_cuda.py to enable.",
+                cuda_lib_dir().display()
+            );
+            return;
+        }
+        Err(message) => panic!("{message}"),
+    };
     let missing =
         env::temp_dir().join(format!("melomae-missing-model-{}.onnx", std::process::id()));
     let _ = fs::remove_file(&missing);
