@@ -73,8 +73,9 @@ pub struct FileShape {
 /// reserve = (2 x channels + 2) x frames x 4 bytes
 /// ```
 ///
-/// The decoded input is resident by the time a chunk runs. The reserve does not depend on the chunk. It does not count the ONNX
-/// allocations or the per-chunk tensors, which the inference peak covers.
+/// The decoded input is resident by the time a chunk runs. The reserve does not
+/// depend on the chunk. It does not count the ONNX allocations or the per-chunk
+/// tensors, which the inference peak covers.
 pub fn file_reserve_bytes(shape: FileShape) -> u64 {
     (2 * shape.channels + 2) * shape.frames * BYTES_PER_SAMPLE
 }
