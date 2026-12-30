@@ -389,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_flag_stops_the_writer_before_any_block() {
+        // Deterministic cancel pin (fix round 5, point 9): with the flag set
+        // before the first block, no frame buffer fills and the writer
+        // reaches no output byte. The timed latency test stays as a safety
+        // net only.
+        let source = AudioBuffer::new(44_100, vec![vec![0.25; 512]]);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let error = write(&mut cursor, &source, &AtomicBool::new(true))
+            .expect_err("a preset flag cancels the write");
+        assert!(matches!(error, EncodeFailure::Cancelled), "{error:?}");
+        assert_eq!(
+            cursor.into_inner().len(),
+            8,
+            "only the magic and block header precede the first block check, so no frame byte ran"
+        );
+    }
+
+    #[test]
     fn the_streaming_sink_discards_bits_when_the_flag_is_set() {
         let mut bytes = Vec::new();
         let mut sink = StreamingSink {

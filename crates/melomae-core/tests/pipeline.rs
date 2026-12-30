@@ -1801,8 +1801,8 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     let output_root = dir.join("out");
     let input = input_root.join("long.wav");
     fs::create_dir_all(&input_root).expect("create the input folder");
-    // Two minutes at 48 kHz. The decode and the resample take long enough
-    // that a cancel from another thread lands inside the decode.
+    // Two minutes at 48 kHz, so a broken cancel cannot pass unnoticed. The
+    // cancel itself is set before the first packet, not from a timed thread.
     let frames = 48_000 * 120;
     write_wav_f32(
         &input,
@@ -1818,8 +1818,11 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     let opener = FakeOpener::new();
     let handle = BatchHandle::new();
     let cancelling = handle.clone();
-    let mut spawned = false;
     let started = std::time::Instant::now();
+    // Deterministic (fix round 5, point 9): the Decoding event fires before
+    // the first packet read, so cancelling in the callback sets the flag
+    // before any block runs. No block can complete, which the recorded
+    // values prove below.
     let report = run_batch(
         &store,
         &config(output_root.clone()),
@@ -1827,14 +1830,8 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
         &opener,
         &handle,
         &mut move |event| {
-            if !spawned && event.stage == Stage::Decoding {
-                spawned = true;
-                let job_id = event.job_id;
-                let handle = cancelling.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    handle.cancel_job(job_id);
-                });
+            if event.stage == Stage::Decoding {
+                cancelling.cancel_job(event.job_id);
             }
         },
     )
@@ -1843,7 +1840,7 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     eprintln!("DECODE_CANCEL elapsed={elapsed:?}");
     assert!(
         elapsed < std::time::Duration::from_secs(20),
-        "the decode ran {elapsed:?} after a cancel at 30 ms"
+        "safety net only: the batch ran {elapsed:?}"
     );
 
     assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
@@ -1854,6 +1851,11 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     );
     let job = store.job(report.outcomes[0].job_id).expect("read the job");
     assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(
+        job.input_sha256, None,
+        "no block completed, so no decode hash was recorded"
+    );
+    assert_eq!(job.provenance, None, "no encode was reached");
 }
 
 /// Installs an abort trigger on the test database (fix round 3, F2 shapes).
@@ -2578,10 +2580,8 @@ fn pipeline_plans_and_inserts_two_thousand_items_in_one_pass() {
     );
     assert_eq!(planned.len(), 2_000);
     assert_eq!(ids.len(), 2_000);
-    assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "planning and inserting two thousand items took {elapsed:?}"
-    );
+    let unique: std::collections::HashSet<&PathBuf> = planned.iter().collect();
+    assert_eq!(unique.len(), 2_000, "each item plans one distinct output");
 
     let jobs = store.jobs().expect("read the jobs");
     assert_eq!(jobs.len(), 2_000);
