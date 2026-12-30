@@ -231,6 +231,7 @@ fn scan_roots_with(
     // pass below applies the proof rule to its row.
     let mut present: HashMap<Vec<String>, String> = HashMap::new();
     let mut visited: HashSet<Vec<String>> = HashSet::new();
+    let mut held: Vec<TriageItem> = Vec::new();
     for path in &collected.files {
         let key = path_key(path);
         if !visited.insert(key.clone()) {
@@ -248,7 +249,11 @@ fn scan_roots_with(
             }
             Visit::Row(item) => {
                 if item.verdict == Verdict::Unreadable {
-                    report.unreadable += 1;
+                    // Hold the row until the one root check below. A drive that went away can
+                    // fail every call without `NotFound`, so the row alone proves nothing about
+                    // the file. The root check decides whether the row is written.
+                    held.push(*item);
+                    continue;
                 }
                 let winner = item.path.clone();
                 store.upsert_triage_item(&item)?;
@@ -256,6 +261,51 @@ fn scan_roots_with(
                 report.scanned += 1;
             }
         }
+    }
+
+    // Ask each root once, after the visits. A root that opened at the listing and then went away
+    // gives an error at every path under it, which can look like proof that each file was deleted
+    // or unreadable. It is the drive case instead. This one answer decides the held rows below
+    // and the deletions after them. A root that no longer answers gains a skip. This check also
+    // covers a root whose walk returned an error, because it does not rely on what the walk
+    // recorded. A skip the walk already recorded for the root stays the only skip for that root.
+    let mut dead_roots: Vec<Vec<String>> = Vec::new();
+    for root in &roots {
+        if let Err(source) = fs::metadata(root) {
+            let root_key = path_key(root);
+            dead_roots.push(root_key.clone());
+            let already_skipped = report
+                .skipped_paths
+                .iter()
+                .any(|skip| path_key(&skip.path) == root_key);
+            if !already_skipped {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
+                let error = TriageError::Io {
+                    path: root.clone(),
+                    source,
+                };
+                report.skipped_paths.push(ScanSkip {
+                    path: root.clone(),
+                    reason: error.to_string(),
+                    not_found,
+                });
+            }
+        }
+    }
+
+    // Write each held row only when no dead root stands at or above its path. A stored row under
+    // a dead root survives, and a new path there gets no row. The skip for that root already
+    // stands in the report. The counts move only for a row that was written.
+    for item in held {
+        let key = path_key(Path::new(&item.path));
+        if dead_roots.iter().any(|root| key_starts_with(&key, root)) {
+            continue;
+        }
+        let winner = item.path.clone();
+        store.upsert_triage_item(&item)?;
+        present.insert(key, winner);
+        report.scanned += 1;
+        report.unreadable += 1;
     }
 
     // A skip that is not `NotFound` holds back the rows at and under its path. The scan does not
@@ -277,7 +327,7 @@ fn scan_roots_with(
         .map(|skip| path_key(&skip.path))
         .collect();
     // Collect every row that goes first. No row goes in this pass. The deletion runs after the
-    // root check below, in one transaction.
+    // root check above, in one transaction.
     let mut to_remove: Vec<String> = Vec::new();
     for item in &stored {
         let path = Path::new(&item.path);
@@ -310,35 +360,9 @@ fn scan_roots_with(
         }
     }
 
-    // Ask each root again right before the deletion. A root that opened at the listing and then
-    // went away gives `NotFound` at every row path under it, which looks like proof that each
-    // file was deleted. It is the drive case instead. A root that no longer answers keeps every
-    // row strictly under it and gains a skip. This check also covers a root whose walk returned
-    // an error, because it does not rely on what the walk recorded. A skip the walk already
-    // recorded for the root stays the only skip for that root.
-    let mut dead_roots: Vec<Vec<String>> = Vec::new();
-    for root in &roots {
-        if let Err(source) = fs::metadata(root) {
-            let root_key = path_key(root);
-            dead_roots.push(root_key.clone());
-            let already_skipped = report
-                .skipped_paths
-                .iter()
-                .any(|skip| path_key(&skip.path) == root_key);
-            if !already_skipped {
-                let not_found = source.kind() == std::io::ErrorKind::NotFound;
-                let error = TriageError::Io {
-                    path: root.clone(),
-                    source,
-                };
-                report.skipped_paths.push(ScanSkip {
-                    path: root.clone(),
-                    reason: error.to_string(),
-                    not_found,
-                });
-            }
-        }
-    }
+    // The one root check above already decided the held rows. It decides these deletions too.
+    // A dead root keeps every collected row strictly under it. The row at the root path itself
+    // still goes only with proof, as the candidate pass decided.
     if !dead_roots.is_empty() {
         to_remove.retain(|path| {
             let key = path_key(Path::new(path));
@@ -367,15 +391,17 @@ enum Visit {
 
 /// Check one collected path against its stored row, then triage it.
 ///
-/// One rule decides gone against unreadable. A `metadata` failure with kind `NotFound` is gone.
-/// Any other `metadata` or read failure is also gone when `symlink_metadata` gives `NotFound`,
-/// so no entry stands at the path. A drive that went away after the listing has that shape. Its
-/// good stored row survives, because the removal pass asks each root again before it deletes. A
-/// file that was really deleted has that shape too. Its row goes in the removal pass, and no
-/// unreadable row stands behind it. A dangling link also gives `NotFound` at `metadata`, so it
-/// is gone here, and the proof rule in the removal pass keeps its row. Any other failure yields
-/// [`Visit::Row`] with `unreadable` and the error text (SRS §4.3), so one bad file cannot stop
-/// the scan.
+/// One rule decides gone against unreadable inside this function. A `metadata` failure with kind
+/// `NotFound` is gone. Any other `metadata` or read failure is also gone when
+/// `symlink_metadata` gives `NotFound`, so no entry stands at the path. A file that was really
+/// deleted has that shape. Its row goes in the removal pass, and no unreadable row stands behind
+/// it. A dangling link also gives `NotFound` at `metadata`, so it is gone here, and the proof
+/// rule in the removal pass keeps its row. Any other failure yields [`Visit::Row`] with
+/// `unreadable` and the error text (SRS §4.3), so one bad file cannot stop the scan. That row
+/// proves nothing on its own. A drive or a network share that goes away can fail both calls with
+/// an error other than `NotFound`, for example a device that is not ready. The scan therefore
+/// holds every unreadable row until the one root check after the visits. A root at or above the
+/// path that no longer answers drops the held row, and the stored row under it survives.
 fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
@@ -1270,6 +1296,233 @@ mod tests {
                 .expect("read the row"),
             Some(keep_before),
             "the kept file keeps its good row"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable visit for a path, as a drive that stops answering can produce it.
+    fn device_not_ready_visit(path: &Path) -> Visit {
+        let source = std::io::Error::other("device not ready");
+        let error = TriageError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        Visit::Row(Box::new(unreadable_row(path, 0, 0, error)))
+    }
+
+    #[test]
+    fn an_unreadable_row_waits_for_the_root_check_and_the_good_row_survives() {
+        let dir = temp_dir("heldgood");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        write_tone_wav(&drive.join("keep.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        assert_ne!(before.verdict, Verdict::Unreadable);
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                fs::rename(&drive, &moved).expect("take the root away");
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(before),
+            "the good row survives a root that stopped answering"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_unreadable_path_under_a_gone_root_gets_no_row() {
+        let dir = temp_dir("heldnew");
+        let drive = dir.join("a-drive");
+        let keep = drive.join("keep.wav");
+        write_tone_wav(&keep);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let fresh = drive.join("new.wav");
+        write_tone_wav(&fresh);
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == fresh {
+                fs::rename(&drive, &moved).expect("take the root away");
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert!(
+            store
+                .triage_item(&fresh.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "a new path under a gone root gets no row"
+        );
+        assert!(store
+            .triage_item(&keep.to_string_lossy())
+            .expect("read the row")
+            .is_some());
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(moved.join("new.wav").exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_row_is_written_when_the_root_still_answers() {
+        let dir = temp_dir("heldwritten");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        let row = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the unreadable row was written");
+        assert_eq!(row.verdict, Verdict::Unreadable);
+        assert_eq!(second.scanned, 1, "a written row counts as scanned");
+        assert_eq!(second.unreadable, 1, "a written row counts as unreadable");
+        assert_eq!(second.removed, 0);
+        assert!(
+            second.skipped_paths.is_empty(),
+            "{:?}",
+            second.skipped_paths
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_rows_follow_their_own_root_when_one_root_goes_away() {
+        let dir = temp_dir("heldtwo");
+        let first_root = dir.join("a-drive");
+        let second_root = dir.join("b-drive");
+        let first_target = first_root.join("target.wav");
+        let second_target = second_root.join("target.wav");
+        write_tone_wav(&first_target);
+        write_tone_wav(&second_target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![first_root.clone(), second_root.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let first_before = store
+            .triage_item(&first_target.to_string_lossy())
+            .expect("read the row")
+            .expect("the first target has a row");
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == first_target {
+                fs::rename(&first_root, &moved).expect("take the first root away");
+                return device_not_ready_visit(path);
+            }
+            if path == second_target {
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&first_target.to_string_lossy())
+                .expect("read the row"),
+            Some(first_before),
+            "the good row under the gone root survives"
+        );
+        let second_row = store
+            .triage_item(&second_target.to_string_lossy())
+            .expect("read the row")
+            .expect("the second target has a row");
+        assert_eq!(
+            second_row.verdict,
+            Verdict::Unreadable,
+            "the row under the answering root was written"
+        );
+        assert_eq!(second.scanned, 1, "only the written row counts as scanned");
+        assert_eq!(
+            second.unreadable, 1,
+            "only the written row counts as unreadable"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the gone root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, first_root);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
         );
         let _ = fs::remove_dir_all(&dir);
     }

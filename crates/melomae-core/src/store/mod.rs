@@ -519,13 +519,6 @@ impl Store {
         Ok(items)
     }
 
-    /// Removes the triage result for one path. A path with no row is not an error.
-    pub fn delete_triage_item(&self, path: &str) -> Result<(), StoreError> {
-        self.connection
-            .execute("DELETE FROM triage_items WHERE path = ?1", [path])?;
-        Ok(())
-    }
-
     /// Removes the triage results for `paths` in one transaction.
     ///
     /// One transaction holds the whole batch. A failure on any path fails the batch and leaves
