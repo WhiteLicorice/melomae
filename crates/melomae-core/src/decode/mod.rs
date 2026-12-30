@@ -268,6 +268,24 @@ pub fn decode_file_with_sha256(
     Ok((native.resample_to(TARGET_SAMPLE_RATE), sha256))
 }
 
+/// Hash a file without decoding it. The result is the SHA-256 of the whole file as lowercase hex.
+///
+/// The hash-only read exists for a job that skips before its decode (ticket 17). A skipped
+/// history row still needs the input hash, and a second run over a library must not decode
+/// every file just to learn that its output exists. The read reuses the same hashing reader
+/// the decoder feeds, so both paths hash the same bytes. A file that cannot be opened or read
+/// to its end returns an [`DecodeErrorKind::Io`] error and no hash.
+pub fn hash_file(path: impl AsRef<Path>) -> Result<String, DecodeError> {
+    let path = path.as_ref();
+    let file = File::open(path)
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+    let (source, hash) = hash::hashing(file)
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+    drop(source);
+    hash.finish()
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, format!("hash the input: {e}")))
+}
+
 /// Decode a file, keeping its native sample rate.
 ///
 /// Opus always decodes at 48 kHz. Every other codec keeps the rate the container signals.

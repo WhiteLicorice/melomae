@@ -61,11 +61,15 @@ pub struct EncodeOutcome {
 /// The result of an encode that a caller can cancel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeResult {
-    /// The stream completed and was renamed into place.
+    /// The stream completed and was published into place.
     Complete(EncodeOutcome),
-    /// The caller cancelled before the final rename. Nothing was published and no temporary file
+    /// The caller cancelled before the publish. Nothing was published and no temporary file
     /// remains.
     Cancelled,
+    /// A file appeared at the target while the stream was written. Nothing was published, the
+    /// appeared file is untouched, and no temporary file remains. The publish never replaces a
+    /// file (SRS section 8.3). A caller turns this result into a skip.
+    OutputExists,
 }
 
 /// An error from encoding an output file.
@@ -164,16 +168,18 @@ static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// must hold only finite samples. A rejected input returns an [`EncodeError`] before the output
 /// directory is created or the temporary file exists, so it never touches the file system.
 ///
-/// The encoder writes a temporary file in the target directory and renames it to `target` only
-/// when the stream is complete. An incomplete stream never reaches `target`, and the temporary
-/// file is removed on any error. The tags land in the temporary file, so `target` never appears
-/// without its tags.
+/// The encoder writes a temporary file in the target directory and publishes it at `target` only
+/// when the stream is complete. The publish creates the target name exclusively. It never
+/// replaces a file that appeared while the stream was written. Such a race returns
+/// [`EncodeResult::OutputExists`] and leaves the appeared file untouched. An incomplete stream
+/// never reaches `target`, and the temporary file is removed on any error or cancel. The tags
+/// land in the temporary file, so `target` never appears without its tags.
 ///
 /// `cancel` is checked while the stream is written, after the audio, after the
-/// tags, and once more before the final rename. The final rename is the
+/// tags, and once more before the publish. The publish is the
 /// completion boundary. A cancel before it returns [`EncodeResult::Cancelled`]
 /// with an empty list. It removes the temporary file and leaves `target`
-/// untouched. A cancel after the rename is ignored, so a completed encode can
+/// untouched. A cancel after the publish is ignored, so a completed encode can
 /// report success.
 ///
 /// The returned list names each field that the output format cannot hold. A
@@ -191,8 +197,8 @@ pub fn encode(
 
 /// Encode one stream and, when given, its tags, in the one order that keeps the completion
 /// boundary honest: write the audio, check `cancel`, write the tags, check `cancel` once more, then
-/// rename. Every cancel or error before the rename removes the temporary file, so `target` is only
-/// ever replaced by a finished encode. The returned list names the fields the target could not
+/// publish. Every cancel or error before the publish removes the temporary file, so `target` is only
+/// ever created by a finished encode. The returned list names the fields the target could not
 /// hold.
 fn encode_transaction(
     source: &AudioBuffer,
@@ -265,14 +271,20 @@ fn encode_transaction(
         return Ok((EncodeResult::Cancelled, Vec::new()));
     }
 
-    if let Err(error) = fs::rename(&temporary, target) {
-        let _ = fs::remove_file(&temporary);
-        return Err(EncodeError::new(
-            target,
-            format!("rename the completed file into place: {error}"),
-        ));
+    match publish(&temporary, target) {
+        Ok(()) => Ok((EncodeResult::Complete(outcome), unsupported)),
+        Err(PublishFailure::OutputExists) => {
+            let _ = fs::remove_file(&temporary);
+            Ok((EncodeResult::OutputExists, Vec::new()))
+        }
+        Err(PublishFailure::Io(error)) => {
+            let _ = fs::remove_file(&temporary);
+            Err(EncodeError::new(
+                target,
+                format!("rename the completed file into place: {error}"),
+            ))
+        }
     }
-    Ok((EncodeResult::Complete(outcome), unsupported))
 }
 
 /// Check the input against the output contract, and return the reason for the first problem.
@@ -367,7 +379,44 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
     }
 }
 
-/// A hidden temporary path in the target's directory, so the rename stays on one file system.
+/// Why a publish failed.
+enum PublishFailure {
+    /// A file already sits at the target. The publish must not replace it.
+    OutputExists,
+    /// The publish itself failed.
+    Io(std::io::Error),
+}
+
+/// Publish the completed temporary file at `target` without ever replacing a file.
+///
+/// A plain rename replaces an existing file on both platforms. On Windows the standard library
+/// rename replaces a regular file at the target. On Linux the rename system call replaces it
+/// too. A file that appears while the stream is written would then lose its bytes, which breaks
+/// SRS section 8.3. The publish therefore creates a hard link at the target first. A hard link
+/// fails when the target exists, on both platforms, and the failure is atomic with the create.
+/// On success the temporary name is removed, so the target holds the finished stream. A file
+/// system without hard links falls back to a checked rename. The check and the rename are two
+/// steps there, so a file that appears in between can still lose. That fallback only runs when
+/// the hard link fails for a reason other than an existing target.
+fn publish(temporary: &Path, target: &Path) -> Result<(), PublishFailure> {
+    match fs::hard_link(temporary, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(temporary);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(PublishFailure::OutputExists)
+        }
+        Err(_) => {
+            if target.symlink_metadata().is_ok() {
+                return Err(PublishFailure::OutputExists);
+            }
+            fs::rename(temporary, target).map_err(PublishFailure::Io)
+        }
+    }
+}
+
+/// A hidden temporary path in the target's directory, so the publish stays on one file system.
 fn temporary_path(target: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

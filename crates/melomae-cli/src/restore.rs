@@ -487,6 +487,10 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     .map_err(|error| Failure::Message(error.to_string()))?;
     match result {
         EncodeResult::Cancelled => Err(Failure::Cancelled),
+        EncodeResult::OutputExists => Err(Failure::Message(format!(
+            "the output appeared while the restore ran: `{}`. Melomae never replaces a file.",
+            args.output.display()
+        ))),
         EncodeResult::Complete(outcome) => {
             // SRS §5.5: name each field that the output format cannot hold.
             for field in &unsupported {

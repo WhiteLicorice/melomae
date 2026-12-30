@@ -73,6 +73,9 @@ fn encode_ok(source: &AudioBuffer, target: &Path, format: OutputFormat) -> Encod
         Ok((EncodeResult::Cancelled, _)) => {
             panic!("an encode with no cancel flag must not cancel")
         }
+        Ok((EncodeResult::OutputExists, _)) => {
+            panic!("a fresh target must not exist")
+        }
         Err(error) => panic!("encode: {error}"),
     }
 }
@@ -488,6 +491,33 @@ fn e2e_encode_cancel_keeps_an_older_target() {
         std::fs::read(&target).expect("read the older target"),
         older,
         "the older target must stay byte-identical"
+    );
+    assert_eq!(
+        directory_entries(dir.path()),
+        vec!["restored.flac".to_string()],
+        "no temporary file may remain"
+    );
+}
+
+/// Ticket 17: an encode never replaces a file that already sits at the target. The publish
+/// reports the appeared file and removes its temporary file.
+#[test]
+fn e2e_encode_reports_an_existing_target_without_replacing_it() {
+    let dir = TempDir::new("melomae-encode-exists");
+    let target = dir.join("restored.flac");
+    let sitting = b"a file the user already has".to_vec();
+    std::fs::write(&target, &sitting).expect("write the sitting target");
+
+    let source = AudioBuffer::new(44_100, stereo_tone(44_100, 4_096));
+    let (result, unsupported) =
+        encode(&source, &target, OutputFormat::Flac, None, None).expect("encode FLAC");
+
+    assert_eq!(result, EncodeResult::OutputExists);
+    assert!(unsupported.is_empty());
+    assert_eq!(
+        std::fs::read(&target).expect("read the sitting target"),
+        sitting,
+        "the sitting file must stay byte-identical"
     );
     assert_eq!(
         directory_entries(dir.path()),
