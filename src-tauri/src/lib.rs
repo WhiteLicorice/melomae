@@ -398,6 +398,7 @@ mod tests {
                 restore_default: true,
                 device: "auto".to_string(),
                 volume_matching: true,
+                invalid_keys: Vec::new(),
             }),
         );
 

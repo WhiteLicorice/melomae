@@ -70,6 +70,7 @@ impl BridgeService {
             restore_default: flag(2, SETTING_RESTORE_DEFAULT, true)?,
             device,
             volume_matching: flag(4, SETTING_VOLUME_MATCHING, true)?,
+            invalid_keys: Vec::new(),
         })
     }
 

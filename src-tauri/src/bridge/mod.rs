@@ -1002,16 +1002,47 @@ mod tests {
     }
 
     #[test]
-    fn batch_item_with_a_missing_file_fails_before_any_row() {
-        let work = TempWorkspace::new("missing-item");
-        let input_dir = work.dir("input");
+    fn missing_files_fail_as_jobs_and_preview_lists_each_one() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("missing-items");
         let service = service_in(&work);
-        let ghost = input_dir.join("ghost.wav");
-        let error = service
-            .prepare_batch_items(&[batch_item(&input_dir, &ghost)])
-            .expect_err("missing input must fail in the bridge");
-        assert_eq!(error.code, ErrorCode::InvalidPath);
-        assert_eq!(service.list_jobs().expect("jobs read").len(), 0);
+        set_output_folder(&service, &output_dir);
+        let present = input_dir.join("song.wav");
+        let ghost1 = input_dir.join("ghost1.wav");
+        let ghost2 = input_dir.join("ghost2.wav");
+
+        let preview = service
+            .preview_batch(&[
+                batch_item(&input_dir, &present),
+                batch_item(&input_dir, &ghost1),
+                batch_item(&input_dir, &ghost2),
+            ])
+            .expect("preview answers with per-file errors");
+        assert_eq!(preview.planned.len(), 1);
+        assert_eq!(preview.planned[0].input_path, present.to_string_lossy().into_owned());
+        assert_eq!(preview.errors.len(), 2);
+        assert!(preview.errors.iter().all(|e| e.code == ErrorCode::InvalidPath));
+        assert!(preview.errors[0].detail.contains("ghost1.wav"), "detail: {}", preview.errors[0].detail);
+        assert!(preview.errors[1].detail.contains("ghost2.wav"), "detail: {}", preview.errors[1].detail);
+        assert_eq!(service.list_jobs().expect("jobs read").len(), 0, "preview writes no rows");
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&input_dir, &present),
+                    batch_item(&input_dir, &ghost1),
+                ],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(10),
+                }),
+                sink.clone(),
+            )
+            .expect("batch with one missing file still starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].result, "restored");
+        assert_eq!(report.outcomes[1].result, "failed");
     }
 
     fn set_output_folder(service: &BridgeService, folder: &Path) {
@@ -1702,5 +1733,113 @@ mod tests {
             None,
             "a finished CUDA setup clears the cached GPU probe"
         );
+    }
+
+    #[test]
+    fn restore_off_start_needs_no_model() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("restore-off-start");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("restore-off batch starts without a model file");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, "restored");
+    }
+
+    fn insert_queued_job(
+        service: &BridgeService,
+        input_root: &Path,
+        input_path: &Path,
+        output_root: &Path,
+        restore_enabled: bool,
+    ) -> i64 {
+        let item = melomae_core::pipeline::PipelineItem {
+            input_root: input_root.to_path_buf(),
+            input_path: input_path.to_path_buf(),
+            verdict: None,
+            restore_enabled,
+        };
+        let planned = melomae_core::pipeline::plan_batch(
+            &[item],
+            output_root,
+            melomae_core::encode::OutputFormat::Flac,
+        )
+        .expect("plan one job");
+        let store = service.store.lock().expect("store lock");
+        let ids = store
+            .insert_jobs(&[(
+                input_path.to_string_lossy().into_owned(),
+                restore_enabled,
+                Some(planned[0].to_string_lossy().into_owned()),
+                None,
+            )])
+            .expect("job inserts");
+        ids[0]
+    }
+
+    #[test]
+    fn restore_off_resume_needs_no_model() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("restore-off-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let job_id = insert_queued_job(&service, &input_dir, &input_path, &output_dir, false);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .resume_batch(sink.clone())
+            .expect("restore-off resume starts without a model file");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].job_id, job_id);
+        assert_eq!(report.outcomes[0].result, "restored");
+    }
+
+    #[test]
+    fn restore_on_resume_still_needs_the_model() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("restore-on-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        insert_queued_job(&service, &input_dir, &input_path, &output_dir, true);
+        let sink = Arc::new(CollectSink::default());
+        let error = service
+            .resume_batch(sink)
+            .expect_err("restore resume without a model must fail");
+        assert_eq!(error.code, ErrorCode::ModelMissing);
+    }
+
+    #[test]
+    fn bad_stored_settings_fall_back_to_defaults_with_keys_named() {
+        let work = TempWorkspace::new("bad-settings");
+        let service = service_in(&work);
+        {
+            let store = service.store.lock().expect("store lock");
+            store.set_setting("output_format", "mp3").expect("seed bad format");
+            store.set_setting("device", "tpu").expect("seed bad device");
+            store
+                .set_setting("restore_default", "maybe")
+                .expect("seed bad flag");
+        }
+        let view = service.get_settings().expect("bad stored words still read");
+        assert_eq!(view.output_format, "flac");
+        assert_eq!(view.device, "auto");
+        assert!(view.restore_default);
+        assert_eq!(
+            view.invalid_keys,
+            vec![
+                "output_format".to_string(),
+                "restore_default".to_string(),
+                "device".to_string()
+            ]
+        );
+        let state = service.get_app_state().expect("app state still reads");
+        assert_eq!(state.settings.invalid_keys.len(), 3);
     }
 }

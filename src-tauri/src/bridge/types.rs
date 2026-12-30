@@ -182,6 +182,9 @@ pub struct SettingsView {
     pub device: String,
     /// Whether the compare player matches volume by default. The default is true.
     pub volume_matching: bool,
+    /// Stored keys whose saved word was not valid. The view falls back to
+    /// the default for each. The settings screen shows a repair hint.
+    pub invalid_keys: Vec<String>,
 }
 
 /// The result of one output folder check. A failed check is a command error.
