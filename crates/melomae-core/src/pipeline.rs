@@ -1247,6 +1247,7 @@ fn run_restored(
         let channels = match report.outcome {
             RestoreOutcome::Cancelled => {
                 let mut cancelled_base = base.clone();
+                cancelled_base.device = Some(report.device);
                 cancelled_base.fallback_reason = fallback_reason.clone();
                 return finish_cancelled(store, spec, events, &cancelled_base);
             }

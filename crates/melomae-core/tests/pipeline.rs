@@ -1116,6 +1116,77 @@ fn pipeline_eta_resets_after_a_fallback() {
     assert!(etas[2].is_some(), "a measured ETA exists after a chunk");
 }
 
+#[test]
+fn pipeline_eta_resets_after_the_gpu_completes_a_chunk_then_fails() {
+    let dir = TempDir::new("melomae-pipeline-eta-gpu-chunk");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+
+    let db = TempDb::new("eta-gpu-chunk");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    // The GPU completes its second chunk report, so the ETA is measured,
+    // and only then fails.
+    opener.script(
+        Device::Gpu,
+        vec![Behavior {
+            progress: vec![RestoreProgress {
+                chunk: 1,
+                chunks: 2,
+                channel: 0,
+            }],
+            error: Some(InferenceError::OutOfMemory("VRAM full".to_string())),
+            side_effect: None,
+        }],
+    );
+    opener.script(
+        Device::Cpu,
+        vec![Behavior {
+            progress: vec![
+                RestoreProgress {
+                    chunk: 0,
+                    chunks: 2,
+                    channel: 0,
+                },
+                RestoreProgress {
+                    chunk: 1,
+                    chunks: 2,
+                    channel: 0,
+                },
+            ],
+            error: None,
+            side_effect: None,
+        }],
+    );
+    let mut cfg = config(output_root);
+    cfg.device = Device::Gpu;
+    let (report, events) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input_root.join("a.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let etas: Vec<Option<std::time::Duration>> = events
+        .iter()
+        .filter(|event| event.stage == Stage::Restoring && event.progress.is_some())
+        .map(|event| event.eta)
+        .collect();
+    assert_eq!(etas.len(), 3, "one GPU and two CPU progress events");
+    assert!(
+        etas[0].is_some(),
+        "the GPU measured an ETA after a completed chunk"
+    );
+    assert_eq!(
+        etas[1], None,
+        "the fallback resets the ETA clock even after a measured GPU ETA"
+    );
+    assert!(etas[2].is_some(), "a measured ETA exists after a CPU chunk");
+}
+
 /// Write a FLAC at `path` with one stamped provenance value.
 fn write_stamped_flac(path: &Path, value: &str) {
     let left = sine(44_100, 440.0, 0.4, 44_100);
@@ -1936,6 +2007,77 @@ fn pipeline_encode_failure_keeps_device_and_fallback_facts() {
             .as_deref()
             .is_some_and(|text| text.contains("VRAM full")),
         "the fallback reason survives the encode failure: {outcome:?}"
+    );
+}
+
+#[test]
+fn pipeline_cancel_after_a_fallback_names_the_device() {
+    let dir = TempDir::new("melomae-pipeline-cancel-device");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+
+    let db = TempDb::new("cancel-device");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.script(
+        Device::Gpu,
+        vec![Behavior::fail(InferenceError::OutOfMemory(
+            "VRAM full".to_string(),
+        ))],
+    );
+    opener.script(
+        Device::Cpu,
+        vec![Behavior {
+            progress: vec![
+                RestoreProgress {
+                    chunk: 0,
+                    chunks: 2,
+                    channel: 0,
+                },
+                RestoreProgress {
+                    chunk: 1,
+                    chunks: 2,
+                    channel: 0,
+                },
+            ],
+            error: None,
+            side_effect: None,
+        }],
+    );
+    let mut cfg = config(output_root.clone());
+    cfg.device = Device::Gpu;
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut cancelled_once = false;
+    let report = run_batch(
+        &store,
+        &cfg,
+        &[item(&input_root, input)],
+        &opener,
+        &handle,
+        &mut move |event| {
+            // The GPU script fails with no progress. The first progress
+            // event is therefore the CPU attempt after the fallback.
+            if !cancelled_once && event.progress.is_some() {
+                cancelled_once = true;
+                cancelling.cancel_job(event.job_id);
+            }
+        },
+    )
+    .expect("run the batch");
+
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    let outcome = &report.outcomes[0];
+    assert_eq!(
+        outcome.device,
+        Some(Device::Cpu),
+        "a cancel after the fallback names the device that ran: {outcome:?}"
+    );
+    assert!(
+        outcome.fallback_reason.is_some(),
+        "the fallback reason survives the cancel: {outcome:?}"
     );
 }
 

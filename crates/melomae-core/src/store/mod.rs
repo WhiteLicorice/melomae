@@ -736,8 +736,8 @@ impl Store {
     /// Records the planned output path of a job.
     ///
     /// The pipeline writes the path at batch start, before any stage runs. Recovery reads it
-    /// back to find the temporary files of a dead run and to pair a finished output with its
-    /// job. An unknown job id returns [`StoreError::JobNotFound`].
+    /// back to pair a finished output with its job. An unknown job id returns
+    /// [`StoreError::JobNotFound`].
     pub fn set_job_output_path(&self, id: JobId, output_path: &str) -> Result<(), StoreError> {
         let changed = self.connection.execute(
             "UPDATE jobs SET output_path = ?1 WHERE id = ?2",
