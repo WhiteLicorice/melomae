@@ -715,6 +715,29 @@ mod tests {
         scan_bytes(data, track).map(|outcome| outcome.trim)
     }
 
+    #[test]
+    fn a_cancelled_scan_returns_the_cancelled_error() {
+        let mut tracks = Vec::new();
+        tracks.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&element(ID_TRACKS, &tracks));
+        let mut data = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
+        data.extend_from_slice(&id(ID_SEGMENT));
+        data.extend_from_slice(&size_vint(segment.len()));
+        data.extend_from_slice(&segment);
+
+        let mut cursor = Cursor::new(data);
+        let error = opus_trim(
+            Path::new("memory.webm"),
+            &mut cursor,
+            1,
+            48_000,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the scan");
+        assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
+    }
+
     /// Read a trim with an explicit block-table budget, so a test can reach the limit cheaply.
     fn read_with_budget(
         data: &[u8],
