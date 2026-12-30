@@ -371,7 +371,7 @@ fn parse_segment<R: Read + Seek>(
         // at the Segment end at the latest.
         let child_ancestor = child_end.or(own_end);
         match id {
-            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state)?,
+            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state, cancel)?,
             ID_CLUSTER => parse_cluster(scanner, child_ancestor, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
@@ -383,10 +383,14 @@ fn parse_tracks<R: Read + Seek>(
     ancestor_end: Option<u64>,
     own_end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = own_end.ok_or(Fail::Bad("the Tracks element has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -396,6 +400,7 @@ fn parse_tracks<R: Read + Seek>(
                 scanner,
                 child_end.ok_or(Fail::Bad("a track entry has no size"))?,
                 state,
+                cancel,
             )?;
         } else {
             skip(scanner, body_start, child_end)?;
@@ -408,12 +413,16 @@ fn parse_track_entry<R: Read + Seek>(
     scanner: &mut Scanner<R>,
     end: u64,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let mut number = None;
     let mut is_opus = false;
     let mut delay_ns = 0u64;
     let limit = scanner.limit(None, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
