@@ -353,7 +353,7 @@ fn run_cuda_worker(
         Err(panic) => (
             EventStage::Failed,
             BridgeEventPayload::Failed {
-                error: worker_failed_error(panic),
+                error: worker_failed_error(panic, RunKind::Cuda),
             },
         ),
     };

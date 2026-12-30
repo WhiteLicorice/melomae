@@ -30,6 +30,8 @@ pub enum ErrorCode {
     JobNotFound,
     /// The job is not in a state a retry can run from.
     JobNotRetryable,
+    /// The job exists but does not run now.
+    JobNotRunning,
     /// The job has no output path in the store.
     JobNoOutput,
     /// The output path of the job names no existing file.
@@ -68,9 +70,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::CudaConsentRequired => {
             "Melomae needs your answer on the NVIDIA terms first. Open the setup screen to accept or decline."
         }
-        ErrorCode::CudaFailed => {
-            "The CUDA setup did not finish. Check your connection and try again."
-        }
+        ErrorCode::CudaFailed => "The CUDA setup did not finish. Try the setup again.",
         ErrorCode::InvalidPath => {
             "Melomae cannot use that path. Choose a file or folder on this computer again."
         }
@@ -89,6 +89,9 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotRetryable => {
             "That job cannot run again. Start a new batch for the file."
         }
+        ErrorCode::JobNotRunning => {
+            "That job is not running now. Refresh the queue to see its state."
+        }
         ErrorCode::JobNoOutput => "That job has no output file to show.",
         ErrorCode::JobOutputGone => "The output file of that job is gone.",
         ErrorCode::PlanInvalid => {
@@ -100,9 +103,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::BatchStoreFailed => {
             "Melomae could not save one batch result, so the batch stopped. Start the batch again to repair the rest."
         }
-        ErrorCode::ScanFailed => {
-            "The scan did not finish. Check the folders and try again."
-        }
+        ErrorCode::ScanFailed => "The scan did not finish. Start the scan again.",
         ErrorCode::ModelMissing => {
             "The Apollo model file is missing. Reinstall Melomae to restore it."
         }

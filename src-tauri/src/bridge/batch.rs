@@ -463,7 +463,7 @@ impl BridgeService {
         match handle {
             Some(handle) if handle.cancel_job(job_id) => Ok(()),
             _ => Err(CommandError::new(
-                ErrorCode::JobNotFound,
+                ErrorCode::JobNotRunning,
                 format!("job {job_id} is not running in the current batch"),
             )),
         }
@@ -596,7 +596,7 @@ fn run_batch_worker(
             (
                 EventStage::Failed,
                 BridgeEventPayload::Failed {
-                    error: worker_failed_error(panic),
+                    error: worker_failed_error(panic, RunKind::Batch),
                 },
             )
         }

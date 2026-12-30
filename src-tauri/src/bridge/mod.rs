@@ -190,7 +190,7 @@ pub fn compute_model_state(model_path: &Path) -> ModelView {
     }
 }
 
-fn worker_failed_error(panic: Box<dyn std::any::Any + Send>) -> CommandError {
+fn worker_failed_error(panic: Box<dyn std::any::Any + Send>, kind: RunKind) -> CommandError {
     let detail = if let Some(text) = panic.downcast_ref::<&str>() {
         format!("worker thread panicked: {text}")
     } else if let Some(text) = panic.downcast_ref::<String>() {
@@ -198,7 +198,12 @@ fn worker_failed_error(panic: Box<dyn std::any::Any + Send>) -> CommandError {
     } else {
         "worker thread panicked".to_string()
     };
-    CommandError::new(ErrorCode::WorkerFailed, detail)
+    let code = match kind {
+        RunKind::Batch => ErrorCode::WorkerFailed,
+        RunKind::Scan => ErrorCode::ScanFailed,
+        RunKind::Cuda => ErrorCode::CudaFailed,
+    };
+    CommandError::new(code, detail)
 }
 
 fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryView {

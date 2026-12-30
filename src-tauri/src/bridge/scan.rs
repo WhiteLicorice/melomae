@@ -202,7 +202,7 @@ fn run_scan_worker(
         Err(panic) => (
             EventStage::Failed,
             BridgeEventPayload::Failed {
-                error: worker_failed_error(panic),
+                error: worker_failed_error(panic, RunKind::Scan),
             },
         ),
     };
