@@ -199,8 +199,7 @@ pub fn encode_with_tags(
     format: OutputFormat,
     tags: Option<&TagSet>,
 ) -> Result<(EncodeOutcome, Vec<String>), EncodeError> {
-    let (result, unsupported) =
-        encode_transaction(source, target, format, tags, &NEVER_CANCELLED)?;
+    let (result, unsupported) = encode_transaction(source, target, format, tags, &NEVER_CANCELLED)?;
     match result {
         EncodeResult::Complete(outcome) => Ok((outcome, unsupported)),
         EncodeResult::Cancelled => unreachable!("the never-cancelled flag cannot be set"),
