@@ -11,7 +11,7 @@
 
 ## Goal
 
-When the machine has a CUDA-capable NVIDIA GPU, the app downloads the CUDA runtime that the GPU path needs, verifies it, and caches it, with no action from the user.
+When the machine has a CUDA-capable NVIDIA GPU, the app downloads the CUDA runtime that the GPU path needs, verifies it, and caches it, after the user accepts the NVIDIA terms on the consent screen (SRS §11.12). On decline, the app downloads nothing and the job runs on the CPU. The app records the choice and does not ask again.
 
 ## Evidence
 
@@ -25,7 +25,7 @@ When the machine has a CUDA-capable NVIDIA GPU, the app downloads the CUDA runti
 2. Download the pinned archives from task 08, verify each SHA-256, and extract the libraries into the per-user app data folder.
 3. Show progress and allow cancel. A failed or cancelled download leaves no partial library set, and the job runs on CPU.
 4. Point the GPU device at the cached folder (the task 08 engine takes that folder).
-5. Use the download only after task 38 settles the license terms.
+5. Use the download only under SRS §11.12. Decision 1 of task 38 stays open in task 66. No installer ships before the owner decides task 66. Tasks 27 and 28 depend on task 66.
 
 ## Out of scope
 
@@ -34,10 +34,13 @@ When the machine has a CUDA-capable NVIDIA GPU, the app downloads the CUDA runti
 ## Test-first plan
 
 1. A test with a local file server serves the archives. A wrong hash, a cut connection, and a cancel each leave no library set and fall back to CPU.
+2. A decline test sets the consent choice to declined in the settings store. The server counts its requests. The download makes no request, leaves no library set, and reports the CPU outcome.
+3. A test with no accepted consent refuses to download. No request reaches the server.
 
 ## Acceptance criteria
 
-- [ ] A CUDA-capable machine with an empty cache runs a GPU restore after the automatic download.
+- [ ] A CUDA-capable machine with an empty cache runs a GPU restore after the accepted download.
+- [ ] A declined consent downloads nothing and the job runs on the CPU.
 - [ ] A machine with no NVIDIA GPU downloads nothing.
 - [ ] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.

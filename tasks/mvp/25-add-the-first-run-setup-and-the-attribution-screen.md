@@ -32,6 +32,7 @@ Take a new user from install to a working app, and credit Apollo as its license 
 8. Each step has a heading. A step change moves the focus to the new heading and announces it once.
 9. Use the output folder check from task 41 when that task is done.
 10. Store each completed step. When the user closes the window before the end, the next launch resumes at the first incomplete step.
+11. The About screen names each downloaded NVIDIA component and links its agreement (SRS §11.12, Decision 3 of task 38). It shows them only when the user accepted the CUDA download. The consent choice comes from the settings store (task 37).
 
 `tasks/ux/interface-proposal.md` section 3.1 proposes the layout and the copy. Read its MVP ruling first. The ruling wins over the section.
 

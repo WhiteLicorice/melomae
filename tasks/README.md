@@ -128,6 +128,7 @@ The validator rejects any other status value.
 | 63 | [Move to ONNX Runtime 1.31 and ort rc.15](mvp/63-move-to-onnx-runtime-1-31-and-ort-rc-15.md) | DONE | 62 |
 | 64 | [Turn off TF32 on the CUDA provider](mvp/64-turn-off-tf32-on-the-cuda-provider.md) | DONE | 63 |
 | 65 | [Choose TF32 by GPU generation](mvp/65-choose-tf32-by-gpu-generation.md) | TODO | 64 |
+| 67 | [Replace the ported chunking code with an independent implementation](mvp/67-replace-the-ported-chunking-code-with-an-independent-implementation.md) | TODO | 04, 36, 48 |
 
 ## Phase 2 — Metadata, triage, and provenance
 
@@ -171,10 +172,11 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | 26 | [Publish third-party notices and the model attribution](mvp/26-publish-third-party-notices-and-the-model-attribution.md) | DONE | 03, 04, 06 |
-| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | TODO | 25, 26, 35 |
-| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | TODO | 25, 26, 35 |
+| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | TODO | 25, 26, 35, 66 |
+| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | TODO | 25, 26, 35, 66 |
 | 35 | [Settle the license terms of the shipped app](mvp/35-settle-the-license-terms-of-the-shipped-app.md) | DONE | 26 |
 | 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | TODO | 08 |
+| 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | TODO | 67 |
 | 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32 |
 
 ## Cancelled by the 2026-10-10 pivot

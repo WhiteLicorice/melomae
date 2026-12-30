@@ -112,7 +112,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 1. **Melomae code is licensed GPL-3.0-only.** The owner decided this on 2026-10-11. It replaces GPL-3.0-or-later.
    - The app contains code translated from CC BY-SA 4.0 sources (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
    - One license for all Melomae code keeps the project simple.
-   - Git history shows the owner as the only human author. The owner can relicense alone today.
+   - Git history now shows a second contributor next to the owner. `git shortlog -sn` on 2026-12-30 counts 261 commits for the owner and 13 commits for the second contributor. This item draws no legal conclusion from that count.
    - Accepted cost: the code has no automatic path to a later GPL version. A later relicense needs the consent of every copyright holder at that time.
    - Rejected: GPL-3.0-or-later with a §14 proxy, because it adds a decision-maker. Rejected: a mix of GPL-3.0-only and GPL-3.0-or-later files, because it is harder to keep correct.
 2. The Apollo code and weights are licensed CC BY-SA 4.0. The local `LICENSE` in the Apollo clone and the Hugging Face model card both confirm this. There is no NonCommercial term.
@@ -148,6 +148,17 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - Both files use GPL-3.0-only as the Adapter's License (§3(b)(1)). Both files carry the §3(a) attribution.
     - Before 2026-10-11, both files carried GPL-3.0-or-later and had no attribution. `mod.rs` named only a local path. Under §6(a), a breach can end the rights. Under §6(b)(1), the rights come back if the breach is cured within 30 days of its discovery. The owner discovered it on 2026-10-11. **Cure deadline: 2026-11-10.** This applies only if the files are Adapted Material.
     - Optional: the owner can ask the upstream copyright holders for other terms (§6(c)). For `inference.py`, those holders include Djshinshin and zbitouzakaria, as well as JusperLee.
+12. **The CUDA download terms.** The owner ruled on 2026-12-30 to build the download by Decision 2 of task 38. Decision 3 follows from Decision 2. Decision 1 stays open in task 66.
+    - The app downloads each component from its original source. It downloads the NVIDIA archives from `developer.download.nvidia.com`. The CUDA manifest is `redistrib_12.9.1.json` (release date 2025-06-05). The cuDNN manifest is `redistrib_9.27.0.json` (release date 2026-09-29). The app uses the `cuda12` cuDNN variant. It matches the CUDA 12 build of ONNX Runtime 1.31.1.
+    - The app downloads the ONNX Runtime GPU build `microsoft.ml.onnxruntime.gpu.windows.1.31.1.nupkg` from Microsoft's `onnxruntime-cuda-12` Azure Artifacts feed. Task 62 records that the Microsoft GitHub repository returned 404. A check on 2026-12-30 returned 200 for the repository and for the `v1.31.1` `gpu_cuda12` asset. The pin stays on the Azure feed. That feed is the source that `tools/fetch_cuda.py` pins, with the same SHA-256. Task 63 proved that its provider imports the CUDA 12 libraries.
+    - Melomae does not host or mirror any NVIDIA file.
+    - Before the first download, the app shows one screen. The screen names each NVIDIA agreement and links to it. The user accepts or declines. The app records the choice. It does not ask again. On decline, the app downloads nothing. The job runs on the CPU.
+    - Melomae does not distribute the NVIDIA files. `THIRD_PARTY_NOTICES.md` does not list them. §11.6 covers bundled components only. The attribution screen (task 25) names each downloaded NVIDIA component. It links its agreement. It shows them only when the user accepted the download.
+    - Task 38 records each component with its name, version, archive URL, SHA-256, size, license name, and license version. The license version comes from the license file inside the pinned archive. The reading date is 2026-12-30.
+    - Task 66 holds Decision 1. It holds the GPLv3 §7 additional permission question and its open risk. No permission text exists yet. No `LICENSE-EXCEPTION` file exists. Tasks 27 and 28 depend on task 66. No installer ships before the owner decides task 66.
+    - Rejected: a silent download with the terms on the attribution screen only. The user would accept terms that the user never saw.
+    - Rejected: Melomae hosts the files under the redistribution grant. CUDA EULA §1.1.2(5) then requires Melomae's terms to be consistent with NVIDIA's terms. Melomae would also host about 2 GB for each release.
+    - Sources: the NVIDIA redist manifests at `developer.download.nvidia.com/compute/cuda/redist/` and `developer.download.nvidia.com/compute/cudnn/redist/`. The license file inside each pinned archive. Task 62. `tools/fetch_cuda.py`.
 
 ## §12 — Quality targets
 
