@@ -368,6 +368,11 @@ pub enum StoreError {
     JobNotFound(JobId),
     /// A history row needs an input hash, unless its result is `failed`.
     MissingInputHash { result: HistoryResult },
+    /// The history row contradicts the final job state.
+    IncoherentFinish {
+        state: JobState,
+        result: Option<HistoryResult>,
+    },
     /// The database schema is newer than this build supports.
     UnsupportedSchema { found: i64, supported: i64 },
 }
@@ -388,6 +393,17 @@ impl fmt::Display for StoreError {
                 "a {} history row needs an input hash",
                 result.as_str()
             ),
+            StoreError::IncoherentFinish { state, result } => match result {
+                Some(result) => write!(
+                    formatter,
+                    "a job ending in {state} cannot carry a {} history row",
+                    result.as_str()
+                ),
+                None => write!(
+                    formatter,
+                    "a job ending in {state} needs the matching history row"
+                ),
+            },
             StoreError::UnsupportedSchema { found, supported } => write!(
                 formatter,
                 "the database schema is version {found}, but this build supports version {supported}"
@@ -744,6 +760,11 @@ impl Store {
     /// becomes `error` in the same commit, so a failed job always carries its reason beside
     /// its state. A crash cannot split the row from the state, and no rerun writes a second
     /// row for the same ending.
+    ///
+    /// The history row must agree with the final state. `Done` carries a
+    /// `Restored` or `Skipped` row. `Failed` carries a `Failed` row.
+    /// `Cancelled` carries no row. Any other pair returns
+    /// [`StoreError::IncoherentFinish`] and writes nothing.
     pub fn finish_job(
         &self,
         id: JobId,
@@ -751,6 +772,23 @@ impl Store {
         final_state: JobState,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
+        let result = history.map(|row| row.result);
+        let coherent = match final_state {
+            JobState::Done => matches!(
+                result,
+                Some(HistoryResult::Restored | HistoryResult::Skipped)
+            ),
+            JobState::Failed => result == Some(HistoryResult::Failed),
+            JobState::Cancelled => result.is_none(),
+            // A non-terminal target keeps the IllegalTransition refusal below.
+            _ => true,
+        };
+        if !coherent {
+            return Err(StoreError::IncoherentFinish {
+                state: final_state,
+                result,
+            });
+        }
         if let Some(row) = history {
             validate_history_hash(row)?;
         }
@@ -1599,6 +1637,95 @@ mod tests {
             "an empty hash is refused, got {error:?}"
         );
         assert!(store.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_job_refuses_a_history_row_that_contradicts_the_final_state() {
+        let db = TempDb::new("coherence");
+        let store = Store::open(db.path()).unwrap();
+        let row = |result: HistoryResult| HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result,
+            recorded_at: 1_700_000_600,
+        };
+        let new_job = |store: &Store| store.insert_job("/music/a.mp3", true).unwrap();
+
+        // Done carries a Restored or a Skipped row. Failed carries a Failed
+        // row. Cancelled carries none. Every other pair is refused and
+        // writes nothing.
+        let refused: [(JobState, Option<HistoryResult>); 8] = [
+            (JobState::Done, Some(HistoryResult::Failed)),
+            (JobState::Done, None),
+            (JobState::Failed, Some(HistoryResult::Restored)),
+            (JobState::Failed, Some(HistoryResult::Skipped)),
+            (JobState::Failed, None),
+            (JobState::Cancelled, Some(HistoryResult::Restored)),
+            (JobState::Cancelled, Some(HistoryResult::Skipped)),
+            (JobState::Cancelled, Some(HistoryResult::Failed)),
+        ];
+        for (state, result) in refused {
+            let id = new_job(&store);
+            let given = result.map(|value| row(value));
+            let error = store
+                .finish_job(id, given.as_ref(), state, None)
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::IncoherentFinish { .. }),
+                "{state:?} with {result:?} is refused as incoherent, got {error:?}"
+            );
+            assert_eq!(
+                store.job(id).unwrap().state,
+                JobState::Queued,
+                "{state:?} with {result:?} writes no state change"
+            );
+        }
+        assert!(
+            store.history().unwrap().is_empty(),
+            "a refusal writes no history row"
+        );
+
+        // The coherent pairs end their jobs.
+        let done_id = new_job(&store);
+        store
+            .finish_job(
+                done_id,
+                Some(&row(HistoryResult::Restored)),
+                JobState::Done,
+                None,
+            )
+            .unwrap();
+        let failed_id = new_job(&store);
+        store
+            .finish_job(
+                failed_id,
+                Some(&row(HistoryResult::Failed)),
+                JobState::Failed,
+                Some("boom"),
+            )
+            .unwrap();
+        let cancelled_id = new_job(&store);
+        store
+            .finish_job(cancelled_id, None, JobState::Cancelled, None)
+            .unwrap();
+        assert_eq!(store.history().unwrap().len(), 2);
+
+        // A finished job cannot finish again (fix round 3, M3). The refusal
+        // writes nothing: the state and the history stay as they were.
+        let again = store.finish_job(
+            failed_id,
+            Some(&row(HistoryResult::Failed)),
+            JobState::Failed,
+            Some("again"),
+        );
+        assert!(again.is_err(), "a second ending is refused, got {again:?}");
+        assert_eq!(store.job(failed_id).unwrap().state, JobState::Failed);
+        assert_eq!(store.job(failed_id).unwrap().error.as_deref(), Some("boom"));
+        assert_eq!(store.history().unwrap().len(), 2);
     }
 
     #[test]
