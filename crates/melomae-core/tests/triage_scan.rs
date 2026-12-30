@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use melomae_core::store::{Store, Verdict};
-use melomae_core::triage::{scan_roots, triage_file};
+use melomae_core::triage::{scan_roots, triage_file, ANALYSIS_VERSION};
 
 use common::{log_sweep, sine, write_wav_f32};
 use setup::{Calibration, TempDir};
@@ -162,6 +162,56 @@ fn triage_scan_reads_only_changed_files_on_a_rescan() {
     );
     assert_eq!(second.skipped, 2, "the unchanged files are skipped");
     assert_eq!(second.removed, 0);
+}
+
+/// A row with an old analysis version reads again at the next scan, even with no file change.
+#[test]
+fn triage_scan_reads_a_file_again_when_its_stored_version_is_old() {
+    let dir = TempDir::new("melomae-triage-oldversion");
+    write_fixture(&dir, "a.wav", 44_100, 0.5);
+
+    let db = TempDb::new("oldversion");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    let first = scan_roots(&store, &roots).unwrap();
+    assert_eq!(first.scanned, 1);
+    let path = dir.join("a.wav").to_string_lossy().into_owned();
+    let current = store
+        .triage_item(&path)
+        .unwrap()
+        .expect("the file has a row");
+    assert_eq!(
+        current.analysis_version, ANALYSIS_VERSION,
+        "a fresh row holds the current version"
+    );
+
+    let mut old = current.clone();
+    old.analysis_version = ANALYSIS_VERSION - 1;
+    store.upsert_triage_item(&old).unwrap();
+
+    let second = scan_roots(&store, &roots).unwrap();
+    assert_eq!(
+        second.scanned, 1,
+        "an old version reads the file again with no file change"
+    );
+    assert_eq!(second.skipped, 0);
+    let row = store
+        .triage_item(&path)
+        .unwrap()
+        .expect("the file has a row");
+    assert_eq!(
+        row.analysis_version, ANALYSIS_VERSION,
+        "the rescan stores the current version"
+    );
+    assert_eq!(row.verdict, current.verdict);
+
+    let third = scan_roots(&store, &roots).unwrap();
+    assert_eq!(
+        third.scanned, 0,
+        "the current version skips an unchanged file"
+    );
+    assert_eq!(third.skipped, 1);
 }
 
 #[test]
@@ -890,6 +940,7 @@ fn triage_scan_keeps_rows_under_a_missing_drive_root() {
             verdict: Verdict::Restore,
             reason: None,
             scanned_at: now,
+            analysis_version: 0,
         })
         .unwrap();
 

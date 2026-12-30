@@ -1861,6 +1861,258 @@ mod tests {
     }
 
     #[test]
+    fn a_second_scan_with_no_change_reads_no_file() {
+        let dir = temp_dir("versionsecondscan");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::Cell;
+        let reads = Cell::new(0usize);
+        let first = scan_roots_with(&store, &roots, |path, stored| {
+            let outcome = visit(path, stored);
+            if matches!(&outcome, Visit::Row(_)) {
+                reads.set(reads.get() + 1);
+            }
+            outcome
+        })
+        .expect("the first scan");
+        assert_eq!(reads.get(), 2, "the first scan reads both files");
+        assert_eq!(first.scanned, 2);
+        for row in store.triage_items().expect("read the rows") {
+            assert_eq!(
+                row.analysis_version, ANALYSIS_VERSION,
+                "the first scan stamps the current version"
+            );
+        }
+
+        let reads = Cell::new(0usize);
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            let outcome = visit(path, stored);
+            if matches!(&outcome, Visit::Row(_)) {
+                reads.set(reads.get() + 1);
+            }
+            outcome
+        })
+        .expect("the second scan");
+        assert_eq!(reads.get(), 0, "a scan with no change reads no file");
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.skipped, 2);
+        assert_eq!(second.removed, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_with_a_different_version_is_read_again() {
+        let dir = temp_dir("versionstale");
+        let file = dir.join("one.wav");
+        write_tone_wav(&file);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan");
+        assert_eq!(first.scanned, 1);
+        let current = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+
+        use std::cell::Cell;
+        for stale in [ANALYSIS_VERSION - 1, ANALYSIS_VERSION + 1] {
+            let mut old = current.clone();
+            old.analysis_version = stale;
+            store
+                .upsert_triage_item(&old)
+                .expect("store the row with a different version");
+
+            let reads = Cell::new(0usize);
+            let report = scan_roots_with(&store, &roots, |path, stored| {
+                let outcome = visit(path, stored);
+                if matches!(&outcome, Visit::Row(_)) {
+                    reads.set(reads.get() + 1);
+                }
+                outcome
+            })
+            .expect("the rescan");
+            assert_eq!(reads.get(), 1, "version {stale} reads the file again");
+            assert_eq!(report.scanned, 1, "version {stale}");
+            assert_eq!(report.skipped, 0, "version {stale}");
+            let row = store
+                .triage_item(&file.to_string_lossy())
+                .expect("read the row")
+                .expect("the file has a row");
+            assert_eq!(
+                row.analysis_version, ANALYSIS_VERSION,
+                "version {stale} gets the current version"
+            );
+            assert_eq!(row.verdict, current.verdict, "version {stale}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_version_row_survives_when_its_root_goes_away_mid_scan() {
+        let dir = temp_dir("versiondeadroot");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan");
+        assert_eq!(first.scanned, 1);
+        let mut old = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        old.analysis_version = ANALYSIS_VERSION - 1;
+        store
+            .upsert_triage_item(&old)
+            .expect("store the row with the old version");
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                fs::rename(&drive, &moved).expect("take the root away mid scan");
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(old),
+            "an old row must not disappear only because its version is old"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.unreadable, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Deterministic white noise, amplitude plus or minus 0.3.
+    fn guard_noise(frames: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..frames)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (((state >> 40) as f32 / (1u32 << 24) as f32) - 0.5) * 0.6
+            })
+            .collect()
+    }
+
+    /// A generated signal at 48 kHz. `tau` is the spectral decay in Hz, and `None` is full band.
+    fn guard_signal(frames: usize, seed: u64, tau: Option<f64>) -> Vec<f32> {
+        use realfft::num_complex::Complex;
+        use realfft::RealFftPlanner;
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        let forward = planner.plan_fft_forward(frames);
+        let inverse = planner.plan_fft_inverse(frames);
+        let mut input = guard_noise(frames, seed);
+        let mut spectrum = vec![Complex::default(); frames / 2 + 1];
+        forward.process(&mut input, &mut spectrum).unwrap();
+        if let Some(tau) = tau {
+            for (bin, value) in spectrum.iter_mut().enumerate() {
+                let hz = bin as f64 * 48_000.0 / frames as f64;
+                *value *= (-hz / tau).exp() as f32;
+            }
+        }
+        let mut output = vec![0f32; frames];
+        inverse.process(&mut spectrum, &mut output).unwrap();
+        let peak = output
+            .iter()
+            .fold(0.0f32, |top, sample| top.max(sample.abs()));
+        if peak > 0.0 {
+            for sample in &mut output {
+                *sample *= 0.5 / peak;
+            }
+        }
+        output
+    }
+
+    /// Write mono float WAV at 48 kHz, so triage decodes and resamples the signal.
+    fn write_guard_wav(path: &Path, samples: &[f32]) {
+        let rate = 48_000u32;
+        let data_len = (samples.len() * 4) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(path, out).expect("write the pinned signal");
+    }
+
+    #[test]
+    fn the_pinned_signals_match_the_analysis_version() {
+        assert_eq!(
+            ANALYSIS_VERSION, 1,
+            "update the three pins in this test when the version number rises"
+        );
+        let dir = temp_dir("versionpins");
+        let cases: [(&str, Option<f64>, Verdict, f64); 3] = [
+            ("full.wav", None, Verdict::Lossless, 22_050.0),
+            (
+                "slope1500.wav",
+                Some(1_500.0),
+                Verdict::SuspectLossless,
+                13_816.0,
+            ),
+            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 20_264.0),
+        ];
+        for (name, tau, verdict, cutoff) in cases {
+            let path = dir.join(name);
+            write_guard_wav(&path, &guard_signal(48_000, 0x1234_5678, tau));
+            let item = triage_file(&path).expect("triage the pinned signal");
+            eprintln!(
+                "pin {name}: verdict={:?} cutoff={:?}",
+                item.verdict, item.spectral_cutoff_hz
+            );
+            assert_eq!(
+                item.verdict, verdict,
+                "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+            );
+            let measured = item.spectral_cutoff_hz.expect("a cutoff");
+            assert!(
+                (measured - cutoff).abs() < 250.0,
+                "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+            );
+            assert_eq!(
+                item.analysis_version, ANALYSIS_VERSION,
+                "{name} row holds the current version"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn is_gone_decides_by_kind_or_absence() {
         use std::io::ErrorKind;
 

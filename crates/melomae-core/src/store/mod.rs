@@ -841,7 +841,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -858,6 +858,7 @@ mod tests {
             "verdict",
             "reason",
             "scanned_at",
+            "analysis_version",
         ] {
             assert!(
                 triage.iter().any(|name| name == column),
@@ -917,7 +918,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -992,7 +993,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), 4);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1040,6 +1041,155 @@ mod tests {
             Some("/music/out")
         );
         assert_eq!(store.job(1).unwrap().input_path, "/music/a.mp3");
+    }
+
+    /// Builds a database at schema version 1, 2, or 3 with one row in each table.
+    fn earlier_version_db(tag: &str, version: i64) -> TempDb {
+        let db = TempDb::new(tag);
+        let connection = Connection::open(db.path()).unwrap();
+        connection.execute_batch(MIGRATION_1).unwrap();
+        if version >= 2 {
+            connection.execute_batch(MIGRATION_2).unwrap();
+        }
+        if version >= 3 {
+            connection.execute_batch(MIGRATION_3).unwrap();
+        }
+        connection
+            .execute_batch(&format!("PRAGMA user_version = {version};"))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO triage_items
+                     (path, size_bytes, modified_at, container, codec, bitrate_kbps,
+                      sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
+                      verdict, reason, scanned_at)
+                 VALUES ('/music/a.wav', 4200000, 1700000000000000000, 'wav', 'pcm', 100,
+                         44100, 16, 180.0, 16000.0, 'restore', NULL, 1700000100)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('output_dir', '/music/out')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (input_path, restore_enabled, state, created_at)
+                 VALUES ('/music/a.wav', 1, 'queued', 1700000000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history
+                     (input_path, input_sha256, output_path, verdict, settings,
+                      provenance, result, recorded_at)
+                 VALUES ('/music/a.wav', 'aaa111', '/music/out/a.flac', 'restore',
+                         'restore=true', 'model=apollo', 'restored', 1700000000)",
+                [],
+            )
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn migration_4_opens_a_store_of_each_earlier_version_with_its_rows_intact() {
+        for version in [1, 2, 3] {
+            let db = earlier_version_db("migrate4", version);
+            let store = Store::open(db.path()).unwrap();
+
+            assert_eq!(
+                store.schema_version().unwrap(),
+                4,
+                "a version {version} store opens at version 4"
+            );
+            assert_eq!(
+                store.setting("output_dir").unwrap().as_deref(),
+                Some("/music/out"),
+                "version {version} keeps its setting row"
+            );
+            assert_eq!(
+                store.job(1).unwrap().input_path,
+                "/music/a.wav",
+                "version {version} keeps its job row"
+            );
+            let history = store.history().unwrap();
+            assert_eq!(history.len(), 1, "version {version} keeps its history row");
+            assert_eq!(
+                history[0].input_sha256.as_deref(),
+                Some("aaa111"),
+                "version {version} keeps its history values"
+            );
+            if version == 1 {
+                // Migration 2 clears cached triage rows. That rule stays in force.
+                assert!(
+                    store.triage_items().unwrap().is_empty(),
+                    "migration 2 clears the version 1 triage rows"
+                );
+            } else {
+                let row = store
+                    .triage_item("/music/a.wav")
+                    .unwrap()
+                    .expect("the triage row stays intact");
+                assert_eq!(row.verdict, Verdict::Restore, "version {version}");
+                assert_eq!(row.spectral_cutoff_hz, Some(16_000.0), "version {version}");
+                assert_eq!(
+                    row.analysis_version, 0,
+                    "version {version} gets the migration 4 default"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_4_changes_nothing() {
+        let db = earlier_version_db("migrate4fail", 3);
+        {
+            // The column already stands, so migration 4 fails on the duplicate.
+            let connection = Connection::open(db.path()).unwrap();
+            connection
+                .execute(
+                    "ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .unwrap();
+        }
+
+        assert!(
+            Store::open(db.path()).is_err(),
+            "the duplicate column fails migration 4"
+        );
+
+        let connection = Connection::open(db.path()).unwrap();
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            3,
+            "a failed migration keeps the stored version"
+        );
+        let verdict: String = connection
+            .query_row(
+                "SELECT verdict FROM triage_items WHERE path = '/music/a.wav'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            verdict, "restore",
+            "a failed migration keeps the triage row"
+        );
+        let setting: String = connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'output_dir'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            setting, "/music/out",
+            "a failed migration keeps the setting row"
+        );
     }
 
     #[test]
@@ -1206,6 +1356,7 @@ mod tests {
             verdict: Verdict::Restore,
             reason: None,
             scanned_at: 1_700_000_100,
+            analysis_version: 7,
         };
         store.upsert_triage_item(&item).unwrap();
         assert_eq!(
@@ -1217,6 +1368,7 @@ mod tests {
             size_bytes: 9_900_000,
             modified_at: 1_700_000_200,
             verdict: Verdict::LowBenefit,
+            analysis_version: 8,
             ..item.clone()
         };
         store.upsert_triage_item(&resized).unwrap();
@@ -1242,6 +1394,7 @@ mod tests {
             verdict: Verdict::Restore,
             reason: None,
             scanned_at: 1_700_000_100,
+            analysis_version: 1,
         };
         let paths: Vec<String> = ["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"]
             .iter()
