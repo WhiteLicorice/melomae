@@ -910,6 +910,11 @@ fn pipeline_output_appearing_during_restore_is_not_replaced() {
 
     assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
     assert_eq!(
+        report.outcomes[0].device,
+        Some(Device::Cpu),
+        "a skip at the encode step keeps the device that ran"
+    );
+    assert_eq!(
         fs::read(&output).expect("read the output"),
         b"user file",
         "the racing file must survive byte for byte"
@@ -1510,4 +1515,296 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
     let history = store.history().expect("read the history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].result, HistoryResult::Restored);
+}
+
+#[test]
+fn pipeline_pending_job_takes_its_format_from_its_recorded_path() {
+    let dir = TempDir::new("melomae-pipeline-pending-format");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("pending-format");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+
+    // The current config says Opus. The recorded path says FLAC. FLAC must win.
+    let mut cfg = config(output_root.clone());
+    cfg.format = melomae_core::encode::OutputFormat::Opus;
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(&store, &cfg, &opener, &BatchHandle::new(), &mut |_| {})
+        .expect("run the pending job");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let bytes = fs::read(&output).expect("read the output");
+    assert_eq!(&bytes[..4], b"fLaC", "the .flac file must hold FLAC data");
+}
+
+#[test]
+fn pipeline_pending_job_with_an_unknown_output_extension_fails() {
+    let dir = TempDir::new("melomae-pipeline-pending-ext");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.xyz");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("pending-ext");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the pending job");
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    let error = report.outcomes[0].error.clone().expect("a failure reason");
+    assert!(error.contains("extension"), "{error}");
+    assert!(
+        !output.exists(),
+        "no file may be written to the unknown path"
+    );
+}
+
+#[test]
+fn pipeline_plan_keeps_the_input_case_through_a_dotdot_root() {
+    let dir = TempDir::new("melomae-pipeline-case");
+    let real_root = dir.join("RealCase/Sub");
+    let input = real_root.join("Song.WAV");
+    fs::create_dir_all(&real_root).expect("create the real root");
+    fs::write(&input, b"x").expect("write the input placeholder");
+    // The same folder spelled with a dotdot segment. The lexical strip fails.
+    let spelled_root = dir.join("RealCase/other/../Sub");
+    let output_root = dir.join("Out");
+
+    let planned = plan_output_path(&spelled_root, &output_root, &input, OutputFormat::Flac)
+        .expect("plan through the dotdot root");
+    assert_eq!(
+        planned,
+        output_root.join("Song.flac"),
+        "the output keeps the input file name case"
+    );
+}
+
+#[test]
+fn pipeline_encode_failure_keeps_device_and_fallback_facts() {
+    let dir = TempDir::new("melomae-pipeline-encode-facts");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("sub/a.wav"));
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::write(output_root.join("sub"), b"block").expect("write the blocking file");
+
+    let db = TempDb::new("encode-facts");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.script(
+        Device::Gpu,
+        vec![Behavior::fail(InferenceError::OutOfMemory(
+            "VRAM full".to_string(),
+        ))],
+    );
+    let mut cfg = config(output_root.clone());
+    cfg.device = Device::Gpu;
+    let (report, _) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input_root.join("sub/a.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    let outcome = &report.outcomes[0];
+    assert_eq!(outcome.device, Some(Device::Cpu), "the CPU ran the restore");
+    assert!(
+        outcome
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|text| text.contains("VRAM full")),
+        "the fallback reason survives the encode failure: {outcome:?}"
+    );
+}
+
+/// Write a FLAC at `path` with each provenance value in order.
+fn write_stamped_flac_values(path: &Path, values: &[&str]) {
+    let left = sine(44_100, 440.0, 0.4, 44_100);
+    let right = sine(44_100, 660.0, 0.4, 44_100);
+    let audio = AudioBuffer::new(44_100, vec![left, right]);
+    let mut tags = melomae_core::tag_copy::TagSet::default();
+    for value in values {
+        stamp(&mut tags, value, OutputFormat::Flac);
+    }
+    let (result, _) = encode(&audio, path, OutputFormat::Flac, Some(&tags), None)
+        .expect("encode the stamped fixture");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
+#[test]
+fn pipeline_recovery_counts_only_the_last_provenance_value() {
+    let dir = TempDir::new("melomae-pipeline-last-value");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+
+    let db = TempDb::new("last-value");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("restoring");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("encoding");
+    // The earlier value fits the job. The last value says restore was off.
+    // Only the last value counts, so the file is foreign to this job.
+    let fitting = stamped_value(true, SystemTime::now());
+    let last = stamped_value(false, SystemTime::now());
+    write_stamped_flac_values(&output, &[&fitting, &last]);
+    let foreign_bytes = fs::read(&output).expect("read the output");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 0, "{recovery:?}");
+    assert_eq!(recovery.requeued, 1, "{recovery:?}");
+    assert_eq!(fs::read(&output).expect("read again"), foreign_bytes);
+
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the pending job");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(fs::read(&output).expect("read last"), foreign_bytes);
+}
+
+#[test]
+fn pipeline_batch_planning_and_insert_timing_250() {
+    let dir = TempDir::new("melomae-pipeline-timing250");
+    let input_root = dir.join("in");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    let items: Vec<PipelineItem> = (0..250)
+        .map(|index| item(&input_root, input_root.join(format!("song{index}.wav"))))
+        .collect();
+
+    let db = TempDb::new("timing250");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    handle.cancel_all();
+    let started = std::time::Instant::now();
+    let report = run_batch(
+        &store,
+        &config(dir.join("out")),
+        &items,
+        &opener,
+        &handle,
+        &mut |_| {},
+    )
+    .expect("run the timed batch");
+    let elapsed = started.elapsed();
+    eprintln!(
+        "TIMING250 elapsed={elapsed:?} outcomes={}",
+        report.outcomes.len()
+    );
+    assert_eq!(report.outcomes.len(), 250);
+}
+
+#[test]
+fn pipeline_a_path_over_the_windows_limit_fails_or_restores_without_damage() {
+    let dir = TempDir::new("melomae-pipeline-long");
+    let mut input_root = dir.join("in");
+    for index in 0..6 {
+        input_root.push(format!("segment{index}-{}", "x".repeat(48)));
+    }
+    let input = input_root.join("song.wav");
+    let setup_ok = std::panic::catch_unwind(|| write_tone_wav(&input)).is_ok() && input.is_file();
+    if !setup_ok {
+        eprintln!("LONGPATH setup rejected by the filesystem; pipeline skipped");
+        return;
+    }
+    let bytes_before = fs::read(&input).expect("read the input");
+    let output_root = dir.join("out");
+    let mut off = item(&input_root, input.clone());
+    off.restore_enabled = false;
+
+    let db = TempDb::new("longpath");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[off],
+        &opener,
+        &BatchHandle::new(),
+    );
+    let outcome = &report.outcomes[0];
+    eprintln!(
+        "LONGPATH input_len={} result={:?} error={:?}",
+        input.to_string_lossy().len(),
+        outcome.result,
+        outcome.error
+    );
+    assert_eq!(
+        fs::read(&input).expect("read the input again"),
+        bytes_before
+    );
+    match outcome.result {
+        JobResult::Restored => {
+            assert!(outcome.output_path.as_ref().expect("an output").is_file());
+        }
+        JobResult::Failed => {
+            assert!(outcome.error.is_some(), "the rejection names its reason");
+        }
+        other => panic!("a long path must restore or fail, not {other:?}"),
+    }
+}
+
+#[test]
+fn pipeline_a_drive_root_input_rejects_an_output_inside_it() {
+    // A canonical drive root already ends with a separator. The inside check
+    // must still see an output folder below the root.
+    #[cfg(windows)]
+    let (input_root, output_root) = (PathBuf::from("C:\\"), PathBuf::from("C:\\out"));
+    #[cfg(not(windows))]
+    let (input_root, output_root) = (PathBuf::from("/"), PathBuf::from("/out"));
+    let error = validate_roots(&input_root, &output_root)
+        .expect_err("an output inside a drive root input must fail");
+    assert!(
+        error.to_string().contains("outside the input folder"),
+        "{error}"
+    );
 }

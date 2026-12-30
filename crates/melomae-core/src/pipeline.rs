@@ -596,6 +596,18 @@ pub fn plan_output_path(
     Ok(output)
 }
 
+/// The output format a recorded output path names, from its extension.
+///
+/// A resumed or retried job takes its format from this extension, never from
+/// the current config. A config format change between the batch start and the
+/// resume must not write new data into the old file name.
+fn format_from_output_path(path: &Path) -> Option<OutputFormat> {
+    let extension = path.extension()?.to_str()?;
+    [OutputFormat::Flac, OutputFormat::Wav, OutputFormat::Opus]
+        .into_iter()
+        .find(|format| format.extension().eq_ignore_ascii_case(extension))
+}
+
 /// One job to run: a fresh row from a batch, a pending row, or a retry row.
 struct JobSpec {
     job_id: JobId,
@@ -788,6 +800,24 @@ fn run_one_job(
         );
     };
 
+    // The recorded path decides the format. The config format serves only a
+    // fresh batch, whose planned paths already carry it.
+    let Some(format) = format_from_output_path(&output) else {
+        return finish_failed(
+            store,
+            spec,
+            None,
+            None,
+            format!(
+                "the recorded output path `{}` has an extension no output format has. \
+                 The job stops here instead of writing the wrong data into it.",
+                output.display()
+            ),
+            events,
+            &base,
+        );
+    };
+
     // Skip before the decode. A winner of this batch owns the output name.
     // A file already on disk wins over the decode too. The history row needs
     // the hash, so a skip reads the file for the hash only. A failed hash
@@ -852,6 +882,7 @@ fn run_one_job(
             return run_restored(
                 store,
                 config,
+                format,
                 spec,
                 opener,
                 handle,
@@ -881,6 +912,7 @@ fn run_one_job(
     run_restored(
         store,
         config,
+        format,
         spec,
         opener,
         handle,
@@ -898,6 +930,7 @@ fn run_one_job(
 fn run_restored(
     store: &Store,
     config: &PipelineConfig,
+    format: OutputFormat,
     spec: &JobSpec,
     opener: &CachedOpener<'_>,
     handle: &BatchHandle,
@@ -1039,7 +1072,9 @@ fn run_restored(
         }
         let channels = match report.outcome {
             RestoreOutcome::Cancelled => {
-                return finish_cancelled(store, spec, events, base);
+                let mut cancelled_base = base.clone();
+                cancelled_base.fallback_reason = fallback_reason.clone();
+                return finish_cancelled(store, spec, events, &cancelled_base);
             }
             RestoreOutcome::Complete(channels) => channels,
         };
@@ -1049,6 +1084,11 @@ fn run_restored(
         audio
     };
 
+    // Every ending from here on knows the device that ran and any fallback.
+    let mut encode_base = base.clone();
+    encode_base.device = device_used;
+    encode_base.fallback_reason = fallback_reason.clone();
+
     if let Err(error) = store.transition_job(spec.job_id, JobState::Encoding) {
         return finish_failed(
             store,
@@ -1057,12 +1097,12 @@ fn run_restored(
             budget_line,
             format!("move the job to encoding: {error}"),
             events,
-            base,
+            &encode_base,
         );
     }
     emit(events, spec.job_id, Stage::Encoding, None, None, None);
     if handle.cancelled(spec.job_id) {
-        return finish_cancelled(store, spec, events, base);
+        return finish_cancelled(store, spec, events, &encode_base);
     }
 
     let provenance = Provenance {
@@ -1077,12 +1117,12 @@ fn run_restored(
         date: SystemTime::now(),
     };
     let value = provenance.value();
-    stamp(&mut tags, &value, config.format);
+    stamp(&mut tags, &value, format);
 
     let (result, unsupported) = match encode(
         &restored_audio,
         &output,
-        config.format,
+        format,
         Some(&tags),
         Some(&job_token),
     ) {
@@ -1095,19 +1135,19 @@ fn run_restored(
                 budget_line,
                 error.to_string(),
                 events,
-                base,
+                &encode_base,
             );
         }
     };
     match result {
-        EncodeResult::Cancelled => finish_cancelled(store, spec, events, base),
+        EncodeResult::Cancelled => finish_cancelled(store, spec, events, &encode_base),
         EncodeResult::OutputExists => finish_skipped(
             store,
             spec,
             hash,
             "exists already".to_string(),
             events,
-            base,
+            &encode_base,
         ),
         EncodeResult::Complete(encode_outcome) => {
             // The publish inside the encode is the completion boundary. A
@@ -1140,7 +1180,7 @@ fn run_restored(
                     row.settings.clone(),
                     format!("record the finished job: {error}"),
                     events,
-                    base,
+                    &encode_base,
                 ),
             }
         }
@@ -1241,7 +1281,9 @@ pub fn run_batch(
 ///
 /// This is the resume path after [`recover_and_clean`]. A resumed job has no
 /// verdict, because the jobs table holds none. Its history row verdict is
-/// empty. The output path comes from the job row.
+/// empty. The output path comes from the job row. A changed output folder in
+/// `config` does not move a resumed job. It keeps its recorded path, and the
+/// format comes from that path extension.
 pub fn run_pending_jobs(
     store: &Store,
     config: &PipelineConfig,
@@ -1268,7 +1310,9 @@ pub fn run_pending_jobs(
 ///
 /// The old row keeps its state and its history row. The retry gets a new ID,
 /// a new history row when it ends, and the recorded output path of the old
-/// job. A job in any other state returns
+/// job. A changed output folder or format in `config` does not move a retry.
+/// It keeps the recorded path and its extension format. A job in any other
+/// state returns
 /// [`PipelineError::JobNotRetryable`].
 pub fn retry_failed_job(
     store: &Store,
