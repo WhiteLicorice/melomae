@@ -88,14 +88,17 @@ impl TagSet {
 
     /// Add `value` as the last value of the custom field `name`, and change nothing else.
     ///
-    /// The first field whose name matches, ignoring ASCII case, gets the value, because Vorbis
-    /// comment keys ignore case. With no match, a new field `name` holds the value.
-    pub(crate) fn push_custom_value(&mut self, name: &str, value: &str) {
-        match self
-            .custom
-            .iter_mut()
-            .find(|field| field.name.eq_ignore_ascii_case(name))
-        {
+    /// The target format decides the match. A WAV output matches the name exactly, because an
+    /// ID3 `TXXX` description is case sensitive, so a field whose name differs only in case
+    /// stays apart and a new field `name` holds the value. A FLAC or Opus output matches
+    /// ignoring ASCII case, because Vorbis comment keys ignore case. With no match, a new field
+    /// `name` holds the value.
+    pub(crate) fn push_custom_value(&mut self, name: &str, value: &str, format: OutputFormat) {
+        let found = self.custom.iter_mut().find(|field| match format {
+            OutputFormat::Wav => field.name == name,
+            OutputFormat::Flac | OutputFormat::Opus => field.name.eq_ignore_ascii_case(name),
+        });
+        match found {
             Some(field) => field.values.push(value.to_string()),
             None => self.custom.push(CustomField {
                 name: name.to_string(),

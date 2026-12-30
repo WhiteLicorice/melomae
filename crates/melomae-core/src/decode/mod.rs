@@ -98,6 +98,57 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// A failed decode with the SHA-256 of the input, when the file was read to its end.
+///
+/// [`decode_file_with_sha256`] finishes the hash on the decode error path, so a failed job can
+/// write its history row with no second read of the file (SRS §8.8). The hash is `None` when
+/// the file could not be opened or read to its end. A caller that writes a history row must
+/// then write no row, because the store holds no row without an input hash and no hash may be
+/// invented.
+#[derive(Debug)]
+pub struct DecodeWithHashError {
+    error: DecodeError,
+    input_sha256: Option<String>,
+}
+
+impl DecodeWithHashError {
+    fn new(error: DecodeError, input_sha256: Option<String>) -> Self {
+        Self {
+            error,
+            input_sha256,
+        }
+    }
+
+    /// The decode failure.
+    pub fn error(&self) -> &DecodeError {
+        &self.error
+    }
+
+    /// The SHA-256 of the whole input file as lowercase hex.
+    ///
+    /// `None` when the file could not be opened or read to its end, so no hash exists for it.
+    pub fn input_sha256(&self) -> Option<&str> {
+        self.input_sha256.as_deref()
+    }
+
+    /// Take the decode failure and the input hash apart.
+    pub fn into_parts(self) -> (DecodeError, Option<String>) {
+        (self.error, self.input_sha256)
+    }
+}
+
+impl fmt::Display for DecodeWithHashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for DecodeWithHashError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Audio as planar 32-bit float channels.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioBuffer {
@@ -185,18 +236,35 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<AudioBuffer, DecodeError> {
 /// as lowercase hex.
 ///
 /// The hash follows the bytes the decoder reads, so the audio is not read twice (task 31 scope 4).
-/// Only the bytes the decoder never reads, such as a tag after the audio, are read at the end.
+/// Only the bytes the decoder never reads, such as a tag after the audio, are read at the end. A
+/// failed decode still finishes the hash and returns it in the error, when the file was read to
+/// its end. See [`DecodeWithHashError`].
 pub fn decode_file_with_sha256(
     path: impl AsRef<Path>,
-) -> Result<(AudioBuffer, String), DecodeError> {
+) -> Result<(AudioBuffer, String), DecodeWithHashError> {
     let path = path.as_ref();
-    let io_error = |e: std::io::Error| DecodeError::new(DecodeErrorKind::Io, path, e.to_string());
-    let file = File::open(path).map_err(io_error)?;
-    let (source, hash) = hash::hashing(file).map_err(io_error)?;
-    let native = decode_source(path, Box::new(source))?;
-    let sha256 = hash
-        .finish()
-        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, format!("hash the input: {e}")))?;
+    let no_hash = |error: DecodeError| DecodeWithHashError::new(error, None);
+    let file = File::open(path)
+        .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
+    let (source, hash) = hash::hashing(file)
+        .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
+    let native = match decode_source(path, Box::new(source)) {
+        Ok(native) => native,
+        Err(error) => {
+            // The decode failed, but the file bytes may still read to the end. Finish the hash,
+            // so the caller can record the failed job against this input with no second read.
+            // A finish that fails leaves no hash, and the decode error stays the failure.
+            let input_sha256 = hash.finish().ok();
+            return Err(DecodeWithHashError::new(error, input_sha256));
+        }
+    };
+    let sha256 = hash.finish().map_err(|e| {
+        no_hash(DecodeError::new(
+            DecodeErrorKind::Io,
+            path,
+            format!("hash the input: {e}"),
+        ))
+    })?;
     Ok((native.resample_to(TARGET_SAMPLE_RATE), sha256))
 }
 

@@ -6,6 +6,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::encode::OutputFormat;
 use crate::inference::{Device, RestoreSettings};
 use crate::tag_copy::TagSet;
 
@@ -64,11 +65,17 @@ impl Provenance {
     }
 }
 
-/// Add `value` to the provenance field of `tags`, after every earlier value (SRS §8.7).
+/// Add `value` to the provenance field of `tags` for an output in `format`, after every
+/// earlier value (SRS §8.7).
+///
+/// `format` decides how the field name matches. A WAV output holds the value under the exact
+/// name [`FIELD`], so a field whose name differs only in case keeps its values apart from the
+/// new one. A FLAC or Opus output matches the name without case, because Vorbis comment keys
+/// ignore case.
 ///
 /// No other field changes. The encoder writes the tag set into the output.
-pub fn stamp(tags: &mut TagSet, value: &str) {
-    tags.push_custom_value(FIELD, value);
+pub fn stamp(tags: &mut TagSet, value: &str, format: OutputFormat) {
+    tags.push_custom_value(FIELD, value, format);
 }
 
 /// Read a value back into its `(key, value)` pairs, in order.
