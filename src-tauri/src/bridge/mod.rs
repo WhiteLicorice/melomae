@@ -1885,4 +1885,52 @@ mod tests {
         assert_eq!(view.output_format, "wav");
         assert!(!view.restore_default);
     }
+
+    #[test]
+    fn app_state_lists_every_running_kind() {
+        let work = TempWorkspace::new("running-list");
+        let service = service_in(&work);
+        {
+            let mut slot = service.batch_slot.lock().expect("batch slot");
+            *slot = Some(RunningBatch {
+                hub: Arc::new(EventHub::new(97, RunKind::Batch)),
+                handle: melomae_core::pipeline::BatchHandle::new(),
+                attempt_id: 97,
+            });
+        }
+        {
+            let mut slot = service.scan_slot.lock().expect("scan slot");
+            *slot = Some(RunningScan {
+                hub: Arc::new(EventHub::new(98, RunKind::Scan)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                attempt_id: 98,
+            });
+        }
+        let state = service.get_app_state().expect("state reads");
+        let kinds: Vec<RunKind> = state.running.iter().map(|run| run.kind).collect();
+        assert_eq!(kinds, vec![RunKind::Batch, RunKind::Scan]);
+    }
+
+    #[test]
+    fn hub_stamps_the_run_kind_on_every_envelope() {
+        let hub = EventHub::new(5, RunKind::Cuda);
+        let sink = Arc::new(CollectSink::default());
+        hub.add_sink(sink.clone());
+        hub.emit(
+            None,
+            EventStage::Downloading,
+            BridgeEventPayload::CudaProgress {
+                progress: DownloadProgressView {
+                    stage: "downloading".to_string(),
+                    archive_index: 1,
+                    archive_count: 1,
+                    bytes_done: 0,
+                    bytes_total: 10,
+                },
+            },
+        );
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].run_kind, RunKind::Cuda);
+    }
 }
