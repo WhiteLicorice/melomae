@@ -42,7 +42,7 @@ Add a build check that fails when the installer exceeds 150 MB or when `apollo.o
 - [ ] Under a fresh local standard user account, with no conda, Python, or ffmpeg on PATH, the app installs and completes a CPU restore. `Outcome` records the steps and times.
 - [ ] `Outcome` records the installer size.
 - [ ] The installer ships unsigned. A SHA-256 checksum for the installer stands published beside the download. The release docs name the Windows warning and the checksum check.
-- [ ] `python tools/check_no_nvidia.py <extracted installer payload>` passes. The payload holds no NVIDIA file by name pattern or by company name. The same check passes on each GitHub release asset before it is published.
+- [ ] `python tools/check_no_nvidia.py <extracted installer payload>` passes. The payload holds no NVIDIA file by name pattern or by company name. The same check passes on the extracted payload of each GitHub release asset before it is published.
 - [ ] A clean VM run is optional and human-owned. Record whether it happened.
 - [ ] The new check failed first for the expected reason.
 - [ ] `pnpm verify` passes.

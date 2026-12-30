@@ -15,6 +15,11 @@ Each changed file gets this header at its top:
 Python files under `tools/` are not in this batch. They are not part of
 a binary. Add them in a later batch only if the owner asks for it.
 
+A byte order mark stays first. A shebang line (`#!` that is not the
+Rust inner attribute) stays first. The generated file
+`src/bindings.ts` (ticket 18) stays out. Each other file gets the
+header at its top.
+
     python tools/add_license_headers.py
     python tools/add_license_headers.py --apply
 
@@ -45,6 +50,39 @@ SLASH_HEADER = (
     "// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS\n"
 )
 
+BOM = b"\xef\xbb\xbf"
+
+# Generated files stay out. Ticket 18 generates `src/bindings.ts`.
+# A header in it would vanish at the next generation.
+GENERATED_TAIL = ("src", "bindings.ts")
+
+
+def is_excluded(path: Path) -> bool:
+    """True for the generated frontend bindings file."""
+    return path.parts[-2:] == GENERATED_TAIL
+
+
+def insert_header(raw: bytes) -> bytes:
+    """The file bytes with the header in the right place.
+
+    A byte order mark stays first. A shebang line stays first. The
+    Rust inner attribute form is not a shebang. The header
+    then stands before it. CRLF files get a CRLF header.
+    """
+    prefix = b""
+    rest = raw
+    if rest.startswith(BOM):
+        prefix = BOM
+        rest = rest[len(BOM) :]
+    header = SLASH_HEADER.replace("\n", "\r\n") if b"\r\n" in raw else SLASH_HEADER
+    header_bytes = header.encode("utf-8")
+    if rest.startswith(b"#!") and not rest.startswith(b"#!["):
+        newline = rest.find(b"\n")
+        if newline >= 0:
+            return prefix + rest[: newline + 1] + header_bytes + rest[newline + 1 :]
+        return prefix + rest + header_bytes
+    return prefix + header_bytes + rest
+
 
 def needs_header(path: Path) -> bool:
     """True when the file has no SPDX license identifier yet."""
@@ -60,27 +98,29 @@ def target_files() -> list[Path]:
             files.extend(
                 path
                 for path in sorted(root.rglob("*"))
-                if path.is_file() and path.suffix in EXTENSIONS
+                if path.is_file() and path.suffix in EXTENSIONS and not is_excluded(path)
             )
     return files
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--apply", action="store_true", help="write the headers (default: dry run)"
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     changed = [path for path in target_files() if needs_header(path)]
     mode = "apply" if args.apply else "dry run"
     print(f"{mode}: {len(changed)} file(s) need the header")
     for path in changed:
-        print(f"  {path.relative_to(REPO_ROOT).as_posix()}")
+        try:
+            label = path.relative_to(REPO_ROOT).as_posix()
+        except ValueError:
+            label = str(path)
+        print(f"  {label}")
         if args.apply:
-            raw = path.read_bytes()
-            header = SLASH_HEADER.replace("\n", "\r\n") if b"\r\n" in raw else SLASH_HEADER
-            path.write_bytes(header.encode("utf-8") + raw)
+            path.write_bytes(insert_header(path.read_bytes()))
     return 0
 
 

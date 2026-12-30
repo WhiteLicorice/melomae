@@ -68,6 +68,79 @@ def test_a_nested_planted_linux_library_fails(tmp_path: Path):
     assert "libcudnn.so.9" in findings[0]
 
 
+def closed_bytes(kind: str) -> bytes:
+    """First-bytes forms of archives and installers that stay closed."""
+    if kind == "7z":
+        return bytes.fromhex("377abcaf271c") + b"\x00" * 64
+    if kind == "cab":
+        return b"MSCF" + b"\x00" * 64
+    if kind == "msi":
+        return bytes.fromhex("d0cf11e0a1b11ae1") + b"\x00" * 64
+    if kind == "nsis":
+        return b"MZ" + b"\x00" * 128 + b"Nullsoft Install System v3 forgotten bytes"
+    if kind == "deb":
+        return b"!<arch>\n" + b"\x00" * 64
+    if kind == "appimage":
+        return b"\x7fELF" + b"\x02\x01\x01\x00" + b"AI\x02" + b"\x00" * 64
+    if kind == "squashfs":
+        return b"hsqs" + b"\x00" * 64
+    if kind == "tar":
+        data = bytearray(600)
+        data[257:262] = b"ustar"
+        return bytes(data)
+    if kind == "gz":
+        return b"\x1f\x8b\x08" + b"\x00" * 64
+    if kind == "xz":
+        return bytes.fromhex("fd377a585a00") + b"\x00" * 64
+    if kind == "zst":
+        return bytes.fromhex("28b52ffd") + b"\x00" * 64
+    raise AssertionError(kind)
+
+
+def test_closed_formats_fail_closed(tmp_path: Path):
+    module = load_module()
+    for kind in ["7z", "cab", "msi", "nsis", "deb", "appimage", "squashfs", "tar", "gz", "xz", "zst"]:
+        planted = tmp_path / f"neutral-{kind}.bin"
+        planted.write_bytes(closed_bytes(kind))
+        findings = module.find_nvidia_files(tmp_path)
+        hit = [f for f in findings if planted.name in f]
+        assert hit, f"{kind}: no finding for the planted closed file"
+        assert "Extract it first" in hit[0], f"{kind}: finding must say Extract it first: {hit[0]}"
+        planted.unlink()
+
+
+def test_a_zip_with_a_planted_member_fails(tmp_path: Path):
+    import zipfile
+
+    module = load_module()
+    archive = tmp_path / "neutral.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("cudart64_12.dll", b"planted")
+        handle.writestr("readme.txt", b"text")
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("cudart64_12.dll" in f for f in findings), findings
+
+
+def test_a_clean_zip_passes(tmp_path: Path):
+    import zipfile
+
+    module = load_module()
+    archive = tmp_path / "clean.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("readme.txt", b"text")
+    assert module.find_nvidia_files(tmp_path) == []
+
+
+def test_new_name_fragments_fail(tmp_path: Path):
+    module = load_module()
+    for name in ["nvJitLink_120_0.dll", "nvinfer_10.dll", "nvonnxparser_10.dll"]:
+        (tmp_path / name).write_bytes(b"planted")
+    findings = module.find_nvidia_files(tmp_path)
+    found = " ".join(findings)
+    for name in ["nvJitLink_120_0.dll", "nvinfer_10.dll", "nvonnxparser_10.dll"]:
+        assert name in found, f"{name} missing from findings: {findings}"
+
+
 def test_cli_reports_a_planted_file(tmp_path: Path):
     module = load_module()
     (tmp_path / "cublas64_12.dll").write_bytes(b"planted")

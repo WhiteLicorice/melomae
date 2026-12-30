@@ -19,6 +19,22 @@ name NVIDIA in ordinary program strings (the download URLs and the
 probe command). Those strings are not UTF-16LE company values, so
 they do not fail this check.
 
+The check fails closed on containers that it cannot look into.
+When a target file is a 7z, cab, MSI, NSIS, deb, AppImage, squashfs,
+tar, gz, xz, or zst file, the check prints a finding that names the
+file and says "Extract it first". It then exits 1. The kind comes
+from the first bytes of the file, not only from its name. An NSIS
+installer is a PE file with a Nullsoft header inside it. The check
+searches the head of a PE file for that signature. A zip file is the
+one container that this check opens. It applies both tests to each
+member.
+
+Limit: a file with a neutral name and without its company text
+passes. A stripped or renamed NVIDIA binary with no company text
+passes on that path. The SHA-256 values in this repository pin
+whole download archives. They do not pin single library files. This
+check does not compare file hashes.
+
 Usage:
 
     python tools/check_no_nvidia.py <folder-or-file> [...]
@@ -31,8 +47,10 @@ library only.
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import sys
+import zipfile
 from pathlib import Path
 
 # File name fragments of the NVIDIA libraries that Melomae loads at run
@@ -49,6 +67,9 @@ NAME_FRAGMENTS = (
     "nvrtc",
     "nvblas",
     "nvcuda",
+    "nvjitlink",
+    "nvinfer",
+    "nvonnxparser",
     "nvidia",
 )
 
@@ -71,12 +92,8 @@ def name_hit(path: Path) -> bool:
     return bool(NAME_PATTERN.search(stem))
 
 
-def company_hit(path: Path) -> bool:
-    """True when a PE or ELF file names NVIDIA as its company."""
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return False
+def company_hit_data(data: bytes) -> bool:
+    """True when PE or ELF bytes name NVIDIA as the company."""
     is_pe = data[:2] == b"MZ"
     is_elf = data[:4] == b"\x7fELF"
     if not (is_pe or is_elf):
@@ -94,12 +111,97 @@ def company_hit(path: Path) -> bool:
     return False
 
 
+def company_hit(path: Path) -> bool:
+    """True when a PE or ELF file names NVIDIA as its company."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return company_hit_data(data)
+
+
+# First-bytes signatures of containers that this check does not open.
+# A zip file is not in this list. The check opens zip files itself.
+CLOSED_SIGNATURES = (
+    ("7z", bytes.fromhex("377abcaf271c")),
+    ("cab", b"MSCF"),
+    ("msi", bytes.fromhex("d0cf11e0a1b11ae1")),
+    ("deb", b"!<arch>\n"),
+    ("squashfs", b"hsqs"),
+    ("squashfs", b"sqsh"),
+    ("gz", b"\x1f\x8b"),
+    ("xz", bytes.fromhex("fd377a585a00")),
+    ("zst", bytes.fromhex("28b52ffd")),
+)
+
+NSIS_MARKERS = (b"Nullsoft Install System", b"NullsoftInst")
+
+
+def closed_kind(data: bytes) -> str | None:
+    """The container kind from the first bytes, or None for a plain file."""
+    for kind, signature in CLOSED_SIGNATURES:
+        if data[: len(signature)] == signature:
+            return kind
+    if len(data) >= 262 and data[257:262] == b"ustar":
+        return "tar"
+    if data[:4] == b"\x7fELF" and data[8:10] == b"AI":
+        return "AppImage"
+    if data[:2] == b"MZ":
+        head = data[: 2 * 1024 * 1024]
+        if any(marker in head for marker in NSIS_MARKERS):
+            return "NSIS"
+        if bytes.fromhex("efbeadde") in head and b"Nullsoft" in head:
+            return "NSIS"
+    return None
+
+
+def is_zip_data(data: bytes) -> bool:
+    return data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
+def zip_member_findings(path: Path, data: bytes) -> list[str]:
+    """The findings for the members of a zip file."""
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        return [f"{path}: cannot look inside this zip archive. Extract it first"]
+    findings = []
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        member = Path(info.filename)
+        label = f"{path}!{info.filename}"
+        if name_hit(member):
+            findings.append(f"{label}: NVIDIA file name")
+        try:
+            body = archive.read(info)
+        except (zipfile.BadZipFile, OSError, RuntimeError):
+            findings.append(f"{path}: cannot look inside this zip archive. Extract it first")
+            continue
+        if company_hit_data(body):
+            findings.append(f"{label}: NVIDIA company name")
+    return findings
+
+
 def check_file(path: Path) -> list[str]:
     """The findings for one file. An empty list means clean."""
     findings = []
     if name_hit(path):
         findings.append(f"{path}: NVIDIA file name")
-    if company_hit(path):
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return findings
+    if is_zip_data(data):
+        findings.extend(zip_member_findings(path, data))
+        return findings
+    kind = closed_kind(data)
+    if kind is not None:
+        findings.append(
+            f"{path}: cannot look inside this {kind} archive or installer. Extract it first"
+        )
+        return findings
+    if company_hit_data(data):
         findings.append(f"{path}: NVIDIA company name")
     return findings
 
