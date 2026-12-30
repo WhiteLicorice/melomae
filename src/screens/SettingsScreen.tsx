@@ -10,9 +10,12 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../bindings";
-import { HelpTip } from "./HelpTip";
+import { useApp } from "../bridge/AppStateProvider";
+import { HelpTip } from "../components/HelpTip";
+import { StatusChip, type StatusTone } from "../components/StatusChip";
+import "./SettingsScreen.css";
 
-interface SettingsScreenProps {
+interface SettingsFormProps {
   settings: SettingsView;
   device: DeviceView;
   model: ModelView;
@@ -58,16 +61,15 @@ function deviceLabel(device: DeviceSetting): string {
 
 function modelStatusInfo(state: ModelState): {
   label: string;
-  symbol: string;
-  tone: "ok" | "danger";
+  tone: StatusTone;
 } {
   switch (state) {
     case "ready":
-      return { label: "Model ready", symbol: "●", tone: "ok" };
+      return { label: "Model ready", tone: "ok" };
     case "wrong_hash":
-      return { label: "Hash mismatch", symbol: "✕", tone: "danger" };
+      return { label: "Hash mismatch", tone: "danger" };
     case "missing":
-      return { label: "Model missing", symbol: "✕", tone: "danger" };
+      return { label: "Model missing", tone: "danger" };
   }
 }
 
@@ -75,12 +77,12 @@ function formatInvalidKeys(keys: string[]): string {
   return keys.map((key) => INVALID_KEY_LABELS[key] ?? key).join(", ");
 }
 
-export function SettingsScreen({
+export function SettingsForm({
   settings,
   device,
   model,
   onSave,
-}: SettingsScreenProps) {
+}: SettingsFormProps) {
   const [current, setCurrent] = useState<SettingsView>(settings);
   const [folderDraft, setFolderDraft] = useState(settings.outputFolder ?? "");
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
@@ -122,22 +124,16 @@ export function SettingsScreen({
 
       <div className="settings-status-row" aria-live="polite">
         {saveStatus.kind === "saving" ? (
-          <span className="status-chip status-chip-muted">
-            <span aria-hidden="true">◌</span> Saving
-          </span>
+          <StatusChip tone="muted" shape="open-dot" label="Saving" />
         ) : saveStatus.kind === "saved" ? (
-          <span className="status-chip status-chip-ok">
-            <span aria-hidden="true">●</span> Saved
-          </span>
+          <StatusChip tone="ok" label="Saved" />
         ) : null}
       </div>
 
       {current.invalidKeys.length > 0 ? (
         <div className="panel warn-banner" role="status">
           <div className="status-value">
-            <span className="status-chip status-chip-warn">
-              <span aria-hidden="true">▲</span> Stored value invalid
-            </span>
+            <StatusChip tone="warn" label="Stored value invalid" />
           </div>
           <p className="body-text">
             Defaults active: {formatInvalidKeys(current.invalidKeys)}
@@ -292,33 +288,16 @@ export function SettingsScreen({
             <dt className="label-text">Device</dt>
             <dd className="status-value">
               <span className="body-text">{deviceLabel(device.configured)}</span>
-              <span
-                className={
-                  device.gpuAvailable
-                    ? "status-chip status-chip-ok"
-                    : "status-chip status-chip-muted"
-                }
-              >
-                <span aria-hidden="true">
-                  {device.gpuAvailable ? "●" : "○"}
-                </span>{" "}
-                {device.gpuAvailable ? "GPU ready" : "No GPU"}
-              </span>
+              <StatusChip
+                tone={device.gpuAvailable ? "ok" : "muted"}
+                label={device.gpuAvailable ? "GPU ready" : "No GPU"}
+              />
             </dd>
           </div>
           <div className="status-item">
             <dt className="label-text">Model</dt>
             <dd className="status-value">
-              <span
-                className={
-                  modelInfo.tone === "ok"
-                    ? "status-chip status-chip-ok"
-                    : "status-chip status-chip-danger"
-                }
-              >
-                <span aria-hidden="true">{modelInfo.symbol}</span>{" "}
-                {modelInfo.label}
-              </span>
+              <StatusChip tone={modelInfo.tone} label={modelInfo.label} />
             </dd>
             {model.state !== "ready" ? (
               <dd className="muted-text">
@@ -342,5 +321,29 @@ export function SettingsScreen({
         </dl>
       </section>
     </section>
+  );
+}
+
+export function SettingsScreen() {
+  const { appState, saveSettings } = useApp();
+  if (appState === null) {
+    return (
+      <section className="screen" aria-labelledby="heading-settings">
+        <header className="screen-header">
+          <h1 id="heading-settings" className="screen-title" tabIndex={-1}>
+            Settings
+          </h1>
+        </header>
+        <p className="body-text">Loading</p>
+      </section>
+    );
+  }
+  return (
+    <SettingsForm
+      settings={appState.settings}
+      device={appState.device}
+      model={appState.model}
+      onSave={saveSettings}
+    />
   );
 }

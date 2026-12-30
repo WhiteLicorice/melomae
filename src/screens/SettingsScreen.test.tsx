@@ -14,7 +14,7 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../bindings";
-import { SettingsScreen } from "./SettingsScreen";
+import { SettingsForm } from "./SettingsScreen";
 
 const baseSettings: SettingsView = {
   outputFolder: null,
@@ -37,7 +37,7 @@ const baseModel: ModelView = {
   actualSha256: "abc123",
 };
 
-describe("SettingsScreen", () => {
+describe("SettingsForm", () => {
   afterEach(() => {
     cleanup();
   });
@@ -49,7 +49,7 @@ describe("SettingsScreen", () => {
     } as SettingsView));
 
     render(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
@@ -100,7 +100,7 @@ describe("SettingsScreen", () => {
     });
 
     render(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
@@ -145,7 +145,7 @@ describe("SettingsScreen", () => {
     });
 
     render(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
@@ -177,7 +177,7 @@ describe("SettingsScreen", () => {
     } as SettingsView));
 
     render(
-      <SettingsScreen
+      <SettingsForm
         settings={{
           ...baseSettings,
           invalidKeys: ["output_format", "device"],
@@ -208,7 +208,7 @@ describe("SettingsScreen", () => {
     });
 
     render(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
@@ -235,7 +235,7 @@ describe("SettingsScreen", () => {
     } as SettingsView));
 
     const { rerender } = render(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={{ configured: "gpu", gpuAvailable: true }}
         model={{
@@ -253,7 +253,7 @@ describe("SettingsScreen", () => {
     expect(screen.getByText(/models\/apollo\.onnx/)).toBeInTheDocument();
 
     rerender(
-      <SettingsScreen
+      <SettingsForm
         settings={baseSettings}
         device={{ configured: "gpu", gpuAvailable: true }}
         model={{
