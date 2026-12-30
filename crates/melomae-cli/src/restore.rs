@@ -234,12 +234,22 @@ impl ChunkChoice {
                 };
                 let rounded = seconds.round() as u64;
                 let predicted = peak(rounded);
-                format!(
-                    "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
-                     {predicted} bytes for the {rounded} s chunk, total {} bytes, \
-                     fixed by --chunk-seconds ({seconds}s)",
-                    reserve + predicted
-                )
+                // The reserve is host memory. A CPU peak is host memory too, so
+                // their sum is one footprint. A GPU peak is video memory, so the
+                // GPU line names the two pools apart and prints no total.
+                match device {
+                    CoreDevice::Gpu => format!(
+                        "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
+                         {predicted} bytes for the {rounded} s chunk, \
+                         fixed by --chunk-seconds ({seconds}s)"
+                    ),
+                    _ => format!(
+                        "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
+                         {predicted} bytes for the {rounded} s chunk, total {} bytes, \
+                         fixed by --chunk-seconds ({seconds}s)",
+                        reserve + predicted
+                    ),
+                }
             }
         }
     }
@@ -929,6 +939,28 @@ mod tests {
         assert!(
             line.contains(&predicted_gpu_peak_bytes(7).to_string()),
             "the line must name the 7 s GPU peak: {line}"
+        );
+    }
+
+    #[test]
+    fn a_gpu_fixed_line_does_not_add_the_host_reserve_to_the_video_peak() {
+        // The reserve is host memory and the GPU peak is video memory. Their sum
+        // is not a footprint on one device, so the line names them separately.
+        let shape = stereo_shape(13);
+        let reserve = file_reserve_bytes(shape);
+        let peak = predicted_gpu_peak_bytes(7);
+        let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Gpu);
+        assert!(
+            line.contains(&reserve.to_string()),
+            "the line must name the host reserve: {line}"
+        );
+        assert!(
+            line.contains(&peak.to_string()),
+            "the line must name the video peak: {line}"
+        );
+        assert!(
+            !line.contains(&(reserve + peak).to_string()),
+            "the line must not add the two pools into one total: {line}"
         );
     }
 
