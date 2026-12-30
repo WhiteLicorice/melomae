@@ -222,15 +222,18 @@ impl ChunkChoice {
             Self::Chosen(budget) => budget.to_string(),
             Self::Fixed(seconds) => {
                 let reserve = file_reserve_bytes(shape);
-                // The memory fit takes whole seconds, so the line rounds the fixed chunk to one.
+                // The memory fit takes whole seconds, so the peak describes the
+                // rounded chunk. The line names that chunk and keeps the fixed value.
                 let peak = match device {
                     CoreDevice::Gpu => predicted_gpu_peak_bytes,
                     _ => predicted_peak_bytes,
                 };
-                let predicted = peak(seconds.round() as u64);
+                let rounded = seconds.round() as u64;
+                let predicted = peak(rounded);
                 format!(
-                    "chunk {seconds}s: reserve {reserve} bytes, predicted inference peak \
-                     {predicted} bytes, total {} bytes, fixed by --chunk-seconds",
+                    "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
+                     {predicted} bytes for the {rounded} s chunk, total {} bytes, \
+                     fixed by --chunk-seconds ({seconds}s)",
                     reserve + predicted
                 )
             }
@@ -878,6 +881,36 @@ mod tests {
             .expect("a chunk at a bound must pass");
             assert_eq!(choice, ChunkChoice::Fixed(seconds));
         }
+    }
+
+    #[test]
+    fn a_fractional_fixed_chunk_names_the_chunk_its_peak_describes() {
+        // Ticket 60: the peak comes from the rounded whole seconds. The line
+        // must name that chunk, and it must keep the fixed value.
+        let shape = stereo_shape(13);
+        let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Cpu);
+        assert!(
+            line.contains("chunk 7s"),
+            "the line must name the rounded chunk: {line}"
+        );
+        assert!(
+            line.contains(&predicted_peak_bytes(7).to_string()),
+            "the line must name the 7 s CPU peak: {line}"
+        );
+        assert!(
+            line.contains("6.5"),
+            "the line must keep the fixed value: {line}"
+        );
+
+        let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Gpu);
+        assert!(
+            line.contains("chunk 7s"),
+            "the GPU line must name the rounded chunk: {line}"
+        );
+        assert!(
+            line.contains(&predicted_gpu_peak_bytes(7).to_string()),
+            "the line must name the 7 s GPU peak: {line}"
+        );
     }
 
     #[test]
