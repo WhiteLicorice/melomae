@@ -2094,6 +2094,29 @@ mod tests {
             ANALYSIS_VERSION, 1,
             "update the three pins in this test when the version number rises"
         );
+        // Each verdict threshold stands one Hz on each side of its pinned value. The pinned
+        // values are the calibrated constants. A change to a value or to the branch in
+        // `verdict_for` fails here. Each message names the constant.
+        assert_eq!(
+            verdict_for(Some(false), Some(19_499.0)),
+            Verdict::Restore,
+            "HIGH_BITRATE_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(false), Some(19_500.0)),
+            Verdict::LowBenefit,
+            "HIGH_BITRATE_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(true), Some(19_499.0)),
+            Verdict::SuspectLossless,
+            "SUSPECT_LOSSLESS_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(true), Some(19_500.0)),
+            Verdict::Lossless,
+            "SUSPECT_LOSSLESS_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
         let dir = temp_dir("versionpins");
         let cases: [(&str, Option<f64>, Verdict, f64); 3] = [
             ("full.wav", None, Verdict::Lossless, 22_050.0),
@@ -2114,8 +2137,10 @@ mod tests {
                 "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             let measured = item.spectral_cutoff_hz.expect("a cutoff");
+            // The window holds 8192 samples at 44.1 kHz, so one bin is 5.3833 Hz wide.
+            // The tolerance admits five bins of platform drift.
             assert!(
-                (measured - cutoff).abs() < 11.0,
+                (measured - cutoff).abs() < 27.0,
                 "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             assert_eq!(
