@@ -23,6 +23,41 @@ def test_measure_uses_the_repo_input_with_the_recorded_hash():
     assert measure.sha256_file(measure.WAV) == measure.INPUT_SHA256
 
 
+def test_run_stock_checks_the_input_before_the_checkpoint(tmp_path, monkeypatch):
+    from export import run_stock
+
+    wrong = tmp_path / "input_wav.wav"
+    wrong.write_bytes(b"not the recorded input")
+    monkeypatch.setattr(run_stock, "WAV", wrong)
+
+    def checkpoint_reached():
+        raise AssertionError("the checkpoint was reached before the input check")
+
+    monkeypatch.setattr("export.export.ensure_checkpoint", checkpoint_reached)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        run_stock.run(tmp_path / "out.npy")
+
+
+def test_measure_main_checks_the_input_before_the_checkpoint(tmp_path, monkeypatch):
+    import sys
+
+    from export import measure
+
+    wrong = tmp_path / "input_wav.wav"
+    wrong.write_bytes(b"not the recorded input")
+    monkeypatch.setattr(measure, "WAV", wrong)
+    monkeypatch.setattr(sys, "argv", ["measure.py"])
+
+    def checkpoint_reached():
+        raise AssertionError("the checkpoint was reached before the input check")
+
+    monkeypatch.setattr(measure, "ensure_checkpoint", checkpoint_reached)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        measure.main()
+
+
 def test_load_segment_rejects_an_input_with_a_wrong_hash(tmp_path, monkeypatch):
     from export import measure
 

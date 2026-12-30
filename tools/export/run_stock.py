@@ -29,12 +29,14 @@ def run(output: Path) -> None:
 
     from export.export import ensure_checkpoint, load_apollo, sha256_file
 
-    checkpoint = ensure_checkpoint()
-    if checkpoint is None:
-        raise FileNotFoundError("No verified Apollo checkpoint is available.")
+    # The input check comes first. A wrong input must stop here, before
+    # the checkpoint lookup can download anything.
     actual = sha256_file(WAV)
     if actual != INPUT_SHA256:
         raise ValueError(f"the input does not match its SHA-256: {WAV} has {actual}")
+    checkpoint = ensure_checkpoint()
+    if checkpoint is None:
+        raise FileNotFoundError("No verified Apollo checkpoint is available.")
     audio, _ = sf.read(str(WAV), dtype="float32", always_2d=True)
     model = load_apollo(checkpoint)
     with torch.no_grad():
