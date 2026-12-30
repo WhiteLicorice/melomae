@@ -189,38 +189,6 @@ pub fn encode(
     encode_transaction(source, target, format, tags, cancel)
 }
 
-/// Encode `source` to `target` in `format` with `tags`, without a cancel flag.
-///
-/// The tags land in the temporary file before the rename. The returned list
-/// names each field that the format cannot hold.
-pub fn encode_with_tags(
-    source: &AudioBuffer,
-    target: &Path,
-    format: OutputFormat,
-    tags: Option<&TagSet>,
-) -> Result<(EncodeOutcome, Vec<String>), EncodeError> {
-    let (result, unsupported) = encode_transaction(source, target, format, tags, &NEVER_CANCELLED)?;
-    match result {
-        EncodeResult::Complete(outcome) => Ok((outcome, unsupported)),
-        EncodeResult::Cancelled => unreachable!("the never-cancelled flag cannot be set"),
-    }
-}
-
-/// Encode `source` to `target` in `format`, checking `cancel` while the stream is written and
-/// once more before the final rename.
-///
-/// The final rename is the completion boundary. A cancel before it returns
-/// [`EncodeResult::Cancelled`], removes the temporary file, and leaves `target` untouched. A cancel
-/// after it is ignored, so a completed encode can report success.
-pub fn encode_with_cancel(
-    source: &AudioBuffer,
-    target: &Path,
-    format: OutputFormat,
-    cancel: &AtomicBool,
-) -> Result<EncodeResult, EncodeError> {
-    encode_transaction(source, target, format, None, cancel).map(|(result, _unsupported)| result)
-}
-
 /// Encode one stream and, when given, its tags, in the one order that keeps the completion
 /// boundary honest: write the audio, check `cancel`, write the tags, check `cancel` once more, then
 /// rename. Every cancel or error before the rename removes the temporary file, so `target` is only

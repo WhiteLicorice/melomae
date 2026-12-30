@@ -18,7 +18,7 @@ use lofty::prelude::TagExt;
 use sha2::{Digest, Sha256};
 
 use melomae_core::decode::{decode_file_with_sha256, AudioBuffer, DecodeErrorKind};
-use melomae_core::encode::{encode, encode_with_tags, OutputFormat};
+use melomae_core::encode::{encode, OutputFormat};
 use melomae_core::inference::{Device, RestoreSettings};
 use melomae_core::provenance::{self, Provenance, Restore, CHECKPOINT_SHA256, FIELD, KEYS};
 use melomae_core::store::{HistoryResult, HistoryRow, Store, Verdict};
@@ -201,7 +201,7 @@ fn provenance_keeps_an_earlier_value_and_adds_the_new_one() {
             "{extension}: the stamp puts both values in the one canonical field"
         );
         let output = dir.path().join(format!("out.{extension}"));
-        encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+        encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
         let written = read_tags(&output).expect("read the output tags");
         assert_eq!(
             canonical_values(&written, format),
@@ -264,7 +264,7 @@ fn provenance_history_row_holds_the_input_sha256() {
     let input = dir.path().join("input.wav");
     let mut tags = TagSet::default();
     provenance::stamp(&mut tags, EARLIER, OutputFormat::Wav);
-    encode_with_tags(&audio(), &input, OutputFormat::Wav, Some(&tags)).expect("encode the input");
+    encode(&audio(), &input, OutputFormat::Wav, Some(&tags), None).expect("encode the input");
     let bytes = fs::read(&input).expect("read the input");
     let data = bytes
         .windows(4)
@@ -419,7 +419,7 @@ fn provenance_lowercase_field_keeps_an_earlier_value_in_every_output() {
             let output = dir
                 .path()
                 .join(format!("{source_name}-to-{extension}.{extension}"));
-            encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+            encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
             let written = read_tags(&output).expect("read the output tags");
             let expected = if format == OutputFormat::Wav {
                 &split
@@ -618,7 +618,7 @@ fn provenance_joins_every_case_variant_for_a_vorbis_output() {
             let output = dir
                 .path()
                 .join(format!("{source_name}-both-to-{extension}.{extension}"));
-            encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+            encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
             let written = read_tags(&output).expect("read the output tags");
             assert_eq!(
                 provenance_fields(&written),
