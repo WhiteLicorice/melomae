@@ -21,6 +21,19 @@ const NON_TEXT_FOREGROUNDS = new Set([
   "progress-fill",
 ]);
 const REQUIRED_BACKGROUNDS = ["canvas", "surface"] as const;
+const REQUIRED_PAIRS: ReadonlyArray<{
+  foreground: string;
+  background: string;
+}> = [
+  ...["ink", "ink-muted", "accent", "cutoff", "ok", "warn", "danger"].flatMap(
+    (foreground) =>
+      REQUIRED_BACKGROUNDS.map((background) => ({ foreground, background })),
+  ),
+  { foreground: "accent-ink", background: "accent" },
+  ...["control-edge", "focus", "progress-fill"].flatMap((foreground) =>
+    REQUIRED_BACKGROUNDS.map((background) => ({ foreground, background })),
+  ),
+];
 
 function readFrontmatter(source: string): string {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(source);
@@ -31,19 +44,33 @@ function readFrontmatter(source: string): string {
 }
 
 function readColorTokens(source: string): Map<string, string> {
-  const block = /^colors:\r?\n((?:[ \t]+\S.*\r?\n)+)/m.exec(
-    readFrontmatter(source),
-  );
-  if (block === null) {
+  const lines = readFrontmatter(source).split(/\r?\n/);
+  const start = lines.findIndex((line) => /^colors:\s*$/.test(line));
+  if (start === -1) {
     throw new Error("DESIGN.md has no color tokens in its frontmatter.");
   }
 
   const tokens = new Map<string, string>();
-  for (const line of block[1].split(/\r?\n/)) {
-    const entry = /^[ \t]+([a-z0-9-]+):\s*"(#[0-9a-fA-F]{6})"\s*$/.exec(line);
-    if (entry !== null) {
-      tokens.set(entry[1], entry[2].toLowerCase());
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() === "") {
+      continue;
     }
+    if (!/^[ \t]/.test(line)) {
+      break;
+    }
+    const entry = /^[ \t]+([a-z0-9-]+):\s*"(#[0-9a-fA-F]{6})"\s*$/.exec(line);
+    if (entry === null) {
+      throw new Error(`DESIGN.md has a malformed color token line: ${line}`);
+    }
+    if (tokens.has(entry[1])) {
+      throw new Error(
+        `DESIGN.md defines the color token ${entry[1]} more than once.`,
+      );
+    }
+    tokens.set(entry[1], entry[2].toLowerCase());
+  }
+  if (tokens.size === 0) {
+    throw new Error("DESIGN.md has no color tokens in its frontmatter.");
   }
   return tokens;
 }
@@ -55,11 +82,17 @@ function readContrastPairs(source: string): ContrastPair[] {
   }
 
   const pairs: ContrastPair[] = [];
+  const seen = new Set<string>();
   for (const line of source.slice(start).split(/\r?\n/).slice(1)) {
     if (line.startsWith("## ")) {
       break;
     }
     if (!line.startsWith("|")) {
+      if (line.trimStart().startsWith("|")) {
+        throw new Error(
+          `Contrast table row is malformed. It must start with a pipe: ${line}`,
+        );
+      }
       continue;
     }
     const cells = line.split("|").map((cell) => cell.trim());
@@ -76,6 +109,13 @@ function readContrastPairs(source: string): ContrastPair[] {
     if (!Number.isFinite(required)) {
       throw new Error(`Contrast pair has no numeric minimum: ${line}`);
     }
+    const key = `${foreground}|${background}`;
+    if (seen.has(key)) {
+      throw new Error(
+        `Contrast table has a duplicate row for ${foreground} on ${background}: ${line}`,
+      );
+    }
+    seen.add(key);
     pairs.push({ label, foreground, background, minimum: required });
   }
   return pairs;
@@ -98,25 +138,28 @@ function requirePinnedMinimums(pairs: ContrastPair[]): void {
   }
 }
 
-function requireBackgroundRows(pairs: ContrastPair[]): void {
-  for (const foreground of NON_TEXT_FOREGROUNDS) {
-    for (const background of REQUIRED_BACKGROUNDS) {
-      const found = pairs.some(
-        (pair) =>
-          pair.foreground === foreground && pair.background === background,
+function requireRequiredPairs(pairs: ContrastPair[]): void {
+  for (const { foreground, background } of REQUIRED_PAIRS) {
+    const count = pairs.filter(
+      (pair) =>
+        pair.foreground === foreground && pair.background === background,
+    ).length;
+    if (count === 0) {
+      throw new Error(
+        `Contrast pair for ${foreground} is missing its ${background} row.`,
       );
-      if (!found) {
-        throw new Error(
-          `Contrast pair for ${foreground} is missing its ${background} row. ${foreground} needs both a canvas row and a surface row.`,
-        );
-      }
+    }
+    if (count > 1) {
+      throw new Error(
+        `Contrast table has ${count} rows for ${foreground} on ${background}.`,
+      );
     }
   }
 }
 
 function validateContrastPairs(pairs: ContrastPair[]): void {
   requirePinnedMinimums(pairs);
-  requireBackgroundRows(pairs);
+  requireRequiredPairs(pairs);
 }
 
 function checkContrastTable(source: string): ContrastPair[] {
@@ -169,8 +212,8 @@ describe("DESIGN.md", () => {
     requirePinnedMinimums(pairs);
   });
 
-  it("requires a canvas row and a surface row for control-edge, focus, and progress-fill", () => {
-    requireBackgroundRows(pairs);
+  it("requires every contrast pair exactly once", () => {
+    requireRequiredPairs(pairs);
   });
 
   it("defines the progress fill token for both themes", () => {
@@ -206,18 +249,32 @@ describe("DESIGN.md", () => {
 });
 
 describe("weakened contrast tables", () => {
+  const textForegrounds = [
+    "ink",
+    "ink-muted",
+    "accent",
+    "cutoff",
+    "ok",
+    "warn",
+    "danger",
+  ];
   const validRows = [
-    "| Body text on canvas | ink | canvas | 4.5 |",
-    "| Body text on surface | ink | surface | 4.5 |",
-    "| Control edge on canvas | control-edge | canvas | 3 |",
-    "| Control edge on surface | control-edge | surface | 3 |",
-    "| Focus ring on canvas | focus | canvas | 3 |",
-    "| Focus ring on surface | focus | surface | 3 |",
-    "| Progress fill on canvas | progress-fill | canvas | 3 |",
-    "| Progress fill on surface | progress-fill | surface | 3 |",
+    ...textForegrounds.flatMap((foreground) =>
+      REQUIRED_BACKGROUNDS.map(
+        (background) =>
+          `| ${foreground} on ${background} | ${foreground} | ${background} | 4.5 |`,
+      ),
+    ),
+    "| accent-ink on accent | accent-ink | accent | 4.5 |",
+    ...["control-edge", "focus", "progress-fill"].flatMap((foreground) =>
+      REQUIRED_BACKGROUNDS.map(
+        (background) =>
+          `| ${foreground} on ${background} | ${foreground} | ${background} | 3 |`,
+      ),
+    ),
   ];
 
-  function inlineTable(rows: string[]): string {
+  function inlineTable(rows: string[], joiner = "\n"): string {
     return [
       "### Contrast pairs",
       "",
@@ -226,7 +283,19 @@ describe("weakened contrast tables", () => {
       ...rows,
       "",
       "## Typography",
-    ].join("\n");
+    ].join(joiner);
+  }
+
+  function replaceRow(
+    rows: string[],
+    prefix: string,
+    replacement: string,
+  ): string[] {
+    return rows.map((row) => (row.startsWith(prefix) ? replacement : row));
+  }
+
+  function dropRow(rows: string[], prefix: string): string[] {
+    return rows.filter((row) => !row.startsWith(prefix));
   }
 
   it("accepts a valid inline table", () => {
@@ -236,34 +305,146 @@ describe("weakened contrast tables", () => {
   });
 
   it("fails a lowered minimum by its own message", () => {
-    const loweredText = inlineTable([
-      "| Body text on canvas | ink | canvas | 1 |",
-      ...validRows.slice(1),
-    ]);
+    const loweredText = inlineTable(
+      replaceRow(
+        validRows,
+        "| ink on canvas |",
+        "| ink on canvas | ink | canvas | 1 |",
+      ),
+    );
     expect(() => checkContrastTable(loweredText)).toThrow(/lowered minimum/);
 
-    const loweredEdge = inlineTable([
-      ...validRows.slice(0, 2),
-      "| Control edge on canvas | control-edge | canvas | 1 |",
-      ...validRows.slice(3),
-    ]);
+    const loweredEdge = inlineTable(
+      replaceRow(
+        validRows,
+        "| control-edge on canvas |",
+        "| control-edge on canvas | control-edge | canvas | 1 |",
+      ),
+    );
     expect(() => checkContrastTable(loweredEdge)).toThrow(/lowered minimum/);
+
+    const loweredProgress = inlineTable(
+      replaceRow(
+        validRows,
+        "| progress-fill on canvas |",
+        "| progress-fill on canvas | progress-fill | canvas | 2 |",
+      ),
+    );
+    expect(() => checkContrastTable(loweredProgress)).toThrow(
+      /lowered minimum/,
+    );
   });
 
   it("fails a malformed row by its own message", () => {
-    const malformed = inlineTable([
-      "| Body text on canvas | ink | canvas | 4.5",
-      ...validRows.slice(1),
-    ]);
+    const malformed = inlineTable(
+      replaceRow(validRows, "| ink on canvas |", "| ink on canvas | ink | canvas | 4.5"),
+    );
     expect(() => checkContrastTable(malformed)).toThrow(/malformed/);
   });
 
   it("fails a missing background row by its own message", () => {
     const missingSurface = inlineTable(
-      validRows.filter((row) => !row.startsWith("| Focus ring on surface")),
+      dropRow(validRows, "| focus on surface |"),
     );
     expect(() => checkContrastTable(missingSurface)).toThrow(
       /missing its surface row/,
     );
+  });
+
+  it("fails a deleted text row by its own message", () => {
+    const deletedCanvas = inlineTable(dropRow(validRows, "| ink on canvas |"));
+    expect(() => checkContrastTable(deletedCanvas)).toThrow(
+      /for ink is missing its canvas row/,
+    );
+
+    const deletedAccentInk = inlineTable(
+      dropRow(validRows, "| accent-ink on accent |"),
+    );
+    expect(() => checkContrastTable(deletedAccentInk)).toThrow(
+      /for accent-ink is missing its accent row/,
+    );
+  });
+
+  it("fails a duplicate row by its own message", () => {
+    const duplicated = inlineTable([...validRows, validRows[0]]);
+    expect(() => checkContrastTable(duplicated)).toThrow(
+      /duplicate row for ink on canvas/,
+    );
+  });
+
+  it("fails a swapped background by its own message", () => {
+    const swapped = inlineTable(
+      replaceRow(
+        validRows,
+        "| ink on surface |",
+        "| ink on surface | ink | canvas | 4.5 |",
+      ),
+    );
+    expect(() => checkContrastTable(swapped)).toThrow(
+      /duplicate row for ink on canvas/,
+    );
+  });
+
+  it("fails an indented row by its own message", () => {
+    const indented = inlineTable(
+      replaceRow(validRows, "| ink on canvas |", "  | ink on canvas | ink | canvas | 4.5 |"),
+    );
+    expect(() => checkContrastTable(indented)).toThrow(/must start with a pipe/);
+  });
+
+  it("accepts reordered rows", () => {
+    expect(
+      checkContrastTable(inlineTable([...validRows].reverse())),
+    ).toHaveLength(validRows.length);
+  });
+
+  it("accepts CRLF line endings", () => {
+    expect(checkContrastTable(inlineTable(validRows, "\r\n"))).toHaveLength(
+      validRows.length,
+    );
+  });
+});
+
+describe("weakened color token blocks", () => {
+  function inlineTokens(lines: string[], joiner = "\n"): string {
+    return ["---", "name: Melomae", "colors:", ...lines, "typography:", "---", ""].join(
+      joiner,
+    );
+  }
+
+  const validTokenLines = [
+    '  ink-light: "#1C1A17"',
+    '  ink-dark: "#F2EDE6"',
+  ];
+
+  it("accepts a valid inline token block", () => {
+    expect(
+      readColorTokens(inlineTokens(validTokenLines)).get("ink-light"),
+    ).toBe("#1c1a17");
+  });
+
+  it("fails a malformed token line by its own message", () => {
+    const malformed = inlineTokens([
+      ...validTokenLines,
+      '  ghost-light: "#12345"',
+      "  ghost-dark: not-a-color",
+    ]);
+    expect(() => readColorTokens(malformed)).toThrow(/malformed color token/);
+  });
+
+  it("fails a duplicate token by its own message", () => {
+    const duplicated = inlineTokens([
+      ...validTokenLines,
+      '  ink-light: "#000000"',
+    ]);
+    expect(() => readColorTokens(duplicated)).toThrow(/more than once/);
+  });
+
+  it("accepts tab indents and CRLF line endings", () => {
+    const tabbed = inlineTokens(
+      ['\tink-light: "#1C1A17"', '\tink-dark: "#F2EDE6"'],
+      "\r\n",
+    );
+    expect(readColorTokens(tabbed).get("ink-dark")).toBe("#f2ede6");
   });
 });
