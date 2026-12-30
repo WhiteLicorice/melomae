@@ -22,6 +22,17 @@ use super::{
     EventSink, RunningBatch,
 };
 
+/// An empty selection starts no batch and previews nothing.
+fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
+    if items.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "at least one file is needed",
+        ));
+    }
+    Ok(())
+}
+
 fn stage_view(stage: Stage) -> EventStage {
     match stage {
         Stage::Decoding => EventStage::Decoding,
@@ -169,6 +180,7 @@ impl BridgeService {
         &self,
         items: &[BatchItemInput],
     ) -> Result<BatchPreviewView, CommandError> {
+        require_batch_items(items)?;
         let mut errors: Vec<CommandError> = Vec::new();
         let (prepared_all, missing_errors) = match self.prepare_batch_items(items) {
             Ok(pair) => pair,
@@ -289,6 +301,9 @@ impl BridgeService {
         resume: bool,
         retry: Option<i64>,
     ) -> Result<i64, CommandError> {
+        if !resume && retry.is_none() {
+            require_batch_items(&items)?;
+        }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
