@@ -43,7 +43,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
    - `unreadable`: the file does not decode. The verdict shows the reason.
 4. Measured fixtures set the thresholds. Task 16 records them. The verdicts are estimates, and the app says so.
 5. The triage screen selects `restore`, `suspect-lossless`, and `low-benefit` files by default. The verdict is an estimate, so the user decides whether a `low-benefit` file gains from restore. Restore would only add generated content to audio that lost nothing, so `lossless` files start cleared. The user can select or clear any file.
-6. Triage runs offline. A rescan reads only the files whose size or modification time changed. A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change.
+6. Triage runs offline. A rescan skips a file only when nothing that decides its stored row changed: its size, its modification time, and the version of the analysis that produced the row. A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change. A rescan always reads a file again when its stored verdict is `unreadable`.
 7. Triage never changes an input file.
 
 ## §5 — Metadata preservation
