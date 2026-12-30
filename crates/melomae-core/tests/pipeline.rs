@@ -33,7 +33,7 @@ use melomae_core::pipeline::{
 use melomae_core::provenance::{
     parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
 };
-use melomae_core::store::{HistoryResult, JobState, Store, Verdict};
+use melomae_core::store::{HistoryResult, JobId, JobState, Store, Verdict};
 use melomae_core::tag_copy::read_tags;
 
 use common::{sine, write_wav_f32};
@@ -1445,6 +1445,160 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
         fs::read(&output).expect("read the output last"),
         foreign_bytes
     );
+}
+
+/// A crashed encoding job whose output and recorded values are in place.
+fn crashed_job(
+    store: &Store,
+    input: &Path,
+    output: &Path,
+    temp_path: &Path,
+    value: &str,
+    hash: &str,
+) -> JobId {
+    let job_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the crashed job")[0];
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("restoring");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("encoding");
+    store
+        .set_job_provenance_temp(job_id, value, &temp_path.to_string_lossy(), hash)
+        .expect("record provenance, temp path, and hash");
+    job_id
+}
+
+#[test]
+fn pipeline_recovery_removes_the_temporary_of_a_repaired_job() {
+    let dir = TempDir::new("melomae-pipeline-repair-temp");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"the hard link window leftover").expect("write the temporary file");
+
+    let db = TempDb::new("repair-temp");
+    let store = db.open();
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+    assert!(
+        !temp_path.exists(),
+        "the repaired job loses its temporary name"
+    );
+    assert_eq!(recovery.removed_temporaries, vec![temp_path]);
+    assert!(recovery.left_temporaries.is_empty(), "{recovery:?}");
+}
+
+#[test]
+fn pipeline_recovery_leaves_a_recorded_path_outside_the_output_folder() {
+    let dir = TempDir::new("melomae-pipeline-repair-outside");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let elsewhere = dir.join("elsewhere");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::create_dir_all(&elsewhere).expect("create the other folder");
+    let value = stamped_value(true, SystemTime::now());
+    let outside = elsewhere.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&outside, b"not a temporary of this job").expect("write the outside file");
+
+    let db = TempDb::new("repair-outside");
+    let store = db.open();
+    crashed_job(&store, &input, &output, &outside, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert!(outside.is_file(), "a path outside the output folder stays");
+    assert_eq!(recovery.left_temporaries, vec![outside]);
+    assert!(recovery.removed_temporaries.is_empty(), "{recovery:?}");
+}
+
+#[test]
+fn pipeline_recovery_repairs_at_most_one_job_per_output() {
+    let dir = TempDir::new("melomae-pipeline-repair-twice");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(output_root.join("sub")).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    write_stamped_flac(&output, &value);
+    let alias = output_root.join("sub").join("..").join("song.flac");
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+
+    let db = TempDb::new("repair-twice");
+    let store = db.open();
+    let first = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let second = crashed_job(&store, &input, &alias, &temp_path, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(recovery.requeued, 1, "{recovery:?}");
+    assert_eq!(store.history().expect("read the history").len(), 1);
+    let states: Vec<JobState> = [first, second]
+        .iter()
+        .map(|id| store.job(*id).expect("read the job").state)
+        .collect();
+    assert!(
+        states.contains(&JobState::Done) && states.contains(&JobState::Queued),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn pipeline_recovery_stops_at_a_refused_repair() {
+    let dir = TempDir::new("melomae-pipeline-repair-refused");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let db = TempDb::new("repair-refused");
+    let store = db.open();
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    install_trigger(
+        &db,
+        "CREATE TRIGGER probe_repair BEFORE INSERT ON history BEGIN
+             SELECT RAISE(ABORT, 'probe repair refused');
+         END;",
+    );
+
+    let error = recover_and_clean(&store).expect_err("a refused repair stops recovery");
+    assert!(matches!(error, PipelineError::Store(_)), "{error:?}");
+    let job = store.job(job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Encoding, "the job stays where it was");
+    assert_eq!(job.provenance.as_deref(), Some(value.as_str()));
+    assert!(temp_path.is_file(), "the refused repair deletes no file");
+    assert!(store.history().expect("read the history").is_empty());
 }
 
 #[test]

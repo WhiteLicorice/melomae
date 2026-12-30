@@ -1587,6 +1587,45 @@ pub struct RecoveryReport {
     pub repaired: usize,
     /// Temporary files of the dead run that recovery removed.
     pub removed_temporaries: Vec<PathBuf>,
+    /// Recorded temporary paths recovery left in place. The path fails the
+    /// form check against its job output, so recovery does not touch it.
+    pub left_temporaries: Vec<PathBuf>,
+}
+
+/// Whether `temp` has the form of the encoder temporary for `output`.
+///
+/// The encoder names its temporaries `.{output name}.melomae-{pid}-{stamp}.tmp`
+/// beside the output. Recovery removes a recorded path only when it sits in
+/// the output folder and carries that form. Anything else stays, and the
+/// report names it.
+fn recorded_temp_is_ours(temp: &Path, output: &Path) -> bool {
+    if temp.parent() != output.parent() {
+        return false;
+    }
+    let (Some(temp_name), Some(output_name)) = (
+        temp.file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    ) else {
+        return false;
+    };
+    let Some(middle) = temp_name
+        .strip_prefix(&format!(".{output_name}.melomae-"))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut stamp = middle.split('-');
+    matches!(
+        (stamp.next(), stamp.next(), stamp.next()),
+        (Some(pid), Some(value), None)
+            if !pid.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+    )
 }
 
 /// The last provenance value stamped into `output`, else `None`.
@@ -1606,9 +1645,14 @@ fn last_provenance_value(output: &Path) -> Option<String> {
 /// Call once at startup, before any worker runs. A job left in `encoding` or
 /// `tagging` whose output carries the exact provenance value its row recorded
 /// before the encode ends as restored, with the verdict and settings from
-/// its row. Every other active job returns to `queued` through
-/// [`Store::recover_interrupted_jobs`]. Only the file at the recorded
-/// `temp_path` of each requeued job is removed.
+/// its row. At most one job repairs per resolved output path. A refused
+/// repair write stops recovery at once: the job stays in its state with its
+/// recorded values and its files, and the next start tries again. Every
+/// other active job returns to `queued` through
+/// [`Store::recover_interrupted_jobs`]. Recovery removes the recorded
+/// temporary file of repaired and requeued jobs alike, but only when the
+/// path passes the form check of [`recorded_temp_is_ours`]. A path that
+/// fails the check stays and lands in `left_temporaries`.
 pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
     let active: Vec<crate::store::Job> = store
         .jobs()?
@@ -1622,6 +1666,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .collect();
 
     let mut repaired_ids: HashSet<JobId> = HashSet::new();
+    let mut repaired_outputs: HashSet<PathBuf> = HashSet::new();
     for job in &active {
         if !matches!(job.state, JobState::Encoding | JobState::Tagging) {
             continue;
@@ -1631,6 +1676,12 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         };
         let output = PathBuf::from(output_text);
         if !output.is_file() {
+            continue;
+        }
+        // One output repairs at most one job. A second active row for the
+        // same resolved path goes back to the queue instead.
+        let resolved = fs::canonicalize(&output).unwrap_or_else(|_| output.clone());
+        if repaired_outputs.contains(&resolved) {
             continue;
         }
         let Some(recorded) = job.provenance.as_deref() else {
@@ -1655,35 +1706,45 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
         };
-        if store
+        // A refused repair write stops recovery here. The job keeps its
+        // state, its recorded values, and its files for the next start.
+        store
             .finish_job(job.id, Some(&row), JobState::Done, None)
-            .is_ok()
-        {
-            repaired_ids.insert(job.id);
-        }
+            .map_err(PipelineError::Store)?;
+        repaired_outputs.insert(resolved);
+        repaired_ids.insert(job.id);
     }
     let repaired = repaired_ids.len();
 
     let requeued = store.recover_interrupted_jobs()?;
 
     let mut removed_temporaries = Vec::new();
+    let mut left_temporaries = Vec::new();
     for job in &active {
-        if repaired_ids.contains(&job.id) {
+        let Some(temp_path) = job.temp_path.as_deref() else {
             continue;
-        }
-        if let Some(temp_path) = job.temp_path.as_deref() {
-            let path = PathBuf::from(temp_path);
+        };
+        let path = PathBuf::from(temp_path);
+        let ours = job
+            .output_path
+            .as_deref()
+            .is_some_and(|output_text| recorded_temp_is_ours(&path, Path::new(output_text)));
+        if ours {
             if path.is_file() && fs::remove_file(&path).is_ok() {
                 removed_temporaries.push(path);
             }
+        } else if path.symlink_metadata().is_ok() {
+            left_temporaries.push(path);
         }
     }
     removed_temporaries.sort();
+    left_temporaries.sort();
 
     Ok(RecoveryReport {
         requeued,
         repaired,
         removed_temporaries,
+        left_temporaries,
     })
 }
 
