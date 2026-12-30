@@ -6,8 +6,8 @@
 **SRS:** §6, §12
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 on branch `lane/measure` at base `2376a72a9a5b4d6afada41472c8169c7cbf7b1f0`, in worktree `.claygo/wN` (lane N, part 1).
+**Outcome:** Part 1 done. The four-minute test now compares like numbers. `predicted_total_from_budget_line` in `crates/melomae-cli/tests/restore_e2e.rs` parses `total ` from the `chunk budget:` line. The total is the reserve plus the predicted inference peak. `peak_error_percent` divides by that total. The printed line now reads `predicted total`. The test doc also states that the fixed 6 s chunk makes the printed RTF no shipping-chunk check of SRS §12.2 (ticket B-070). Red first in `.claygo/rep/61-red.txt`: the pure test got the inference peak 4538515797 bytes in place of the total 4792531797 bytes (exit 101). Green in `.claygo/rep/61-green.txt`: 1 passed. The sample numbers come from the B-070 record. The old parse printed error 4.73%. The corrected error on the same peak is about -0.83%. A search found no sibling with the defect. The two sites in `crates/melomae-core/tests/inference_chunk_budget.rs` already divide by `budget.total_bytes()`. The four-minute run itself stays for lane N part 2 on an idle machine. The release `restore_e2e` binary with this fix sits in `.claygo/rep/N/bin/`.
 
 ## Goal
 
@@ -24,5 +24,5 @@ Make the ignored four-minute restore measurement compare like numbers.
 
 ## Acceptance criteria
 
-- [ ] The printed error compares the whole-process peak with the predicted total.
+- [x] The printed error compares the whole-process peak with the predicted total.
 - [ ] `cargo test -p melomae-cli -- --ignored` runs the four-minute test and prints the corrected error.
