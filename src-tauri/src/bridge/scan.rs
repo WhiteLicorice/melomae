@@ -88,6 +88,8 @@ impl BridgeService {
                 attempt_id,
             });
         }
+        *self.last_scan_hub.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
         if let Err(error) = spawn_named("melomae-scan", move || {
@@ -108,16 +110,30 @@ impl BridgeService {
         Ok(())
     }
 
-    /// Attach a new sink to the running scan and replay its latest events.
+    /// Attach a new sink to the running scan and replay its latest
+    /// events. After the run ends, attach falls back to the last scan hub.
     pub fn attach_scan(&self, sink: Arc<dyn EventSink>) -> Result<Option<i64>, CommandError> {
-        let slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
-        match slot.as_ref() {
-            Some(running) => {
-                running.hub.add_sink(sink);
-                Ok(Some(running.attempt_id))
+        let running = {
+            let slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref()
+                .map(|run| (run.attempt_id, run.hub.clone()))
+        };
+        let (attempt_id, hub) = match running {
+            Some(found) => found,
+            None => {
+                let last = self
+                    .last_scan_hub
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match last {
+                    Some(found) => found,
+                    None => return Ok(None),
+                }
             }
-            None => Ok(None),
-        }
+        };
+        hub.add_sink(sink);
+        Ok(Some(attempt_id))
     }
 
     fn clear_scan_slot(&self, attempt_id: i64) {
@@ -158,16 +174,14 @@ fn run_scan_worker(
             &cancel,
         )
     }));
-    match outcome {
-        Ok(Ok(report)) => hub.emit(
-            None,
+    let (stage, payload) = match outcome {
+        Ok(Ok(report)) => (
             "finished",
             BridgeEventPayload::ScanFinished {
                 report: scan_report_view(report),
             },
         ),
-        Ok(Err(TriageError::Cancelled)) => hub.emit(
-            None,
+        Ok(Err(TriageError::Cancelled)) => (
             "failed",
             BridgeEventPayload::Failed {
                 error: CommandError::new(ErrorCode::Cancelled, "scan cancelled"),
@@ -179,21 +193,20 @@ fn run_scan_worker(
             } else {
                 ErrorCode::ScanFailed
             };
-            hub.emit(
-                None,
+            (
                 "failed",
                 BridgeEventPayload::Failed {
                     error: CommandError::new(code, error.to_string()),
                 },
-            );
+            )
         }
-        Err(panic) => hub.emit(
-            None,
+        Err(panic) => (
             "failed",
             BridgeEventPayload::Failed {
                 error: worker_failed_error(panic),
             },
         ),
-    }
+    };
     service.clear_scan_slot(attempt_id);
+    hub.emit(None, stage, payload);
 }

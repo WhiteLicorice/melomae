@@ -178,6 +178,8 @@ impl BridgeService {
                 attempt_id,
             });
         }
+        *self.last_cuda_hub.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
         if let Err(error) = spawn_named("melomae-cuda", move || {
@@ -198,19 +200,33 @@ impl BridgeService {
         Ok(())
     }
 
-    /// Attach a new sink to the running download and replay its latest events.
+    /// Attach a new sink to the running download and replay its latest
+    /// events. After the run ends, attach falls back to the last hub.
     pub fn attach_cuda_download(
         &self,
         sink: Arc<dyn EventSink>,
     ) -> Result<Option<i64>, CommandError> {
-        let slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
-        match slot.as_ref() {
-            Some(running) => {
-                running.hub.add_sink(sink);
-                Ok(Some(running.attempt_id))
+        let running = {
+            let slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref()
+                .map(|run| (run.attempt_id, run.hub.clone()))
+        };
+        let (attempt_id, hub) = match running {
+            Some(found) => found,
+            None => {
+                let last = self
+                    .last_cuda_hub
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match last {
+                    Some(found) => found,
+                    None => return Ok(None),
+                }
             }
-            None => Ok(None),
-        }
+        };
+        hub.add_sink(sink);
+        Ok(Some(attempt_id))
     }
 }
 
@@ -241,28 +257,27 @@ fn run_cuda_worker(
             },
         )
     }));
-    match outcome {
-        Ok(Ok(outcome)) => hub.emit(
-            None,
+    let (stage, payload) = match outcome {
+        Ok(Ok(outcome)) => (
             "finished",
             BridgeEventPayload::CudaFinished {
                 outcome: ensure_outcome_view(&outcome),
             },
         ),
-        Ok(Err(error)) => hub.emit(
-            None,
+        Ok(Err(error)) => (
             "failed",
             BridgeEventPayload::Failed {
                 error: cuda_error(error),
             },
         ),
-        Err(panic) => hub.emit(
-            None,
+        Err(panic) => (
             "failed",
             BridgeEventPayload::Failed {
                 error: worker_failed_error(panic),
             },
         ),
-    }
+    };
+    service.clear_gpu_cache();
     service.clear_cuda_slot(attempt_id);
+    hub.emit(None, stage, payload);
 }

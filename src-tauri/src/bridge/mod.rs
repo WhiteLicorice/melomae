@@ -296,7 +296,10 @@ pub struct BridgeService {
     batch_slot: Mutex<Option<RunningBatch>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
-    model_cache: Mutex<Option<ModelView>>,
+    last_batch_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
+    last_scan_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
+    last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
+    model_cache: Mutex<Option<(Option<(SystemTime, u64)>, ModelView)>>,
     gpu_cache: Mutex<Option<bool>>,
 }
 
@@ -326,6 +329,9 @@ impl BridgeService {
             batch_slot: Mutex::new(None),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
+            last_batch_hub: Mutex::new(None),
+            last_scan_hub: Mutex::new(None),
+            last_cuda_hub: Mutex::new(None),
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
         })
@@ -448,17 +454,29 @@ impl BridgeService {
     }
 
     fn model_state(&self) -> ModelView {
-        if let Some(view) = self
+        let model_path = self.resolve_model_path();
+        let key = fs::metadata(&model_path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        if let Some((cached_key, view)) = self
             .model_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
         {
-            return view;
+            if cached_key == key {
+                return view;
+            }
         }
-        let view = compute_model_state(&self.resolve_model_path());
-        *self.model_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(view.clone());
+        let view = compute_model_state(&model_path);
+        *self.model_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((key, view.clone()));
         view
+    }
+
+    /// Forget the cached GPU probe result. The CUDA worker calls this at
+    /// the end of a download, so the next state read probes again.
+    pub(crate) fn clear_gpu_cache(&self) {
+        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// Install the recovery test seam. The seam runs inside recovery,

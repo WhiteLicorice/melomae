@@ -305,6 +305,10 @@ impl BridgeService {
                 attempt_id,
             });
         }
+        *self
+            .last_batch_hub
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
         if let Err(error) = spawn_named("melomae-batch", move || {
@@ -417,16 +421,31 @@ impl BridgeService {
         Ok(())
     }
 
-    /// Attach a new sink to the running batch and replay its latest events.
+    /// Attach a new sink to the running batch and replay its latest
+    /// events. Between the slot clear and the terminal event, and after
+    /// the run ends, attach falls back to the last batch hub.
     pub fn attach_batch(&self, sink: Arc<dyn EventSink>) -> Result<Option<i64>, CommandError> {
-        let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
-        match slot.as_ref() {
-            Some(running) => {
-                running.hub.add_sink(sink);
-                Ok(Some(running.attempt_id))
+        let running = {
+            let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref()
+                .map(|run| (run.attempt_id, run.hub.clone()))
+        };
+        let (attempt_id, hub) = match running {
+            Some(found) => found,
+            None => {
+                let last = self
+                    .last_batch_hub
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                match last {
+                    Some(found) => found,
+                    None => return Ok(None),
+                }
             }
-            None => Ok(None),
-        }
+        };
+        hub.add_sink(sink);
+        Ok(Some(attempt_id))
     }
 }
 
@@ -482,25 +501,24 @@ fn run_batch_worker(
         };
         result.map_err(CommandError::from_pipeline)
     }));
-    match outcome {
-        Ok(Ok(report)) => hub.emit(
-            None,
+    let (stage, payload) = match outcome {
+        Ok(Ok(report)) => (
             "finished",
             BridgeEventPayload::BatchFinished {
                 report: batch_report_view(report),
             },
         ),
-        Ok(Err(error)) => hub.emit(None, "failed", BridgeEventPayload::Failed { error }),
+        Ok(Err(error)) => ("failed", BridgeEventPayload::Failed { error }),
         Err(panic) => {
             service.recovery_gate.mark_stale();
-            hub.emit(
-                None,
+            (
                 "failed",
                 BridgeEventPayload::Failed {
                     error: worker_failed_error(panic),
                 },
-            );
+            )
         }
-    }
+    };
     service.clear_batch_slot(attempt_id);
+    hub.emit(None, stage, payload);
 }

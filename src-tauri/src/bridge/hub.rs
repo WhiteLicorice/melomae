@@ -43,8 +43,12 @@ impl EventSink for CollectSink {
 ///
 /// Rate bound: progress events go out at most 10 per second per job (100
 /// ms). Stage changes and terminal events always go out at once and flush
-/// the held progress event first. The hub keeps only the last event of
-/// each stage per job, so a slow page never builds a queue.
+/// the held progress event first. A progress event with a message (the
+/// GPU fallback notice) also goes out at once and is never held or
+/// replaced. Flush rule: a held event goes out before the next event that
+/// passes the bound, and at the latest before the terminal event. The hub
+/// keeps only the last event of each stage per job, so a slow page never
+/// builds a queue.
 pub struct EventHub {
     attempt_id: i64,
     seq: AtomicI64,
@@ -113,8 +117,12 @@ impl EventHub {
             return;
         }
         let key = job_id.unwrap_or(0);
+        let has_message = matches!(
+            &payload,
+            BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+        );
         let now = Instant::now();
-        let throttled = {
+        let throttled = !has_message && {
             let last_at = self
                 .last_progress_at
                 .lock()
