@@ -332,6 +332,15 @@ pub struct BridgeService {
     last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<bool>>,
+    reveal_opener: Mutex<Arc<RevealOpener>>,
+}
+
+/// Shows one file in the file manager. Production wires the opener
+/// plugin. Tests install a recording seam.
+type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
+
+fn default_reveal_opener() -> Arc<RevealOpener> {
+    Arc::new(|_| Ok(()))
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -369,12 +378,22 @@ impl BridgeService {
             last_cuda_hub: Mutex::new(None),
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
+            reveal_opener: Mutex::new(default_reveal_opener()),
         })
     }
 
     /// The ID minted at process start. A change means a restarted core.
     pub fn process_start_id(&self) -> i64 {
         self.process_start_id
+    }
+
+    /// Install the file manager opener. Tests use this seam in place of
+    /// the real file manager.
+    pub fn set_reveal_opener(&self, opener: Arc<RevealOpener>) {
+        *self
+            .reveal_opener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = opener;
     }
 
     fn mint_attempt(&self) -> i64 {

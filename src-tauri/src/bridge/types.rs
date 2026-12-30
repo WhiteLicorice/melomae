@@ -30,6 +30,10 @@ pub enum ErrorCode {
     JobNotFound,
     /// The job is not in a state a retry can run from.
     JobNotRetryable,
+    /// The job has no output path in the store.
+    JobNoOutput,
+    /// The output path of the job names no existing file.
+    JobOutputGone,
     /// The batch plan breaks a folder rule from the core.
     PlanInvalid,
     /// A store call failed. The raw text is in the detail field only.
@@ -85,6 +89,8 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotRetryable => {
             "That job cannot run again. Start a new batch for the file."
         }
+        ErrorCode::JobNoOutput => "That job has no output file to show.",
+        ErrorCode::JobOutputGone => "The output file of that job is gone.",
         ErrorCode::PlanInvalid => {
             "Melomae cannot plan that batch. Fix the folders and try again."
         }

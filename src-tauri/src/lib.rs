@@ -191,6 +191,14 @@ async fn cancel_job(state: State<'_, AppBridge>, job_id: i64) -> Result<(), Comm
     blocking(move || service.cancel_job(job_id)).await
 }
 
+/// Show the output file of one job in the file manager. The page sends
+/// only the job ID. The bridge reads the path from the store.
+#[tauri::command]
+async fn reveal_job_output(state: State<'_, AppBridge>, job_id: i64) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.reveal_job_output(job_id)).await
+}
+
 /// Cancel the whole running batch.
 #[tauri::command]
 async fn cancel_batch(state: State<'_, AppBridge>) -> Result<(), CommandError> {
@@ -276,6 +284,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             resume_batch,
             retry_job,
             cancel_job,
+            reveal_job_output,
             cancel_batch,
             attach_batch,
             get_cuda_state,
@@ -319,6 +328,15 @@ pub fn run() {
                     .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
             );
             app.manage(AppBridge(service.clone()));
+            {
+                use tauri_plugin_opener::OpenerExt;
+                let handle = app.handle().clone();
+                service.set_reveal_opener(Arc::new(move |path: &std::path::Path| {
+                    handle.opener().reveal_item_in_dir(path).map_err(|error| {
+                        CommandError::new(ErrorCode::Internal, error.to_string())
+                    })
+                }));
+            }
             std::thread::spawn(move || {
                 let _ = service.ensure_recovery();
             });
