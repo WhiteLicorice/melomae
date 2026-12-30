@@ -141,6 +141,118 @@ def test_new_name_fragments_fail(tmp_path: Path):
         assert name in found, f"{name} missing from findings: {findings}"
 
 
+def test_a_zip_member_msi_fails_closed(tmp_path: Path):
+    import zipfile
+
+    module = load_module()
+    archive = tmp_path / "clean.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("payload.msi", closed_bytes("msi"))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("payload.msi" in f and "Extract it first" in f for f in findings), findings
+
+
+def test_a_zip_in_a_zip_is_opened(tmp_path: Path):
+    import io
+    import zipfile
+
+    module = load_module()
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, "w") as handle:
+        handle.writestr("cudart64_12.dll", b"planted")
+    archive = tmp_path / "outer.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("inner.zip", inner.getvalue())
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("cudart64_12.dll" in f for f in findings), findings
+
+
+def test_deeply_nested_zips_fail_closed(tmp_path: Path):
+    import io
+    import zipfile
+
+    module = load_module()
+    payload = b"text"
+    for _ in range(7):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as handle:
+            handle.writestr("layer.zip" if payload[:2] == b"PK" else "readme.txt", payload)
+        payload = buffer.getvalue()
+    archive = tmp_path / "deep.zip"
+    archive.write_bytes(payload)
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in f or "depth" in f.lower() for f in findings), findings
+
+
+def test_a_missing_target_fails(tmp_path: Path):
+    module = load_module()
+    missing = tmp_path / "no-such-payload"
+    assert module.find_nvidia_files(missing) != []
+    assert module.main([str(missing), "--quiet"]) == 1
+
+
+def test_an_empty_folder_fails(tmp_path: Path):
+    module = load_module()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert module.find_nvidia_files(empty) != []
+    assert module.main([str(empty), "--quiet"]) == 1
+
+
+def test_an_unreadable_file_fails(tmp_path: Path, monkeypatch):
+    module = load_module()
+    target = tmp_path / "locked.dll"
+    target.write_bytes(b"MZ" + b"\x00" * 32)
+
+    def denied(self):
+        raise OSError("denied")
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    findings = module.check_file(target)
+    assert findings != []
+    assert any("cannot read" in f.lower() for f in findings), findings
+
+
+def nsis_bytes(flags: int, header_len: int, datablock_len: int) -> bytes:
+    """A PE file with a documented NSIS firstheader (fileform.h).
+
+    Layout: flags, siginfo 0xDEADBEEF, "NullsoftInst", length_of_header,
+    length_of_all_following_data. The last field counts the 28-byte
+    firstheader, the compressed header, the data block, and the CRC.
+    """
+    import struct
+
+    crc = 0 if flags & 4 else 4
+    length_all = 28 + header_len + datablock_len + crc
+    firstheader = (
+        struct.pack("<i", flags)
+        + bytes.fromhex("efbeadde")
+        + b"NullsoftInst"
+        + struct.pack("<ii", header_len, length_all)
+    )
+    return b"MZ" + b"\x00" * 124 + firstheader + b"\x00" * (header_len + datablock_len + crc)
+
+
+def test_an_nsis_installer_with_a_data_block_fails(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "setup.exe").write_bytes(nsis_bytes(flags=0, header_len=100, datablock_len=50))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in f for f in findings), findings
+
+
+def test_an_nsis_uninstaller_stub_passes(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "uninstall.exe").write_bytes(nsis_bytes(flags=1, header_len=100, datablock_len=0))
+    assert module.find_nvidia_files(tmp_path) == []
+
+
+def test_an_nsis_uninstaller_with_a_data_block_fails(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "uninstall.exe").write_bytes(nsis_bytes(flags=1, header_len=100, datablock_len=50))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in f for f in findings), findings
+
+
 def test_cli_reports_a_planted_file(tmp_path: Path):
     module = load_module()
     (tmp_path / "cublas64_12.dll").write_bytes(b"planted")

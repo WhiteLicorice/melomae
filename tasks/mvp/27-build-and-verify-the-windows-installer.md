@@ -43,6 +43,7 @@ Add a build check that fails when the installer exceeds 150 MB or when `apollo.o
 - [ ] `Outcome` records the installer size.
 - [ ] The installer ships unsigned. A SHA-256 checksum for the installer stands published beside the download. The release docs name the Windows warning and the checksum check.
 - [ ] `python tools/check_no_nvidia.py <extracted installer payload>` passes. The payload holds no NVIDIA file by name pattern or by company name. The same check passes on the extracted payload of each GitHub release asset before it is published.
+- [ ] The proof on the extracted NSIS payload passes with the real `uninstall.exe` in it. The uninstaller passes as an NSIS stub (firstheader uninstall flag, no data block). The proof reads extracted bytes only. It starts no installer and no uninstaller. This proof stays open until the real installer exists.
 - [ ] A clean VM run is optional and human-owned. Record whether it happened.
 - [ ] The new check failed first for the expected reason.
 - [ ] `pnpm verify` passes.

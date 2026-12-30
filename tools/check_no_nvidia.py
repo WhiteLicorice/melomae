@@ -25,9 +25,16 @@ tar, gz, xz, or zst file, the check prints a finding that names the
 file and says "Extract it first". It then exits 1. The kind comes
 from the first bytes of the file, not only from its name. An NSIS
 installer is a PE file with a Nullsoft header inside it. The check
-searches the head of a PE file for that signature. A zip file is the
-one container that this check opens. It applies both tests to each
-member.
+reads that firstheader. Its flags field marks an uninstaller stub.
+Its length fields bound the compressed header and the data block.
+A stub uninstaller with no data block is a program, not a container
+of files. It passes this check. An NSIS file with a data block
+fails closed. A zip file is the one container that this check
+opens. Each member gets the same treatment as a file. Members
+inside a nested zip get the same treatment again, to a depth
+limit. A zip nested past the limit fails closed. A target that
+does not exist, an empty folder, and a file that the check cannot
+read all fail.
 
 Limit: a file with a neutral name and without its company text
 passes. A stripped or renamed NVIDIA binary with no company text
@@ -49,6 +56,7 @@ from __future__ import annotations
 import argparse
 import io
 import re
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -135,6 +143,59 @@ CLOSED_SIGNATURES = (
 )
 
 NSIS_MARKERS = (b"Nullsoft Install System", b"NullsoftInst")
+NSIS_SIG = bytes.fromhex("efbeadde") + b"NullsoftInst"
+FH_SIZE = 28
+FH_FLAGS_UNINSTALL = 1
+FH_FLAGS_MASK = 0xF
+
+
+def find_firstheader(data: bytes) -> tuple[int, int, int] | None:
+    """The `(flags, length_of_header, length_of_all)` of an NSIS file.
+
+    The layout comes from `exehead/fileform.h` in the NSIS source.
+    The struct holds flags, siginfo (0xDEADBEEF), the three FH_INT
+    values ("Null", "soft", "Inst"), length_of_header, and
+    length_of_all_following_data. The last field counts from the
+    flags field to the end of the file, CRC included. A candidate
+    counts only when that count lands exactly at the end of file.
+    """
+    head = data[: 2 * 1024 * 1024]
+    index = 0
+    while True:
+        match = head.find(NSIS_SIG, index)
+        if match < 0:
+            return None
+        start = match - 4
+        if start >= 0 and match + 24 <= len(data):
+            flags = struct.unpack_from("<i", data, start)[0]
+            length_header, length_all = struct.unpack_from("<ii", data, match + 16)
+            if (
+                flags & ~FH_FLAGS_MASK == 0
+                and length_header >= 0
+                and length_all >= FH_SIZE
+                and start + length_all == len(data)
+            ):
+                return flags, length_header, length_all
+        index = match + 1
+
+
+def nsis_is_container(data: bytes) -> bool:
+    """True when an NSIS file holds a data block of files.
+
+    An uninstaller stub carries FH_FLAGS_UNINSTALL and no data block
+    past its compressed header. It is a program, not a container.
+    An NSIS marker with no valid firstheader fails closed.
+    """
+    found = find_firstheader(data)
+    if found is None:
+        head = data[: 2 * 1024 * 1024]
+        if any(marker in head for marker in NSIS_MARKERS):
+            return True
+        return bytes.fromhex("efbeadde") in head and b"Nullsoft" in head
+    flags, length_header, length_all = found
+    if flags & FH_FLAGS_UNINSTALL and length_all <= FH_SIZE + length_header + 4:
+        return False
+    return True
 
 
 def closed_kind(data: bytes) -> str | None:
@@ -146,12 +207,8 @@ def closed_kind(data: bytes) -> str | None:
         return "tar"
     if data[:4] == b"\x7fELF" and data[8:10] == b"AI":
         return "AppImage"
-    if data[:2] == b"MZ":
-        head = data[: 2 * 1024 * 1024]
-        if any(marker in head for marker in NSIS_MARKERS):
-            return "NSIS"
-        if bytes.fromhex("efbeadde") in head and b"Nullsoft" in head:
-            return "NSIS"
+    if data[:2] == b"MZ" and nsis_is_container(data):
+        return "NSIS"
     return None
 
 
@@ -159,27 +216,43 @@ def is_zip_data(data: bytes) -> bool:
     return data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
 
-def zip_member_findings(path: Path, data: bytes) -> list[str]:
-    """The findings for the members of a zip file."""
+MAX_ZIP_DEPTH = 4
+
+
+def check_bytes(label: str, data: bytes, depth: int) -> list[str]:
+    """The content findings for one byte string under a label."""
+    if is_zip_data(data):
+        if depth >= MAX_ZIP_DEPTH:
+            return [f"{label}: zip archive nested too deep. Extract it first"]
+        return zip_member_findings(label, data, depth)
+    kind = closed_kind(data)
+    if kind is not None:
+        return [f"{label}: cannot look inside this {kind} archive or installer. Extract it first"]
+    if company_hit_data(data):
+        return [f"{label}: NVIDIA company name"]
+    return []
+
+
+def zip_member_findings(label: str, data: bytes, depth: int) -> list[str]:
+    """The findings for the members of a zip file. Members get file treatment."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
-        return [f"{path}: cannot look inside this zip archive. Extract it first"]
+        return [f"{label}: cannot look inside this zip archive. Extract it first"]
     findings = []
     for info in archive.infolist():
         if info.is_dir():
             continue
         member = Path(info.filename)
-        label = f"{path}!{info.filename}"
+        member_label = f"{label}!{info.filename}"
         if name_hit(member):
-            findings.append(f"{label}: NVIDIA file name")
+            findings.append(f"{member_label}: NVIDIA file name")
         try:
             body = archive.read(info)
         except (zipfile.BadZipFile, OSError, RuntimeError):
-            findings.append(f"{path}: cannot look inside this zip archive. Extract it first")
+            findings.append(f"{label}: cannot look inside this zip archive. Extract it first")
             continue
-        if company_hit_data(body):
-            findings.append(f"{label}: NVIDIA company name")
+        findings.extend(check_bytes(member_label, body, depth + 1))
     return findings
 
 
@@ -191,29 +264,26 @@ def check_file(path: Path) -> list[str]:
     try:
         data = path.read_bytes()
     except OSError:
+        findings.append(f"{path}: cannot read this file")
         return findings
-    if is_zip_data(data):
-        findings.extend(zip_member_findings(path, data))
-        return findings
-    kind = closed_kind(data)
-    if kind is not None:
-        findings.append(
-            f"{path}: cannot look inside this {kind} archive or installer. Extract it first"
-        )
-        return findings
-    if company_hit_data(data):
-        findings.append(f"{path}: NVIDIA company name")
+    findings.extend(check_bytes(str(path), data, 0))
     return findings
 
 
 def find_nvidia_files(root: Path) -> list[str]:
     """Every NVIDIA finding under a folder, or for one file."""
+    if not root.exists():
+        return [f"{root}: path does not exist"]
     if root.is_file():
         return check_file(root)
     findings: list[str] = []
+    saw_file = False
     for path in sorted(root.rglob("*")):
         if path.is_file():
+            saw_file = True
             findings.extend(check_file(path))
+    if not saw_file:
+        return [f"{root}: empty folder. Nothing was checked"]
     return findings
 
 
