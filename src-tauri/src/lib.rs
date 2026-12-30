@@ -37,6 +37,29 @@ fn channel_sink(channel: Channel<Envelope>) -> Arc<dyn EventSink> {
     Arc::new(ChannelSink { channel })
 }
 
+/// Opens links and notice files through the Tauri opener plugin.
+struct TauriLinkOpener {
+    app: tauri::AppHandle,
+}
+
+impl bridge::setup::LinkOpener for TauriLinkOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        use tauri_plugin_opener::OpenerExt;
+        self.app
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|error| error.to_string())
+    }
+
+    fn open_path(&self, path: &std::path::Path) -> Result<(), String> {
+        use tauri_plugin_opener::OpenerExt;
+        self.app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Run one bridge call on a blocking thread. Every command goes through
 /// this helper. Tauri runs a command without `async` on the main thread,
 /// and the main thread must never wait for bridge work.
@@ -390,6 +413,9 @@ pub fn run() {
                 BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir)
                     .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
             );
+            service.set_link_opener(Arc::new(TauriLinkOpener {
+                app: app.handle().clone(),
+            }));
             app.manage(AppBridge(service.clone()));
             std::thread::spawn(move || {
                 let _ = service.ensure_recovery();
