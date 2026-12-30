@@ -299,8 +299,9 @@ pub fn decode_file_with_sha256(
 /// Decode a file, resample it, hash it, unless `cancel` is set (fix round 3, F1).
 ///
 /// The flag is checked between packets and between resample chunks. A set
-/// flag returns a [`DecodeErrorKind::Cancelled`] error. The hash still
-/// finishes when the file was read to its end, as with any failed decode.
+/// flag returns a [`DecodeErrorKind::Cancelled`] error with no hash. Any
+/// other failed decode still finishes the hash when the file was read to
+/// its end.
 pub fn decode_file_with_sha256_cancel(
     path: impl AsRef<Path>,
     cancel: &AtomicBool,
@@ -314,6 +315,12 @@ pub fn decode_file_with_sha256_cancel(
     let native = match decode_source(path, Box::new(source), cancel) {
         Ok(native) => native,
         Err(error) => {
+            // A cancelled decode skips the finish (fix round 5, point 3). The
+            // caller discards the hash of a cancelled job, so reading the
+            // unread tail for it is wasted work.
+            if error.kind() == DecodeErrorKind::Cancelled {
+                return Err(DecodeWithHashError::new(error, None));
+            }
             // The decode failed, but the file bytes may still read to the end. Finish the hash,
             // so the caller can record the failed job against this input with no second read.
             // A finish that fails leaves no hash, and the decode error stays the failure.
