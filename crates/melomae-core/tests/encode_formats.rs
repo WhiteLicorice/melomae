@@ -12,7 +12,8 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use melomae_core::decode::{decode_file, AudioBuffer, TARGET_SAMPLE_RATE};
-use melomae_core::encode::{encode, encode_with_cancel, EncodeOutcome, EncodeResult, OutputFormat};
+use melomae_core::encode::{encode, EncodeOutcome, EncodeResult, OutputFormat};
+use melomae_core::tag_copy::TagSet;
 
 use common::{log_sweep, read_f32le, sine};
 use setup::TempDir;
@@ -62,6 +63,20 @@ fn stereo_tone(rate: u32, frames: usize) -> Vec<Vec<f32>> {
     ]
 }
 
+/// Encode with no tags and no cancel flag, and give the outcome.
+///
+/// The success-path tests use this helper. The error-path tests call `encode`
+/// directly, so they see the error value.
+fn encode_ok(source: &AudioBuffer, target: &Path, format: OutputFormat) -> EncodeOutcome {
+    match encode(source, target, format, None, None) {
+        Ok((EncodeResult::Complete(outcome), _)) => outcome,
+        Ok((EncodeResult::Cancelled, _)) => {
+            panic!("an encode with no cancel flag must not cancel")
+        }
+        Err(error) => panic!("encode: {error}"),
+    }
+}
+
 /// Decode `path` with the pinned ffmpeg to raw f32 and return the sample count.
 fn ffmpeg_decodes(path: &Path, scratch: &TempDir) -> usize {
     let target = scratch.join("ffmpeg.f32");
@@ -94,7 +109,7 @@ fn e2e_encode_flac_round_trip_equals_the_24_bit_quantized_input() {
     let source = AudioBuffer::new(rate, planes.clone());
     let target = dir.join("restored.flac");
 
-    let outcome = encode(&source, &target, OutputFormat::Flac).expect("encode FLAC");
+    let outcome = encode_ok(&source, &target, OutputFormat::Flac);
 
     assert_eq!(outcome.clamped, 0, "a bounded tone must not clamp");
     let decoded = decode_file(&target).expect("decode the FLAC we wrote");
@@ -130,7 +145,7 @@ fn e2e_encode_wav_round_trip_is_bit_exact() {
     let source = AudioBuffer::new(rate, planes.clone());
     let target = dir.join("restored.wav");
 
-    let outcome = encode(&source, &target, OutputFormat::Wav).expect("encode WAV");
+    let outcome = encode_ok(&source, &target, OutputFormat::Wav);
 
     assert_eq!(outcome.clamped, 0, "the WAV float format clamps nothing");
     let decoded = decode_file(&target).expect("decode the WAV we wrote");
@@ -161,7 +176,7 @@ fn e2e_encode_opus_decodes_and_correlates_with_the_input() {
     let source = AudioBuffer::new(rate, planes.clone());
     let target = dir.join("restored.opus");
 
-    let outcome = encode(&source, &target, OutputFormat::Opus).expect("encode Opus");
+    let outcome = encode_ok(&source, &target, OutputFormat::Opus);
 
     assert_eq!(outcome.clamped, 0, "the Opus path clamps nothing");
     let decoded = decode_file(&target).expect("decode the Opus we wrote");
@@ -192,7 +207,7 @@ fn e2e_encode_reports_the_clamp_count_from_an_overflowing_input() {
     let source = AudioBuffer::new(44_100, vec![samples.clone()]);
     let target = dir.join("restored.flac");
 
-    let outcome: EncodeOutcome = encode(&source, &target, OutputFormat::Flac).expect("encode FLAC");
+    let outcome: EncodeOutcome = encode_ok(&source, &target, OutputFormat::Flac);
 
     assert_eq!(outcome.clamped, 3, "1.5, -1.5, and 3.0 are outside +/-1.0");
     let decoded = decode_file(&target).expect("decode the FLAC we wrote");
@@ -225,7 +240,7 @@ fn e2e_encode_every_output_decodes_in_the_pinned_ffmpeg() {
         (OutputFormat::Opus, "restored.opus"),
     ] {
         let target = dir.join(name);
-        encode(&source, &target, format).unwrap_or_else(|e| panic!("encode {name}: {e}"));
+        encode_ok(&source, &target, format);
         let samples = ffmpeg_decodes(&target, &dir);
         assert!(
             samples > 0,
@@ -242,7 +257,7 @@ fn e2e_encode_leaves_only_the_target_behind() {
     let source = AudioBuffer::new(44_100, stereo_tone(44_100, 4_096));
     let target = dir.join("restored.flac");
 
-    encode(&source, &target, OutputFormat::Flac).expect("encode FLAC");
+    encode_ok(&source, &target, OutputFormat::Flac);
 
     let entries: Vec<String> = std::fs::read_dir(dir.path())
         .expect("read the output directory")
@@ -278,7 +293,7 @@ fn e2e_encode_rejects_a_nan_sample_in_every_format() {
         (OutputFormat::Opus, "nan.opus"),
     ] {
         let target = dir.join(name);
-        let error = encode(&tone_with(1, 10, f32::NAN), &target, format)
+        let error = encode(&tone_with(1, 10, f32::NAN), &target, format, None, None)
             .expect_err("a NaN sample must be rejected");
         let message = error.to_string();
         assert!(message.contains("channel 1"), "{name}: {message}");
@@ -304,6 +319,8 @@ fn e2e_encode_rejects_infinities() {
         &tone_with(1, 5, f32::INFINITY),
         &dir.join("infinity.flac"),
         OutputFormat::Flac,
+        None,
+        None,
     )
     .expect_err("positive infinity must be rejected");
     assert!(error.to_string().contains("frame 5"), "{error}");
@@ -312,6 +329,8 @@ fn e2e_encode_rejects_infinities() {
         &tone_with(0, 7, f32::NEG_INFINITY),
         &dir.join("negative.opus"),
         OutputFormat::Opus,
+        None,
+        None,
     )
     .expect_err("negative infinity must be rejected");
     assert!(error.to_string().contains("frame 7"), "{error}");
@@ -331,8 +350,14 @@ fn e2e_encode_rejects_without_touching_an_older_target() {
     let older = b"an older restored file".to_vec();
     std::fs::write(&target, &older).expect("write the older target");
 
-    encode(&tone_with(0, 3, f32::NAN), &target, OutputFormat::Flac)
-        .expect_err("a NaN sample must be rejected");
+    encode(
+        &tone_with(0, 3, f32::NAN),
+        &target,
+        OutputFormat::Flac,
+        None,
+        None,
+    )
+    .expect_err("a NaN sample must be rejected");
 
     assert_eq!(
         std::fs::read(&target).expect("read the older target"),
@@ -353,8 +378,14 @@ fn e2e_encode_creates_no_folder_for_a_rejected_input() {
     let missing = dir.path().join("missing");
     let target = missing.join("restored.wav");
 
-    encode(&tone_with(0, 1, f32::NAN), &target, OutputFormat::Wav)
-        .expect_err("a NaN sample must be rejected");
+    encode(
+        &tone_with(0, 1, f32::NAN),
+        &target,
+        OutputFormat::Wav,
+        None,
+        None,
+    )
+    .expect_err("a NaN sample must be rejected");
 
     assert!(!missing.exists(), "a rejected encode must create no folder");
 }
@@ -371,7 +402,7 @@ fn e2e_encode_rejects_an_unsupported_sample_rate() {
         ] {
             let target = dir.join(&format!("{rate}-{name}"));
             let source = AudioBuffer::new(rate, stereo_tone(44_100, 1_024));
-            let error = encode(&source, &target, format)
+            let error = encode(&source, &target, format, None, None)
                 .expect_err("a rate other than 44100 must be rejected");
             assert!(error.to_string().contains("44100"), "rate {rate}: {error}");
             assert!(!target.exists(), "rate {rate}: no target may remain");
@@ -394,7 +425,8 @@ fn e2e_encode_rejects_an_empty_buffer() {
     ] {
         let target = dir.join(name);
         let source = AudioBuffer::new(44_100, vec![Vec::new(), Vec::new()]);
-        let error = encode(&source, &target, format).expect_err("an empty buffer must be rejected");
+        let error = encode(&source, &target, format, None, None)
+            .expect_err("an empty buffer must be rejected");
         assert!(error.to_string().contains("no frames"), "{name}: {error}");
         assert!(
             !target.exists(),
@@ -420,9 +452,13 @@ fn e2e_encode_cancel_publishes_nothing_for_every_format() {
         (OutputFormat::Opus, "cancelled.opus"),
     ] {
         let target = dir.join(name);
-        let result = encode_with_cancel(&source, &target, format, &cancel)
+        let (result, unsupported) = encode(&source, &target, format, None, Some(&cancel))
             .unwrap_or_else(|error| panic!("encode {name}: {error}"));
         assert_eq!(result, EncodeResult::Cancelled, "{name}");
+        assert!(
+            unsupported.is_empty(),
+            "{name}: a cancel reports no lost field"
+        );
         assert!(
             !target.exists(),
             "{name}: a cancelled encode publishes no target"
@@ -444,7 +480,7 @@ fn e2e_encode_cancel_keeps_an_older_target() {
 
     let source = AudioBuffer::new(44_100, stereo_tone(44_100, 44_100));
     let cancel = AtomicBool::new(true);
-    let result = encode_with_cancel(&source, &target, OutputFormat::Flac, &cancel)
+    let (result, _) = encode(&source, &target, OutputFormat::Flac, None, Some(&cancel))
         .expect("a cancelled encode is not an error");
 
     assert_eq!(result, EncodeResult::Cancelled);
@@ -468,13 +504,44 @@ fn e2e_encode_without_cancel_publishes_the_target() {
     let target = dir.join("restored.wav");
     let cancel = AtomicBool::new(false);
 
-    let result =
-        encode_with_cancel(&source, &target, OutputFormat::Wav, &cancel).expect("encode WAV");
+    let (result, _) =
+        encode(&source, &target, OutputFormat::Wav, None, Some(&cancel)).expect("encode WAV");
 
     assert!(matches!(result, EncodeResult::Complete(_)), "{result:?}");
     assert!(target.exists(), "a completed encode publishes the target");
     assert_eq!(
         directory_entries(dir.path()),
         vec!["restored.wav".to_string()]
+    );
+}
+
+/// Ticket 43: a cancel with tags publishes nothing and leaves no file.
+#[test]
+fn e2e_encode_with_a_cancel_flag_and_tags_publishes_nothing() {
+    let dir = TempDir::new("melomae-encode-tags-cancel");
+    let source = AudioBuffer::new(44_100, stereo_tone(44_100, 4_096));
+    let cancel = AtomicBool::new(true);
+    let tags = TagSet::default();
+    for (format, name) in [
+        (OutputFormat::Flac, "cancelled.flac"),
+        (OutputFormat::Wav, "cancelled.wav"),
+        (OutputFormat::Opus, "cancelled.opus"),
+    ] {
+        let target = dir.join(name);
+        let (result, unsupported) = encode(&source, &target, format, Some(&tags), Some(&cancel))
+            .expect("a cancelled encode is not an error");
+        assert_eq!(result, EncodeResult::Cancelled, "{name}");
+        assert!(
+            unsupported.is_empty(),
+            "{name}: a cancel reports no lost field"
+        );
+        assert!(
+            !target.exists(),
+            "{name}: a cancelled encode publishes no target"
+        );
+    }
+    assert!(
+        directory_entries(dir.path()).is_empty(),
+        "a cancelled encode leaves no temporary file"
     );
 }

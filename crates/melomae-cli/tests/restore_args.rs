@@ -40,7 +40,13 @@ fn restore_help_lists_the_options() {
     let output = run(&["restore", "--help"]);
     assert!(output.status.success(), "restore --help must succeed");
     let text = String::from_utf8_lossy(&output.stdout);
-    for option in ["--format", "--device", "--model", "--onnxruntime"] {
+    for option in [
+        "--format",
+        "--device",
+        "--chunk-seconds",
+        "--model",
+        "--onnxruntime",
+    ] {
         assert!(text.contains(option), "the help must list {option}: {text}");
     }
     assert!(text.contains("flac"), "flac is the default format: {text}");
@@ -89,6 +95,64 @@ fn restore_rejects_an_unknown_format_with_a_usage_error() {
         stderr.contains("mp3"),
         "the error must name the value: {stderr}"
     );
+}
+
+/// Ticket 47: a `--chunk-seconds` value outside the chunk limits is a clap
+/// usage error, exit 2, and the message names the range. The limits are the
+/// chunk budget minimum and maximum of 4 and 30 seconds.
+#[test]
+fn restore_rejects_a_chunk_seconds_outside_the_limits() {
+    for value in [
+        "120", "30.1", "3.9", "0", "-1", "NaN", "inf", "-inf", "6,5", "",
+    ] {
+        let flag = format!("--chunk-seconds={value}");
+        let output = run(&["restore", "in.wav", "out.flac", &flag]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{value} must be a usage error: {stderr}"
+        );
+        assert!(
+            stderr.contains("between 4 and 30"),
+            "{value}: the error must name the range: {stderr}"
+        );
+        let first_line = stderr.lines().next().unwrap_or_default();
+        assert_eq!(
+            first_line.matches("--chunk-seconds").count(),
+            1,
+            "{value}: the flag must appear once in the first line: {stderr}"
+        );
+    }
+}
+
+/// Ticket 47: values at both bounds pass parsing. The run then stops at the
+/// missing model file with exit 1, past the argument check.
+#[test]
+fn restore_accepts_chunk_seconds_at_both_bounds() {
+    for value in ["4", "30"] {
+        let flag = format!("--chunk-seconds={value}");
+        let output = run(&[
+            "restore",
+            "in.wav",
+            "out.flac",
+            &flag,
+            "--model",
+            "no-such-model.onnx",
+            "--onnxruntime",
+            an_existing_file().to_str().unwrap(),
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{value} must pass parsing and stop at the model: {stderr}"
+        );
+        assert!(
+            stderr.contains("no-such-model.onnx"),
+            "{value}: the run must reach the model check: {stderr}"
+        );
+    }
 }
 
 /// Both positional paths are required.

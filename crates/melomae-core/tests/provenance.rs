@@ -127,7 +127,7 @@ fn other_fields(tags: &TagSet) -> Vec<(String, String)> {
 /// lofty's own Vorbis writer, so the fixture does not depend on the code under test.
 fn source_with_history(dir: &Path) -> PathBuf {
     let source = dir.join("source.flac");
-    encode(&audio(), &source, OutputFormat::Flac).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Flac, None, None).expect("encode the source");
     let mut comments = VorbisComments::new();
     comments.push("TITLE".to_string(), TITLE.to_string());
     comments.push("COMMENT".to_string(), USER_COMMENT.to_string());
@@ -147,7 +147,7 @@ fn provenance_reads_back_and_parses_in_every_output_format() {
         provenance::stamp(&mut tags, &value, format);
         let output = dir.path().join(format!("out.{extension}"));
         let (_, unsupported) =
-            encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+            encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
         assert!(
             unsupported.is_empty(),
             "{extension}: the provenance field must fit: {unsupported:?}"
@@ -236,9 +236,9 @@ fn provenance_never_changes_a_user_comment_or_any_other_field() {
             "{extension}: the stamp changes only the provenance field"
         );
         let plain = dir.path().join(format!("plain.{extension}"));
-        encode_with_tags(&audio(), &plain, format, Some(&source_tags)).expect("encode plain");
+        encode(&audio(), &plain, format, Some(&source_tags), None).expect("encode plain");
         let stamped = dir.path().join(format!("stamped.{extension}"));
-        encode_with_tags(&audio(), &stamped, format, Some(&tags)).expect("encode stamped");
+        encode(&audio(), &stamped, format, Some(&tags), None).expect("encode stamped");
         let written = other_fields(&read_tags(&stamped).expect("read the stamped tags"));
         assert_eq!(
             written,
@@ -308,7 +308,7 @@ fn provenance_history_row_holds_the_input_sha256() {
 /// ID3 writer, so the fixture does not depend on the code under test.
 fn wav_source_with_lowercase_field(dir: &Path) -> PathBuf {
     let source = dir.join("lowercase.wav");
-    encode(&audio(), &source, OutputFormat::Wav).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Wav, None, None).expect("encode the source");
     let mut file = fs::File::open(&source).expect("open the WAV source");
     let wav = lofty::iff::wav::WavFile::read_from(&mut file, ParseOptions::new())
         .expect("read the WAV source");
@@ -323,7 +323,7 @@ fn wav_source_with_lowercase_field(dir: &Path) -> PathBuf {
 /// Vorbis writer, so the fixture does not depend on the code under test.
 fn flac_source_with_lowercase_field(dir: &Path) -> PathBuf {
     let source = dir.join("lowercase.flac");
-    encode(&audio(), &source, OutputFormat::Flac).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Flac, None, None).expect("encode the source");
     let mut comments = VorbisComments::new();
     comments.push(LOWERCASE_FIELD.to_string(), EARLIER.to_string());
     comments
@@ -349,7 +349,7 @@ fn provenance_fields(tags: &TagSet) -> Vec<(String, Vec<String>)> {
 fn a_failed_decode_carries_the_input_hash() {
     let dir = TempDir::new("melomae-provenance-failed-hash");
     let input = dir.path().join("truncated.wav");
-    encode(&audio(), &input, OutputFormat::Wav).expect("encode the input");
+    encode(&audio(), &input, OutputFormat::Wav, None, None).expect("encode the input");
     let bytes = fs::read(&input).expect("read the input");
     let truncated = &bytes[..bytes.len() / 2];
     fs::write(&input, truncated).expect("truncate the input");
@@ -460,7 +460,7 @@ fn fields_named(tags: &TagSet, name: &str) -> Vec<(String, Vec<String>)> {
 /// second, written with lofty's own ID3 writer.
 fn wav_source_with_both_case_fields(dir: &Path) -> PathBuf {
     let source = dir.join("both-cases.wav");
-    encode(&audio(), &source, OutputFormat::Wav).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Wav, None, None).expect("encode the source");
     let mut file = fs::File::open(&source).expect("open the WAV source");
     let wav = lofty::iff::wav::WavFile::read_from(&mut file, ParseOptions::new())
         .expect("read the WAV source");
@@ -478,7 +478,7 @@ fn wav_source_with_both_case_fields(dir: &Path) -> PathBuf {
 /// name second, written with lofty's own Vorbis writer.
 fn flac_source_with_both_case_fields(dir: &Path) -> PathBuf {
     let source = dir.join("both-cases.flac");
-    encode(&audio(), &source, OutputFormat::Flac).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Flac, None, None).expect("encode the source");
     let mut comments = VorbisComments::new();
     comments.push(FIELD.to_string(), EARLIER.to_string());
     comments.push(LOWERCASE_FIELD.to_string(), SECOND.to_string());

@@ -17,16 +17,18 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 use melomae_core::decode::{decode_file, AudioBuffer};
-use melomae_core::encode::{encode_with_cancel, EncodeResult, OutputFormat as EncodeFormat};
+use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, host_available_bytes,
-    predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget, FileShape,
+    predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget, FileShape, MAX_CHUNK_SECONDS,
+    MIN_CHUNK_SECONDS,
 };
 use melomae_core::inference::{
     cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
     restore_on_device, BackendOpener, Device as CoreDevice, Fallback, InferenceError,
     RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
 };
+use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
 /// The output format of a restore (SRS §7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -180,7 +182,7 @@ pub struct RestoreArgs {
     /// The chunk duration in seconds. Overrides the memory-driven choice, so a
     /// measurement or a test can fix the chunk settings. The app always lets the
     /// chooser decide (SRS §6.4).
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_chunk_seconds)]
     pub chunk_seconds: Option<f64>,
     /// The Apollo ONNX model. Defaults to `apollo.onnx` beside the executable.
     #[arg(long, value_name = "PATH")]
@@ -224,15 +226,18 @@ impl ChunkChoice {
             Self::Chosen(budget) => budget.to_string(),
             Self::Fixed(seconds) => {
                 let reserve = file_reserve_bytes(shape);
-                // The memory fit takes whole seconds, so the line rounds the fixed chunk to one.
+                // The memory fit takes whole seconds, so the peak describes the
+                // rounded chunk. The line names that chunk and keeps the fixed value.
                 let peak = match device {
                     CoreDevice::Gpu => predicted_gpu_peak_bytes,
                     _ => predicted_peak_bytes,
                 };
-                let predicted = peak(seconds.round() as u64);
+                let rounded = seconds.round() as u64;
+                let predicted = peak(rounded);
                 format!(
-                    "chunk {seconds}s: reserve {reserve} bytes, predicted inference peak \
-                     {predicted} bytes, total {} bytes, fixed by --chunk-seconds",
+                    "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
+                     {predicted} bytes for the {rounded} s chunk, total {} bytes, \
+                     fixed by --chunk-seconds ({seconds}s)",
                     reserve + predicted
                 )
             }
@@ -240,17 +245,57 @@ impl ChunkChoice {
     }
 }
 
+/// The error for a `--chunk-seconds` value outside the chunk limits.
+///
+/// The value must be finite and between [`MIN_CHUNK_SECONDS`] and
+/// [`MAX_CHUNK_SECONDS`] seconds, with both bounds included. The message names
+/// the range.
+fn chunk_override_error(seconds: f64) -> Option<String> {
+    if seconds.is_finite()
+        && (MIN_CHUNK_SECONDS as f64) <= seconds
+        && seconds <= (MAX_CHUNK_SECONDS as f64)
+    {
+        None
+    } else {
+        Some(format!(
+            "must be a number between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
+             seconds, got {seconds}"
+        ))
+    }
+}
+
+/// Parse a `--chunk-seconds` value for clap.
+///
+/// The parser rejects a value outside the chunk limits. The run stops with a
+/// usage error before it reads an input or loads the model.
+fn parse_chunk_seconds(value: &str) -> Result<f64, String> {
+    let seconds: f64 = value.parse().map_err(|_| {
+        format!(
+            "must be a number between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
+             seconds, got {value}"
+        )
+    })?;
+    match chunk_override_error(seconds) {
+        Some(error) => Err(error),
+        None => Ok(seconds),
+    }
+}
+
 /// The chunk a run uses: the caller's fixed value, or the chooser's pick.
 ///
 /// `choose` is the free-memory chooser. It runs only when `--chunk-seconds` is absent, so a
 /// fixed chunk cannot fail from the machine's free memory. Test 46 passes its own budget
-/// instead of reading the machine's memory.
+/// instead of reading the machine's memory. A fixed value outside the chunk limits is an
+/// error, and the chooser does not run for it.
 fn chunk_choice(
     override_seconds: Option<f64>,
     choose: impl FnOnce() -> Result<ChunkBudget, InferenceError>,
 ) -> Result<ChunkChoice, InferenceError> {
     match override_seconds {
-        Some(seconds) => Ok(ChunkChoice::Fixed(seconds)),
+        Some(seconds) => match chunk_override_error(seconds) {
+            Some(error) => Err(InferenceError::Settings(format!("--chunk-seconds {error}"))),
+            None => Ok(ChunkChoice::Fixed(seconds)),
+        },
         None => choose().map(ChunkChoice::Chosen),
     }
 }
@@ -339,6 +384,11 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     let audio = decode_file(&args.input).map_err(|error| stage_error(error.to_string()))?;
     check_cancelled()?;
 
+    // Read the source tags before the model runs. A source whose tags cannot be
+    // read fails here. It must not give an untagged output after a full restore.
+    let tags = source_tags(&args.input).map_err(stage_error)?;
+    check_cancelled()?;
+
     let shape = FileShape {
         frames: audio.frames() as u64,
         channels: audio.channel_count() as u64,
@@ -416,11 +466,24 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         RestoreOutcome::Complete(restored) => AudioBuffer::new(audio.sample_rate(), restored),
     };
 
-    match encode_with_cancel(&restored, &args.output, args.format.as_encode(), &CANCELLED)
-        .map_err(|error| Failure::Message(error.to_string()))?
-    {
+    let (result, unsupported) = encode(
+        &restored,
+        &args.output,
+        args.format.as_encode(),
+        Some(&tags),
+        Some(&CANCELLED),
+    )
+    .map_err(|error| Failure::Message(error.to_string()))?;
+    match result {
         EncodeResult::Cancelled => Err(Failure::Cancelled),
         EncodeResult::Complete(outcome) => {
+            // SRS §5.5: name each field that the output format cannot hold.
+            for field in &unsupported {
+                eprintln!(
+                    "melomae-cli: the {} output cannot hold the tag field {field}",
+                    args.format.label()
+                );
+            }
             // SRS §7.4: report how many samples the integer format clamped.
             if args.format.as_encode().is_integer() && outcome.clamped > 0 {
                 eprintln!("melomae-cli: clamped {} samples", outcome.clamped);
@@ -446,6 +509,29 @@ fn stage_error(message: String) -> Failure {
         Failure::Cancelled
     } else {
         Failure::Message(message)
+    }
+}
+
+/// The tags of the source file.
+///
+/// The core reader tries the type from the content of the file first.
+/// It tries the type from the name of the file second. A known container with
+/// unreadable tags gives a typed failure. The run writes no output in that
+/// case. A container with no reader in this stack, such as WebM, gives an
+/// empty set. The restore still runs. One stderr line says that the tags were
+/// not copied, so the loss is not silent.
+fn source_tags(input: &Path) -> Result<TagSet, String> {
+    match read_tags(input) {
+        Ok(tags) => Ok(tags),
+        Err(error) if error.kind() == TagErrorKind::NoReader => {
+            eprintln!(
+                "melomae-cli: the tags of {} were not copied, because Melomae cannot read \
+                 tags from this kind of file",
+                input.display()
+            );
+            Ok(TagSet::default())
+        }
+        Err(error) => Err(format!("read the tags: {error}")),
     }
 }
 
@@ -775,6 +861,75 @@ mod tests {
             panic!("the chooser must not run for a fixed chunk on any device")
         })
         .expect("a fixed chunk always resolves");
+    }
+
+    #[test]
+    fn a_fixed_chunk_outside_the_limits_is_rejected() {
+        // Ticket 47: NaN, infinity, zero, a negative value, and both sides of
+        // the range fail. The chooser must not run for a rejected override.
+        for seconds in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            3.9,
+            30.1,
+            120.0,
+        ] {
+            let error = chunk_choice(Some(seconds), || {
+                panic!("the chooser must not run for a rejected override")
+            })
+            .expect_err("an out-of-limits chunk must be rejected");
+            assert!(
+                error.to_string().contains("between 4 and 30"),
+                "{seconds}: the error must name the range: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("--chunk-seconds must be a number"),
+                "{seconds}: the settings error must name the flag once: {error}"
+            );
+        }
+
+        for seconds in [4.0, 30.0] {
+            let choice = chunk_choice(Some(seconds), || {
+                panic!("the chooser must not run when --chunk-seconds is given")
+            })
+            .expect("a chunk at a bound must pass");
+            assert_eq!(choice, ChunkChoice::Fixed(seconds));
+        }
+    }
+
+    #[test]
+    fn a_fractional_fixed_chunk_names_the_chunk_its_peak_describes() {
+        // Ticket 60: the peak comes from the rounded whole seconds. The line
+        // must name that chunk, and it must keep the fixed value.
+        let shape = stereo_shape(13);
+        let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Cpu);
+        assert!(
+            line.contains("chunk 7s"),
+            "the line must name the rounded chunk: {line}"
+        );
+        assert!(
+            line.contains(&predicted_peak_bytes(7).to_string()),
+            "the line must name the 7 s CPU peak: {line}"
+        );
+        assert!(
+            line.contains("6.5"),
+            "the line must keep the fixed value: {line}"
+        );
+
+        let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Gpu);
+        assert!(
+            line.contains("chunk 7s"),
+            "the GPU line must name the rounded chunk: {line}"
+        );
+        assert!(
+            line.contains(&predicted_gpu_peak_bytes(7).to_string()),
+            "the line must name the 7 s GPU peak: {line}"
+        );
     }
 
     #[test]

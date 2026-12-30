@@ -74,9 +74,11 @@ fn require_lfs(path: &Path) {
 
 /// Hold the one heavy restore at a time.
 ///
-/// A restore uses several GB, so the parallel test threads would otherwise exhaust the
-/// machine's memory and make the chunk chooser reject a chunk that fits on an idle
-/// machine. The lock keeps one model run at a time.
+/// The lock keeps one model run at a time in this binary. The longest case is
+/// the 17 s golden chunk. It peaks at about 9.9 GB. A second restore beside it
+/// can exhaust the memory of the machine. Every run in this binary passes a
+/// fixed chunk, so no chooser runs here. The reason for the lock is the memory
+/// headroom.
 fn engine_lock() -> MutexGuard<'static, ()> {
     static ENGINE: Mutex<()> = Mutex::new(());
     ENGINE

@@ -6,8 +6,8 @@
 **SRS:** §5
 **Stack:** §G
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30. Base `a31614c691b4584f54da9e4a29331d5272c44e7b` on branch `lane/cli-restore`.
+**Outcome:** DONE, apart from `pnpm verify`. The orchestrator gate owns that box. `encode` in `crates/melomae-core/src/encode/mod.rs` is the one encode entry. It takes `Option<&TagSet>` and `Option<&AtomicBool>` and returns `(EncodeResult, Vec<String>)`. The CLI reads the source tags with `read_tags` after the decode. It passes the tags and the cancel flag to `encode`. It prints one stderr line per field in the returned list. `read_tags` tries the type from the content first and the type from the name second. It gives `TagErrorKind::NoReader` when no tag reader can read tags from this kind of file. It gives `TagErrorKind::Unreadable` when a type was tried and no try worked. The reason comes from the content try. An Ogg file with no Vorbis, Opus, or Speex reader and a Matroska file give NoReader. A damaged Vorbis or Opus comment gives Unreadable. The CLI stops on Unreadable with a `read the tags` message and writes no output. The CLI runs on NoReader with an empty tag set and one stderr line that says Melomae cannot read tags from this kind of file. The CLI does not write the provenance field in this ticket. No test covers the cancel check after the tag write in `encode/mod.rs`. A deterministic test needs a new hook in that path. Present counts at this head: `tag_copy` 50 passed, `encode_formats` 16 passed, `provenance` 4 passed, the CLI unit tests 20 passed, and `restore_args` 14 passed in the build slot. The WebM and Ogg FLAC notice tests pass 2 tests in the heavy slot. The order test fails with the tries swapped (`43-mut-3.txt`). Red first in `43-red-3.txt`. Clippy with `-D warnings` and `cargo fmt --check` pass.
 
 ## Goal
 
@@ -46,9 +46,9 @@ Run the tests. They fail because the CLI writes no tags.
 
 ## Acceptance criteria
 
-- [ ] A CLI restore of the tag fixture keeps its standard fields, its custom fields, and its front cover.
-- [ ] The run prints each field that the output format could not hold.
-- [ ] The new tests failed first for the expected reason, or `Outcome` says why not.
+- [x] A CLI restore of the tag fixture keeps its standard fields, its custom fields, and its front cover.
+- [x] The run prints each field that the output format could not hold.
+- [x] The new tests failed first for the expected reason, or `Outcome` says why not.
 - [ ] `pnpm verify` passes.
 
 ## Verify

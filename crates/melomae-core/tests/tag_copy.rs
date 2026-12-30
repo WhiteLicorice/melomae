@@ -28,8 +28,8 @@ use lofty::tag::TagType;
 use lofty::TextEncoding;
 
 use melomae_core::decode::decode_file;
-use melomae_core::encode::{encode, encode_with_tags, OutputFormat};
-use melomae_core::tag_copy::{read_tags, TagSet};
+use melomae_core::encode::{encode, OutputFormat};
+use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
 use crate::tag_fixtures::{
     expected_manifest, native_keys, native_manifest, native_pairs, source_kind, NativeKind, Source,
@@ -152,7 +152,7 @@ fn e2e_tag_copy_carries_every_field_into_every_output() {
 
         for (format, kind, extension) in OUTPUTS {
             let target = outputs.join(&format!("{family}.{extension}"));
-            let (_, unsupported) = encode_with_tags(&audio, &target, format, Some(&tags))
+            let (_, unsupported) = encode(&audio, &target, format, Some(&tags), None)
                 .unwrap_or_else(|error| panic!("{family} -> {extension}: {error}"));
 
             // The tagged output must still decode.
@@ -198,7 +198,7 @@ fn e2e_tag_copy_maps_standard_fields_and_keeps_the_front_cover() {
 
         for (format, kind, extension) in OUTPUTS {
             let target = outputs.join(&format!("{family}-mapped.{extension}"));
-            let (_, _) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+            let (_, _) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
 
             let written = native_manifest(&target, kind);
             assert!(
@@ -266,7 +266,7 @@ fn picard_label_maps_id3_tpub_into_vorbis() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("label.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let keys = native_keys(&target, kind);
         assert!(
             keys.iter().any(|key| key == "LABEL"),
@@ -280,7 +280,7 @@ fn picard_label_maps_id3_tpub_into_vorbis() {
 
     // And back: the Vorbis LABEL field writes the ID3 TPUB frame.
     let target = outputs.join("label.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_keys(&target, NativeKind::Wav)
             .iter()
@@ -311,7 +311,7 @@ fn picard_release_status_maps_across_the_formats() {
             (OutputFormat::Opus, NativeKind::Opus, "opus"),
         ] {
             let target = outputs.join(&format!("{native_name}.{extension}"));
-            encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+            encode(&audio, &target, format, Some(&tags), None).expect("encode");
             assert!(
                 native_manifest(&target, kind)
                     .contains(&("RELEASESTATUS".to_string(), RELEASE_STATUS.to_string())),
@@ -326,7 +326,7 @@ fn picard_release_status_maps_across_the_formats() {
     let tags = read_tags(&path).expect("read the source tags");
     let audio = decode_file(&path).expect("decode the source");
     let target = outputs.join("status.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     let expected = format!("TXXX:{RELEASE_STATUS_NATIVE}");
     assert!(
         native_keys(&target, NativeKind::Wav).contains(&expected),
@@ -348,7 +348,7 @@ fn picard_script_fits_a_wav_txxx_frame() {
 
         let target = outputs.join(&format!("{family}-script.wav"));
         let (_, unsupported) =
-            encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+            encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
         assert!(
             !unsupported.contains(&"SCRIPT".to_string()),
             "{family}: the script fits a WAV TXXX frame, got {unsupported:?}"
@@ -393,7 +393,7 @@ fn original_year_and_date_stay_separate() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("original.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let written = native_manifest(&target, kind);
         assert!(
             written.contains(&("ORIGINALDATE".to_string(), ORIGINAL_DATE.to_string())),
@@ -407,7 +407,7 @@ fn original_year_and_date_stay_separate() {
 
     let target = outputs.join("original.wav");
     let (_, unsupported) =
-        encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+        encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         unsupported.contains(&"ORIGINALYEAR".to_string()),
         "the WAV output must report the original year, got {unsupported:?}"
@@ -458,7 +458,7 @@ fn picard_encoder_settings_keeps_its_identity_in_every_output() {
 
         for (format, out_kind, extension) in OUTPUTS {
             let target = outputs.join(&format!("{source:?}.{extension}"));
-            let (_, unsupported) = encode_with_tags(&audio, &target, format, Some(&tags))
+            let (_, unsupported) = encode(&audio, &target, format, Some(&tags), None)
                 .unwrap_or_else(|error| panic!("{source:?} -> {extension}: {error}"));
             let keys = native_keys(&target, out_kind);
             let written = native_manifest(&target, out_kind);
@@ -504,7 +504,7 @@ fn two_encoder_settings_values_stay_two_in_vorbis_targets() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("two.{extension}"));
-        let (_, unsupported) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, unsupported) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let written = native_manifest(&target, kind);
         for value in ["Fixture Settings One", "Fixture Settings Two"] {
@@ -535,7 +535,7 @@ fn e2e_tag_copy_reports_a_field_the_target_cannot_hold() {
     // ID3v2 has no frame for the original year, so a WAV output reports it.
     let target = outputs.join("unsupported.wav");
     let (_, unsupported) =
-        encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+        encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         unsupported.contains(&"ORIGINALYEAR".to_string()),
         "the original year must be reported for WAV, got {unsupported:?}"
@@ -553,8 +553,7 @@ fn e2e_tag_copy_reports_a_field_the_target_cannot_hold() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("supported.{extension}"));
-        let (_, unsupported) =
-            encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, unsupported) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             !unsupported.contains(&"ORIGINALYEAR".to_string()),
             "{extension}: the original year is supported"
@@ -683,7 +682,7 @@ fn e2e_tag_copy_writes_no_tag_without_a_tag_set() {
     let audio = decode_file(fixtures.path(Source::Flac)).expect("decode the source");
     let target = outputs.join("untagged.flac");
 
-    melomae_core::encode::encode(&audio, &target, OutputFormat::Flac).expect("encode");
+    melomae_core::encode::encode(&audio, &target, OutputFormat::Flac, None, None).expect("encode");
 
     let written = read_tags(&target).expect("read the output tags");
     assert!(
@@ -716,7 +715,7 @@ fn e2e_tag_copy_outputs_read_back_in_ffprobe() {
         let audio = decode_file(&path).expect("decode the source");
         for (format, _kind, extension) in OUTPUTS {
             let target = outputs.join(&format!("{family}.{extension}"));
-            let (_, _) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+            let (_, _) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
 
             let output = std::process::Command::new(ffprobe())
                 .args([
@@ -1355,7 +1354,7 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("audit.{extension}"));
-        match encode_with_tags(&audio, &target, format, Some(&tags)) {
+        match encode(&audio, &target, format, Some(&tags), None) {
             Ok((_, report)) => measured.push((format, native_pairs(&target, kind), report)),
             Err(error) => failures.push(format!("{format:?} encode failed: {error}")),
         }
@@ -1423,7 +1422,7 @@ fn picard_lyrics_use_the_literal_native_names() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("lyrics.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
         assert!(
             pairs.contains(&("LYRICS".to_string(), LYRICS_TEXT.to_string())),
@@ -1436,7 +1435,7 @@ fn picard_lyrics_use_the_literal_native_names() {
     }
 
     let target = outputs.join("lyrics.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         wav_has_unsynchronized_text(&target, LYRICS_TEXT),
         "the WAV output must keep the USLT frame"
@@ -1447,7 +1446,7 @@ fn picard_lyrics_use_the_literal_native_names() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = outputs.join("lyrics-from-vorbis.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         wav_has_unsynchronized_text(&target, LYRICS_TEXT),
         "a Vorbis LYRICS must write the ID3 USLT frame"
@@ -1473,7 +1472,7 @@ fn picard_initial_key_uses_the_literal_native_names() {
     let audio = decode_file(&path).expect("decode the source");
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("key.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
         if format == OutputFormat::Wav {
             assert!(
@@ -1497,7 +1496,7 @@ fn picard_initial_key_uses_the_literal_native_names() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = outputs.join("key-from-vorbis.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav)
             .contains(&("TKEY".to_string(), KEY_VALUE.to_string())),
@@ -1525,7 +1524,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
     let audio = decode_file(&path).expect("decode the source");
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("bpm-sort.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
         if format == OutputFormat::Wav {
             assert!(
@@ -1564,7 +1563,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = outputs.join(&format!("fractional.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind).contains(&("BPM".to_string(), BPM_FRACTIONAL.to_string())),
             "{extension}: a fractional BPM must keep its exact text"
@@ -1572,7 +1571,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
     }
     let target = outputs.join("fractional.wav");
     let (_, report) =
-        encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+        encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         report.contains(&"BPM".to_string()),
         "a fractional BPM that ID3 cannot hold must be reported, got {report:?}"
@@ -1583,7 +1582,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = outputs.join("sort-from-vorbis.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav)
             .contains(&("TSOC".to_string(), COMPOSER_SORT.to_string())),
@@ -1609,7 +1608,7 @@ fn picard_synchronized_lyrics_stay_separate() {
     let audio = decode_file(&path).expect("decode the source");
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("sylt.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
         assert!(
             !pairs.iter().any(|(key, _)| key == "LYRICS"),
@@ -1721,7 +1720,7 @@ fn assert_license_round_trip(source: &Path, kind: NativeKind, expected: &[&str],
     let outputs = setup::TempDir::new(dir);
     for (format, out_kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("license.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let mut got = native_license_values(&target, out_kind);
         got.sort();
@@ -1759,7 +1758,7 @@ fn picard_recording_id_maps_the_musicbrainz_ufid() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("mb.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind).contains(&(
                 "MUSICBRAINZ_TRACKID".to_string(),
@@ -1769,7 +1768,7 @@ fn picard_recording_id_maps_the_musicbrainz_ufid() {
         );
     }
     let target = dir.join("mb.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         ufid_of(&wav_id3(&target)).is_some_and(
             |(owner, id)| owner == "http://musicbrainz.org" && id == b"audit-recording-id"
@@ -1791,7 +1790,7 @@ fn picard_recording_id_maps_the_musicbrainz_ufid() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("foreign.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             report.contains(&"UFID".to_string()),
             "{extension}: a foreign UFID must be named, got {report:?}"
@@ -1804,7 +1803,7 @@ fn picard_recording_id_maps_the_musicbrainz_ufid() {
         );
     }
     let target = dir.join("foreign.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         ufid_of(&wav_id3(&target))
             .is_some_and(|(owner, id)| owner == FOREIGN_UFID_OWNER && id == b"audit-owner-id"),
@@ -1832,14 +1831,14 @@ fn picard_website_maps_the_woar_frame() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("website.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind).contains(&("WEBSITE".to_string(), WEBSITE_URL.to_string())),
             "{extension}: WOAR must become the Vorbis WEBSITE key"
         );
     }
     let target = dir.join("website.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         has_url(&wav_id3(&target), "WOAR", WEBSITE_URL),
         "the WAV output must keep the WOAR frame"
@@ -1851,7 +1850,7 @@ fn picard_website_maps_the_woar_frame() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = dir.join("website-from-vorbis.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         has_url(&wav_id3(&target), "WOAR", WEBSITE_URL),
         "a Vorbis WEBSITE must write the ID3 WOAR frame"
@@ -1879,14 +1878,14 @@ fn picard_license_maps_wcop_and_txxx() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("wcop.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind).contains(&("LICENSE".to_string(), LICENSE_URL.to_string())),
             "{extension}: WCOP must become the Vorbis LICENSE key"
         );
     }
     let target = dir.join("wcop.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         has_url(&wav_id3(&target), "WCOP", LICENSE_URL),
         "the WAV output must keep the WCOP frame"
@@ -1904,14 +1903,14 @@ fn picard_license_maps_wcop_and_txxx() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("txxx.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind).contains(&("LICENSE".to_string(), LICENSE_URL.to_string())),
             "{extension}: TXXX:LICENSE must become the Vorbis LICENSE key"
         );
     }
     let target = dir.join("txxx.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         has_url(&wav_id3(&target), "WCOP", LICENSE_URL),
         "a URL license must write the WCOP frame in WAV"
@@ -1923,7 +1922,7 @@ fn picard_license_maps_wcop_and_txxx() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = dir.join("text.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav)
             .contains(&("TXXX:LICENSE".to_string(), LICENSE_TEXT.to_string())),
@@ -1986,7 +1985,7 @@ fn picard_movement_maps_mvin() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("pair.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
         assert!(
             pairs.contains(&("MOVEMENT".to_string(), "2".to_string()))
@@ -1995,7 +1994,7 @@ fn picard_movement_maps_mvin() {
         );
     }
     let target = dir.join("pair.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav).contains(&("MVIN".to_string(), "2/5".to_string())),
         "the WAV output must join the movement back into one MVIN=2/5"
@@ -2009,11 +2008,11 @@ fn picard_movement_maps_mvin() {
     let tags = read_tags(&bare).expect("read the bare tags");
     let audio = decode_file(&bare).expect("decode");
     let target = dir.join("bare.flac");
-    encode_with_tags(&audio, &target, OutputFormat::Flac, Some(&tags)).expect("encode");
+    encode(&audio, &target, OutputFormat::Flac, Some(&tags), None).expect("encode");
     assert!(native_pairs(&target, NativeKind::Flac)
         .contains(&("MOVEMENT".to_string(), "7".to_string())));
     let target = dir.join("bare.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav).contains(&("MVIN".to_string(), "7".to_string())),
         "a bare movement must stay one MVIN=7"
@@ -2031,7 +2030,7 @@ fn picard_movement_maps_mvin() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("bad.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             report.contains(&"MVIN".to_string()),
             "{extension}: a malformed MVIN must be reported, got {report:?}"
@@ -2042,7 +2041,7 @@ fn picard_movement_maps_mvin() {
         );
     }
     let target = dir.join("bad.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav)
             .contains(&("MVIN".to_string(), "not-a-number".to_string())),
@@ -2056,7 +2055,7 @@ fn picard_movement_maps_mvin() {
     let tags = read_tags(&flac).expect("read the FLAC tags");
     let audio = decode_file(&flac).expect("decode the FLAC");
     let target = dir.join("from-vorbis.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         native_pairs(&target, NativeKind::Wav).contains(&("MVIN".to_string(), "3/9".to_string())),
         "Vorbis MOVEMENT/MOVEMENTTOTAL must join into one MVIN=3/9"
@@ -2086,7 +2085,7 @@ fn picard_comment_keeps_the_description() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("plain.{extension}"));
-        encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             native_pairs(&target, kind)
                 .contains(&("COMMENT".to_string(), "Audit comment".to_string())),
@@ -2094,7 +2093,7 @@ fn picard_comment_keeps_the_description() {
         );
     }
     let target = dir.join("plain.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         wav_id3(&target)
             .iter()
@@ -2120,7 +2119,7 @@ fn picard_comment_keeps_the_description() {
         (OutputFormat::Opus, NativeKind::Opus, "opus"),
     ] {
         let target = dir.join(&format!("described.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         assert!(
             report.contains(&"COMM:Audit".to_string()),
             "{extension}: a described COMM must be named, got {report:?}"
@@ -2133,7 +2132,7 @@ fn picard_comment_keeps_the_description() {
         );
     }
     let target = dir.join("described.wav");
-    encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+    encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
         wav_id3(&target)
             .iter()
@@ -2274,8 +2273,7 @@ fn picard_group_b_rows_are_preserved_or_reported() {
             (OutputFormat::Opus, NativeKind::Opus, "opus"),
         ] {
             let target = dir.join(&format!("{}.{extension}", row.label));
-            let (_, report) =
-                encode_with_tags(&audio, &target, format, Some(&tags)).expect("encode");
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
             let pairs = native_pairs(&target, kind);
             let preserved = row
                 .vorbis
@@ -2300,7 +2298,7 @@ fn picard_group_b_rows_are_preserved_or_reported() {
         }
 
         let target = dir.join(&format!("{}.wav", row.label));
-        encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode WAV");
+        encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
         if native_id == "TXXX" {
             assert!(
                 wav_id3(&target).iter().any(|frame| matches!(frame, Frame::UserText(text)
@@ -2552,7 +2550,7 @@ fn override_text_values_all_survive_in_every_output() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("override.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         for (key, id3_key) in OVERRIDE_TEXT_ROWS {
             let want = native_field_values(&source, NativeKind::Flac, key, id3_key);
@@ -2595,7 +2593,7 @@ fn generic_text_values_survive_or_are_reported() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("generic.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         for (key, id3_key) in rows {
             let want = native_field_values(&source, NativeKind::Flac, key, id3_key);
@@ -2644,7 +2642,7 @@ fn website_values_all_survive_in_every_output() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("website.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         if format == OutputFormat::Wav {
             let urls = raw_id3_urls(&target, "WOAR");
@@ -2716,7 +2714,7 @@ fn an_mp3_two_woar_frames_are_reported_or_survive() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("woar.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let got = native_field_values(&target, kind, "WEBSITE", "WOAR");
         let reported = report.iter().any(|name| name == "WEBSITE");
@@ -2749,7 +2747,7 @@ fn movement_values_survive_or_are_reported() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("movement.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let pairs = native_pairs(&target, kind);
         if format == OutputFormat::Wav {
@@ -2801,7 +2799,7 @@ fn license_matrix_keeps_every_value() {
         });
         let wav = dir.join("s.wav");
         let audio = decode_file(&mp3).expect("decode the MP3");
-        encode(&audio, &wav, OutputFormat::Wav).expect("encode the WAV");
+        encode(&audio, &wav, OutputFormat::Wav, None, None).expect("encode the WAV");
         let mut tag = Id3v2Tag::new();
         tag.insert_user_text("LICENSE".to_string(), values.join("\0"));
         tag.save_to_path(&wav, WriteOptions::default())
@@ -2825,7 +2823,7 @@ fn license_matrix_keeps_every_value() {
             let audio = decode_file(source).expect("decode the license source");
             for (format, out_kind, extension) in OUTPUTS {
                 let target = dir.join(&format!("{kind:?}.{extension}"));
-                let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+                let (_, report) = encode(&audio, &target, format, Some(&tags), None)
                     .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
                 let got = native_license_values_of(&target, out_kind);
                 if got != want {
@@ -2860,7 +2858,7 @@ fn wav_mixed_license_frames_keep_every_value() {
     write_id3(&mp3, |_| {});
     let wav = dir.join("s.wav");
     let audio = decode_file(&mp3).expect("decode the MP3");
-    encode(&audio, &wav, OutputFormat::Wav).expect("encode the WAV");
+    encode(&audio, &wav, OutputFormat::Wav, None, None).expect("encode the WAV");
     let mut native = Id3v2Tag::new();
     native.insert(Frame::Url(UrlLinkFrame::new(
         FrameId::Valid("WCOP".into()),
@@ -2884,7 +2882,7 @@ fn wav_mixed_license_frames_keep_every_value() {
     let tags = read_tags(&wav).expect("read the WAV tags");
     for (format, kind, extension) in OUTPUTS {
         let target = dir.join(&format!("out.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         assert_eq!(
             native_license_values_of(&target, kind),
@@ -2909,7 +2907,7 @@ fn the_write_check_reports_a_value_the_wav_writer_drops() {
     let outputs = setup::TempDir::new("melomae-write-check");
     let target = outputs.join("movement.wav");
     let (_, report) =
-        encode_with_tags(&audio, &target, OutputFormat::Wav, Some(&tags)).expect("encode the WAV");
+        encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode the WAV");
     assert!(
         report.contains(&"MOVEMENT".to_string()),
         "the write check must name the movement field, got {report:?}"
@@ -2969,7 +2967,7 @@ fn distinct_custom_descriptions_remain_distinct() {
     let mut failures = Vec::new();
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("out.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         for (name, value) in fields {
             let got = custom_values(&target, kind, name);
@@ -2984,7 +2982,7 @@ fn distinct_custom_descriptions_remain_distinct() {
 
     // The target can hold the four descriptions: write them into a WAV with a native writer.
     let control = outputs.join("control.wav");
-    encode(&audio, &control, OutputFormat::Wav).expect("encode the control WAV");
+    encode(&audio, &control, OutputFormat::Wav, None, None).expect("encode the control WAV");
     let mut id3 = Id3v2Tag::new();
     for (name, value) in fields {
         id3.insert_user_text(name.to_string(), value.to_string());
@@ -3024,7 +3022,7 @@ fn case_and_invalid_custom_names_are_kept_or_reported() {
     let outputs = setup::TempDir::new("melomae-custom-case-out");
     for (format, kind, extension) in OUTPUTS {
         let target = outputs.join(&format!("out.{extension}"));
-        let (_, report) = encode_with_tags(&audio, &target, format, Some(&tags))
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         assert_eq!(
             custom_values(&target, kind, "MixedName"),
@@ -3045,4 +3043,368 @@ fn case_and_invalid_custom_names_are_kept_or_reported() {
             );
         }
     }
+}
+
+/// Ticket 43 fix: write one tagged file with the pinned ffmpeg. The title is a
+/// standard field. The custom field crosses in formats that hold it.
+fn ffmpeg_tagged(dir: &setup::TempDir, name: &str, codec_args: &[&str]) -> std::path::PathBuf {
+    let out = dir.join(name);
+    let output = std::process::Command::new(setup::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+        ])
+        .args([
+            "-metadata",
+            "title=ProbeTitle",
+            "-metadata",
+            "MYCUSTOM=probevalue",
+        ])
+        .args(codec_args)
+        .arg(&out)
+        .output()
+        .expect("run the pinned ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// The standard text values of a tag set.
+fn standard_texts(tags: &TagSet) -> Vec<String> {
+    tags.standard()
+        .iter()
+        .filter_map(|item| item.value().text().map(str::to_string))
+        .collect()
+}
+
+/// Ticket 43 fix: a tagged AIFF file under an unknown name gives its tags.
+/// The name `.bin` gives no type in the extension table.
+/// The old extension reader fails this case.
+#[test]
+fn read_tags_uses_content_for_a_tagged_aiff_named_bin() {
+    let dir = setup::TempDir::new("melomae-tag-aif");
+    let source = ffmpeg_tagged(&dir, "tone.bin", &["-f", "aiff", "-c:a", "pcm_s16be"]);
+    let tags = read_tags(&source).unwrap_or_else(|error| panic!("read the AIFF: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the AIFF title must be read, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix: a tagged M4A file under an unknown name gives its tags.
+/// The name `.bin` gives no type in the extension table.
+/// The old extension reader fails this case.
+#[test]
+fn read_tags_uses_content_for_a_tagged_m4a_named_bin() {
+    let dir = setup::TempDir::new("melomae-tag-mp4name");
+    let source = ffmpeg_tagged(&dir, "tone.m4a", &["-c:a", "aac", "-b:a", "192k"]);
+    let renamed = dir.join("tone-as.bin");
+    std::fs::copy(&source, &renamed).expect("copy the M4A");
+    let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read the M4A: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must be read, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix: a tagged Ogg file named `.oga` gives its tags.
+#[test]
+fn read_tags_uses_content_for_a_tagged_ogg_named_oga() {
+    let dir = setup::TempDir::new("melomae-tag-oga");
+    let source = ffmpeg_tagged(&dir, "tone.oga", &["-c:a", "libvorbis", "-q:a", "6"]);
+    let tags = read_tags(&source).unwrap_or_else(|error| panic!("read the OGA: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the Ogg title must be read, got {:?}",
+        standard_texts(&tags)
+    );
+    let custom: Vec<&str> = tags
+        .custom()
+        .iter()
+        .filter(|field| field.name() == "MYCUSTOM")
+        .flat_map(|field| field.values().iter().map(String::as_str))
+        .collect();
+    assert_eq!(custom, vec!["probevalue"], "the custom field must be read");
+}
+
+/// Ticket 43 fix: a tagged FLAC file with a wrong extension gives its tags.
+/// Content decides, not the file name.
+#[test]
+fn read_tags_uses_content_for_a_tagged_flac_with_a_wrong_extension() {
+    let dir = setup::TempDir::new("melomae-tag-flacname");
+    let source = ffmpeg_tagged(&dir, "tone.flac", &["-c:a", "flac"]);
+    for name in ["tone-as.mp3", "tone-as.bin"] {
+        let renamed = dir.join(name);
+        std::fs::copy(&source, &renamed).expect("copy the FLAC");
+        let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read {name}: {error}"));
+        assert!(
+            standard_texts(&tags)
+                .iter()
+                .any(|text| text == "ProbeTitle"),
+            "{name}: the title must be read, got {:?}",
+            standard_texts(&tags)
+        );
+        let custom: Vec<&str> = tags
+            .custom()
+            .iter()
+            .filter(|field| field.name() == "MYCUSTOM")
+            .flat_map(|field| field.values().iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            custom,
+            vec!["probevalue"],
+            "{name}: the custom field must be read"
+        );
+    }
+}
+
+/// Ticket 43 fix: write a WAV that decodes but whose ID3 chunk no tag reader
+/// can parse. The chunk holds an ID3v2 header with an invalid version.
+fn wav_with_unreadable_tags(path: &Path) {
+    let plain = path.with_extension("plain.wav");
+    common::write_wav_f32(&plain, 44_100, &[common::sine(44_100, 220.0, 0.4, 44_100)]);
+    let wav = std::fs::read(&plain).expect("read the plain WAV");
+    assert!(
+        wav.starts_with(b"RIFF"),
+        "the plain WAV must start with RIFF"
+    );
+
+    let mut id3 = Vec::new();
+    id3.extend_from_slice(b"ID3");
+    id3.extend_from_slice(&[0xff, 0xff, 0x00]);
+    id3.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+    let mut corrupt = Vec::new();
+    corrupt.extend_from_slice(&wav[..12]);
+    corrupt.extend_from_slice(b"ID3 ");
+    corrupt.extend_from_slice(&(id3.len() as u32).to_le_bytes());
+    corrupt.extend_from_slice(&id3);
+    if id3.len() % 2 == 1 {
+        corrupt.push(0);
+    }
+    corrupt.extend_from_slice(&wav[12..]);
+    let riff_size = (corrupt.len() - 8) as u32;
+    corrupt[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(path, &corrupt).expect("write the WAV with unreadable tags");
+}
+
+/// Ticket 43 fix: a damaged tag in a known container fails under an unlisted
+/// extension too. Content still names the container.
+#[test]
+fn read_tags_rejects_a_damaged_tag_under_an_unlisted_extension() {
+    let dir = setup::TempDir::new("melomae-tag-damaged-bin");
+    let source = dir.join("corrupt.bin");
+    wav_with_unreadable_tags(&source);
+    let error = read_tags(&source).expect_err("a damaged tag must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::Unreadable,
+        "a damaged tag in a known container must be Unreadable: {error}"
+    );
+    assert!(
+        error.to_string().contains("corrupt.bin"),
+        "the error must name the file: {error}"
+    );
+    assert!(
+        error.to_string().contains("Wav"),
+        "the reason must come from the content type, not the name: {error}"
+    );
+}
+
+/// Ticket 43 fix: a WebM file has no tag reader in this stack.
+/// The read must fail as a distinct case, not as damaged tags.
+/// The reason uses words that are true for every kind with no reader.
+#[test]
+fn read_tags_reports_no_reader_for_a_webm_file() {
+    let dir = setup::TempDir::new("melomae-tag-webm");
+    let source = ffmpeg_tagged(&dir, "tone.webm", &["-c:a", "libopus", "-b:a", "256k"]);
+    let error = read_tags(&source).expect_err("a WebM read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "a container with no reader must be NoReader: {error}"
+    );
+    assert!(
+        error.to_string().contains("tone.webm"),
+        "the error must name the file: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no tag reader can read tags from this kind of file"),
+        "the reason must say that no tag reader can read this kind of file: {error}"
+    );
+}
+
+/// The length of the ID3v2 tag at the start of an MP3 file, header included.
+fn id3v2_total_len(bytes: &[u8]) -> usize {
+    assert!(
+        bytes.starts_with(b"ID3"),
+        "the MP3 must start with an ID3 tag"
+    );
+    let size = ((bytes[6] as usize & 0x7f) << 21)
+        | ((bytes[7] as usize & 0x7f) << 14)
+        | ((bytes[8] as usize & 0x7f) << 7)
+        | (bytes[9] as usize & 0x7f);
+    10 + size
+}
+
+/// Write bytes to a file in `dir` and give its path.
+fn write_file(dir: &setup::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("write the crafted file");
+    path
+}
+
+/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes before its ID3
+/// tag keeps its tags. The content probe searches only 1024 bytes.
+/// The name is the second choice and gives Mpeg for `.mp3`.
+#[test]
+fn read_tags_reads_an_mp3_with_zero_bytes_before_its_id3_tag() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-zeros-before");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let mut crafted = vec![0u8; 4096];
+    crafted.extend_from_slice(&mp3);
+    let path = write_file(&dir, "zeros-before.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the padded MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the padding, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes between the
+/// ID3 tag and the frames keeps its tags.
+#[test]
+fn read_tags_reads_an_mp3_with_zero_bytes_between_the_tag_and_the_frames() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-zeros-between");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let split = id3v2_total_len(&mp3);
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&mp3[..split]);
+    crafted.extend_from_slice(&vec![0u8; 4096]);
+    crafted.extend_from_slice(&mp3[split..]);
+    let path = write_file(&dir, "zeros-between.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the padded MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the padding, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2 (F2): a false ADTS sync between the ID3 tag and
+/// the frames must not stop the read. The name gives Mpeg as a second try.
+#[test]
+fn read_tags_reads_an_mp3_with_a_false_adts_sync_before_the_frames() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-false-sync");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let split = id3v2_total_len(&mp3);
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&mp3[..split]);
+    crafted.extend_from_slice(&[0xff, 0xf1, 0x50, 0x80, 0x00, 0x1f, 0xfc]);
+    crafted.extend_from_slice(&mp3[split..]);
+    let path = write_file(&dir, "false-sync.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the false sync, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2: a FLAC stream in an Ogg container has no reader
+/// in this stack. The name `.ogg` must not turn it into a stop.
+/// The result is NoReader, so the restore runs with its notice line.
+#[test]
+fn read_tags_reports_no_reader_for_an_ogg_flac_file() {
+    let dir = setup::TempDir::new("melomae-tag-ogg-flac");
+    let source = ffmpeg_tagged(&dir, "tone.ogg", &["-f", "ogg", "-c:a", "flac"]);
+    let error = read_tags(&source).expect_err("an Ogg FLAC read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "an Ogg FLAC file must be NoReader: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no tag reader can read tags from this kind of file"),
+        "the reason must say that no tag reader can read this kind of file: {error}"
+    );
+}
+
+/// Ticket 43 fix round 2: a WebM file with a false sync in its first
+/// 1024 bytes reads as NoReader, not as a damaged MPEG or AAC file.
+#[test]
+fn read_tags_reports_no_reader_for_a_webm_file_with_a_false_sync() {
+    let dir = setup::TempDir::new("melomae-tag-webm-sync");
+    let source = ffmpeg_tagged(&dir, "tone.webm", &["-c:a", "libopus", "-b:a", "256k"]);
+    let webm = std::fs::read(&source).expect("read the WebM");
+    assert!(webm.len() > 128, "the WebM must hold past the insert point");
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&webm[..64]);
+    crafted.extend_from_slice(&[0xff, 0xf1, 0x50, 0x80, 0x00, 0x1f, 0xfc]);
+    crafted.extend_from_slice(&webm[64..]);
+    let path = write_file(&dir, "tone-sync.webm", &crafted);
+    let error = read_tags(&path).expect_err("a WebM read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "a WebM file with a false sync must be NoReader: {error}"
+    );
+}
+
+/// Ticket 43 fix round 3, finding N2: the content type gets the first try.
+/// The name type gets the second try.
+/// Both tries fail for a damaged Vorbis comment under the name `.mp3`.
+/// The error reason must come from the content try and must name Vorbis.
+/// A name first order gives the Mpeg reason and fails this test.
+#[test]
+fn read_tags_reports_the_content_reason_for_a_damaged_vorbis_file_named_mp3() {
+    let dir = setup::TempDir::new("melomae-tag-vorbis-order");
+    let source = ffmpeg_tagged(&dir, "tone.ogg", &["-c:a", "libvorbis", "-q:a", "6"]);
+    let mut damaged = std::fs::read(&source).expect("read the Ogg Vorbis file");
+    let marker: [u8; 7] = [0x03, b'v', b'o', b'r', b'b', b'i', b's'];
+    let start = damaged
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("the Vorbis comment packet marker must be present");
+    let vendor_len = start + marker.len();
+    damaged[vendor_len..vendor_len + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let path = write_file(&dir, "damaged-as.mp3", &damaged);
+    let error = read_tags(&path).expect_err("a damaged Vorbis comment must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::Unreadable,
+        "a damaged comment in a known container must be Unreadable: {error}"
+    );
+    assert!(
+        error.to_string().contains("Vorbis"),
+        "the reason must come from the content type and must name Vorbis: {error}"
+    );
 }

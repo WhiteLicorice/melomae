@@ -6,8 +6,8 @@
 **SRS:** §6.4, §12.3
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30. Base `b29cb3c99967a8b94b5b54f9317d7ed5d17642ac` on branch `lane/cli-restore`.
+**Outcome:** DONE, apart from `pnpm verify`. The orchestrator gate owns that box. The `--chunk-seconds` flag now parses through `parse_chunk_seconds` in `crates/melomae-cli/src/restore.rs`. A value outside `MIN_CHUNK_SECONDS..=MAX_CHUNK_SECONDS` (4 to 30 seconds) exits 2 with a message that names the range. The same check rejects NaN, both infinities, zero, and negative values. `chunk_choice` checks the same range for a caller that sets the value without clap. It returns a settings error that names the range. Values at 4 and at 30 pass. The help contract test lists `--chunk-seconds`. Red first in `47-red.txt` at the base: the unit tests showed that 120 and NaN parsed and reached `ChunkChoice::Fixed`. Green in the build slot: the CLI unit tests pass 19 at that commit and 20 at the lane head after ticket 60, and `restore_args` passes 14. Fix round from review R12: each bad value now gives one message with the range and no repeated flag name. A non-number gives the same range message. Exit code stays 2. Clippy with `-D warnings` and `cargo fmt --check` pass.
 
 ## Goal
 
@@ -35,8 +35,8 @@ Keep the user-facing `--chunk-seconds` flag inside the chunk limits and the half
 
 ## Acceptance criteria
 
-- [ ] An override below the minimum or above the maximum exits with a usage error that names the range.
-- [ ] Values at both bounds are accepted.
-- [ ] The help contract test lists `--chunk-seconds`.
-- [ ] The new tests failed first for the expected reason.
+- [x] An override below the minimum or above the maximum exits with a usage error that names the range.
+- [x] Values at both bounds are accepted.
+- [x] The help contract test lists `--chunk-seconds`.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.

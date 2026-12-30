@@ -2374,6 +2374,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "libc",
+ "lofty",
  "melomae-core",
  "same-file",
  "sha2",

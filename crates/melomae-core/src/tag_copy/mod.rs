@@ -11,10 +11,17 @@
 //! the target format cannot hold is never dropped in silence: [`TagSet::unsupported_for`] names it.
 //! [`write_losses`] compares the source with a read-back of the written file, so a value a writer
 //! drops is named too, even when no rule predicted the loss.
+//!
+//! [`read_tags`] determines the container from the content of the file first.
+//! The type from the file name gets one more try when the content gives no
+//! type or its parse fails. A container with no reader in this stack fails as
+//! [`TagErrorKind::NoReader`]. A known container with unreadable tags fails as
+//! [`TagErrorKind::Unreadable`].
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use lofty::config::{ParseOptions, WriteOptions};
@@ -158,13 +165,25 @@ impl TagSet {
     }
 }
 
+/// The class of a tag failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagErrorKind {
+    /// The container is known to this stack. Its tags could not be read.
+    Unreadable,
+    /// The container has no tag reader in this stack.
+    NoReader,
+}
+
 /// An error from reading or writing tags.
 ///
 /// The error always names the file and states the reason, so a caller can report both.
+/// [`TagError::kind`] tells a caller apart a known container with unreadable tags from a
+/// container with no reader in this stack.
 #[derive(Debug)]
 pub struct TagError {
     path: PathBuf,
     reason: String,
+    kind: TagErrorKind,
 }
 
 impl TagError {
@@ -172,7 +191,21 @@ impl TagError {
         Self {
             path: path.to_path_buf(),
             reason: reason.into(),
+            kind: TagErrorKind::Unreadable,
         }
+    }
+
+    fn no_reader(path: &Path, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+            kind: TagErrorKind::NoReader,
+        }
+    }
+
+    /// The class of failure.
+    pub fn kind(&self) -> TagErrorKind {
+        self.kind
     }
 
     /// The file that could not be read or written.
@@ -514,6 +547,12 @@ fn is_valid_vorbis_key(key: &str) -> bool {
 }
 
 /// Read every tag and picture from a file.
+///
+/// The content of the file decides first. The name of the file decides
+/// second, when the content gives no type or its parse fails.
+/// A container with no reader in this stack, such as WebM, fails as
+/// [`TagErrorKind::NoReader`]. A known container with unreadable tags fails
+/// as [`TagErrorKind::Unreadable`].
 pub fn read_tags(path: &Path) -> Result<TagSet, TagError> {
     read_tags_inner(path, None)
 }
@@ -536,6 +575,117 @@ fn file_type_for(format: OutputFormat) -> FileType {
     }
 }
 
+/// The first four bytes of an Ogg stream.
+const OGG_MAGIC: [u8; 4] = *b"OggS";
+
+/// The first four bytes of a Matroska stream, as in WebM.
+const MATROSKA_MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+
+/// The no-reader error for one file.
+fn no_reader_error(path: &Path) -> TagError {
+    TagError::no_reader(path, "no tag reader can read tags from this kind of file")
+}
+
+/// The first bytes of a file, for the container magic check.
+fn first_bytes(path: &Path) -> Result<[u8; 4], TagError> {
+    let mut file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    let mut magic = [0u8; 4];
+    let mut filled = 0;
+    while filled < magic.len() {
+        match file.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(TagError::new(path, error.to_string())),
+        }
+    }
+    Ok(magic)
+}
+
+/// The container type that the content of a file gives, if any.
+fn guess_content_type(path: &Path) -> Result<Option<FileType>, TagError> {
+    let file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    let probe = lofty::probe::Probe::new(BufReader::new(file));
+    let probe = probe
+        .guess_file_type()
+        .map_err(|error| TagError::new(path, error.to_string()))?;
+    Ok(probe.file_type())
+}
+
+/// Read a tagged file with one given type.
+fn read_with_type(path: &Path, file_type: FileType) -> Result<lofty::file::TaggedFile, TagError> {
+    let file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    lofty::probe::Probe::new(BufReader::new(file))
+        .set_file_type(file_type)
+        .read()
+        .map_err(|error| TagError::new(path, error.to_string()))
+}
+
+/// Read with the content type first and the name type second.
+///
+/// Each type gets one try. A type that repeats gets no second try.
+/// The error comes from the first try when no try works.
+/// No type from either source gives [`TagErrorKind::NoReader`].
+fn read_with_tries(
+    path: &Path,
+    content_type: Option<FileType>,
+    name_type: Option<FileType>,
+) -> Result<lofty::file::TaggedFile, TagError> {
+    let mut first_error: Option<TagError> = None;
+    let mut tried: Vec<FileType> = Vec::new();
+    for file_type in [content_type, name_type].into_iter().flatten() {
+        if tried.contains(&file_type) {
+            continue;
+        }
+        tried.push(file_type);
+        match read_with_type(path, file_type) {
+            Ok(tagged) => return Ok(tagged),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Err(no_reader_error(path)),
+    }
+}
+
+/// Read a tagged file by content first and by name second.
+///
+/// The content probe determines the container from the first bytes.
+/// When it gives no type, or its parse fails, the type from the file name
+/// gets one try when it is another type. No type from either source
+/// fails as [`TagErrorKind::NoReader`]. A tried type with no working
+/// parse fails as [`TagErrorKind::Unreadable`].
+///
+/// Two magics need care. A Matroska stream has no reader in this stack,
+/// so it fails as NoReader at once. An Ogg stream has a reader only when
+/// the content gives Vorbis, Opus, or Speex. Any other guess inside an
+/// Ogg stream, such as a false frame sync, means no real reader exists
+/// for the content. That case fails as NoReader at once, so the name
+/// cannot turn it into a stop. A damaged Vorbis or Opus comment goes
+/// through the normal tries and stays Unreadable.
+fn read_by_content(path: &Path) -> Result<lofty::file::TaggedFile, TagError> {
+    let magic = first_bytes(path)?;
+    if magic == MATROSKA_MAGIC {
+        return Err(no_reader_error(path));
+    }
+    let content_type = guess_content_type(path)?;
+    let name_type = FileType::from_path(path);
+    if magic == OGG_MAGIC {
+        return match content_type {
+            Some(FileType::Vorbis | FileType::Opus | FileType::Speex) => {
+                read_with_tries(path, content_type, name_type)
+            }
+            _ => Err(no_reader_error(path)),
+        };
+    }
+    read_with_tries(path, content_type, name_type)
+}
+
 /// Read every tag and picture from a file, with an optional file type when the extension is not
 /// enough.
 fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagError> {
@@ -543,9 +693,7 @@ fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagE
         Some(file_type) => lofty::probe::Probe::open(path)
             .and_then(|probe| probe.set_file_type(file_type).read())
             .map_err(|error| TagError::new(path, error.to_string()))?,
-        None => {
-            lofty::read_from_path(path).map_err(|error| TagError::new(path, error.to_string()))?
-        }
+        None => read_by_content(path)?,
     };
     let file_type = tagged.file_type();
 

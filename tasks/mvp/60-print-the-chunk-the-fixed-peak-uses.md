@@ -6,8 +6,8 @@
 **SRS:** §6, §12
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30. Base `855747597c19a20cec920dda5b35d0bc14db91ba` on branch `lane/cli-restore`.
+**Outcome:** DONE, apart from `pnpm verify`. The orchestrator gate owns that box. `ChunkChoice::describe` in `crates/melomae-cli/src/restore.rs` now prints the rounded whole seconds at the start of the line. It also says that the predicted peak is for that rounded chunk. It keeps the fixed value at the end of the line. At 6.5 seconds the line reads `chunk 7s: reserve ... predicted inference peak 5079987029 bytes for the 7 s chunk, ... fixed by --chunk-seconds (6.5s)`. The peak value did not change. The line now names the chunk that the value describes. Red first in `60-red.txt` at the base: the new unit test found `chunk 6.5s` with the 7-second peak beside it. Green in the build slot: the CLI unit tests pass 20 and `restore_args` passes 14. Green in the heavy slot: `e2e_restore_reports_one_progress_line_per_chunk` passes with the new line. It reads the chunk seconds from the budget line. Clippy with `-D warnings` and `cargo fmt --check` pass.
 
 ## Goal
 
@@ -28,6 +28,6 @@ Make the `chunk budget:` line for a fractional `--chunk-seconds` name the chunk 
 
 ## Acceptance criteria
 
-- [ ] The line for a fractional chunk names the chunk its peak describes.
-- [ ] The new test failed first.
+- [x] The line for a fractional chunk names the chunk its peak describes.
+- [x] The new test failed first.
 - [ ] `cargo test -p melomae-cli` passes.
