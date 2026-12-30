@@ -143,7 +143,9 @@ fn read_float_wav(bytes: &[u8]) -> (u32, usize, Vec<f32>) {
     assert_eq!(bits, 32, "the golden must be 32-bit float");
     let data = data.expect("the golden has a data chunk");
     let samples = data
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     (rate, channels as usize, samples)
