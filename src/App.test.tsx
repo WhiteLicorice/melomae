@@ -47,24 +47,16 @@ describe("App", () => {
 
   beforeEach(() => {
     invokeMock.mockReset();
+    window.location.hash = "";
   });
 
-  it("renders the Melomae title", async () => {
+  it("loads the app state from get_app_state and opens Restore by default", async () => {
     invokeMock.mockResolvedValue(readyState);
     render(<App />);
 
     expect(
-      await screen.findByRole("heading", { name: "Melomae" }),
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
-  });
-
-  it("shows the app state from the get_app_state command", async () => {
-    invokeMock.mockResolvedValue(readyState);
-    render(<App />);
-
-    expect(await screen.findByText("Model ready")).toBeInTheDocument();
-    expect(screen.getByText("Device: auto")).toBeInTheDocument();
-    expect(screen.getByText("Output format: flac")).toBeInTheDocument();
     expect(invokeMock).toHaveBeenCalledWith(
       "get_app_state",
       undefined,

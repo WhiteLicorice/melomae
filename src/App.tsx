@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 
-import "./App.css";
 import type { AppStateView_Serialize, CommandError } from "./bindings";
 import { attachAll, loadAppState } from "./bridge/client";
 import {
@@ -9,6 +8,7 @@ import {
   createBridgeState,
   type BridgeState,
 } from "./bridge/reducer";
+import { AppShell, type RouteId } from "./components/AppShell";
 
 function isCommandError(value: unknown): value is CommandError {
   return (
@@ -20,20 +20,82 @@ function isCommandError(value: unknown): value is CommandError {
   );
 }
 
-function modelLine(state: AppStateView_Serialize): string {
-  if (state.model.state === "ready") {
-    return "Model ready";
+function readHashRoute(): RouteId {
+  const raw = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+  if (
+    raw === "restore" ||
+    raw === "queue" ||
+    raw === "history" ||
+    raw === "settings"
+  ) {
+    return raw;
   }
-  if (state.model.state === "wrong_hash") {
-    return "Model file has the wrong hash";
+  return "restore";
+}
+
+function PlaceholderScreen({
+  title,
+  message,
+}: {
+  title: string;
+  message: string;
+}) {
+  return (
+    <section className="screen" aria-labelledby={`heading-${title.toLowerCase()}`}>
+      <header className="screen-header">
+        <h1 id={`heading-${title.toLowerCase()}`} className="screen-title">
+          {title}
+        </h1>
+      </header>
+      <p className="body-text">{message}</p>
+    </section>
+  );
+}
+
+function renderScreen(route: RouteId) {
+  switch (route) {
+    case "restore":
+      return (
+        <PlaceholderScreen
+          title="Restore"
+          message="This screen is not ready yet. You will add folders, review file measurements, and start restore jobs here."
+        />
+      );
+    case "queue":
+      return (
+        <PlaceholderScreen
+          title="Queue"
+          message="This screen is not ready yet. Running and waiting jobs, progress, and cancel controls will appear here."
+        />
+      );
+    case "history":
+      return (
+        <PlaceholderScreen
+          title="History"
+          message="This screen is not ready yet. Past restores and their details will appear here."
+        />
+      );
+    case "settings":
+      return (
+        <PlaceholderScreen
+          title="Settings"
+          message="This screen is not ready yet. Output, restore, and playback settings will appear here."
+        />
+      );
   }
-  return "Model missing";
 }
 
 function App() {
-  const [appState, setAppState] = useState<AppStateView_Serialize | null>(null);
+  const [route, setRoute] = useState<RouteId>(readHashRoute);
+  const [, setAppState] = useState<AppStateView_Serialize | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
   const [, setBridge] = useState<BridgeState>(createBridgeState);
+
+  useEffect(() => {
+    const onHashChange = () => setRoute(readHashRoute());
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -62,31 +124,24 @@ function App() {
     };
   }, []);
 
+  const handleNavigate = (next: RouteId) => {
+    setRoute(next);
+    window.location.hash = `#/${next}`;
+  };
+
   return (
-    <main className="container">
-      <h1>Melomae</h1>
-      <p>Restore your music collection on your own machine.</p>
+    <AppShell route={route} onNavigate={handleNavigate}>
       {error !== null ? (
-        <div>
-          <p role="alert">{error.message}</p>
-          <details>
-            <summary>Details</summary>
-            <pre>{error.detail}</pre>
+        <div className="panel error-banner" role="alert">
+          <p className="body-text">{error.message}</p>
+          <details className="disclosure">
+            <summary className="disclosure-summary">Details</summary>
+            <pre className="detail-pre mono">{error.detail}</pre>
           </details>
         </div>
-      ) : appState !== null ? (
-        <div>
-          <p>{modelLine(appState)}</p>
-          <p>Device: {appState.device.configured}</p>
-          <p>Output format: {appState.settings.outputFormat}</p>
-          {appState.running !== null ? (
-            <p>{appState.running.kind} running</p>
-          ) : null}
-        </div>
-      ) : (
-        <p>Loading</p>
-      )}
-    </main>
+      ) : null}
+      {renderScreen(route)}
+    </AppShell>
   );
 }
 
