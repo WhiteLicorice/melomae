@@ -6,8 +6,8 @@
 **SRS:** §6
 **Stack:** §C, §J
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30, base `c8ed8e699774cdd09221fd1da82887b11b0b2b43` (task 38 commit), branch `lane/cuda-download`.
+**Outcome:** The core module `crates/melomae-core/src/cuda_download.rs` detects, downloads, verifies, extracts, and caches the pinned set under the consent gate of SRS §11.12. The settings store keeps the consent choice. The API refuses a download without `accepted`. On decline nothing downloads and the outcome reports the CPU. The module exposes the agreement names and links as data for tasks 19 and 25. No UI exists yet. Crate choice: `ureq` 3 with `native-tls-no-default` and the platform root store, plus `zip` 2 with the `deflate` feature only. Reason: the core is synchronous with an `AtomicBool` cancel flag, so a blocking client that streams the body as `Read` fits the restore pipeline. `reqwest` blocking would pull tokio, hyper, and tower into `melomae-core`. The default Rustls setup pulls `webpki-root-certs` under CDLA-Permissive-2.0. That license fails `cargo deny check licenses`, and no allow-list entry was added. Native TLS uses SChannel and the Windows certificate store. The download dependency is Windows-only. The CUDA path is Windows-only today. Red first: the new tests failed with `unresolved import melomae_core::cuda_download` (`.claygo/rep/37-red.txt`). Green: 13 local-server tests pass and 2 lib tests pass, with 2 real cases ignored. `cargo deny check licenses` passes. `tools/generate_notices.py` ran and its output is committed. Detection sits behind `CudaProbe`. The default `NvidiaSmiProbe` fills name and driver version today. The lane A query on `lane/gpu-query` goes in that probe. It must fill `compute_capability` and `free_memory_bytes` for the same device. No second query was written. Real proof on 2026-12-30: `real_download_into_empty_cache` downloaded the six pinned archives (2994373206 bytes in total) into an empty cache at `.claygo/dl/real-cache-g1` and installed 21 libraries. The full cuDNN archive hash matches the task 38 pin. `real_gpu_restore_from_downloaded_cache` then ran a GPU restore on the parity fixture from that cache in a `heavy` slot. It passed. The `pnpm verify` box stays open for the orchestrator gate.
 
 ## Goal
 
@@ -39,8 +39,8 @@ When the machine has a CUDA-capable NVIDIA GPU, the app downloads the CUDA runti
 
 ## Acceptance criteria
 
-- [ ] A CUDA-capable machine with an empty cache runs a GPU restore after the accepted download.
-- [ ] A declined consent downloads nothing and the job runs on the CPU.
-- [ ] A machine with no NVIDIA GPU downloads nothing.
-- [ ] The new tests failed first for the expected reason.
+- [x] A CUDA-capable machine with an empty cache runs a GPU restore after the accepted download.
+- [x] A declined consent downloads nothing and the job runs on the CPU.
+- [x] A machine with no NVIDIA GPU downloads nothing.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
