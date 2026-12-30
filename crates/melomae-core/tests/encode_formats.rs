@@ -633,6 +633,51 @@ fn e2e_flac_encode_stops_promptly_on_cancel() {
     );
 }
 
+/// Fix round 5 (point 2): a cancel during the Opus resample stops promptly.
+/// The resample runs over the whole buffer before the first write.
+#[test]
+fn e2e_opus_encode_stops_promptly_on_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("melomae-opus-cancel-latency");
+    let target = dir.join("restored.opus");
+    let frames = 44_100 * 120;
+    let planes = vec![
+        sine(44_100, 440.0, 0.4, frames),
+        sine(44_100, 660.0, 0.4, frames),
+    ];
+    let audio = AudioBuffer::new(44_100, planes);
+    let flag = Arc::new(AtomicBool::new(false));
+    let canceller = Arc::clone(&flag);
+    let target_in_thread = target.clone();
+    let started = Instant::now();
+    let worker = std::thread::spawn(move || {
+        encode(
+            &audio,
+            &target_in_thread,
+            OutputFormat::Opus,
+            None,
+            Some(&canceller),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    flag.store(true, Ordering::Relaxed);
+    let (result, _) = worker
+        .join()
+        .expect("join the encode thread")
+        .expect("encode");
+    let elapsed = started.elapsed();
+    eprintln!("OPUS_CANCEL elapsed={elapsed:?}");
+    assert_eq!(result, EncodeResult::Cancelled);
+    assert!(!target.exists(), "a cancelled encode publishes nothing");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the cancel took {elapsed:?} for a 120 second stream"
+    );
+}
+
 /// Ticket 17: an encode never replaces a file that already sits at the target. The publish
 /// reports the appeared file and removes its temporary file.
 #[test]

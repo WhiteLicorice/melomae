@@ -228,7 +228,14 @@ fn encode_transaction(
     cancel: &AtomicBool,
     temporary_override: Option<&Path>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
-    validate(source).map_err(|reason| EncodeError::new(target, reason))?;
+    match validate(source, cancel) {
+        Ok(()) => {}
+        Err(EncodeFailure::Cancelled) => return Ok((EncodeResult::Cancelled, Vec::new())),
+        Err(EncodeFailure::Message(reason)) => {
+            return Err(EncodeError::new(target, reason));
+        }
+        Err(EncodeFailure::Io(error)) => return Err(EncodeError::new(target, error.to_string())),
+    }
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -314,26 +321,31 @@ fn encode_transaction(
 /// Check the input against the output contract, and return the reason for the first problem.
 ///
 /// A non-finite sample means a failed numerical result upstream. It must not be written as
-/// silence, so it is rejected instead of replaced.
-fn validate(source: &AudioBuffer) -> Result<(), String> {
+/// silence, so it is rejected instead of replaced. The scan covers the whole buffer, so it
+/// checks the cancel flag per block (fix round 5, point 2).
+fn validate(source: &AudioBuffer, cancel: &AtomicBool) -> Result<(), EncodeFailure> {
+    let message = |text: String| EncodeFailure::Message(text);
     if source.frames() == 0 {
-        return Err("the input holds no frames".to_string());
+        return Err(message("the input holds no frames".to_string()));
     }
     if source.channel_count() == 0 {
-        return Err("the input holds no channels".to_string());
+        return Err(message("the input holds no channels".to_string()));
     }
     if source.sample_rate() != INPUT_SAMPLE_RATE {
-        return Err(format!(
+        return Err(message(format!(
             "the input sample rate is {} Hz, not {INPUT_SAMPLE_RATE} Hz",
             source.sample_rate()
-        ));
+        )));
     }
     for (channel, plane) in source.channels().iter().enumerate() {
         for (frame, sample) in plane.iter().enumerate() {
+            if frame.is_multiple_of(65_536) && cancel.load(Ordering::Relaxed) {
+                return Err(EncodeFailure::Cancelled);
+            }
             if !sample.is_finite() {
-                return Err(format!(
+                return Err(message(format!(
                     "the input holds a non-finite sample at channel {channel} frame {frame}: {sample}"
-                ));
+                )));
             }
         }
     }
@@ -355,7 +367,7 @@ fn write_stream(
     let outcome = match format {
         OutputFormat::Flac => flac::write(&mut writer, source, cancel),
         OutputFormat::Wav => wav::write(&mut writer, source),
-        OutputFormat::Opus => opus::write(&mut writer, source),
+        OutputFormat::Opus => opus::write(&mut writer, source, cancel),
     }?;
     writer.flush()?;
     Ok(outcome)
@@ -935,13 +947,24 @@ mod tests {
 
     #[test]
     fn the_input_check_rejects_empty_wrong_rate_and_non_finite_inputs() {
+        let never = AtomicBool::new(false);
         let nan = AudioBuffer::new(44_100, vec![vec![0.0, f32::NAN, 0.0]]);
-        let reason = validate(&nan).expect_err("a NaN sample must be rejected");
+        let reason = validate(&nan, &never).expect_err("a NaN sample must be rejected");
+        let EncodeFailure::Message(reason) = reason else {
+            panic!("a NaN sample is a message failure, got {reason:?}");
+        };
         assert!(reason.contains("channel 0 frame 1"), "{reason}");
 
-        assert!(validate(&AudioBuffer::new(44_100, vec![Vec::new()])).is_err());
-        assert!(validate(&AudioBuffer::new(0, vec![vec![0.0]])).is_err());
-        assert!(validate(&AudioBuffer::new(48_000, vec![vec![0.0]])).is_err());
-        assert!(validate(&AudioBuffer::new(44_100, vec![vec![0.0; 4]])).is_ok());
+        assert!(validate(&AudioBuffer::new(44_100, vec![Vec::new()]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(0, vec![vec![0.0]]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(48_000, vec![vec![0.0]]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(44_100, vec![vec![0.0; 4]]), &never).is_ok());
+
+        let cancelled = validate(
+            &AudioBuffer::new(44_100, vec![vec![0.0; 4]]),
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the scan");
+        assert!(matches!(cancelled, EncodeFailure::Cancelled));
     }
 }
