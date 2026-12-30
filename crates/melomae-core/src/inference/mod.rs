@@ -208,7 +208,7 @@ impl std::fmt::Display for InferenceError {
             Self::BothFailed { gpu, cpu } => {
                 write!(
                     f,
-                    "the GPU run failed: {gpu}, and the CPU run also failed: {cpu}"
+                    "the GPU attempt failed: {gpu}, and the CPU run also failed: {cpu}"
                 )
             }
         }

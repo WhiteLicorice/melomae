@@ -82,19 +82,24 @@ fn tensor_shape(dims: &[Dim]) -> Vec<u8> {
     out
 }
 
-/// A `TypeProto` for a float tensor with the given shape.
-fn tensor_type(dims: &[Dim]) -> Vec<u8> {
-    // TypeProto.tensor_type, then Tensor.elem_type = FLOAT (1), then shape.
-    let mut tensor = field_varint(1, 1);
+/// A `TypeProto` for a tensor with the given element type and shape.
+fn tensor_type_with_elem(elem_type: u64, dims: &[Dim]) -> Vec<u8> {
+    // TypeProto.tensor_type, then Tensor.elem_type, then shape.
+    let mut tensor = field_varint(1, elem_type);
     tensor.extend(field_bytes(2, &tensor_shape(dims)));
     field_bytes(1, &tensor)
 }
 
-/// A `ValueInfoProto`.
-fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
+/// A `ValueInfoProto` with the given element type.
+fn value_info_with_elem(name: &str, elem_type: u64, dims: &[Dim]) -> Vec<u8> {
     let mut out = field_str(1, name);
-    out.extend(field_bytes(2, &tensor_type(dims)));
+    out.extend(field_bytes(2, &tensor_type_with_elem(elem_type, dims)));
     out
+}
+
+/// A `ValueInfoProto` for a float tensor.
+fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
+    value_info_with_elem(name, 1, dims)
 }
 
 /// An `AttributeProto` with an integer value.
@@ -197,6 +202,16 @@ fn an_inference_model_with_a_wrong_output_name_returns_a_typed_error() {
     );
 }
 
+/// A Cast graph. It casts the float input named audio to int64 (7) and
+/// writes it as audio_out. Float extraction of the output must fail.
+fn cast_model() -> Vec<u8> {
+    let dims = [Dim::Value(1), Dim::Value(1), Dim::Param("N")];
+    let input = value_info("audio", &dims);
+    let output = value_info_with_elem("audio_out", 7, &dims);
+    let node = node("Cast", &["audio"], "audio_out", &[attribute_int("to", 7)]);
+    model(&graph(&node, &input, &output))
+}
+
 #[test]
 fn an_inference_model_with_a_wrong_output_shape_returns_a_typed_error() {
     let dir = TempDir::new("melomae-onnx-wrong-shape");
@@ -204,5 +219,24 @@ fn an_inference_model_with_a_wrong_output_shape_returns_a_typed_error() {
     assert!(
         matches!(restore(&backend), Err(InferenceError::Model(_))),
         "a wrong output shape must return a typed Model error"
+    );
+}
+
+/// Task 50: a wrong output type fails at output extraction. The extraction
+/// error takes the run classification and falls back to the CPU. This test
+/// loads on the CPU everywhere. It needs no GPU.
+#[test]
+fn an_int64_output_fails_extraction_as_a_run_error() {
+    let dir = TempDir::new("melomae-onnx-int64-output");
+    let backend = backend_from(&dir, "int64-output.onnx", &cast_model());
+    let error = restore(&backend).expect_err("an int64 output must fail float extraction");
+    assert!(
+        matches!(error, InferenceError::Run(_)),
+        "an extraction failure must classify as a run error, got: {error}"
+    );
+    assert!(error.falls_back_to_cpu());
+    assert!(
+        error.to_string().contains("the inference run failed"),
+        "the message must name the reason in plain words, got: {error}"
     );
 }

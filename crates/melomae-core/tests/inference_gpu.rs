@@ -92,15 +92,12 @@ fn nvidia_gpu_present() -> bool {
         .unwrap_or(false)
 }
 
-/// The GPU runtime library and the CUDA library folder, or `None` when no NVIDIA GPU
-/// is present.
+/// The GPU runtime library and the CUDA library folder from the pinned cache.
 ///
-/// When a GPU is present but the pinned CUDA build is not installed, this fails and
-/// names the fetch command. The tests therefore never skip on a GPU machine.
-fn gpu_context() -> Option<(PathBuf, PathBuf)> {
-    if !nvidia_gpu_present() {
-        return None;
-    }
+/// This fails and names the fetch command when the pinned CUDA build is not
+/// installed. It asks for no GPU. A test that only loads a bad model file
+/// through the GPU path needs these paths and no hardware.
+fn cuda_cache_paths() -> (PathBuf, PathBuf) {
     let lib_dir = repo_root()
         .join(".cache")
         .join("cuda")
@@ -112,12 +109,24 @@ fn gpu_context() -> Option<(PathBuf, PathBuf)> {
         .find(|path| path.is_file())
         .unwrap_or_else(|| {
             panic!(
-                "an NVIDIA GPU is present, but the pinned CUDA build is not installed at {}.\n\
+                "the pinned CUDA build is not installed at {}.\n\
                  Run: python tools/fetch_cuda.py",
                 lib_dir.display()
             )
         });
-    Some((runtime, lib_dir))
+    (runtime, lib_dir)
+}
+
+/// The GPU runtime library and the CUDA library folder, or `None` when no NVIDIA GPU
+/// is present.
+///
+/// When a GPU is present but the pinned CUDA build is not installed, this fails and
+/// names the fetch command. The tests therefore never skip on a GPU machine.
+fn gpu_context() -> Option<(PathBuf, PathBuf)> {
+    if !nvidia_gpu_present() {
+        return None;
+    }
+    Some(cuda_cache_paths())
 }
 
 /// Three copies of the committed 6 s input's frames, per channel: the 18 s golden input.
@@ -380,7 +389,7 @@ fn vram_total_mib() -> Option<u64> {
 /// with an output file after a fallback.
 ///
 /// Measured on the 32 GB dev machine: 86.02 s total. The test process peak
-/// working set read 17241157632 bytes (17.1 GB). Inferred cause: host staging
+/// working set read 17241157632 bytes (17.2 GB). Inferred cause: host staging
 /// of the GPU attempt. The 6 s CPU chunks alone peak far lower per task 46.
 #[test]
 fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
@@ -486,10 +495,8 @@ fn load_error(runtime: &Path, model: &Path, device: Device, cuda: Option<&Path>)
 /// path and on the CPU path. It must not fall back with a GPU message.
 #[test]
 fn a_damaged_model_file_stays_a_model_error_on_gpu_and_cpu() {
-    let Some((runtime, cuda)) = gpu_context() else {
-        eprintln!("skipping: no NVIDIA GPU was found on this machine");
-        return;
-    };
+    // No GPU hardware needed. The bad file fails at load, before any run.
+    let (runtime, cuda) = cuda_cache_paths();
     let damaged =
         env::temp_dir().join(format!("melomae-damaged-model-{}.onnx", std::process::id()));
     fs::write(&damaged, b"not an onnx model").expect("write the damaged model file");
@@ -519,10 +526,8 @@ fn a_damaged_model_file_stays_a_model_error_on_gpu_and_cpu() {
 /// path. It must not fall back with a GPU message.
 #[test]
 fn a_missing_model_file_stays_a_model_error_on_the_gpu() {
-    let Some((runtime, cuda)) = gpu_context() else {
-        eprintln!("skipping: no NVIDIA GPU was found on this machine");
-        return;
-    };
+    // No GPU hardware needed. The missing file fails at load, before any run.
+    let (runtime, cuda) = cuda_cache_paths();
     let missing =
         env::temp_dir().join(format!("melomae-missing-model-{}.onnx", std::process::id()));
     let _ = fs::remove_file(&missing);
@@ -537,129 +542,6 @@ fn a_missing_model_file_stays_a_model_error_on_the_gpu() {
         gpu_error.to_string().contains("the model failed"),
         "the message must name the model, got: {gpu_error}"
     );
-}
-
-/// Encode one protobuf varint.
-fn proto_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value > 0 {
-            out.push(byte | 0x80);
-        } else {
-            out.push(byte);
-            break;
-        }
-    }
-}
-
-/// Encode one protobuf varint field.
-fn proto_field_varint(out: &mut Vec<u8>, field: u64, value: u64) {
-    proto_varint(out, field << 3);
-    proto_varint(out, value);
-}
-
-/// Encode one protobuf length-delimited field.
-fn proto_field_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
-    proto_varint(out, (field << 3) | 2);
-    proto_varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-/// Encode one protobuf string field.
-fn proto_field_str(out: &mut Vec<u8>, field: u64, text: &str) {
-    proto_field_bytes(out, field, text.as_bytes());
-}
-
-/// The shape [1, 1, N] as a TensorShapeProto message.
-fn tiny_shape() -> Vec<u8> {
-    let mut one = Vec::new();
-    proto_field_varint(&mut one, 1, 1);
-    let mut param = Vec::new();
-    proto_field_str(&mut param, 2, "N");
-    let mut shape = Vec::new();
-    proto_field_bytes(&mut shape, 1, &one);
-    proto_field_bytes(&mut shape, 1, &one);
-    proto_field_bytes(&mut shape, 1, &param);
-    shape
-}
-
-/// One ValueInfoProto message with shape [1, 1, N].
-fn tiny_value_info(name: &str, elem_type: u64) -> Vec<u8> {
-    let mut tensor = Vec::new();
-    proto_field_varint(&mut tensor, 1, elem_type);
-    proto_field_bytes(&mut tensor, 2, &tiny_shape());
-    let mut typ = Vec::new();
-    proto_field_bytes(&mut typ, 1, &tensor);
-    let mut info = Vec::new();
-    proto_field_str(&mut info, 1, name);
-    proto_field_bytes(&mut info, 2, &typ);
-    info
-}
-
-/// A tiny valid model. It casts the float input named audio to int64 and
-/// writes it as audio_out. The shape is [1, 1, N]. Float extraction of the
-/// output must fail in the engine.
-fn tiny_cast_model_bytes() -> Vec<u8> {
-    let mut to_attr = Vec::new();
-    proto_field_str(&mut to_attr, 1, "to");
-    proto_field_varint(&mut to_attr, 3, 7);
-    proto_field_varint(&mut to_attr, 20, 2);
-    let mut node = Vec::new();
-    proto_field_str(&mut node, 1, "audio");
-    proto_field_str(&mut node, 2, "audio_out");
-    proto_field_str(&mut node, 4, "Cast");
-    proto_field_bytes(&mut node, 5, &to_attr);
-    let mut graph = Vec::new();
-    proto_field_bytes(&mut graph, 1, &node);
-    proto_field_str(&mut graph, 2, "tiny");
-    proto_field_bytes(&mut graph, 11, &tiny_value_info("audio", 1));
-    proto_field_bytes(&mut graph, 12, &tiny_value_info("audio_out", 7));
-    let mut opset = Vec::new();
-    proto_field_str(&mut opset, 1, "");
-    proto_field_varint(&mut opset, 2, 13);
-    let mut model = Vec::new();
-    proto_field_varint(&mut model, 1, 8);
-    proto_field_bytes(&mut model, 8, &opset);
-    proto_field_bytes(&mut model, 7, &graph);
-    model
-}
-
-/// Task 50 follow-up: a wrong output type fails at output extraction. The
-/// extraction error takes the run classification and falls back.
-#[test]
-fn an_int64_output_fails_extraction_as_a_run_error() {
-    let Some((runtime, cuda)) = gpu_context() else {
-        eprintln!("skipping: no NVIDIA GPU was found on this machine");
-        return;
-    };
-    let tiny = env::temp_dir().join(format!("melomae-tiny-model-{}.onnx", std::process::id()));
-    fs::write(&tiny, tiny_cast_model_bytes()).expect("write the tiny model file");
-
-    let backend = match load_onnx_backend_on_device(&runtime, &tiny, Device::Cpu, Some(&cuda)) {
-        Ok(backend) => backend,
-        Err(error) => panic!("the tiny model must load, got: {error}"),
-    };
-    let input = vec![vec![0.0f32; 100]];
-    let settings = RestoreSettings {
-        chunk_seconds: None,
-        overlap_seconds: 1.0,
-        chunk_pad_seconds: 0.0,
-    };
-    let error = match backend.restore(&input, &settings, &mut |_| {}, &AtomicBool::new(false)) {
-        Ok(_) => panic!("the int64 output must fail float extraction"),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(error, InferenceError::Run(_)),
-        "an extraction failure must classify as a run error, got: {error}"
-    );
-    assert!(error.falls_back_to_cpu());
-    assert!(
-        error.to_string().contains("the inference run failed"),
-        "the message must name the reason in plain words, got: {error}"
-    );
-    let _ = fs::remove_file(&tiny);
 }
 
 /// The peak and final VRAM in use, in MiB, through `nvidia-smi`.

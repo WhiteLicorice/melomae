@@ -884,6 +884,10 @@ mod tests {
         assert!(!error.falls_back_to_cpu());
         let text = error.to_string();
         assert!(
+            text.contains("the GPU attempt failed"),
+            "the error must call it an attempt, got: {text}"
+        );
+        assert!(
             text.contains("gpu provider gone"),
             "the error must name the GPU reason, got: {text}"
         );
