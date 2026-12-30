@@ -248,6 +248,17 @@ pub enum OutputFormatView {
     Opus,
 }
 
+impl OutputFormatView {
+    /// The stored word of this format.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OutputFormatView::Flac => "flac",
+            OutputFormatView::Wav => "wav",
+            OutputFormatView::Opus => "opus",
+        }
+    }
+}
+
 /// The configured device word. Auto picks the GPU when one can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -258,6 +269,17 @@ pub enum DeviceSetting {
     Cpu,
     /// GPU with CPU fallback per file.
     Gpu,
+}
+
+impl DeviceSetting {
+    /// The stored word of this device setting.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceSetting::Auto => "auto",
+            DeviceSetting::Cpu => "cpu",
+            DeviceSetting::Gpu => "gpu",
+        }
+    }
 }
 
 /// The triage verdict word. Task 24 maps each word to a plain label.
@@ -388,11 +410,11 @@ pub struct SettingsPatch {
     /// The default output folder as text.
     pub output_folder: Option<String>,
     /// One of flac, wav, or opus.
-    pub output_format: Option<String>,
+    pub output_format: Option<OutputFormatView>,
     /// Whether a new batch restores by default.
     pub restore_default: Option<bool>,
     /// One of auto, cpu, or gpu.
-    pub device: Option<String>,
+    pub device: Option<DeviceSetting>,
     /// Whether the compare player matches volume by default.
     pub volume_matching: Option<bool>,
     /// Any other key the page sent. The bridge refuses these keys.

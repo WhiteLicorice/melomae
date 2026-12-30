@@ -364,6 +364,8 @@ export type ErrorCode =
 "job_not_found" | 
 /**  The job is not in a state a retry can run from. */
 "job_not_retryable" | 
+/**  The job exists but does not run now. */
+"job_not_running" | 
 /**  The job has no output path in the store. */
 "job_no_output" | 
 /**  The output path of the job names no existing file. */
@@ -693,11 +695,11 @@ export type SettingsPatch = {
 	/**  The default output folder as text. */
 	outputFolder?: string | null,
 	/**  One of flac, wav, or opus. */
-	outputFormat?: string | null,
+	outputFormat?: OutputFormatView | null,
 	/**  Whether a new batch restores by default. */
 	restoreDefault?: boolean | null,
 	/**  One of auto, cpu, or gpu. */
-	device?: string | null,
+	device?: DeviceSetting | null,
 	/**  Whether the compare player matches volume by default. */
 	volumeMatching?: boolean | null,
 } & { [key in string]: Value };
