@@ -92,7 +92,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 ## §9 — Batch jobs
 
 1. A batch is the set of files that the user selects on the triage screen.
-2. A failed file does not stop the batch.
+2. A failed file does not stop the batch. A refused history write stops the batch instead. No outcome then claims an ending that the store does not hold.
 3. The user can cancel one job or the whole batch.
 4. The queue shows each job's stage, progress, ETA, and verdict.
 5. At the end, a batch report lists the restored, skipped, and failed files, and the fields from §5.5.
