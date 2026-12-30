@@ -429,36 +429,58 @@ fn eta_for(started: Instant, completed: usize, total: usize, now: Instant) -> Op
     Some(elapsed.mul_f64((total - completed) as f64 / completed as f64))
 }
 
-/// The comparison text of a resolved path: the canonical parent chain plus the
-/// remaining names, lower-cased on Windows.
-fn canonical_prefix(path: &Path) -> String {
-    fn key_text(path: &Path) -> String {
-        let text = path.to_string_lossy().into_owned();
-        if cfg!(windows) {
-            text.to_lowercase()
-        } else {
-            text
-        }
-    }
-
+/// The resolved form of `path`.
+///
+/// The nearest existing ancestor goes through `canonicalize`, which returns
+/// the real letter case on Windows. The remaining names join back on. A path
+/// with no parent component resolves against the current folder.
+fn resolved_path(path: &Path) -> PathBuf {
+    let mut current = if path
+        .parent()
+        .is_some_and(|parent| parent.as_os_str().is_empty())
+        && path.file_name().is_some()
+    {
+        PathBuf::from(".").join(path)
+    } else {
+        path.to_path_buf()
+    };
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path.to_path_buf();
     loop {
         if let Ok(canonical) = current.canonicalize() {
             let mut resolved = canonical;
             for part in suffix.iter().rev() {
                 resolved.push(part);
             }
-            return key_text(&resolved);
+            return resolved;
         }
         match (current.parent(), current.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
                 suffix.push(name.to_os_string());
                 current = parent.to_path_buf();
             }
-            _ => return key_text(path),
+            _ => return current,
         }
     }
+}
+
+/// One component as comparison text. Letter case folds on Windows only.
+fn component_key(component: Component<'_>) -> String {
+    let text = component.as_os_str().to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+/// The comparison components of an already resolved path.
+fn component_keys(resolved: &Path) -> Vec<String> {
+    resolved.components().map(component_key).collect()
+}
+
+/// The comparison components of a path, resolved first.
+fn key_components(path: &Path) -> Vec<String> {
+    component_keys(&resolved_path(path))
 }
 
 /// Whether two paths resolve to the same file location.
@@ -468,30 +490,41 @@ fn canonical_prefix(path: &Path) -> String {
 /// that an output path is an input file. It runs on the resolved file, not
 /// only on the path text (ticket 17).
 pub fn same_resolved_path(left: &Path, right: &Path) -> bool {
-    canonical_prefix(left) == canonical_prefix(right)
+    key_components(left) == key_components(right)
 }
 
-/// Whether the comparison text `child` sits strictly inside `parent`.
+/// Whether comparison components `child` sit strictly inside `parent`.
 ///
-/// The comparison splits both texts into components. A text prefix test fails
-/// at a drive root, because the canonical root text already ends with a
-/// separator. It would also accept `d:\ab` inside `d:\a` without the
-/// separator. Components decide, on both platforms.
-fn key_is_inside(child: &str, parent: &str) -> bool {
-    fn components(text: &str) -> Vec<&str> {
-        text.split(['\\', '/'])
-            .filter(|part| !part.is_empty())
-            .collect()
-    }
-
-    let child_parts = components(child);
-    let parent_parts = components(parent);
-    child_parts.len() > parent_parts.len() && child_parts[..parent_parts.len()] == parent_parts[..]
+/// Components decide, on both platforms. A backslash is a legal name
+/// character on Linux, so no text splitting happens here.
+fn components_are_inside(child: &[String], parent: &[String]) -> bool {
+    child.len() > parent.len() && child[..parent.len()] == parent[..]
 }
 
-/// Whether `child` sits strictly inside `parent`, on resolved paths.
-fn is_strictly_inside(child: &Path, parent: &Path) -> bool {
-    key_is_inside(&canonical_prefix(child), &canonical_prefix(parent))
+/// The part of `resolved` below `resolved_root`, by components.
+///
+/// The comparison folds letter case on Windows only. The returned names keep
+/// the case of `resolved`, which `canonicalize` read from the file system.
+/// Equal paths give an empty relative path.
+fn strip_relative(resolved: &Path, resolved_root: &Path) -> Option<PathBuf> {
+    let root_keys = component_keys(resolved_root);
+    let parts: Vec<Component<'_>> = resolved.components().collect();
+    if parts.len() < root_keys.len() {
+        return None;
+    }
+    if parts[..root_keys.len()]
+        .iter()
+        .map(|part| component_key(*part))
+        .collect::<Vec<String>>()
+        != root_keys
+    {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for part in &parts[root_keys.len()..] {
+        relative.push(part.as_os_str());
+    }
+    Some(relative)
 }
 
 /// Validates one input root against the output root (SRS sections 8.1 to 8.4).
@@ -502,14 +535,16 @@ fn is_strictly_inside(child: &Path, parent: &Path) -> bool {
 /// that resolves to any input file. Task 41 reuses this one check for its
 /// settings screen.
 pub fn validate_roots(input_root: &Path, output_root: &Path) -> Result<(), PipelineError> {
-    if same_resolved_path(input_root, output_root) {
+    let input_key = key_components(input_root);
+    let output_key = key_components(output_root);
+    if input_key == output_key {
         return Err(PipelineError::Plan(format!(
             "the output folder `{}` is the input folder. \
              Choose an output folder outside the input folder.",
             output_root.display()
         )));
     }
-    if is_strictly_inside(output_root, input_root) {
+    if components_are_inside(&output_key, &input_key) {
         return Err(PipelineError::Plan(format!(
             "the output folder `{}` sits inside the input folder `{}`. \
              Choose an output folder outside the input folder.",
@@ -520,55 +555,54 @@ pub fn validate_roots(input_root: &Path, output_root: &Path) -> Result<(), Pipel
     Ok(())
 }
 
-/// The path of `input` relative to its root, for mirroring.
-fn relative_mirror(input_root: &Path, input: &Path) -> Result<PathBuf, PipelineError> {
-    if same_resolved_path(input_root, input) {
-        return input.file_name().map(PathBuf::from).ok_or_else(|| {
+/// The path of `input` relative to its root, for mirroring, with its resolved keys.
+///
+/// The relative path builds from the resolved input. The parent folder of
+/// the input resolves through `canonicalize`, which returns the real letter
+/// case on Windows. The resolved root leaves by components. The file name of
+/// the input itself joins last. A junction or a `..` segment in the written
+/// path therefore cannot shift the depth or lose the case (SRS section 8).
+/// The second value holds the resolved comparison components of the input.
+fn relative_mirror(
+    input_root: &Path,
+    resolved_root: &Path,
+    input: &Path,
+) -> Result<(PathBuf, Vec<String>), PipelineError> {
+    let resolved_input = resolved_path(input);
+    let input_key = component_keys(&resolved_input);
+    if component_keys(resolved_root) == input_key {
+        let name = input.file_name().ok_or_else(|| {
             PipelineError::Plan(format!(
                 "the input `{}` has no file name to mirror",
                 input.display()
             ))
-        });
+        })?;
+        return Ok((PathBuf::from(name), input_key));
     }
-    if let Ok(relative) = input.strip_prefix(input_root) {
-        if !relative.as_os_str().is_empty() {
-            return Ok(relative.to_path_buf());
-        }
-    }
-    let root_key = canonical_prefix(input_root);
-    let input_key = canonical_prefix(input);
-    if key_is_inside(&input_key, &root_key) {
-        // The comparison text is lower-cased on Windows. The names come from
-        // the input path itself, so the mirror keeps the input case (SRS
-        // section 8.2). The count of relative components comes from the
-        // resolved comparison.
-        fn part_count(text: &str) -> usize {
-            text.split(['\\', '/'])
-                .filter(|part| !part.is_empty())
-                .count()
-        }
-        let relative_count = part_count(&input_key) - part_count(&root_key);
-        let names: Vec<std::ffi::OsString> = input
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(name) => Some(name.to_os_string()),
-                _ => None,
-            })
-            .collect();
-        if names.len() >= relative_count && relative_count > 0 {
-            let mut relative = PathBuf::new();
-            for name in &names[names.len() - relative_count..] {
-                relative.push(name);
-            }
-            return Ok(relative);
-        }
-    }
-    Err(PipelineError::Plan(format!(
-        "the input `{}` is not inside its input folder `{}`. \
-         Choose the folder that holds the input as its input folder.",
-        input.display(),
-        input_root.display()
-    )))
+    let Some(file_name) = input.file_name() else {
+        return Err(PipelineError::Plan(format!(
+            "the input `{}` has no file name to mirror",
+            input.display()
+        )));
+    };
+    let resolved_parent = resolved_input.parent().ok_or_else(|| {
+        PipelineError::Plan(format!(
+            "the input `{}` is not inside its input folder `{}`. \
+             Choose the folder that holds the input as its input folder.",
+            input.display(),
+            input_root.display()
+        ))
+    })?;
+    let Some(mut relative) = strip_relative(resolved_parent, resolved_root) else {
+        return Err(PipelineError::Plan(format!(
+            "the input `{}` is not inside its input folder `{}`. \
+             Choose the folder that holds the input as its input folder.",
+            input.display(),
+            input_root.display()
+        )));
+    };
+    relative.push(file_name);
+    Ok((relative, input_key))
 }
 
 /// Plans the mirrored output of one input (SRS sections 8.1 and 8.2).
@@ -583,27 +617,42 @@ pub fn plan_output_path(
     format: OutputFormat,
 ) -> Result<PathBuf, PipelineError> {
     validate_roots(input_root, output_root)?;
-    plan_one(input_root, output_root, input, format)
+    let resolved_root = resolved_path(input_root);
+    Ok(plan_one(input_root, &resolved_root, output_root, input, format)?.path)
 }
 
-/// Plans one output without the root check. The caller validated the roots.
+/// One planned output with the resolved keys the batch cross check reuses.
+struct PlannedOutput {
+    path: PathBuf,
+    input_key: Vec<String>,
+    output_key: Vec<String>,
+}
+
+/// Plans one output without the root check. The caller validated the roots
+/// and resolved the input root once for the batch.
 fn plan_one(
     input_root: &Path,
+    resolved_root: &Path,
     output_root: &Path,
     input: &Path,
     format: OutputFormat,
-) -> Result<PathBuf, PipelineError> {
-    let relative = relative_mirror(input_root, input)?;
+) -> Result<PlannedOutput, PipelineError> {
+    let (relative, input_key) = relative_mirror(input_root, resolved_root, input)?;
     let mut output = output_root.join(relative);
     output.set_extension(format.extension());
-    if same_resolved_path(&output, input) {
+    let output_key = key_components(&output);
+    if output_key == input_key {
         return Err(PipelineError::Plan(format!(
             "the output `{}` is the input file. Melomae never writes to an input file. \
              Choose an output folder outside the input folder.",
             output.display()
         )));
     }
-    Ok(output)
+    Ok(PlannedOutput {
+        path: output,
+        input_key,
+        output_key,
+    })
 }
 
 /// Plans the outputs of a batch in item order, in one pass over the items.
@@ -617,39 +666,42 @@ pub fn plan_batch(
     output_root: &Path,
     format: OutputFormat,
 ) -> Result<Vec<PathBuf>, PipelineError> {
-    let mut planned = Vec::with_capacity(items.len());
-    let mut validated_roots: HashSet<String> = HashSet::new();
+    let mut planned: Vec<PlannedOutput> = Vec::with_capacity(items.len());
+    let mut resolved_roots: HashMap<PathBuf, PathBuf> = HashMap::new();
     for item in items {
-        if validated_roots.insert(canonical_prefix(&item.input_root)) {
-            validate_roots(&item.input_root, output_root)?;
-        }
+        let resolved_root = match resolved_roots.get(&item.input_root) {
+            Some(resolved) => resolved.clone(),
+            None => {
+                validate_roots(&item.input_root, output_root)?;
+                let resolved = resolved_path(&item.input_root);
+                resolved_roots.insert(item.input_root.clone(), resolved.clone());
+                resolved
+            }
+        };
         planned.push(plan_one(
             &item.input_root,
+            &resolved_root,
             output_root,
             &item.input_path,
             format,
         )?);
     }
-    let input_by_key: HashMap<String, &Path> = items
+    let input_by_key: HashMap<Vec<String>, &Path> = items
         .iter()
-        .map(|item| {
-            (
-                canonical_prefix(&item.input_path),
-                item.input_path.as_path(),
-            )
-        })
+        .zip(planned.iter())
+        .map(|(item, planned)| (planned.input_key.clone(), item.input_path.as_path()))
         .collect();
-    for output in &planned {
-        if let Some(input) = input_by_key.get(&canonical_prefix(output)) {
+    for planned_one in &planned {
+        if let Some(input) = input_by_key.get(&planned_one.output_key) {
             return Err(PipelineError::Plan(format!(
                 "the output `{}` is the input file `{}`. Melomae never writes to an input file. \
                  Choose an output folder outside the input folder.",
-                output.display(),
+                planned_one.path.display(),
                 input.display()
             )));
         }
     }
-    Ok(planned)
+    Ok(planned.into_iter().map(|planned| planned.path).collect())
 }
 
 /// The output format a recorded output path names, from its extension.
@@ -826,7 +878,7 @@ fn run_one_job(
     spec: &JobSpec,
     opener: &CachedOpener<'_>,
     handle: &BatchHandle,
-    winners: &mut HashMap<String, PathBuf>,
+    winners: &mut HashMap<Vec<String>, PathBuf>,
     events: &mut dyn FnMut(PipelineEvent),
 ) -> JobOutcome {
     let base = JobOutcome {
@@ -878,7 +930,7 @@ fn run_one_job(
     // A file already on disk wins over the decode too. The history row needs
     // the hash, so a skip reads the file for the hash only. A failed hash
     // read fails the job.
-    let output_key = canonical_prefix(&output);
+    let output_key = key_components(&output);
     let skip_reason = match winners.get(&output_key) {
         Some(winner) => Some(format!("same output name as {}", winner.display())),
         None if output.exists() => Some("exists already".to_string()),
@@ -990,7 +1042,7 @@ fn run_restored(
     spec: &JobSpec,
     opener: &CachedOpener<'_>,
     handle: &BatchHandle,
-    winners: &mut HashMap<String, PathBuf>,
+    winners: &mut HashMap<Vec<String>, PathBuf>,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
     audio: crate::decode::AudioBuffer,
@@ -1209,7 +1261,7 @@ fn run_restored(
             // The publish inside the encode is the completion boundary. A
             // cancel set after it does not undo the file. The job finishes.
             emit(events, spec.job_id, Stage::Tagging, None, None, None);
-            winners.insert(canonical_prefix(&output), spec.input_path.clone());
+            winners.insert(key_components(&output), spec.input_path.clone());
             let row = history_row(
                 spec,
                 Some(hash),
@@ -1255,7 +1307,7 @@ fn run_specs(
     // A GPU start failure latches across the batch. The latch lives on the
     // cached opener, so later files fall back without a repeated failed start.
     let cached = CachedOpener::new(opener);
-    let mut winners: HashMap<String, PathBuf> = HashMap::new();
+    let mut winners: HashMap<Vec<String>, PathBuf> = HashMap::new();
     let mut outcomes = Vec::with_capacity(specs.len());
     for spec in &specs {
         handle.register_job(spec.job_id);
@@ -1584,14 +1636,23 @@ mod tests {
 
     #[test]
     fn pipeline_key_inside_compares_components_not_text() {
-        // A canonical drive root ends with a separator. A text prefix check
-        // with another separator would miss the inside case.
-        assert!(key_is_inside("d:\\out", "d:\\"));
-        assert!(key_is_inside("/out", "/"));
-        assert!(key_is_inside("d:\\a\\b", "d:\\a"));
-        assert!(!key_is_inside("d:\\a", "d:\\a"));
-        assert!(!key_is_inside("d:\\ab", "d:\\a"));
-        assert!(!key_is_inside("d:\\out", "c:\\"));
+        // A canonical drive root is one component. A text prefix test with
+        // a separator would miss the inside case.
+        let inside = |child: &[&str], parent: &[&str]| {
+            let child: Vec<String> = child.iter().map(|part| part.to_string()).collect();
+            let parent: Vec<String> = parent.iter().map(|part| part.to_string()).collect();
+            components_are_inside(&child, &parent)
+        };
+        assert!(inside(&["d:", "out"], &["d:"]));
+        assert!(inside(&["/", "out"], &["/"]));
+        assert!(inside(&["d:", "a", "b"], &["d:", "a"]));
+        assert!(!inside(&["d:", "a"], &["d:", "a"]));
+        assert!(!inside(&["d:", "ab"], &["d:", "a"]));
+        assert!(!inside(&["d:", "out"], &["c:"]));
+        // A backslash is a legal name character on Linux. It is one
+        // component there, never a separator.
+        assert!(!inside(&["/", "a\\b"], &["/", "a"]));
+        assert!(inside(&["/", "a\\b"], &["/"]));
     }
 
     #[test]

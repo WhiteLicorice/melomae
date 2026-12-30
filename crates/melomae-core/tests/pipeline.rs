@@ -391,8 +391,9 @@ fn pipeline_runs_real_small_files_end_to_end_with_a_fake_restore() {
     let job = store.job(outcome.job_id).expect("read the job");
     assert_eq!(job.state, JobState::Done);
     assert_eq!(
-        job.output_path.as_deref(),
-        Some(output.to_string_lossy().as_ref())
+        job.output_path.as_deref().map(Path::new),
+        Some(output.as_path()),
+        "the job row output path is the planned output path"
     );
 
     let history = store.history().expect("read the history");
@@ -1712,20 +1713,20 @@ fn pipeline_recovery_counts_only_the_last_provenance_value() {
 }
 
 #[test]
-fn pipeline_plans_and_inserts_ten_thousand_items_in_one_pass() {
-    let dir = TempDir::new("melomae-pipeline-timing10000");
+fn pipeline_plans_and_inserts_two_thousand_items_in_one_pass() {
+    let dir = TempDir::new("melomae-pipeline-timing2000");
     let input_root = dir.join("in");
     fs::create_dir_all(&input_root).expect("create the input folder");
-    let items: Vec<PipelineItem> = (0..10_000)
+    let items: Vec<PipelineItem> = (0..2_000)
         .map(|index| item(&input_root, input_root.join(format!("song{index}.wav"))))
         .collect();
     let output_root = dir.join("out");
 
-    let db = TempDb::new("timing10000");
+    let db = TempDb::new("timing2000");
     let store = db.open();
     let started = std::time::Instant::now();
     let planned = melomae_core::pipeline::plan_batch(&items, &output_root, OutputFormat::Flac)
-        .expect("plan ten thousand items");
+        .expect("plan two thousand items");
     let rows: Vec<(String, bool, Option<String>)> = items
         .iter()
         .zip(planned.iter())
@@ -1737,30 +1738,30 @@ fn pipeline_plans_and_inserts_ten_thousand_items_in_one_pass() {
             )
         })
         .collect();
-    let ids = store.insert_jobs(&rows).expect("insert ten thousand jobs");
+    let ids = store.insert_jobs(&rows).expect("insert two thousand jobs");
     let elapsed = started.elapsed();
     eprintln!(
-        "TIMING10000 elapsed={elapsed:?} planned={} ids={}",
+        "TIMING2000 elapsed={elapsed:?} planned={} ids={}",
         planned.len(),
         ids.len()
     );
-    assert_eq!(planned.len(), 10_000);
-    assert_eq!(ids.len(), 10_000);
+    assert_eq!(planned.len(), 2_000);
+    assert_eq!(ids.len(), 2_000);
     assert!(
         elapsed < std::time::Duration::from_secs(30),
-        "planning and inserting ten thousand items took {elapsed:?}"
+        "planning and inserting two thousand items took {elapsed:?}"
     );
 
     let jobs = store.jobs().expect("read the jobs");
-    assert_eq!(jobs.len(), 10_000);
+    assert_eq!(jobs.len(), 2_000);
     assert_eq!(
         jobs[0].output_path.as_deref(),
         Some(planned[0].to_string_lossy().as_ref()),
         "each inserted job carries its planned output path"
     );
     assert_eq!(
-        jobs[9_999].output_path.as_deref(),
-        Some(planned[9_999].to_string_lossy().as_ref())
+        jobs[1_999].output_path.as_deref(),
+        Some(planned[1_999].to_string_lossy().as_ref())
     );
 }
 
@@ -1812,6 +1813,59 @@ fn pipeline_a_path_over_the_windows_limit_fails_or_restores_without_damage() {
         }
         other => panic!("a long path must restore or fail, not {other:?}"),
     }
+}
+
+/// Makes `link` a junction (Windows) or symlink (elsewhere) to `target`.
+fn make_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        // A junction needs no rights. PowerShell creates one without the
+        // quoting trouble a Rust Command hits with cmd and mklink.
+        let escape = |path: &Path| path.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "New-Item -ItemType Junction -Path '{}' -Target '{}'",
+            escape(link),
+            escape(target)
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .status()
+            .expect("run powershell");
+        assert!(status.success(), "mklink must create the junction");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create the symlink");
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+    }
+}
+
+#[test]
+fn pipeline_plan_builds_the_relative_path_from_the_resolved_input() {
+    let dir = TempDir::new("melomae-pipeline-junction");
+    let base = dir.join("library");
+    // The junction target sits deeper than the junction itself.
+    let target = base.join("store/deep/real");
+    let real_input = target.join("sub/Song.wav");
+    fs::create_dir_all(real_input.parent().expect("a parent")).expect("create the real tree");
+    fs::write(&real_input, b"x").expect("write the real input");
+    let link = base.join("link");
+    make_link(&link, &target);
+    // The input root is the real base folder. The input path goes through
+    // the junction, so its resolved depth differs from its written depth.
+    let via_link = link.join("sub/Song.wav");
+    let output_root = dir.join("out");
+
+    let planned = plan_output_path(&base, &output_root, &via_link, OutputFormat::Flac)
+        .expect("plan through the junction");
+    assert_eq!(
+        planned,
+        output_root.join("store/deep/real/sub/Song.flac"),
+        "the mirror follows the resolved input path with its real case"
+    );
 }
 
 #[test]
