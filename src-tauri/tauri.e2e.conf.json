@@ -1,0 +1,5 @@
+{
+  "app": {
+    "appDirectoriesOverride": "./e2e-data"
+  }
+}

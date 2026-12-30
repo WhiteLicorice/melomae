@@ -82,7 +82,9 @@ textarea {
 }
 
 .rail-brand {
-  padding: var(--space-2xs) var(--space-xs);
+  padding: var(--space-2xs) var(--space-sm);
+  border: 1px solid transparent;
+  border-left: 2px solid transparent;
 }
 
 .rail-title {
