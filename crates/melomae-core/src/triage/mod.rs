@@ -2863,7 +2863,9 @@ mod tests {
         let dir = temp_dir("cancelbeforeheld");
         let drive = dir.join("a-drive");
         let keep = drive.join("keep.wav");
-        let gone = drive.join("gone.wav");
+        // The deleted file sorts last, so the candidate loop ends right after its proof.
+        // Only the before-held check can catch the flag it sets.
+        let gone = drive.join("z-gone.wav");
         write_tone_wav(&keep);
         write_tone_wav(&gone);
         let store = Store::open(dir.join("rows.db")).expect("open the store");
