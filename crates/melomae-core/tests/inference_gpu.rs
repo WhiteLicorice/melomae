@@ -366,73 +366,6 @@ fn vram_total_mib() -> Option<u64> {
         .ok()
 }
 
-/// The peak working set of a process, in bytes.
-///
-/// This is `PeakWorkingSetSize`, the counter task 05 read in-process, read
-/// through `K32GetProcessMemoryInfo` on Windows. A failed read returns 0.
-#[cfg(windows)]
-fn process_peak_working_set_bytes(pid: u32) -> u64 {
-    use std::mem;
-
-    #[repr(C)]
-    #[allow(dead_code, non_snake_case)]
-    struct ProcessMemoryCounters {
-        cb: u32,
-        PageFaultCount: u32,
-        PeakWorkingSetSize: usize,
-        WorkingSetSize: usize,
-        QuotaPeakPagedPoolUsage: usize,
-        QuotaPagedPoolUsage: usize,
-        QuotaPeakNonPagedPoolUsage: usize,
-        QuotaNonPagedPoolUsage: usize,
-        PagefileUsage: usize,
-        PeakPagefileUsage: usize,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
-        fn K32GetProcessMemoryInfo(
-            process: *mut core::ffi::c_void,
-            counters: *mut ProcessMemoryCounters,
-            size: u32,
-        ) -> i32;
-        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
-    }
-
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const PROCESS_VM_READ: u32 = 0x0010;
-
-    let handle =
-        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
-    if handle.is_null() {
-        return 0;
-    }
-    let mut counters: ProcessMemoryCounters = unsafe { mem::zeroed() };
-    counters.cb = mem::size_of::<ProcessMemoryCounters>() as u32;
-    let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
-    unsafe { CloseHandle(handle) };
-    if ok == 0 {
-        0
-    } else {
-        counters.PeakWorkingSetSize as u64
-    }
-}
-
-/// See the Windows branch. The peak resident set of the process, in bytes.
-#[cfg(not(windows))]
-fn process_peak_working_set_bytes(pid: u32) -> u64 {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
-                return kib * 1024;
-            }
-        }
-    }
-    0
-}
-
 /// Task 50: a GPU run that runs out of memory falls back to the CPU and reports it.
 ///
 /// One segment sizes past the free VRAM, so the single GPU inference fails with
@@ -445,6 +378,10 @@ fn process_peak_working_set_bytes(pid: u32) -> u64 {
 /// this test pays for a few CPU chunks and not the whole input. The CLI test
 /// `e2e_restore_device_gpu_falls_back_to_cpu` proves a complete CPU result
 /// with an output file after a fallback.
+///
+/// Measured on the 32 GB dev machine: 86.02 s total. The test process peak
+/// working set read 17241157632 bytes (17.1 GB). Inferred cause: host staging
+/// of the GPU attempt. The 6 s CPU chunks alone peak far lower per task 46.
 #[test]
 fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
     let Some((runtime, cuda)) = gpu_context() else {
@@ -535,8 +472,6 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         RestoreOutcome::Cancelled,
         "the cancel at the third CPU chunk must end the run as a cancel"
     );
-    let peak = process_peak_working_set_bytes(std::process::id());
-    println!("test process peak working set: {peak} bytes");
 }
 
 /// Load a backend and return its error. The Ok value has no Debug form.
