@@ -201,8 +201,8 @@ impl EventHub {
 }
 enum RecoveryGateState {
     Pending,
-    Running,
-    Done(Result<RecoveryView, CommandError>),
+    Running { stale_after: bool },
+    Done(Result<RecoveryView, CommandError>, bool),
 }
 
 struct RecoveryGateInner {
@@ -236,7 +236,7 @@ impl RecoveryGate {
     pub fn peek(&self) -> Option<Result<RecoveryView, CommandError>> {
         let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         match &*state {
-            RecoveryGateState::Done(result) => Some(result.clone()),
+            RecoveryGateState::Done(result, _) => Some(result.clone()),
             _ => None,
         }
     }
@@ -246,15 +246,31 @@ impl RecoveryGate {
         self.peek().is_some()
     }
 
-    /// Forget the finished result. The next `ensure` runs recovery again.
-    pub fn invalidate(&self) {
-        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!(*state, RecoveryGateState::Done(_)) {
-            *state = RecoveryGateState::Pending;
+    /// True when a worker panic left active rows after the last recovery.
+    /// The flag lives in the gate state, so one lock protects the flag and
+    /// the gate. A stale check and the run transition stay atomic.
+    pub fn is_stale(&self) -> bool {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*state {
+            RecoveryGateState::Done(_, stale) => *stale,
+            RecoveryGateState::Running { stale_after } => *stale_after,
+            RecoveryGateState::Pending => true,
         }
     }
 
-    /// Run `run` once and share its result with every caller.
+    /// Mark recovery stale, as after a worker panic. The next `ensure`
+    /// runs recovery again. Marks during a run apply after that run ends.
+    pub fn mark_stale(&self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &mut *state {
+            RecoveryGateState::Done(_, stale) => *stale = true,
+            RecoveryGateState::Running { stale_after } => *stale_after = true,
+            RecoveryGateState::Pending => {}
+        }
+    }
+
+    /// Run `run` once per stale period and share its result with every
+    /// caller. A caller that finds a fresh result does not run again.
     pub fn ensure(
         &self,
         run: impl FnOnce() -> Result<RecoveryView, CommandError>,
@@ -263,20 +279,24 @@ impl RecoveryGate {
         loop {
             let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             match &*state {
-                RecoveryGateState::Done(result) => return result.clone(),
-                RecoveryGateState::Pending => {
-                    *state = RecoveryGateState::Running;
+                RecoveryGateState::Done(result, false) => return result.clone(),
+                RecoveryGateState::Done(_, true) | RecoveryGateState::Pending => {
+                    *state = RecoveryGateState::Running { stale_after: false };
                     drop(state);
                     let runner = run.take().expect("one caller runs recovery");
                     let result = runner();
                     {
                         let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                        *done = RecoveryGateState::Done(result.clone());
+                        let stale_after = matches!(
+                            &*done,
+                            RecoveryGateState::Running { stale_after: true }
+                        );
+                        *done = RecoveryGateState::Done(result.clone(), stale_after);
                     }
                     self.inner.settled.notify_all();
                     return result;
                 }
-                RecoveryGateState::Running => {
+                RecoveryGateState::Running { .. } => {
                     state = self
                         .inner
                         .settled

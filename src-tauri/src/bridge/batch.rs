@@ -1,7 +1,6 @@
 //! Batch preparation, planning, and workers (ticket 18).
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use melomae_core::encode::OutputFormat;
@@ -444,7 +443,7 @@ fn run_batch_worker(
     let hub_in = hub.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let store = Store::open(&service_in.db_path).map_err(CommandError::from_store)?;
-        service_in.recover_with(&store)?;
+        service_in.recover_with(&store, true)?;
         let hub = hub_in.clone();
         let mut events = |event: PipelineEvent| {
             let stage = stage_str(event.stage);
@@ -493,8 +492,7 @@ fn run_batch_worker(
         ),
         Ok(Err(error)) => hub.emit(None, "failed", BridgeEventPayload::Failed { error }),
         Err(panic) => {
-            service.needs_recovery.store(true, Ordering::SeqCst);
-            service.recovery_gate.invalidate();
+            service.recovery_gate.mark_stale();
             hub.emit(
                 None,
                 "failed",

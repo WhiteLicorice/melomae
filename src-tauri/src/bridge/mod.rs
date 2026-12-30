@@ -292,7 +292,7 @@ pub struct BridgeService {
     process_start_id: i64,
     next_attempt: AtomicI64,
     recovery_gate: RecoveryGate,
-    needs_recovery: AtomicBool,
+    recovery_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     batch_slot: Mutex<Option<RunningBatch>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
@@ -322,7 +322,7 @@ impl BridgeService {
             process_start_id: mint_process_start_id(),
             next_attempt: AtomicI64::new(0),
             recovery_gate: RecoveryGate::new(),
-            needs_recovery: AtomicBool::new(true),
+            recovery_seam: Mutex::new(None),
             batch_slot: Mutex::new(None),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
@@ -461,31 +461,69 @@ impl BridgeService {
         view
     }
 
-    fn recover_with(&self, store: &Store) -> Result<RecoveryView, CommandError> {
-        if self.needs_recovery.load(Ordering::SeqCst) {
-            self.recovery_gate.invalidate();
-        }
-        let result = self.recovery_gate.ensure(|| {
-            recover_and_clean(store)
-                .map_err(CommandError::from_pipeline)
-                .map(|report| recovery_view(&report))
-        });
-        if result.is_ok() {
-            self.needs_recovery.store(false, Ordering::SeqCst);
-        }
-        result
+    /// Install the recovery test seam. The seam runs inside recovery,
+    /// before the core call. Tests hold it to prove that no command waits
+    /// on recovery. Test builds only.
+    #[cfg(test)]
+    pub fn set_recovery_seam_for_test(&self, seam: Arc<dyn Fn() + Send + Sync>) {
+        *self.recovery_seam.lock().unwrap_or_else(|p| p.into_inner()) = Some(seam);
     }
 
-    /// Run startup recovery once. After a worker panic this runs again
+    fn run_recovery(&self, store: &Store) -> Result<RecoveryView, CommandError> {
+        let seam = self
+            .recovery_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            seam();
+        }
+        recover_and_clean(store)
+            .map_err(CommandError::from_pipeline)
+            .map(|report| recovery_view(&report))
+    }
+
+    fn batch_running(&self) -> bool {
+        self.batch_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// Run recovery on one store connection when recovery is stale. A
+    /// command caller never runs recovery beside a live batch. The batch
+    /// worker calls this first, with `allow_during_batch` set, before it
+    /// plans or runs any job.
+    fn recover_with(
+        &self,
+        store: &Store,
+        allow_during_batch: bool,
+    ) -> Result<RecoveryView, CommandError> {
+        if !allow_during_batch && self.batch_running() {
+            match self.recovery_gate.peek() {
+                Some(result) if !self.recovery_gate.is_stale() => return result,
+                _ => {
+                    return Err(CommandError::new(
+                        ErrorCode::Internal,
+                        "recovery waits until the running batch ends; the next batch start recovers first",
+                    ));
+                }
+            }
+        }
+        self.recovery_gate.ensure(|| self.run_recovery(store))
+    }
+
+    /// Run startup recovery once on a fresh connection of its own, never
+    /// on the shared command store. After a worker panic this runs again
     /// before the next batch may start, not only at the next launch.
     pub fn ensure_recovery(&self) -> Result<RecoveryView, CommandError> {
-        if !self.needs_recovery.load(Ordering::SeqCst) {
+        if !self.recovery_gate.is_stale() {
             if let Some(result) = self.recovery_gate.peek() {
                 return result;
             }
         }
-        let store = self.lock_store();
-        self.recover_with(&store)
+        let store = Store::open(&self.db_path).map_err(CommandError::from_store)?;
+        self.recover_with(&store, false)
     }
 
     fn running_view(&self) -> Option<RunningView> {
@@ -536,7 +574,7 @@ impl BridgeService {
         let _ = self.ensure_recovery();
         let recovery = self.recovery_gate.peek().and_then(|result| result.ok());
         let recovery_pending =
-            self.needs_recovery.load(Ordering::SeqCst) || !self.recovery_gate.is_done();
+            self.recovery_gate.is_stale() || !self.recovery_gate.is_done();
         let settings = self.get_settings()?;
         let pending_jobs: Vec<JobView> = self
             .list_jobs()?
@@ -1403,6 +1441,11 @@ mod tests {
                 sink.clone(),
             )
             .expect("batch starts");
+        wait_for("first batch progress event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchProgress { .. }))
+        });
         // A panic would mark recovery stale here. Force that state while
         // the batch runs, then read the app state. Recovery must not run
         // beside the live batch.
