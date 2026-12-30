@@ -20,8 +20,8 @@ colors:
   accent-ink-dark: "#171614"
   focus-light: "#7C3806"
   focus-dark: "#FFC598"
-  progress-fill-light: "#9A4708"
-  progress-fill-dark: "#E9A66B"
+  progress-fill-light: "#4B4A1E"
+  progress-fill-dark: "#E3DCAC"
   cutoff-light: "#0F6E7A"
   cutoff-dark: "#7FD6DE"
   ok-light: "#2F6B4F"
@@ -121,8 +121,15 @@ no manual override (B-051 holds the override).
   deeper in the light theme and one step paler in the dark theme, so the ring
   stays visible on the canvas beside an accent-filled button.
 - **Progress Fill** (`progress-fill`): the filled portion of a progress bar.
-  It takes the Warm Ember value so the bar reads as the running action. It
-  reaches 3:1 against both the canvas and the surface in both themes.
+  It is a muted olive bronze. It differs from the accent, the teal, and the
+  status colors. It reaches 3:1 against both the canvas and the surface in
+  both themes. No color reaches 3:1 against the dark accent and the dark
+  surface at the same time. The surface needs a luminance of at least
+  0.1394. The accent allows a luminance of at most 0.1189. No luminance
+  meets both bounds at the same time. The
+  Components rule gives the fill a track and an edge instead. Lightness
+  separates the fill from the accent by 1.43 in light and by 1.49 in dark.
+  Hue never carries the state alone.
 
 ### Secondary
 
@@ -285,6 +292,15 @@ marker.
   leading edge.
 - **Unreadable:** the row is not selectable, shows `Can't read` in
   `danger`, and keeps the decoder reason on the row.
+
+### Progress bars
+
+- **Shape:** a `surface` track with a 1 px `control-edge` outline. The
+  `progress-fill` color fills the finished portion inside the track.
+- **Separation:** the fill never touches an accent fill directly. The track
+  and its edge sit between the fill and a primary button.
+- **Text:** the percent text sits beside the track in `ink`. The track shape
+  and the percent text carry the state with the color.
 
 ### Motion
 

@@ -216,6 +216,21 @@ describe("DESIGN.md", () => {
     requireRequiredPairs(pairs);
   });
 
+  it("gives progress-fill a value distinct from every other token in its theme", () => {
+    for (const theme of THEMES) {
+      const progress = tokens.get(`progress-fill-${theme}`);
+      expect(progress, `progress-fill has no ${theme} value.`).toBeDefined();
+      for (const [name, value] of tokens) {
+        if (name.startsWith("progress-fill") || !name.endsWith(`-${theme}`)) {
+          continue;
+        }
+        expect(progress, `progress-fill-${theme} equals ${name}.`).not.toBe(
+          value,
+        );
+      }
+    }
+  });
+
   it("defines the progress fill token for both themes", () => {
     expect(
       tokens.has("progress-fill-light"),
