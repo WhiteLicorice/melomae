@@ -102,7 +102,9 @@ fn restore_rejects_an_unknown_format_with_a_usage_error() {
 /// chunk budget minimum and maximum of 4 and 30 seconds.
 #[test]
 fn restore_rejects_a_chunk_seconds_outside_the_limits() {
-    for value in ["120", "30.1", "3.9", "0", "-1", "NaN", "inf", "-inf"] {
+    for value in [
+        "120", "30.1", "3.9", "0", "-1", "NaN", "inf", "-inf", "6,5", "",
+    ] {
         let flag = format!("--chunk-seconds={value}");
         let output = run(&["restore", "in.wav", "out.flac", &flag]);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -114,6 +116,12 @@ fn restore_rejects_a_chunk_seconds_outside_the_limits() {
         assert!(
             stderr.contains("between 4 and 30"),
             "{value}: the error must name the range: {stderr}"
+        );
+        let first_line = stderr.lines().next().unwrap_or_default();
+        assert_eq!(
+            first_line.matches("--chunk-seconds").count(),
+            1,
+            "{value}: the flag must appear once in the first line: {stderr}"
         );
     }
 }

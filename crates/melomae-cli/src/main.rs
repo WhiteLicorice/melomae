@@ -109,7 +109,9 @@ mod tests {
 
     #[test]
     fn chunk_seconds_outside_the_limits_is_a_usage_error() {
-        for value in ["120", "30.1", "3.9", "0", "-1", "NaN", "inf", "-inf"] {
+        for value in [
+            "120", "30.1", "3.9", "0", "-1", "NaN", "inf", "-inf", "6,5", "",
+        ] {
             let flag = format!("--chunk-seconds={value}");
             let error =
                 Cli::try_parse_from(["melomae-cli", "restore", "in.flac", "out.flac", &flag])
@@ -118,6 +120,13 @@ mod tests {
             assert!(
                 error.to_string().contains("between 4 and 30"),
                 "{value}: the error must name the range: {error}"
+            );
+            let message = error.to_string();
+            let first_line = message.lines().next().unwrap_or_default();
+            assert_eq!(
+                first_line.matches("--chunk-seconds").count(),
+                1,
+                "{value}: the flag must appear once in the first line: {error}"
             );
         }
     }

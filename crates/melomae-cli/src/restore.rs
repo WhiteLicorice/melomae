@@ -254,7 +254,7 @@ fn chunk_override_error(seconds: f64) -> Option<String> {
         None
     } else {
         Some(format!(
-            "--chunk-seconds must be between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
+            "must be a number between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
              seconds, got {seconds}"
         ))
     }
@@ -265,9 +265,12 @@ fn chunk_override_error(seconds: f64) -> Option<String> {
 /// The parser rejects a value outside the chunk limits. The run stops with a
 /// usage error before it reads an input or loads the model.
 fn parse_chunk_seconds(value: &str) -> Result<f64, String> {
-    let seconds: f64 = value
-        .parse()
-        .map_err(|_| format!("--chunk-seconds must be a number, got {value}"))?;
+    let seconds: f64 = value.parse().map_err(|_| {
+        format!(
+            "must be a number between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
+             seconds, got {value}"
+        )
+    })?;
     match chunk_override_error(seconds) {
         Some(error) => Err(error),
         None => Ok(seconds),
@@ -286,7 +289,7 @@ fn chunk_choice(
 ) -> Result<ChunkChoice, InferenceError> {
     match override_seconds {
         Some(seconds) => match chunk_override_error(seconds) {
-            Some(error) => Err(InferenceError::Settings(error)),
+            Some(error) => Err(InferenceError::Settings(format!("--chunk-seconds {error}"))),
             None => Ok(ChunkChoice::Fixed(seconds)),
         },
         None => choose().map(ChunkChoice::Chosen),
@@ -869,6 +872,12 @@ mod tests {
             assert!(
                 error.to_string().contains("between 4 and 30"),
                 "{seconds}: the error must name the range: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("--chunk-seconds must be a number"),
+                "{seconds}: the settings error must name the flag once: {error}"
             );
         }
 

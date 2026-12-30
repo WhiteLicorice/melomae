@@ -3083,12 +3083,13 @@ fn standard_texts(tags: &TagSet) -> Vec<String> {
         .collect()
 }
 
-/// Ticket 43 fix: a tagged AIFF file named `.aif` gives its tags.
-/// The extension list in the CLI dropped this name before the fix.
+/// Ticket 43 fix: a tagged AIFF file under an unknown name gives its tags.
+/// The name `.bin` gives no type in the extension table.
+/// The old extension reader fails this case.
 #[test]
-fn read_tags_uses_content_for_a_tagged_aiff_named_aif() {
+fn read_tags_uses_content_for_a_tagged_aiff_named_bin() {
     let dir = setup::TempDir::new("melomae-tag-aif");
-    let source = ffmpeg_tagged(&dir, "tone.aif", &["-c:a", "pcm_s16be"]);
+    let source = ffmpeg_tagged(&dir, "tone.bin", &["-f", "aiff", "-c:a", "pcm_s16be"]);
     let tags = read_tags(&source).unwrap_or_else(|error| panic!("read the AIFF: {error}"));
     assert!(
         standard_texts(&tags)
@@ -3099,23 +3100,23 @@ fn read_tags_uses_content_for_a_tagged_aiff_named_aif() {
     );
 }
 
-/// Ticket 43 fix: a tagged M4A file named `.mp4` and `.m4b` gives its tags.
+/// Ticket 43 fix: a tagged M4A file under an unknown name gives its tags.
+/// The name `.bin` gives no type in the extension table.
+/// The old extension reader fails this case.
 #[test]
-fn read_tags_uses_content_for_a_tagged_m4a_named_mp4_and_m4b() {
+fn read_tags_uses_content_for_a_tagged_m4a_named_bin() {
     let dir = setup::TempDir::new("melomae-tag-mp4name");
     let source = ffmpeg_tagged(&dir, "tone.m4a", &["-c:a", "aac", "-b:a", "192k"]);
-    for name in ["tone-as.mp4", "tone-as.m4b"] {
-        let renamed = dir.join(name);
-        std::fs::copy(&source, &renamed).expect("copy the M4A");
-        let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read {name}: {error}"));
-        assert!(
-            standard_texts(&tags)
-                .iter()
-                .any(|text| text == "ProbeTitle"),
-            "{name}: the title must be read, got {:?}",
-            standard_texts(&tags)
-        );
-    }
+    let renamed = dir.join("tone-as.bin");
+    std::fs::copy(&source, &renamed).expect("copy the M4A");
+    let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read the M4A: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must be read, got {:?}",
+        standard_texts(&tags)
+    );
 }
 
 /// Ticket 43 fix: a tagged Ogg file named `.oga` gives its tags.
@@ -3218,6 +3219,10 @@ fn read_tags_rejects_a_damaged_tag_under_an_unlisted_extension() {
         error.to_string().contains("corrupt.bin"),
         "the error must name the file: {error}"
     );
+    assert!(
+        error.to_string().contains("Wav"),
+        "the reason must come from the content type, not the name: {error}"
+    );
 }
 
 /// Ticket 43 fix: a WebM file has no tag reader in this stack.
@@ -3235,5 +3240,128 @@ fn read_tags_reports_no_reader_for_a_webm_file() {
     assert!(
         error.to_string().contains("tone.webm"),
         "the error must name the file: {error}"
+    );
+}
+
+/// The length of the ID3v2 tag at the start of an MP3 file, header included.
+fn id3v2_total_len(bytes: &[u8]) -> usize {
+    assert!(
+        bytes.starts_with(b"ID3"),
+        "the MP3 must start with an ID3 tag"
+    );
+    let size = ((bytes[6] as usize & 0x7f) << 21)
+        | ((bytes[7] as usize & 0x7f) << 14)
+        | ((bytes[8] as usize & 0x7f) << 7)
+        | (bytes[9] as usize & 0x7f);
+    10 + size
+}
+
+/// Write bytes to a file in `dir` and give its path.
+fn write_file(dir: &setup::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).expect("write the crafted file");
+    path
+}
+
+/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes before its ID3
+/// tag keeps its tags. The content probe searches only 1024 bytes.
+/// The name is the second choice and gives Mpeg for `.mp3`.
+#[test]
+fn read_tags_reads_an_mp3_with_zero_bytes_before_its_id3_tag() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-zeros-before");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let mut crafted = vec![0u8; 4096];
+    crafted.extend_from_slice(&mp3);
+    let path = write_file(&dir, "zeros-before.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the padded MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the padding, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes between the
+/// ID3 tag and the frames keeps its tags.
+#[test]
+fn read_tags_reads_an_mp3_with_zero_bytes_between_the_tag_and_the_frames() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-zeros-between");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let split = id3v2_total_len(&mp3);
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&mp3[..split]);
+    crafted.extend_from_slice(&vec![0u8; 4096]);
+    crafted.extend_from_slice(&mp3[split..]);
+    let path = write_file(&dir, "zeros-between.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the padded MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the padding, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2 (F2): a false ADTS sync between the ID3 tag and
+/// the frames must not stop the read. The name gives Mpeg as a second try.
+#[test]
+fn read_tags_reads_an_mp3_with_a_false_adts_sync_before_the_frames() {
+    let dir = setup::TempDir::new("melomae-tag-mp3-false-sync");
+    let source = ffmpeg_tagged(&dir, "tone.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]);
+    let mp3 = std::fs::read(&source).expect("read the MP3");
+    let split = id3v2_total_len(&mp3);
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&mp3[..split]);
+    crafted.extend_from_slice(&[0xff, 0xf1, 0x50, 0x80, 0x00, 0x1f, 0xfc]);
+    crafted.extend_from_slice(&mp3[split..]);
+    let path = write_file(&dir, "false-sync.mp3", &crafted);
+    let tags = read_tags(&path).unwrap_or_else(|error| panic!("read the MP3: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the title must survive the false sync, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix round 2: a FLAC stream in an Ogg container has no reader
+/// in this stack. The name `.ogg` must not turn it into a stop.
+/// The result is NoReader, so the restore runs with its notice line.
+#[test]
+fn read_tags_reports_no_reader_for_an_ogg_flac_file() {
+    let dir = setup::TempDir::new("melomae-tag-ogg-flac");
+    let source = ffmpeg_tagged(&dir, "tone.ogg", &["-f", "ogg", "-c:a", "flac"]);
+    let error = read_tags(&source).expect_err("an Ogg FLAC read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "an Ogg FLAC file must be NoReader: {error}"
+    );
+}
+
+/// Ticket 43 fix round 2: a WebM file with a false sync in its first
+/// 1024 bytes reads as NoReader, not as a damaged MPEG or AAC file.
+#[test]
+fn read_tags_reports_no_reader_for_a_webm_file_with_a_false_sync() {
+    let dir = setup::TempDir::new("melomae-tag-webm-sync");
+    let source = ffmpeg_tagged(&dir, "tone.webm", &["-c:a", "libopus", "-b:a", "256k"]);
+    let webm = std::fs::read(&source).expect("read the WebM");
+    assert!(webm.len() > 128, "the WebM must hold past the insert point");
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&webm[..64]);
+    crafted.extend_from_slice(&[0xff, 0xf1, 0x50, 0x80, 0x00, 0x1f, 0xfc]);
+    crafted.extend_from_slice(&webm[64..]);
+    let path = write_file(&dir, "tone-sync.webm", &crafted);
+    let error = read_tags(&path).expect_err("a WebM read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "a WebM file with a false sync must be NoReader: {error}"
     );
 }
