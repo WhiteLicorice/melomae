@@ -404,6 +404,7 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
 }
 
 /// Why a publish failed.
+#[derive(Debug)]
 enum PublishFailure {
     /// A file already sits at the target. The publish must not replace it.
     OutputExists,
@@ -411,32 +412,197 @@ enum PublishFailure {
     Io(std::io::Error),
 }
 
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    #[test]
+    fn publish_moves_the_temporary_file_to_a_fresh_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "melomae-publish-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create the test folder");
+        let temporary = dir.join(".out.flac.melomae-1-1.tmp");
+        let target = dir.join("out.flac");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+
+        publish(&temporary, &target).expect("publish to a fresh target");
+
+        assert_eq!(fs::read(&target).expect("read the target"), b"finished");
+        assert!(
+            !temporary.exists(),
+            "the publish consumes the temporary name"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_refuses_a_target_that_sits_there() {
+        let dir = std::env::temp_dir().join(format!(
+            "melomae-publish-exists-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create the test folder");
+        let temporary = dir.join(".out.flac.melomae-1-1.tmp");
+        let target = dir.join("out.flac");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        fs::write(&target, b"sitting").expect("write the sitting file");
+
+        let refused = publish(&temporary, &target);
+        assert!(matches!(refused, Err(PublishFailure::OutputExists)));
+        assert_eq!(fs::read(&target).expect("read the target"), b"sitting");
+        assert!(
+            temporary.exists(),
+            "a refused publish keeps the temporary file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// How the no-replace rename ended.
+enum NoReplace {
+    Done,
+    Exists,
+    Unsupported,
+    Io(std::io::Error),
+}
+
+/// Rename `temporary` to `target` in one step, without replacing.
+///
+/// Windows: `MoveFileExW` with no flags. Without `MOVEFILE_REPLACE_EXISTING`
+/// the call fails when the destination exists. It works on FAT and exFAT.
+/// A destination error of `ERROR_FILE_EXISTS` or `ERROR_ALREADY_EXISTS`
+/// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
+/// system does not know the call, so the caller falls back.
+///
+/// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
+/// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
+/// `EOPNOTSUPP` mean the kernel or file system does not know the flag,
+/// so the caller falls back.
+///
+/// Other systems report unsupported.
+#[cfg(windows)]
+fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new_file: *const u16, flags: u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    let from: Vec<u16> = temporary
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let to: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let moved = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if moved != 0 {
+        return NoReplace::Done;
+    }
+    match unsafe { GetLastError() } {
+        80 | 183 => NoReplace::Exists,
+        50 => NoReplace::Unsupported,
+        _ => NoReplace::Io(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    extern "C" {
+        fn renameat2(
+            old_dirfd: i32,
+            old_path: *const std::ffi::c_char,
+            new_dirfd: i32,
+            new_path: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const AT_FDCWD: i32 = -100;
+    const RENAME_NOREPLACE: u32 = 1;
+    let from = match CString::new(temporary.as_os_str().as_bytes()) {
+        Ok(value) => value,
+        Err(_) => return NoReplace::Unsupported,
+    };
+    let to = match CString::new(target.as_os_str().as_bytes()) {
+        Ok(value) => value,
+        Err(_) => return NoReplace::Unsupported,
+    };
+    let moved = unsafe {
+        renameat2(
+            AT_FDCWD,
+            from.as_ptr(),
+            AT_FDCWD,
+            to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if moved == 0 {
+        return NoReplace::Done;
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(17) => NoReplace::Exists,
+        Some(38 | 22 | 95) => NoReplace::Unsupported,
+        _ => NoReplace::Io(error),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn rename_no_replace(_temporary: &Path, _target: &Path) -> NoReplace {
+    NoReplace::Unsupported
+}
+
 /// Publish the completed temporary file at `target` without ever replacing a file.
 ///
-/// A plain rename replaces an existing file on both platforms. On Windows the standard library
-/// rename replaces a regular file at the target. On Linux the rename system call replaces it
-/// too. A file that appears while the stream is written would then lose its bytes, which breaks
-/// SRS section 8.3. The publish therefore creates a hard link at the target first. A hard link
-/// fails when the target exists, on both platforms, and the failure is atomic with the create.
-/// On success the temporary name is removed, so the target holds the finished stream. A file
-/// system without hard links falls back to a checked rename. The check and the rename are two
-/// steps there, so a file that appears in between can still lose. That fallback only runs when
-/// the hard link fails for a reason other than an existing target.
+/// A plain rename replaces an existing file on both platforms. A file that
+/// appears while the stream is written would then lose its bytes, which
+/// breaks SRS section 8.3. The publish therefore renames without replace
+/// (see [`rename_no_replace`]). Only a file system that does not know that
+/// call falls back to a hard link at the target. The link fails when the
+/// target exists. On success the temporary name is removed. A file system
+/// without hard links falls back further to a checked rename. The check
+/// and the rename are two steps there, so a file that appears in between
+/// can still lose. The small window stays, named here. That fallback only
+/// runs when the hard link fails for a reason other than an existing
+/// target.
 fn publish(temporary: &Path, target: &Path) -> Result<(), PublishFailure> {
-    match fs::hard_link(temporary, target) {
-        Ok(()) => {
-            let _ = fs::remove_file(temporary);
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Err(PublishFailure::OutputExists)
-        }
-        Err(_) => {
-            if target.symlink_metadata().is_ok() {
-                return Err(PublishFailure::OutputExists);
+    match rename_no_replace(temporary, target) {
+        NoReplace::Done => Ok(()),
+        NoReplace::Exists => Err(PublishFailure::OutputExists),
+        NoReplace::Io(error) => Err(PublishFailure::Io(error)),
+        NoReplace::Unsupported => match fs::hard_link(temporary, target) {
+            Ok(()) => {
+                let _ = fs::remove_file(temporary);
+                Ok(())
             }
-            fs::rename(temporary, target).map_err(PublishFailure::Io)
-        }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(PublishFailure::OutputExists)
+            }
+            Err(_) => {
+                if target.symlink_metadata().is_ok() {
+                    return Err(PublishFailure::OutputExists);
+                }
+                fs::rename(temporary, target).map_err(PublishFailure::Io)
+            }
+        },
     }
 }
 
