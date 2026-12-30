@@ -24,7 +24,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use symphonia::core::codecs::audio::well_known::*;
 use symphonia::core::codecs::audio::{AudioCodecId, AudioCodecParameters};
@@ -70,8 +70,10 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 ///
 /// The walk reports [`ScanProgress::Found`] as it finds audio files. The visits then report
 /// [`ScanProgress::Visiting`] with the done count and the total. Reports come at the first
-/// item, then every 1024 items, and once at the end of each phase. A scan of 100000 files
-/// sends about 100 reports per phase instead of 100000.
+/// item, then when 1024 items pass or 250 ms pass since the last report of that phase, and
+/// once at the end of each phase. A scan of 100000 short files sends about 100 reports per
+/// phase instead of 100000. A scan of long files ticks about four times a second in each
+/// phase, so the count never stands still for a whole scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanProgress {
     /// The walk has found this many audio files so far.
@@ -88,9 +90,14 @@ pub enum ScanProgress {
 /// The item count between progress reports after the first item.
 const PROGRESS_EVERY: usize = 1024;
 
-/// Whether a progress report is due at `count` items.
-fn progress_due(count: usize) -> bool {
-    count == 1 || (count > 0 && count.is_multiple_of(PROGRESS_EVERY))
+/// The time between progress reports after the first item.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a progress report is due at `count` items, `elapsed` after the last report.
+fn progress_due(count: usize, elapsed: Duration) -> bool {
+    count == 1
+        || (count > 0 && count.is_multiple_of(PROGRESS_EVERY))
+        || elapsed >= PROGRESS_INTERVAL
 }
 
 /// A failure from triage.
@@ -343,9 +350,6 @@ fn scan_roots_with_hooks(
         return Ok(report);
     }
     let total = collected.files.len();
-    if !progress_due(total) {
-        progress(ScanProgress::Found(total));
-    }
     // `present` maps a path key to the one stored spelling that stays for it. A path the scan
     // read, found unchanged, or holds as unreadable has a winner. A path that returned `Gone`
     // has none, so the candidate pass below applies the proof rule to its row.
@@ -353,6 +357,8 @@ fn scan_roots_with_hooks(
     let mut visited: HashSet<Vec<String>> = HashSet::new();
     let mut held: Vec<TriageItem> = Vec::new();
     let mut done = 0usize;
+    let mut last_report = Instant::now();
+    let mut last_done_reported = 0usize;
     for path in &collected.files {
         if cancel.load(Ordering::Relaxed) {
             report.cancelled = true;
@@ -361,8 +367,10 @@ fn scan_roots_with_hooks(
         let key = path_key(path);
         if !visited.insert(key.clone()) {
             done += 1;
-            if progress_due(done) {
+            if progress_due(done, last_report.elapsed()) {
                 progress(ScanProgress::Visiting { done, total });
+                last_done_reported = done;
+                last_report = Instant::now();
             }
             continue;
         }
@@ -398,11 +406,13 @@ fn scan_roots_with_hooks(
             }
         }
         done += 1;
-        if progress_due(done) {
+        if progress_due(done, last_report.elapsed()) {
             progress(ScanProgress::Visiting { done, total });
+            last_done_reported = done;
+            last_report = Instant::now();
         }
     }
-    if !progress_due(total) {
+    if last_done_reported != total || total == 0 {
         progress(ScanProgress::Visiting { done: total, total });
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1002,7 +1012,7 @@ struct Collected {
 /// A root that cannot be opened is recorded in `skipped`, and the walk continues with the other
 /// roots. An error comes back only when no root can be opened. A set `cancel` flag stops the
 /// walk at the next root or entry and marks the result cancelled. Progress reports the found
-/// count at the first file and then every 1024 files.
+/// count at the first file, then by count or elapsed time, and once at the end.
 fn collect_files(
     roots: &[PathBuf],
     progress: &mut dyn FnMut(ScanProgress),
@@ -1014,6 +1024,8 @@ fn collect_files(
     let mut opened = 0usize;
     let mut first_failure: Option<TriageError> = None;
     let mut cancelled = false;
+    let mut last_report = Instant::now();
+    let mut last_found = 0usize;
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -1024,13 +1036,24 @@ fn collect_files(
                 opened += 1;
                 if seen.insert(root.clone()) {
                     files.push(root.clone());
-                    if progress_due(files.len()) {
+                    if progress_due(files.len(), last_report.elapsed()) {
                         progress(ScanProgress::Found(files.len()));
+                        last_found = files.len();
+                        last_report = Instant::now();
                     }
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
-                match walk(root, &mut files, &mut seen, &mut skipped, progress, cancel) {
+                match walk(
+                    root,
+                    &mut files,
+                    &mut seen,
+                    &mut skipped,
+                    progress,
+                    cancel,
+                    &mut last_report,
+                    &mut last_found,
+                ) {
                     Ok(()) => opened += 1,
                     Err(error) => {
                         first_failure.get_or_insert(error);
@@ -1069,6 +1092,16 @@ fn collect_files(
         return Err(first_failure.expect("an unopened root states its error"));
     }
     files.sort();
+    if files.len() != last_found || files.is_empty() {
+        progress(ScanProgress::Found(files.len()));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Collected {
+            files,
+            skipped,
+            cancelled: true,
+        });
+    }
     Ok(Collected {
         files,
         skipped,
@@ -1088,6 +1121,8 @@ fn walk(
     skipped: &mut Vec<ScanSkip>,
     progress: &mut dyn FnMut(ScanProgress),
     cancel: &AtomicBool,
+    last_report: &mut Instant,
+    last_found: &mut usize,
 ) -> Result<(), TriageError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1136,13 +1171,24 @@ fn walk(
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
-                let _ = walk(&path, files, seen, skipped, progress, cancel);
+                let _ = walk(
+                    &path,
+                    files,
+                    seen,
+                    skipped,
+                    progress,
+                    cancel,
+                    last_report,
+                    last_found,
+                );
             }
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
                     files.push(path);
-                    if progress_due(files.len()) {
+                    if progress_due(files.len(), last_report.elapsed()) {
                         progress(ScanProgress::Found(files.len()));
+                        *last_found = files.len();
+                        *last_report = Instant::now();
                     }
                 }
             }
@@ -1191,8 +1237,10 @@ fn walk(
                     });
                     if seen.insert(path.clone()) {
                         files.push(path);
-                        if progress_due(files.len()) {
+                        if progress_due(files.len(), last_report.elapsed()) {
                             progress(ScanProgress::Found(files.len()));
+                            *last_found = files.len();
+                            *last_report = Instant::now();
                         }
                     }
                 } else {
