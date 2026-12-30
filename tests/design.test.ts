@@ -45,18 +45,22 @@ function readFrontmatter(source: string): string {
 
 function readColorTokens(source: string): Map<string, string> {
   const lines = readFrontmatter(source).split(/\r?\n/);
-  const start = lines.findIndex((line) => /^colors:\s*$/.test(line));
-  if (start === -1) {
-    throw new Error("DESIGN.md has no color tokens in its frontmatter.");
+  const starts = lines.filter((line) => /^colors:\s*$/.test(line));
+  if (starts.length !== 1) {
+    throw new Error("DESIGN.md must have exactly one colors block.");
   }
+  const start = lines.findIndex((line) => /^colors:\s*$/.test(line));
 
   const tokens = new Map<string, string>();
   for (const line of lines.slice(start + 1)) {
     if (line.trim() === "") {
       continue;
     }
-    if (!/^[ \t]/.test(line)) {
+    if (/^[a-z0-9-]+:\s*$/.test(line)) {
       break;
+    }
+    if (!/^[ \t]/.test(line)) {
+      throw new Error(`DESIGN.md has a malformed color token line: ${line}`);
     }
     const entry = /^[ \t]+([a-z0-9-]+):\s*"(#[0-9a-fA-F]{6})"\s*$/.exec(line);
     if (entry === null) {
@@ -75,36 +79,66 @@ function readColorTokens(source: string): Map<string, string> {
   return tokens;
 }
 
+const CONTRAST_HEADER = ["", "Pair", "Foreground", "Background", "Minimum", ""];
+
 function readContrastPairs(source: string): ContrastPair[] {
-  const start = source.indexOf("### Contrast pairs");
-  if (start === -1) {
-    throw new Error("DESIGN.md has no '### Contrast pairs' table.");
+  const lines = source.split(/\r?\n/);
+  const headings = lines.filter((line) => /^### Contrast pairs\s*$/.test(line));
+  if (headings.length !== 1) {
+    throw new Error("DESIGN.md must have exactly one '### Contrast pairs' table.");
   }
+  const start = lines.findIndex((line) => /^### Contrast pairs\s*$/.test(line));
 
   const pairs: ContrastPair[] = [];
   const seen = new Set<string>();
-  for (const line of source.slice(start).split(/\r?\n/).slice(1)) {
+  let pipeLines = 0;
+  let sectionEnd = lines.length;
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index];
     if (line.startsWith("## ")) {
+      sectionEnd = index;
       break;
     }
-    if (!line.startsWith("|")) {
-      if (line.trimStart().startsWith("|")) {
+    if (!line.includes("|")) {
+      continue;
+    }
+    pipeLines++;
+    const cells = line.split("|").map((cell) => cell.trim());
+    if (pipeLines === 1) {
+      const headerOk =
+        line.startsWith("|") &&
+        cells.length === 6 &&
+        CONTRAST_HEADER.every((cell, position) => cells[position] === cell);
+      if (!headerOk) {
         throw new Error(
-          `Contrast table row is malformed. It must start with a pipe: ${line}`,
+          "Contrast table header is malformed. It must be: | Pair | Foreground | Background | Minimum |",
         );
       }
       continue;
     }
-    const cells = line.split("|").map((cell) => cell.trim());
+    if (pipeLines === 2) {
+      const separatorOk =
+        line.startsWith("|") &&
+        cells.length === 6 &&
+        cells.slice(1, 5).every((cell) => cell === "---");
+      if (!separatorOk) {
+        throw new Error(
+          "Contrast table separator is malformed. It must be: | --- | --- | --- | --- |",
+        );
+      }
+      continue;
+    }
+    if (!line.startsWith("|")) {
+      throw new Error(
+        `Contrast table row is malformed. It must start with a pipe: ${line}`,
+      );
+    }
     if (cells.length !== 6) {
       throw new Error(
         `Contrast table row is malformed. It must have 4 columns but it has ${cells.length - 2} columns: ${line}`,
       );
     }
     const [, label, foreground, background, minimum] = cells;
-    if (label === "Pair" || /^-+$/.test(label)) {
-      continue;
-    }
     const required = Number(minimum);
     if (!Number.isFinite(required)) {
       throw new Error(`Contrast pair has no numeric minimum: ${line}`);
@@ -117,6 +151,30 @@ function readContrastPairs(source: string): ContrastPair[] {
     }
     seen.add(key);
     pairs.push({ label, foreground, background, minimum: required });
+  }
+  if (pipeLines === 0) {
+    throw new Error(
+      "Contrast table header is malformed. It must be: | Pair | Foreground | Background | Minimum |",
+    );
+  }
+  if (pipeLines === 1) {
+    throw new Error(
+      "Contrast table separator is malformed. It must be: | --- | --- | --- | --- |",
+    );
+  }
+  for (const line of lines.slice(sectionEnd)) {
+    if (!line.includes("|")) {
+      continue;
+    }
+    const cells = line.split("|").map((cell) => cell.trim());
+    const isContrastHeader =
+      cells.length === 6 &&
+      CONTRAST_HEADER.every((cell, position) => cells[position] === cell);
+    if (isContrastHeader) {
+      throw new Error(
+        `DESIGN.md has a second contrast table after the contrast section: ${line}`,
+      );
+    }
   }
   return pairs;
 }
@@ -152,6 +210,35 @@ function requireRequiredPairs(pairs: ContrastPair[]): void {
     if (count > 1) {
       throw new Error(
         `Contrast table has ${count} rows for ${foreground} on ${background}.`,
+      );
+    }
+  }
+}
+
+const TOKENS_WITHOUT_CONTRAST_ROWS = new Map<string, string>([
+  [
+    "border",
+    "Border divides content only. It carries no text and outlines no control.",
+  ],
+]);
+
+function requireTokenContrastRows(
+  tokens: Map<string, string>,
+  pairs: ContrastPair[],
+): void {
+  const names = new Set(
+    [...tokens.keys()].map((token) => token.replace(THEME_SUFFIX, "")),
+  );
+  for (const name of names) {
+    if (TOKENS_WITHOUT_CONTRAST_ROWS.has(name)) {
+      continue;
+    }
+    const found = pairs.some(
+      (pair) => pair.foreground === name || pair.background === name,
+    );
+    if (!found) {
+      throw new Error(
+        `Color token ${name} has no contrast row. Add a contrast row for ${name} or name an exemption with a reason.`,
       );
     }
   }
@@ -214,6 +301,10 @@ describe("DESIGN.md", () => {
 
   it("requires every contrast pair exactly once", () => {
     requireRequiredPairs(pairs);
+  });
+
+  it("requires a contrast row for every color token", () => {
+    requireTokenContrastRows(tokens, pairs);
   });
 
   it("gives progress-fill a value distinct from every other token in its theme", () => {
@@ -418,6 +509,86 @@ describe("weakened contrast tables", () => {
       validRows.length,
     );
   });
+
+  it("fails a second contrast heading by its own message", () => {
+    const secondHeading =
+      inlineTable(validRows) +
+      "\n\n### Contrast pairs\n\n| Pair | Foreground | Background | Minimum |\n| --- | --- | --- | --- |\n| ink on canvas | ink | canvas | 4.5 |\n";
+    expect(() => checkContrastTable(secondHeading)).toThrow(/exactly one/);
+  });
+
+  it("fails a second contrast header after the section by its own message", () => {
+    const secondHeader =
+      inlineTable(validRows) +
+      "\n| Pair | Foreground | Background | Minimum |\n| --- | --- | --- | --- |\n| ghost on canvas | ghost | canvas | 4.5 |\n";
+    expect(() => checkContrastTable(secondHeader)).toThrow(
+      /second contrast table/,
+    );
+  });
+
+  it("fails a swapped header by its own message", () => {
+    const swappedHeader = [
+      "### Contrast pairs",
+      "",
+      "| Pair | Background | Foreground | Minimum |",
+      "| --- | --- | --- | --- |",
+      ...validRows,
+      "",
+      "## Typography",
+    ].join("\n");
+    expect(() => checkContrastTable(swappedHeader)).toThrow(
+      /header is malformed/,
+    );
+  });
+
+  it("fails a deleted header by its own message", () => {
+    const deletedHeader = [
+      "### Contrast pairs",
+      "",
+      "| --- | --- | --- | --- |",
+      ...validRows,
+      "",
+      "## Typography",
+    ].join("\n");
+    expect(() => checkContrastTable(deletedHeader)).toThrow(
+      /header is malformed/,
+    );
+  });
+
+  it("fails a wrong or deleted separator by its own message", () => {
+    const wrongSeparator = [
+      "### Contrast pairs",
+      "",
+      "| Pair | Foreground | Background | Minimum |",
+      "| x | y | z | w |",
+      ...validRows,
+      "",
+      "## Typography",
+    ].join("\n");
+    expect(() => checkContrastTable(wrongSeparator)).toThrow(
+      /separator is malformed/,
+    );
+
+    const deletedSeparator = [
+      "### Contrast pairs",
+      "",
+      "| Pair | Foreground | Background | Minimum |",
+      ...validRows,
+      "",
+      "## Typography",
+    ].join("\n");
+    expect(() => checkContrastTable(deletedSeparator)).toThrow(
+      /separator is malformed/,
+    );
+  });
+
+  it("fails a pipe line that does not start with a pipe by its own message", () => {
+    const noted = inlineTable([
+      ...validRows,
+      "note | ink on canvas | ink | canvas | 4.5 |",
+    ]);
+    expect(() => checkContrastTable(noted)).toThrow(/must start with a pipe/);
+  });
 });
 
 describe("weakened color token blocks", () => {
@@ -461,5 +632,52 @@ describe("weakened color token blocks", () => {
       "\r\n",
     );
     expect(readColorTokens(tabbed).get("ink-dark")).toBe("#f2ede6");
+  });
+
+  it("fails an unindented token line by its own message", () => {
+    const unindented = inlineTokens([
+      ...validTokenLines,
+      'ghost-light: "#123456"',
+    ]);
+    expect(() => readColorTokens(unindented)).toThrow(/malformed color token/);
+  });
+
+  it("fails a second colors block by its own message", () => {
+    const secondBlock = [
+      "---",
+      "colors:",
+      ...validTokenLines,
+      "typography:",
+      "  body:",
+      "colors:",
+      '  ghost-light: "#123456"',
+      "---",
+      "",
+    ].join("\n");
+    expect(() => readColorTokens(secondBlock)).toThrow(/exactly one colors/);
+  });
+
+  it("fails a token with no contrast row by its own message", () => {
+    const tokens = readColorTokens(
+      inlineTokens([
+        ...validTokenLines,
+        '  ghost-light: "#123456"',
+        '  ghost-dark: "#ABCDEF"',
+      ]),
+    );
+    const pairs = readContrastPairs(
+      [
+        "### Contrast pairs",
+        "",
+        "| Pair | Foreground | Background | Minimum |",
+        "| --- | --- | --- | --- |",
+        "| ink on canvas | ink | canvas | 4.5 |",
+        "",
+        "## Typography",
+      ].join("\n"),
+    );
+    expect(() => requireTokenContrastRows(tokens, pairs)).toThrow(
+      /ghost has no contrast row/,
+    );
   });
 });
