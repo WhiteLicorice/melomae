@@ -6,8 +6,8 @@
 **SRS:** §4
 **Stack:** §D, §G
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 on branch `lane/triage-version` at `b50dca1d5ed07db3e9d93722e45e8f7bfe6bf0d6`, in worktree `.claygo/wK`.
+**Outcome:** DONE in commits `1f92442` and `c972ae9bbf601110821641029f9fe28ed24bebf0`. Migration 4 at `crates/melomae-core/src/store/mod.rs:114` adds `analysis_version` with default 0, which matches no analysis version. `ANALYSIS_VERSION` is 1 at `crates/melomae-core/src/triage/mod.rs:45`. Its comment says to raise it for a threshold change, a cutoff code change, or a decoder change that alters the decoded samples. The scan shortcut at `crates/melomae-core/src/triage/mod.rs:470` now needs the current version as well as the matching size and time. A newer stored version also reads again. Red first: `.claygo/rep/69-red.txt` shows 16 compile errors for the missing field and constant. Green runs: the triage unit tests pass 36, the store unit tests pass 15, the triage_scan binary passes 20, and store_recovery, store_regressions, and store_e2e pass 2, 5, and 1. Removing the version condition made the different-version test read 0 files. Changing `DROP_DB` from 80 to 60 moved the pinned slope signal from 13312.9 Hz to 9867.6 Hz and failed the guard. `cargo fmt --check` and clippy stay clean. The full gate is left to the orchestrator. The guard test `the_pinned_signals_match_the_analysis_version` pins three generated 48 kHz float WAV signals through `triage_file`. It pins the version number 1, each verdict, and each cutoff within 11 Hz. Full band reads `lossless` at 22050 Hz. The 1500 Hz slope reads `suspect-lossless` at 13312.9 Hz. The 2200 Hz slope reads `lossless` at 19622.1 Hz. A failure message says to raise `ANALYSIS_VERSION`. The signals pass through the WAV decoder and the resampler in `decode_file`. A decoder update that affects other codecs and leaves these float samples unchanged cannot trip the guard. Migration tests cover schema versions 1, 2, and 3. Each opens at version 4 with its setting, job, and history rows intact. Versions 2 and 3 keep the triage row with the default 0. Version 1 loses its triage rows to migration 2, as before. A failed migration 4 keeps version 3 and every row. The mid-scan root test keeps an old version row when its root goes away. A second scan with no change reads no file, counted at the visit seam. Proposed sentence for SRS §4.6, which this task does not edit: "A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change." The two newer-schema store tests held a stale version 3 fixture that failed at the base. This task moves each fixture to version 5 against supported version 4.
 
 ## Goal
 
@@ -29,11 +29,7 @@ Read a file again at the next scan when the analysis changed, even when the file
 
 ## Open point
 
-How does an existing database get the new column. Two options stand:
-
-- Add the column with a default that no current analysis version matches. Each old row then reads again once, at the next scan. No row is lost.
-- Delete the triage rows, as migration 2 did for the modification time unit change. Each file then reads again at the next scan, and no column default is needed. The verdict history in the cache is lost, and the cache is derived data.
-Migration 3 now holds the `history` change from task 68. The next migration number is 4. The implementation task decides between these options and records the decision here.
+Decided in this task. Migration 4 adds the column with default 0. No current analysis version is 0, so each old row reads again once at the next scan. No row is deleted, so no verdict disappears before its replacement exists. The delete-rows option loses each verdict until the next scan reads the file again. This task rejects that option.
 
 ## Out of scope
 
@@ -47,10 +43,10 @@ Migration 3 now holds the `history` change from task 68. The next migration numb
 
 ## Acceptance criteria
 
-- [ ] Each triage row stores the version number of the analysis that produced it.
-- [ ] A scan reads a file again when the stored version number differs from the current one, even when size and modification time match.
-- [ ] A scan still skips a file whose row has the current version number and matching size and modification time.
-- [ ] The migration path for an existing database is decided, recorded, and tested.
+- [x] Each triage row stores the version number of the analysis that produced it.
+- [x] A scan reads a file again when the stored version number differs from the current one, even when size and modification time match.
+- [x] A scan still skips a file whose row has the current version number and matching size and modification time.
+- [x] The migration path for an existing database is decided, recorded, and tested.
 - [ ] `pnpm verify` passes.
 
 ## Verify
