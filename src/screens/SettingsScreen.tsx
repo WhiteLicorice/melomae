@@ -1,7 +1,9 @@
-import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
+import pkg from "../../package.json";
 import type {
   CommandError,
+  CudaView,
   DeviceSetting,
   DeviceView,
   ModelState,
@@ -23,7 +25,10 @@ interface SettingsFormProps {
   settings: SettingsView;
   device: DeviceView;
   model: ModelView;
+  cuda?: CudaView;
   onSave: (patch: SettingsPatch) => Promise<SettingsView>;
+  onOpenNvidiaSetup?: () => void;
+  onOpenAbout?: () => void;
 }
 
 type SaveStatus =
@@ -70,11 +75,11 @@ function modelStatusInfo(state: ModelState): {
 } {
   switch (state) {
     case "ready":
-      return { label: "Model ready", tone: "ok" };
+      return { label: "Ready", tone: "ok" };
     case "wrong_hash":
-      return { label: "Hash mismatch", tone: "danger" };
+      return { label: "Wrong file", tone: "danger" };
     case "missing":
-      return { label: "Model missing", tone: "danger" };
+      return { label: "Missing", tone: "danger" };
   }
 }
 
@@ -82,15 +87,36 @@ function formatInvalidKeys(keys: string[]): string {
   return keys.map((key) => INVALID_KEY_LABELS[key] ?? key).join(", ");
 }
 
+function gpuSetupStatusInfo(cuda: CudaView): {
+  label: string;
+  tone: StatusTone;
+} {
+  if (cuda.installed) {
+    return { label: "Installed", tone: "ok" };
+  }
+  if (cuda.consent === "declined") {
+    return { label: "Declined", tone: "muted" };
+  }
+  if (cuda.consent === "accepted") {
+    return { label: "Accepted", tone: "ok" };
+  }
+  return { label: "Not set up", tone: "muted" };
+}
+
 export function SettingsForm({
   settings,
   device,
   model,
+  cuda,
   onSave,
+  onOpenNvidiaSetup,
+  onOpenAbout,
 }: SettingsFormProps) {
   const [current, setCurrent] = useState<SettingsView>(settings);
   const [folderDraft, setFolderDraft] = useState(settings.outputFolder ?? "");
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
+  const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
 
   const savedFolder = (current.outputFolder ?? "").trim();
   const folderDirty = folderDraft.trim() !== savedFolder;
@@ -191,16 +217,22 @@ export function SettingsForm({
               />
             </div>
             <div className="setting-control setting-folder-control">
-              <input
-                id="setting-output-folder"
-                type="text"
-                className="field-input setting-folder-input mono"
-                aria-describedby="tip-output-folder"
-                value={folderDraft}
-                placeholder="Not set"
-                onChange={(event) => setFolderDraft(event.target.value)}
-                onKeyDown={handleFolderKeyDown}
-              />
+              <span
+                className="setting-input-wrap"
+                onClick={() => folderInputRef.current?.focus()}
+              >
+                <input
+                  ref={folderInputRef}
+                  id="setting-output-folder"
+                  type="text"
+                  className="field-input setting-folder-input mono"
+                  aria-describedby="tip-output-folder"
+                  value={folderDraft}
+                  placeholder="Not set"
+                  onChange={(event) => setFolderDraft(event.target.value)}
+                  onKeyDown={handleFolderKeyDown}
+                />
+              </span>
               <button
                 type="submit"
                 className="btn"
@@ -246,7 +278,7 @@ export function SettingsForm({
               <HelpTip
                 id="tip-restore-default"
                 label="Restore by default"
-                text="Off encodes and keeps tags without generated detail."
+                text="When off, Melomae only converts the file."
               />
             </div>
             <div className="setting-control">
@@ -289,26 +321,55 @@ export function SettingsForm({
             <div className="setting-row">
               <span className="setting-label field-label">Model</span>
               <div className="setting-control">
+                {model.state !== "ready" ? (
+                  <button
+                    type="button"
+                    className="disclosure-inline-btn"
+                    aria-expanded={modelDetailsOpen}
+                    aria-controls="model-details"
+                    onClick={() => setModelDetailsOpen((open) => !open)}
+                  >
+                    Details
+                  </button>
+                ) : null}
                 <StatusChip tone={modelInfo.tone} label={modelInfo.label} />
               </div>
             </div>
-            {model.state !== "ready" ? (
-              <details className="disclosure setting-disclosure">
-                <summary className="disclosure-summary">Details</summary>
-                <pre className="detail-pre mono">
-                  {[
-                    model.path ? `Path: ${model.path}` : null,
-                    `Expected SHA-256: ${model.expectedSha256}`,
-                    model.actualSha256
-                      ? `Actual SHA-256: ${model.actualSha256}`
-                      : null,
-                  ]
-                    .filter((line): line is string => line !== null)
-                    .join("\n")}
-                </pre>
-              </details>
+            {model.state !== "ready" && modelDetailsOpen ? (
+              <pre id="model-details" className="detail-pre mono setting-detail-pre">
+                {[
+                  model.path ? `Path: ${model.path}` : null,
+                  `Expected SHA-256: ${model.expectedSha256}`,
+                  model.actualSha256
+                    ? `Actual SHA-256: ${model.actualSha256}`
+                    : null,
+                ]
+                  .filter((line): line is string => line !== null)
+                  .join("\n")}
+              </pre>
             ) : null}
           </div>
+
+          {onOpenNvidiaSetup ? (
+            <div className="setting-row">
+              <span className="setting-label field-label">GPU setup</span>
+              <div className="setting-control">
+                {cuda ? (
+                  <StatusChip
+                    tone={gpuSetupStatusInfo(cuda).tone}
+                    label={gpuSetupStatusInfo(cuda).label}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onOpenNvidiaSetup}
+                >
+                  Set up GPU
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -337,12 +398,37 @@ export function SettingsForm({
           </div>
         </div>
       </section>
+
+      {onOpenAbout ? (
+        <section className="panel settings-panel" aria-labelledby="sec-about">
+          <h2 id="sec-about" className="section-title settings-panel-title">
+            About
+          </h2>
+          <div className="settings-rows">
+            <div className="setting-row">
+              <span className="setting-label field-label">Melomae</span>
+              <div className="setting-control">
+                <span className="muted-text mono tabular setting-meta">
+                  {pkg.version}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onOpenAbout}
+                >
+                  About
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
     </section>
   );
 }
 
 export function SettingsScreen() {
-  const { appState, saveSettings } = useApp();
+  const { appState, saveSettings, navigate } = useApp();
   if (appState === null) {
     return (
       <section className="screen" aria-labelledby="heading-settings">
@@ -360,7 +446,10 @@ export function SettingsScreen() {
       settings={appState.settings}
       device={appState.device}
       model={appState.model}
+      cuda={appState.cuda}
       onSave={saveSettings}
+      onOpenNvidiaSetup={() => navigate("nvidia-setup")}
+      onOpenAbout={() => navigate("about")}
     />
   );
 }

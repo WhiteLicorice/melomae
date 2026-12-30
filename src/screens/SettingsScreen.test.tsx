@@ -85,7 +85,8 @@ describe("SettingsForm", () => {
     expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeDisabled();
     expect(screen.getByText("No GPU")).toBeInTheDocument();
 
-    expect(screen.getByText("Model ready")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Model ready")).not.toBeInTheDocument();
     expect(
       screen.getByRole("switch", { name: "Equal loudness when comparing" }),
     ).toBeChecked();
@@ -291,8 +292,11 @@ describe("SettingsForm", () => {
 
     const deviceGroup = screen.getByRole("radiogroup", { name: "Device" });
     expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeEnabled();
-    expect(screen.getByText("Model missing")).toBeInTheDocument();
+    expect(screen.getByText("Missing")).toBeInTheDocument();
     expect(screen.getByText("GPU ready")).toBeInTheDocument();
+    expect(screen.queryByText(/models\/apollo\.onnx/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByText(/models\/apollo\.onnx/)).toBeInTheDocument();
 
     rerender(
@@ -309,7 +313,61 @@ describe("SettingsForm", () => {
       />,
     );
 
-    expect(screen.getByText("Hash mismatch")).toBeInTheDocument();
+    expect(screen.getByText("Wrong file")).toBeInTheDocument();
     expect(screen.getByText(/def456/)).toBeInTheDocument();
+  });
+
+  it("renders GPU setup and About entry buttons with CUDA status chips", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const onOpenAbout = vi.fn();
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "not_asked", agreements: [], installed: false, libDir: null }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+
+    expect(screen.getByText("Not set up")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up GPU" }));
+    expect(onOpenNvidiaSetup).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    expect(onOpenAbout).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "declined", agreements: [], installed: false, libDir: null }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+    expect(screen.getByText("Declined")).toBeInTheDocument();
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "accepted", agreements: [], installed: true, libDir: "C:\\cuda" }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+    expect(screen.getByText("Installed")).toBeInTheDocument();
   });
 });

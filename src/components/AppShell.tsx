@@ -1,13 +1,21 @@
 import type { ReactNode } from "react";
 
-export type RouteId = "restore" | "queue" | "history" | "settings";
+export type PrimaryRouteId = "restore" | "queue" | "history" | "settings";
+export type RouteId = PrimaryRouteId | "nvidia-setup" | "about";
 
-const NAV_ITEMS: ReadonlyArray<{ id: RouteId; label: string }> = [
+const NAV_ITEMS: ReadonlyArray<{ id: PrimaryRouteId; label: string }> = [
   { id: "restore", label: "Restore" },
   { id: "queue", label: "Queue" },
   { id: "history", label: "History" },
   { id: "settings", label: "Settings" },
 ];
+
+function navForRoute(route: RouteId): PrimaryRouteId {
+  if (route === "nvidia-setup" || route === "about") {
+    return "settings";
+  }
+  return route;
+}
 
 interface AppShellProps {
   route: RouteId;
@@ -16,6 +24,7 @@ interface AppShellProps {
 }
 
 export function AppShell({ route, onNavigate, children }: AppShellProps) {
+  const activeNav = navForRoute(route);
   return (
     <div className="app-frame">
       <a
@@ -38,7 +47,7 @@ export function AppShell({ route, onNavigate, children }: AppShellProps) {
         <nav aria-label="Primary" className="rail-nav">
           <ul className="rail-list">
             {NAV_ITEMS.map((item) => {
-              const active = item.id === route;
+              const active = item.id === activeNav;
               return (
                 <li key={item.id}>
                   <button
