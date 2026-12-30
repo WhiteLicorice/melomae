@@ -198,12 +198,16 @@ fn worker_failed_error(panic: Box<dyn std::any::Any + Send>, kind: RunKind) -> C
     } else {
         "worker thread panicked".to_string()
     };
-    let code = match kind {
+    CommandError::new(worker_failure_code(kind), detail)
+}
+
+/// The failure code of one run kind. Its message names that kind.
+fn worker_failure_code(kind: RunKind) -> ErrorCode {
+    match kind {
         RunKind::Batch => ErrorCode::WorkerFailed,
         RunKind::Scan => ErrorCode::ScanFailed,
         RunKind::Cuda => ErrorCode::CudaFailed,
-    };
-    CommandError::new(code, detail)
+    }
 }
 
 fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryView {
@@ -707,6 +711,7 @@ impl BridgeService {
 
 pub(crate) fn spawn_named(
     name: &'static str,
+    kind: RunKind,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<(), CommandError> {
     std::thread::Builder::new()
@@ -715,7 +720,7 @@ pub(crate) fn spawn_named(
         .map(|_| ())
         .map_err(|error| {
             CommandError::new(
-                ErrorCode::WorkerFailed,
+                worker_failure_code(kind),
                 format!("cannot start worker thread: {error}"),
             )
         })

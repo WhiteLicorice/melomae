@@ -331,7 +331,7 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner()) = Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
-        if let Err(error) = spawn_named("melomae-batch", move || {
+        if let Err(error) = spawn_named("melomae-batch", RunKind::Batch, move || {
             run_batch_worker(
                 service, hub_worker, handle, kind, config, opener, attempt_id,
             );
@@ -364,7 +364,7 @@ impl BridgeService {
         }
         if job.output_path.is_none() {
             return Err(CommandError::new(
-                ErrorCode::PlanInvalid,
+                ErrorCode::JobNoOutput,
                 format!("job {job_id} has no output path to retry"),
             ));
         }

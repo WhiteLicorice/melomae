@@ -186,7 +186,7 @@ impl BridgeService {
             Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
-        if let Err(error) = spawn_named("melomae-cuda", move || {
+        if let Err(error) = spawn_named("melomae-cuda", RunKind::Cuda, move || {
             run_cuda_worker(service, hub_worker, cancel, probe, attempt_id);
         }) {
             self.clear_cuda_slot(attempt_id);
