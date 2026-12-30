@@ -1510,4 +1510,179 @@ mod tests {
         let _ = release_tx.send(());
         recovery_thread.join().expect("recovery thread").expect("recovery finishes");
     }
+
+    #[test]
+    fn message_progress_bypasses_the_rate_limit() {
+        let hub = EventHub::new(3);
+        let sink = Arc::new(CollectSink::default());
+        hub.add_sink(sink.clone());
+        hub.emit(Some(9), "restoring", progress_payload(0, "restoring"));
+        let message_payload = match progress_payload(1, "restoring") {
+            BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
+                event: PipelineEventView {
+                    message: Some("the GPU restore failed. Falling back to the CPU.".to_string()),
+                    ..event
+                },
+            },
+            other => other,
+        };
+        hub.emit(Some(9), "restoring", message_payload);
+        hub.emit(Some(9), "restoring", progress_payload(2, "restoring"));
+        hub.emit(Some(9), "restoring", progress_payload(3, "restoring"));
+        hub.flush_all();
+        let events = sink.events();
+        let chunks: Vec<Option<usize>> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                BridgeEventPayload::BatchProgress { event } => Some(event.chunk),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks, vec![Some(0), Some(1), Some(3)], "message event must not be replaced");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+            )),
+            "the message event must be delivered"
+        );
+    }
+
+    struct GatingSink {
+        inner: CollectSink,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl EventSink for GatingSink {
+        fn send(&self, event: Envelope) {
+            let finished =
+                matches!(&event.payload, BridgeEventPayload::BatchFinished { .. });
+            self.inner.send(event);
+            if finished {
+                let _ = self.entered.send(());
+                if let Ok(rx) = self.release.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slot_clears_before_the_terminal_event_and_attach_still_works() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("slot-order");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gating = Arc::new(GatingSink {
+            inner: CollectSink::default(),
+            entered: entered_tx,
+            release: std::sync::Mutex::new(release_rx),
+        });
+        let gating_dyn: Arc<dyn EventSink> = gating.clone();
+        let ack = service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_path)],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(30),
+                }),
+                gating_dyn,
+            )
+            .expect("first batch starts");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("terminal emit is in flight");
+
+        let attach_sink = Arc::new(CollectSink::default());
+        let attached = service
+            .attach_batch(attach_sink.clone())
+            .expect("attach answers");
+        assert_eq!(attached, Some(ack.attempt_id));
+        let second_sink = Arc::new(CollectSink::default());
+        let ack2 = service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_path)],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(30),
+                }),
+                second_sink.clone(),
+            )
+            .expect("slot is already free during the terminal emit");
+
+        let _ = release_tx.send(());
+        wait_for("first batch finished", || {
+            gating
+                .inner
+                .events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchFinished { .. }))
+        });
+        wait_for("attached sink got the terminal event", || {
+            attach_sink
+                .events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchFinished { .. }))
+        });
+        wait_for("second batch finished", || finished_batch(&second_sink).is_some());
+
+        let late_sink = Arc::new(CollectSink::default());
+        let late = service.attach_batch(late_sink.clone()).expect("late attach answers");
+        assert_eq!(late, Some(ack2.attempt_id), "attach after the end replays the last run");
+        assert!(
+            late_sink
+                .events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchFinished { .. })),
+            "late attach replays the terminal event"
+        );
+    }
+
+    #[test]
+    fn model_state_rechecks_the_file_after_it_changes() {
+        let work = TempWorkspace::new("model-recheck");
+        let exe_dir = work.dir("exe");
+        let model_path = exe_dir.join("apollo.onnx");
+        fs::write(&model_path, b"one").expect("write fake model");
+        let service = service_in(&work);
+        let first = service.get_app_state().expect("state reads").model;
+        assert_eq!(first.state, ModelState::WrongHash);
+        let first_hash = first.actual_sha256.clone().expect("hash recorded");
+        fs::write(&model_path, b"two-two").expect("replace fake model");
+        let second = service.get_app_state().expect("state reads again").model;
+        assert_eq!(second.state, ModelState::WrongHash);
+        assert_ne!(
+            second.actual_sha256.as_deref(),
+            Some(first_hash.as_str()),
+            "a changed model file must be rehashed"
+        );
+    }
+
+    #[test]
+    fn cuda_finish_clears_the_gpu_cache() {
+        let work = TempWorkspace::new("gpu-cache-clear");
+        let service = service_in(&work);
+        service.get_app_state().expect("state reads");
+        assert_eq!(
+            *service.gpu_cache.lock().expect("gpu cache"),
+            Some(false),
+            "gpu probe result is cached"
+        );
+        service.set_cuda_consent(true).expect("consent records");
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
+            .expect("download starts");
+        wait_for("cuda finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::CudaFinished { .. }))
+        });
+        assert_eq!(
+            *service.gpu_cache.lock().expect("gpu cache"),
+            None,
+            "a finished CUDA setup clears the cached GPU probe"
+        );
+    }
 }
