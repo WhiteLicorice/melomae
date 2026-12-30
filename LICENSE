@@ -3,6 +3,9 @@ Copyright (C) 2026 Rene Andre Bedonia Jocsing.
 
 Melomae is licensed under the GNU General Public License, version 3 only.
 Some files in this repository use other licenses. README.md lists them.
+LICENSE-EXCEPTIONS states an additional permission under section 7 of
+that License. It applies to the NVIDIA libraries that Melomae loads at
+run time for its CUDA path.
 
 ===============================================================================
 

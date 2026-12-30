@@ -1,0 +1,67 @@
+Melomae
+Copyright (C) 2026 Rene Andre Bedonia Jocsing
+
+This program is free software; you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the
+Free Software Foundation; version 3 of the License only.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+Additional permission under GNU GPL version 3 section 7
+
+If you modify this Program, or any covered work, by linking or
+combining it with the libraries listed below (or a modified version
+of a listed library), containing parts covered by the terms stated
+for that library, the licensors of this Program grant you additional
+permission to convey the resulting work.
+
+The GNU General Public License does not apply to the listed NVIDIA
+libraries. The Corresponding Source of the covered work does not
+include the listed NVIDIA libraries.
+
+The listed libraries are the NVIDIA libraries that this version of
+Melomae loads at run time for its CUDA path:
+
+- the NVIDIA CUDA Runtime 12.9.79 (`cudart64_12.dll` on Windows,
+  `libcudart.so.12` on Linux),
+- NVIDIA cuBLAS 12.9.1.4 (`cublas64_12.dll` and `cublasLt64_12.dll`
+  on Windows, `libcublas.so.12` and `libcublasLt.so.12` on Linux),
+- NVIDIA cuFFT 11.4.1.4 (`cufft64_11.dll` on Windows,
+  `libcufft.so.11` on Linux),
+- NVIDIA cuRAND 10.3.10.19 (`curand64_10.dll` on Windows,
+  `libcurand.so.10` on Linux),
+- the NVIDIA Runtime Compilation library of CUDA 12.9.1
+  (`libnvrtc.so.12` on Linux),
+- cuDNN 9.27.0.42 for CUDA 12 (`cudnn64_9.dll` and the other cuDNN
+  libraries of the pinned archive on Windows, `libcudnn.so.9` and
+  the other cuDNN libraries of the pinned archive on Linux),
+- the NVIDIA display driver library that the CUDA provider imports
+  (`nvcuda.dll` on Windows, `libcuda.so.1` on Linux).
+
+The CUDA Runtime, cuBLAS, cuFFT, cuRAND and Runtime Compilation
+libraries are part of CUDA 12.9.1. That release is covered by the
+NVIDIA Software License Agreement and CUDA Supplement for CUDA
+12.9.1. cuDNN 9.27.0.42 is covered by the NVIDIA Software
+Development Kit License Agreement and cuDNN Supplement, version
+February 22, 2022. The display driver library stays under the
+license agreement of the installed NVIDIA driver.
+
+This permission covers only the pinned versions above and modified
+versions of them. It does not cover a later release of a listed
+library. A change of a pinned version needs an update of this file
+before a resulting work is conveyed under this permission.
+
+This permission applies only to Melomae code for which the licensor
+holds the copyright or has the right to grant this permission under
+the contributor license agreement (`CLA.md`). It does not apply to
+the work of others. It does not apply to `tools/export/real_dsp.py`.
+That file is a build tool. No binary of Melomae contains it.
+
+You may remove this permission from any copy you convey. A person
+who modifies Melomae may keep it or remove it.
