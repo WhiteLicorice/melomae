@@ -503,7 +503,8 @@ fn stage_error(message: String) -> Failure {
 
 /// The tags of the source file.
 ///
-/// The core reader decides by the content of the file. A known container with
+/// The core reader tries the type from the content of the file first.
+/// It tries the type from the name of the file second. A known container with
 /// unreadable tags gives a typed failure. The run writes no output in that
 /// case. A container with no reader in this stack, such as WebM, gives an
 /// empty set. The restore still runs. One stderr line says that the tags were
@@ -513,8 +514,8 @@ fn source_tags(input: &Path) -> Result<TagSet, String> {
         Ok(tags) => Ok(tags),
         Err(error) if error.kind() == TagErrorKind::NoReader => {
             eprintln!(
-                "melomae-cli: the tags of {} were not copied, because no tag reader in this \
-                 stack supports its container",
+                "melomae-cli: the tags of {} were not copied, because Melomae cannot read \
+                 tags from this kind of file",
                 input.display()
             );
             Ok(TagSet::default())

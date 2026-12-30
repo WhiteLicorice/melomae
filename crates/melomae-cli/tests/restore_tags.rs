@@ -278,10 +278,56 @@ fn e2e_restore_webm_runs_and_reports_the_tags_it_did_not_copy() {
     assert_success(&result);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        stderr.contains("were not copied") && stderr.contains("opus_48000.webm"),
-        "the run must report the tags it did not copy: {stderr}"
+        stderr.contains("were not copied")
+            && stderr.contains("opus_48000.webm")
+            && stderr.contains("Melomae cannot read tags from this kind of file"),
+        "the run must report the tags it did not copy and why: {stderr}"
     );
     let decoded = decode_file(&output).expect("decode the restored WebM output");
+    assert_eq!(decoded.sample_rate(), 44_100);
+    assert!(decoded.frames() > 0, "the output must hold audio");
+}
+
+/// Ticket 43 fix round 3, finding N1: an Ogg FLAC source has no tag reader
+/// for the stream inside the Ogg container. The restore still runs.
+/// One stderr line says that its tags were not copied.
+/// The line uses words that are true for an Ogg file.
+#[test]
+fn e2e_restore_ogg_flac_runs_and_reports_the_tags_it_did_not_copy() {
+    require_lfs(&model_path());
+    let _engine = engine_lock();
+    let dir = TempDir::new("melomae-cli-tags-ogg-flac");
+    let source = dir.join("tone.ogg");
+    let ffmpeg = std::process::Command::new(setup::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+        ])
+        .args(["-metadata", "title=ProbeTitle"])
+        .args(["-f", "ogg", "-c:a", "flac"])
+        .arg(&source)
+        .output()
+        .expect("run the pinned ffmpeg");
+    assert!(
+        ffmpeg.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&ffmpeg.stderr)
+    );
+    let output = dir.join("restored.flac");
+
+    let result = run_restore(&source, &output, "flac");
+    assert_success(&result);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("were not copied")
+            && stderr.contains("tone.ogg")
+            && stderr.contains("Melomae cannot read tags from this kind of file"),
+        "the run must report the tags it did not copy and why: {stderr}"
+    );
+    let decoded = decode_file(&output).expect("decode the restored Ogg FLAC output");
     assert_eq!(decoded.sample_rate(), 44_100);
     assert!(decoded.frames() > 0, "the output must hold audio");
 }

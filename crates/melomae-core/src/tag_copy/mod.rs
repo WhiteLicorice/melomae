@@ -555,7 +555,7 @@ const MATROSKA_MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
 
 /// The no-reader error for one file.
 fn no_reader_error(path: &Path) -> TagError {
-    TagError::no_reader(path, "no tag reader in this stack supports the container")
+    TagError::no_reader(path, "no tag reader can read tags from this kind of file")
 }
 
 /// The first bytes of a file, for the container magic check.

@@ -3227,6 +3227,7 @@ fn read_tags_rejects_a_damaged_tag_under_an_unlisted_extension() {
 
 /// Ticket 43 fix: a WebM file has no tag reader in this stack.
 /// The read must fail as a distinct case, not as damaged tags.
+/// The reason uses words that are true for every kind with no reader.
 #[test]
 fn read_tags_reports_no_reader_for_a_webm_file() {
     let dir = setup::TempDir::new("melomae-tag-webm");
@@ -3240,6 +3241,12 @@ fn read_tags_reports_no_reader_for_a_webm_file() {
     assert!(
         error.to_string().contains("tone.webm"),
         "the error must name the file: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no tag reader can read tags from this kind of file"),
+        "the reason must say that no tag reader can read this kind of file: {error}"
     );
 }
 
@@ -3343,6 +3350,12 @@ fn read_tags_reports_no_reader_for_an_ogg_flac_file() {
         TagErrorKind::NoReader,
         "an Ogg FLAC file must be NoReader: {error}"
     );
+    assert!(
+        error
+            .to_string()
+            .contains("no tag reader can read tags from this kind of file"),
+        "the reason must say that no tag reader can read this kind of file: {error}"
+    );
 }
 
 /// Ticket 43 fix round 2: a WebM file with a false sync in its first
@@ -3363,5 +3376,35 @@ fn read_tags_reports_no_reader_for_a_webm_file_with_a_false_sync() {
         error.kind(),
         TagErrorKind::NoReader,
         "a WebM file with a false sync must be NoReader: {error}"
+    );
+}
+
+/// Ticket 43 fix round 3, finding N2: the content type gets the first try.
+/// The name type gets the second try.
+/// Both tries fail for a damaged Vorbis comment under the name `.mp3`.
+/// The error reason must come from the content try and must name Vorbis.
+/// A name first order gives the Mpeg reason and fails this test.
+#[test]
+fn read_tags_reports_the_content_reason_for_a_damaged_vorbis_file_named_mp3() {
+    let dir = setup::TempDir::new("melomae-tag-vorbis-order");
+    let source = ffmpeg_tagged(&dir, "tone.ogg", &["-c:a", "libvorbis", "-q:a", "6"]);
+    let mut damaged = std::fs::read(&source).expect("read the Ogg Vorbis file");
+    let marker: [u8; 7] = [0x03, b'v', b'o', b'r', b'b', b'i', b's'];
+    let start = damaged
+        .windows(marker.len())
+        .position(|window| window == marker)
+        .expect("the Vorbis comment packet marker must be present");
+    let vendor_len = start + marker.len();
+    damaged[vendor_len..vendor_len + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    let path = write_file(&dir, "damaged-as.mp3", &damaged);
+    let error = read_tags(&path).expect_err("a damaged Vorbis comment must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::Unreadable,
+        "a damaged comment in a known container must be Unreadable: {error}"
+    );
+    assert!(
+        error.to_string().contains("Vorbis"),
+        "the reason must come from the content type and must name Vorbis: {error}"
     );
 }
