@@ -739,9 +739,9 @@ fn verbatim_wide(path: &Path) -> Vec<u16> {
     // or the empty segment of a rooted path.
     let head = if segments.len() > 3 && segments[0].is_empty() && segments[1].is_empty() {
         4
-    } else if !segments.is_empty() && segments[0].len() == 2 && segments[0][1] == ':' as u16 {
-        1
-    } else if !segments.is_empty() && segments[0].is_empty() {
+    } else if !segments.is_empty()
+        && (segments[0].is_empty() || (segments[0].len() == 2 && segments[0][1] == ':' as u16))
+    {
         1
     } else {
         0
@@ -792,7 +792,6 @@ fn verbatim_wide(path: &Path) -> Vec<u16> {
 /// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
 /// system does not know the call, so the caller falls back. Both paths go
 /// in the verbatim form of [`verbatim_wide`].
-
 #[cfg(windows)]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     extern "system" {
