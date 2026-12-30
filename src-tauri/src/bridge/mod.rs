@@ -1062,6 +1062,64 @@ mod tests {
     }
 
     #[test]
+    fn output_folder_errors_keep_raw_text_in_detail_only() {
+        let work = TempWorkspace::new("folder-message");
+        let file = work.root.join("a-file.txt");
+        fs::write(&file, b"x").expect("write file");
+        let error = check_output_folder(&file).expect_err("file is not a folder");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert_eq!(
+            error.message,
+            "That output folder is not usable. Pick a different folder."
+        );
+        assert!(!error.message.contains("a-file.txt"));
+        assert!(
+            error.detail.contains("not an existing folder"),
+            "{}",
+            error.detail
+        );
+        assert!(error.detail.contains("a-file.txt"), "{}", error.detail);
+    }
+
+    #[test]
+    fn every_error_message_is_fixed_text() {
+        let codes = [
+            ErrorCode::BatchAlreadyRunning,
+            ErrorCode::ScanAlreadyRunning,
+            ErrorCode::CudaAlreadyRunning,
+            ErrorCode::CudaConsentRequired,
+            ErrorCode::CudaFailed,
+            ErrorCode::InvalidPath,
+            ErrorCode::InvalidSettings,
+            ErrorCode::OutputFolderInvalid,
+            ErrorCode::OutputFolderUnusable,
+            ErrorCode::JobNotFound,
+            ErrorCode::JobNotRetryable,
+            ErrorCode::JobNotRunning,
+            ErrorCode::JobNoOutput,
+            ErrorCode::JobOutputGone,
+            ErrorCode::PlanInvalid,
+            ErrorCode::StoreError,
+            ErrorCode::BatchStoreFailed,
+            ErrorCode::ScanFailed,
+            ErrorCode::ModelMissing,
+            ErrorCode::RuntimeMissing,
+            ErrorCode::WorkerFailed,
+            ErrorCode::Cancelled,
+            ErrorCode::Internal,
+        ];
+        for code in codes {
+            let error = CommandError::new(code, "SENTINEL-DETAIL-42");
+            assert!(!error.message.is_empty(), "{code:?} message is empty");
+            assert!(
+                !error.message.contains("SENTINEL"),
+                "{code:?} message leaks the detail: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn bridge_paths_reject_empty_and_nul_text() {
         let error = parse_bridge_path("").expect_err("empty path must fail");
         assert_eq!(error.code, ErrorCode::InvalidPath);
