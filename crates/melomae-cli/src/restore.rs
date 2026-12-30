@@ -535,9 +535,9 @@ fn source_tags(input: &Path) -> Result<TagSet, String> {
         Ok(tags) => Ok(tags),
         Err(error) if error.kind() == TagErrorKind::NoReader => {
             eprintln!(
-                "melomae-cli: the tags of {} were not copied, because Melomae cannot read \
-                 tags from this kind of file",
-                input.display()
+                "melomae-cli: the tags of {} were not copied: {}",
+                input.display(),
+                error.reason()
             );
             Ok(TagSet::default())
         }

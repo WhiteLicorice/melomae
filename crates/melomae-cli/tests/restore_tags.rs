@@ -280,7 +280,7 @@ fn e2e_restore_webm_runs_and_reports_the_tags_it_did_not_copy() {
     assert!(
         stderr.contains("were not copied")
             && stderr.contains("opus_48000.webm")
-            && stderr.contains("Melomae cannot read tags from this kind of file"),
+            && stderr.contains("no tag reader can read tags from this kind of file"),
         "the run must report the tags it did not copy and why: {stderr}"
     );
     let decoded = decode_file(&output).expect("decode the restored WebM output");
@@ -324,7 +324,7 @@ fn e2e_restore_ogg_flac_runs_and_reports_the_tags_it_did_not_copy() {
     assert!(
         stderr.contains("were not copied")
             && stderr.contains("tone.ogg")
-            && stderr.contains("Melomae cannot read tags from this kind of file"),
+            && stderr.contains("no tag reader can read tags from this kind of file"),
         "the run must report the tags it did not copy and why: {stderr}"
     );
     let decoded = decode_file(&output).expect("decode the restored Ogg FLAC output");
