@@ -1,0 +1,1479 @@
+//! The job pipeline: decode, restore, encode, tags, provenance, and history (ticket 17).
+//!
+//! One worker runs the jobs one at a time. The caller owns the thread (task 18
+//! spawns it). Progress, stage, ETA, and message go to a callback as typed
+//! [`PipelineEvent`] values. The core knows no Tauri type.
+//!
+//! Durable order per job: insert the row at batch start, decode, read the tags,
+//! restore, encode through the one [`encode`] entry, stamp provenance into the
+//! tags before that encode, then end the job in one store transaction. The
+//! history row, the error text, and the final state commit together through
+//! [`Store::finish_job`]. A crash before that commit leaves an active job. The
+//! startup recovery in [`recover_and_clean`] repairs a finished output, removes
+//! the dead run temporary files of requeued jobs, and requeues the rest.
+//!
+//! A cancelled job writes no history row. The batch report counts it from the
+//! outcomes. Restored, skipped, and failed counts agree with the history rows.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::decode::{decode_file_with_sha256, hash_file};
+use crate::encode::{encode, EncodeResult, OutputFormat};
+use crate::inference::chunk_budget::{
+    choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
+};
+use crate::inference::{
+    chunk_settings, restore_on_device, BackendOpener, Device, Fallback, InferenceError,
+    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
+};
+use crate::provenance::{parse as parse_provenance, stamp, Provenance, Restore as ProvRestore};
+use crate::store::{HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict};
+use crate::tag_copy::{read_tags, TagErrorKind, TagSet};
+
+/// The batch settings that do not belong to an item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineConfig {
+    /// The folder the outputs mirror into (SRS section 8.1).
+    pub output_root: PathBuf,
+    /// The output format of every job (SRS section 7).
+    pub format: OutputFormat,
+    /// The requested device (SRS section 6.9).
+    pub device: Device,
+    /// A fixed chunk in seconds, or `None` for the free memory choice (SRS section 6.4).
+    pub chunk_seconds: Option<f64>,
+}
+
+/// One file of a batch, with its own input root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineItem {
+    /// The folder this item mirrors from. Items may come from several roots (task 24).
+    pub input_root: PathBuf,
+    /// The input file, inside `input_root` or equal to it as a single file.
+    pub input_path: PathBuf,
+    /// The triage verdict, recorded in the history row when the job ends.
+    pub verdict: Option<Verdict>,
+    /// Whether this job restores. The store holds the flag per job (SRS section 6.7).
+    pub restore_enabled: bool,
+}
+
+/// A pipeline stage in one progress event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// The job started. The output existence check and the decode follow.
+    Decoding,
+    /// The restore runs. Progress events carry chunk counts.
+    Restoring,
+    /// The encode writes the stream and the tags into its temporary file.
+    Encoding,
+    /// The encode published the output. Only the ending transaction remains.
+    Tagging,
+    /// The job ended restored.
+    Done,
+    /// The job ended failed.
+    Failed,
+    /// The job ended cancelled.
+    Cancelled,
+    /// The job ended skipped.
+    Skipped,
+}
+
+/// One typed progress event. Task 18 wraps it with its attempt and sequence envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipelineEvent {
+    /// The job this event belongs to.
+    pub job_id: JobId,
+    /// The stage the job is in.
+    pub stage: Stage,
+    /// The chunk progress, on restore progress events only.
+    pub progress: Option<RestoreProgress>,
+    /// The measured ETA. `None` until a chunk measurement exists.
+    pub eta: Option<Duration>,
+    /// A message for the user, on stage changes and endings.
+    pub message: Option<String>,
+}
+
+/// The result of one ended job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobResult {
+    /// The output was written and holds its provenance.
+    Restored,
+    /// The output already existed, or an earlier job of the batch took the output name.
+    Skipped,
+    /// The job failed. The outcome error holds the reason.
+    Failed,
+    /// The user cancelled. No output and no history row exist for this job.
+    Cancelled,
+}
+
+/// The ending of one job, as the batch report and the events carry it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobOutcome {
+    /// The job row of this run. A retry gets a new row and a new ID.
+    pub job_id: JobId,
+    /// The input file.
+    pub input_path: PathBuf,
+    /// The planned output file, when the job has one.
+    pub output_path: Option<PathBuf>,
+    /// How the job ended.
+    pub result: JobResult,
+    /// The failure reason, on a failed job.
+    pub error: Option<String>,
+    /// Why the job skipped: `exists already`, or `same output name as {input}`.
+    pub skip_reason: Option<String>,
+    /// Tag fields the output format could not hold (SRS section 5.5).
+    pub unsupported_fields: Vec<String>,
+    /// Samples the integer format clamped (SRS section 7.4).
+    pub clamped: usize,
+    /// The device that ran the restore, after any fallback.
+    pub device: Option<Device>,
+    /// The GPU failure text, when the restore fell back to the CPU (SRS section 6.3).
+    pub fallback_reason: Option<String>,
+    /// A tag copy warning, such as a source container with no tag reader.
+    pub tag_warning: Option<String>,
+}
+
+/// The endings of one batch. Restored, skipped, and failed counts match the history rows.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchReport {
+    /// One outcome per job, in run order.
+    pub outcomes: Vec<JobOutcome>,
+}
+
+impl BatchReport {
+    /// How many outcomes ended with `result`.
+    pub fn count(&self, result: JobResult) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.result == result)
+            .count()
+    }
+}
+
+/// A failure of pipeline planning or of the store. A failed job is not this error.
+#[derive(Debug)]
+pub enum PipelineError {
+    /// The batch plan is invalid. No job row was written for the offending item.
+    Plan(String),
+    /// A store call failed.
+    Store(StoreError),
+    /// No job has the requested ID.
+    JobNotFound(JobId),
+    /// The job is not in a state a retry can run from.
+    JobNotRetryable { job_id: JobId, state: JobState },
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plan(message) => formatter.write_str(message),
+            Self::Store(error) => write!(formatter, "{error}"),
+            Self::JobNotFound(id) => write!(formatter, "no job with id {id}"),
+            Self::JobNotRetryable { job_id, state } => {
+                write!(formatter, "job {job_id} in state {state} cannot be retried")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for PipelineError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::JobNotFound(id) => Self::JobNotFound(id),
+            other => Self::Store(other),
+        }
+    }
+}
+
+/// The cancel flags of one batch: one for the batch, one per job.
+///
+/// A job token registers at batch start, before its job runs. A cancel for a
+/// waiting job therefore sticks. [`BatchHandle::cancel_all`] sets the batch
+/// flag and every registered job flag, so a running restore stops between
+/// chunks on either request.
+#[derive(Debug, Clone, Default)]
+pub struct BatchHandle {
+    batch_cancel: Arc<AtomicBool>,
+    job_cancels: Arc<Mutex<HashMap<JobId, Arc<AtomicBool>>>>,
+}
+
+impl BatchHandle {
+    /// A fresh handle with no cancel set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancels the whole batch and every job in it, running or waiting.
+    pub fn cancel_all(&self) {
+        self.batch_cancel.store(true, Ordering::Relaxed);
+        if let Ok(jobs) = self.job_cancels.lock() {
+            for flag in jobs.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Cancels one job. Returns `false` when the handle holds no such job.
+    pub fn cancel_job(&self, job_id: JobId) -> bool {
+        let jobs = match self.job_cancels.lock() {
+            Ok(jobs) => jobs,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match jobs.get(&job_id) {
+            Some(flag) => {
+                flag.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The cancel flag of one job, or `None` when the handle holds no such job.
+    pub fn job_flag(&self, job_id: JobId) -> Option<Arc<AtomicBool>> {
+        let jobs = self
+            .job_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        jobs.get(&job_id).cloned()
+    }
+
+    /// Registers a job and returns its flag. A batch cancel already given marks the flag too.
+    fn register_job(&self, job_id: JobId) -> Arc<AtomicBool> {
+        let mut jobs = self
+            .job_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let flag = jobs
+            .entry(job_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
+        if self.batch_cancel.load(Ordering::Relaxed) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        flag
+    }
+
+    /// Whether the batch flag or the job flag asks this job to stop.
+    fn cancelled(&self, job_id: JobId) -> bool {
+        if self.batch_cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.job_flag(job_id)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+}
+
+/// The opener wrapper that loads each device backend once per batch.
+///
+/// The first open for a device loads it. Later jobs reuse the cached backend.
+/// An eviction drops the cached backend, so the next open loads a fresh one.
+/// A `ProviderStart` failure latches: later GPU opens fail with the latched
+/// reason at once, and the caller runs on the CPU without a repeated failed
+/// start. Any other restore failure evicts without latching, so the next file
+/// tries the GPU again.
+struct CachedOpener<'a> {
+    inner: &'a dyn BackendOpener,
+    cache: Mutex<HashMap<Device, Arc<dyn RestoreBackend>>>,
+    gpu_failure: Mutex<Option<String>>,
+}
+
+struct CachedBackend(Arc<dyn RestoreBackend>);
+
+impl RestoreBackend for CachedBackend {
+    fn restore(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        self.0.restore(channels, settings, progress, cancel)
+    }
+}
+
+impl<'a> CachedOpener<'a> {
+    fn new(inner: &'a dyn BackendOpener) -> Self {
+        Self {
+            inner,
+            cache: Mutex::new(HashMap::new()),
+            gpu_failure: Mutex::new(None),
+        }
+    }
+
+    fn evict(&self, device: Device) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&device);
+    }
+
+    fn latch_from(&self, error: &InferenceError) {
+        if matches!(error, InferenceError::ProviderStart(_)) {
+            let mut failure = self
+                .gpu_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if failure.is_none() {
+                *failure = Some(error.to_string());
+            }
+            self.evict(Device::Gpu);
+        }
+    }
+}
+
+impl BackendOpener for CachedOpener<'_> {
+    fn gpu_available(&self) -> bool {
+        self.inner.gpu_available()
+    }
+
+    fn gpu_vram_bytes(&self) -> Option<u64> {
+        self.inner.gpu_vram_bytes()
+    }
+
+    fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        if device == Device::Gpu {
+            let failure = self
+                .gpu_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(reason) = failure.as_deref() {
+                return Err(InferenceError::ProviderStart(reason.to_string()));
+            }
+        }
+        let cached = {
+            let cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.get(&device).cloned()
+        };
+        if let Some(backend) = cached {
+            return Ok(Box::new(CachedBackend(backend)));
+        }
+        let backend = match self.inner.open(device) {
+            Ok(backend) => backend,
+            Err(error) => {
+                if device == Device::Gpu {
+                    self.latch_from(&error);
+                }
+                return Err(error);
+            }
+        };
+        let shared: Arc<dyn RestoreBackend> = Arc::from(backend);
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(device, Arc::clone(&shared));
+        Ok(Box::new(CachedBackend(shared)))
+    }
+}
+
+/// The measured ETA clock of one restore attempt.
+///
+/// The first progress report starts the clock. The ETA stays `None` until a
+/// report shows completed chunks. A fallback resets the tracker, so the CPU
+/// attempt measures from its own first chunk.
+#[derive(Default)]
+struct EtaTracker {
+    started: Option<Instant>,
+}
+
+impl EtaTracker {
+    fn reset(&mut self) {
+        self.started = None;
+    }
+
+    fn on_progress(&mut self, report: RestoreProgress, now: Instant) -> Option<Duration> {
+        let started = *self.started.get_or_insert(now);
+        let completed = report.channel * report.chunks + report.chunk;
+        let total = report.chunks * (report.channel + 1);
+        eta_for(started, completed, total, now)
+    }
+}
+
+/// The ETA from one measurement: elapsed time scaled by the work still open.
+fn eta_for(started: Instant, completed: usize, total: usize, now: Instant) -> Option<Duration> {
+    if completed == 0 || total == 0 {
+        return None;
+    }
+    if completed >= total {
+        return Some(Duration::ZERO);
+    }
+    let elapsed = now.duration_since(started);
+    Some(elapsed.mul_f64((total - completed) as f64 / completed as f64))
+}
+
+/// The comparison text of a resolved path: the canonical parent chain plus the
+/// remaining names, lower-cased on Windows.
+fn canonical_prefix(path: &Path) -> String {
+    fn key_text(path: &Path) -> String {
+        let text = path.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            let mut resolved = canonical;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            return key_text(&resolved);
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                suffix.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return key_text(path),
+        }
+    }
+}
+
+/// Whether two paths resolve to the same file location.
+///
+/// The comparison canonicalizes the parent folders, so a symbolic link, a
+/// junction, a `..` segment, or a case difference on Windows does not hide
+/// that an output path is an input file. It runs on the resolved file, not
+/// only on the path text (ticket 17).
+pub fn same_resolved_path(left: &Path, right: &Path) -> bool {
+    canonical_prefix(left) == canonical_prefix(right)
+}
+
+/// Whether `child` sits strictly inside `parent`, on resolved paths.
+fn is_strictly_inside(child: &Path, parent: &Path) -> bool {
+    let child_key = canonical_prefix(child);
+    let parent_key = canonical_prefix(parent);
+    let prefix = format!("{parent_key}{}", std::path::MAIN_SEPARATOR);
+    child_key.starts_with(&prefix)
+}
+
+/// Validates one input root against the output root (SRS sections 8.1 to 8.4).
+///
+/// Equal roots fail. An output root inside the input root fails, because its
+/// outputs would enter the next triage scan as inputs. An input root inside
+/// the output root passes. The batch plan still rejects any planned output
+/// that resolves to any input file. Task 41 reuses this one check for its
+/// settings screen.
+pub fn validate_roots(input_root: &Path, output_root: &Path) -> Result<(), PipelineError> {
+    if same_resolved_path(input_root, output_root) {
+        return Err(PipelineError::Plan(format!(
+            "the output folder `{}` is the input folder. \
+             Choose an output folder outside the input folder.",
+            output_root.display()
+        )));
+    }
+    if is_strictly_inside(output_root, input_root) {
+        return Err(PipelineError::Plan(format!(
+            "the output folder `{}` sits inside the input folder `{}`. \
+             Choose an output folder outside the input folder.",
+            output_root.display(),
+            input_root.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The path of `input` relative to its root, for mirroring.
+fn relative_mirror(input_root: &Path, input: &Path) -> Result<PathBuf, PipelineError> {
+    if same_resolved_path(input_root, input) {
+        return input.file_name().map(PathBuf::from).ok_or_else(|| {
+            PipelineError::Plan(format!(
+                "the input `{}` has no file name to mirror",
+                input.display()
+            ))
+        });
+    }
+    if let Ok(relative) = input.strip_prefix(input_root) {
+        if !relative.as_os_str().is_empty() {
+            return Ok(relative.to_path_buf());
+        }
+    }
+    let root_key = canonical_prefix(input_root);
+    let input_key = canonical_prefix(input);
+    let prefix = format!("{root_key}{}", std::path::MAIN_SEPARATOR);
+    if cfg!(windows) {
+        if let Some(rest) = input_key.strip_prefix(&prefix) {
+            return Ok(PathBuf::from(rest));
+        }
+    } else if let Some(rest) = input_key.strip_prefix(&prefix) {
+        return Ok(PathBuf::from(rest));
+    }
+    Err(PipelineError::Plan(format!(
+        "the input `{}` is not inside its input folder `{}`. \
+         Choose the folder that holds the input as its input folder.",
+        input.display(),
+        input_root.display()
+    )))
+}
+
+/// Plans the mirrored output of one input (SRS sections 8.1 and 8.2).
+///
+/// The output keeps the input relative path and file name. Only the extension
+/// changes to the output format. A plan whose output resolves to the input
+/// file itself fails. The root check of [`validate_roots`] runs first.
+pub fn plan_output_path(
+    input_root: &Path,
+    output_root: &Path,
+    input: &Path,
+    format: OutputFormat,
+) -> Result<PathBuf, PipelineError> {
+    validate_roots(input_root, output_root)?;
+    let relative = relative_mirror(input_root, input)?;
+    let mut output = output_root.join(relative);
+    output.set_extension(format.extension());
+    if same_resolved_path(&output, input) {
+        return Err(PipelineError::Plan(format!(
+            "the output `{}` is the input file. Melomae never writes to an input file. \
+             Choose an output folder outside the input folder.",
+            output.display()
+        )));
+    }
+    Ok(output)
+}
+
+/// One job to run: a fresh row from a batch, a pending row, or a retry row.
+struct JobSpec {
+    job_id: JobId,
+    input_path: PathBuf,
+    output_path: Option<PathBuf>,
+    verdict: Option<Verdict>,
+    restore_enabled: bool,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn emit(
+    events: &mut dyn FnMut(PipelineEvent),
+    job_id: JobId,
+    stage: Stage,
+    progress: Option<RestoreProgress>,
+    eta: Option<Duration>,
+    message: Option<String>,
+) {
+    events(PipelineEvent {
+        job_id,
+        stage,
+        progress,
+        eta,
+        message,
+    });
+}
+
+fn history_row(
+    spec: &JobSpec,
+    hash: Option<String>,
+    settings: Option<String>,
+    provenance: Option<String>,
+    result: HistoryResult,
+) -> HistoryRow {
+    HistoryRow {
+        input_path: spec.input_path.to_string_lossy().into_owned(),
+        input_sha256: hash,
+        output_path: spec
+            .output_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        verdict: spec.verdict,
+        settings,
+        provenance,
+        result,
+        recorded_at: now_unix(),
+    }
+}
+
+/// Ends a job failed in one transaction and builds its outcome.
+fn finish_failed(
+    store: &Store,
+    spec: &JobSpec,
+    hash: Option<String>,
+    settings: Option<String>,
+    reason: String,
+    events: &mut dyn FnMut(PipelineEvent),
+    base: &JobOutcome,
+) -> JobOutcome {
+    let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
+    let recorded = store
+        .finish_job(spec.job_id, Some(&row), JobState::Failed, Some(&reason))
+        .map_err(|error| format!("{reason} (and the job could not be recorded: {error})"));
+    let error_text = match recorded {
+        Ok(()) => reason.clone(),
+        Err(text) => text,
+    };
+    emit(
+        events,
+        spec.job_id,
+        Stage::Failed,
+        None,
+        None,
+        Some(error_text.clone()),
+    );
+    JobOutcome {
+        error: Some(error_text),
+        result: JobResult::Failed,
+        ..base.clone()
+    }
+}
+
+/// Ends a job cancelled. No history row is written for a cancelled job.
+fn finish_cancelled(
+    store: &Store,
+    spec: &JobSpec,
+    events: &mut dyn FnMut(PipelineEvent),
+    base: &JobOutcome,
+) -> JobOutcome {
+    if let Err(error) = store.finish_job(spec.job_id, None, JobState::Cancelled, None) {
+        emit(
+            events,
+            spec.job_id,
+            Stage::Failed,
+            None,
+            None,
+            Some(error.to_string()),
+        );
+        return JobOutcome {
+            result: JobResult::Failed,
+            error: Some(format!("cancel the job: {error}")),
+            ..base.clone()
+        };
+    }
+    emit(events, spec.job_id, Stage::Cancelled, None, None, None);
+    JobOutcome {
+        result: JobResult::Cancelled,
+        ..base.clone()
+    }
+}
+
+/// Ends a job skipped in one transaction, with its reason on the outcome.
+fn finish_skipped(
+    store: &Store,
+    spec: &JobSpec,
+    hash: String,
+    reason: String,
+    events: &mut dyn FnMut(PipelineEvent),
+    base: &JobOutcome,
+) -> JobOutcome {
+    let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
+    match store.finish_job(spec.job_id, Some(&row), JobState::Done, None) {
+        Ok(()) => {
+            emit(
+                events,
+                spec.job_id,
+                Stage::Skipped,
+                None,
+                None,
+                Some(reason.clone()),
+            );
+            JobOutcome {
+                result: JobResult::Skipped,
+                skip_reason: Some(reason),
+                ..base.clone()
+            }
+        }
+        Err(error) => finish_failed(
+            store,
+            spec,
+            Some(row.input_sha256.clone().unwrap_or_default()).filter(|text| !text.is_empty()),
+            None,
+            format!("skip the job: {error}"),
+            events,
+            base,
+        ),
+    }
+}
+
+/// Runs one job from its first check to its ending transaction.
+fn run_one_job(
+    store: &Store,
+    config: &PipelineConfig,
+    spec: &JobSpec,
+    opener: &CachedOpener<'_>,
+    handle: &BatchHandle,
+    winners: &mut HashMap<String, PathBuf>,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> JobOutcome {
+    let base = JobOutcome {
+        job_id: spec.job_id,
+        input_path: spec.input_path.clone(),
+        output_path: spec.output_path.clone(),
+        result: JobResult::Failed,
+        error: None,
+        skip_reason: None,
+        unsupported_fields: Vec::new(),
+        clamped: 0,
+        device: None,
+        fallback_reason: None,
+        tag_warning: None,
+    };
+    emit(events, spec.job_id, Stage::Decoding, None, None, None);
+
+    let Some(output) = spec.output_path.clone() else {
+        return finish_failed(
+            store,
+            spec,
+            None,
+            None,
+            "the job has no recorded output path. Start the batch again.".to_string(),
+            events,
+            &base,
+        );
+    };
+
+    // Skip before the decode. A winner of this batch owns the output name.
+    // A file already on disk wins over the decode too. The history row needs
+    // the hash, so a skip reads the file for the hash only. A failed hash
+    // read fails the job.
+    let output_key = canonical_prefix(&output);
+    let skip_reason = match winners.get(&output_key) {
+        Some(winner) => Some(format!("same output name as {}", winner.display())),
+        None if output.exists() => Some("exists already".to_string()),
+        None => None,
+    };
+    if let Some(reason) = skip_reason {
+        if handle.cancelled(spec.job_id) {
+            return finish_cancelled(store, spec, events, &base);
+        }
+        return match hash_file(&spec.input_path) {
+            Ok(hash) => finish_skipped(store, spec, hash, reason, events, &base),
+            Err(error) => finish_failed(
+                store,
+                spec,
+                None,
+                None,
+                format!("read the input for its hash: {error}"),
+                events,
+                &base,
+            ),
+        };
+    }
+    if handle.cancelled(spec.job_id) {
+        return finish_cancelled(store, spec, events, &base);
+    }
+
+    let (audio, hash) = match decode_file_with_sha256(&spec.input_path) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            let (decode_error, hash) = error.into_parts();
+            if handle.cancelled(spec.job_id) {
+                return finish_cancelled(store, spec, events, &base);
+            }
+            return finish_failed(
+                store,
+                spec,
+                hash,
+                None,
+                decode_error.to_string(),
+                events,
+                &base,
+            );
+        }
+    };
+    if handle.cancelled(spec.job_id) {
+        return finish_cancelled(store, spec, events, &base);
+    }
+
+    let mut tags = match read_tags(&spec.input_path) {
+        Ok(tags) => tags,
+        Err(error) if error.kind() == TagErrorKind::NoReader => {
+            let mut warned = base.clone();
+            warned.tag_warning = Some(format!(
+                "the tags of {} were not copied, because Melomae cannot read tags from this kind of file",
+                spec.input_path.display()
+            ));
+            return run_restored(
+                store,
+                config,
+                spec,
+                opener,
+                handle,
+                winners,
+                events,
+                &warned,
+                audio,
+                hash,
+                TagSet::default(),
+            );
+        }
+        Err(error) => {
+            return finish_failed(
+                store,
+                spec,
+                Some(hash),
+                None,
+                format!("read the tags: {error}"),
+                events,
+                &base,
+            );
+        }
+    };
+    if handle.cancelled(spec.job_id) {
+        return finish_cancelled(store, spec, events, &base);
+    }
+    run_restored(
+        store,
+        config,
+        spec,
+        opener,
+        handle,
+        winners,
+        events,
+        &base,
+        audio,
+        hash,
+        std::mem::take(&mut tags),
+    )
+}
+
+/// Runs the restore (unless off) and the encode of a decoded job.
+#[allow(clippy::too_many_arguments)]
+fn run_restored(
+    store: &Store,
+    config: &PipelineConfig,
+    spec: &JobSpec,
+    opener: &CachedOpener<'_>,
+    handle: &BatchHandle,
+    winners: &mut HashMap<String, PathBuf>,
+    events: &mut dyn FnMut(PipelineEvent),
+    base: &JobOutcome,
+    audio: crate::decode::AudioBuffer,
+    hash: String,
+    mut tags: TagSet,
+) -> JobOutcome {
+    let output = spec
+        .output_path
+        .clone()
+        .expect("the caller checked the output");
+    let job_token = handle.register_job(spec.job_id);
+    let mut device_used: Option<Device> = None;
+    let mut settings_used: Option<RestoreSettings> = None;
+    let mut budget_line: Option<String> = None;
+    let mut fallback_reason: Option<String> = None;
+
+    let restored_audio = if spec.restore_enabled {
+        if let Err(error) = store.transition_job(spec.job_id, JobState::Restoring) {
+            return finish_failed(
+                store,
+                spec,
+                Some(hash),
+                None,
+                format!("move the job to restoring: {error}"),
+                events,
+                base,
+            );
+        }
+        emit(events, spec.job_id, Stage::Restoring, None, None, None);
+        if handle.cancelled(spec.job_id) {
+            return finish_cancelled(store, spec, events, base);
+        }
+
+        let shape = FileShape {
+            frames: audio.frames() as u64,
+            channels: audio.channel_count() as u64,
+        };
+        let chosen_settings = std::cell::Cell::new(None::<RestoreSettings>);
+        let chosen_line = std::cell::Cell::new(None::<String>);
+        let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
+            let (settings, line) =
+                chunk_settings(config.chunk_seconds, shape, device, || match device {
+                    Device::Gpu => {
+                        choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+                    }
+                    _ => choose_chunk_for_machine(shape),
+                })?;
+            chosen_line.set(Some(line));
+            chosen_settings.set(Some(settings.clone()));
+            Ok(settings)
+        };
+        // The progress and fallback callbacks share the event sink, the ETA
+        // tracker, and the fallback reason. Each callback borrows them one at
+        // a time, so the sink stays ordered: progress, fallback, progress.
+        let sink = std::cell::RefCell::new(&mut *events);
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::default()));
+        let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let job_id = spec.job_id;
+        let progress_sink = &sink;
+        let progress_tracker = std::rc::Rc::clone(&tracker);
+        let mut progress = move |report: RestoreProgress| {
+            let eta = progress_tracker
+                .borrow_mut()
+                .on_progress(report, Instant::now());
+            let mut slot = progress_sink.borrow_mut();
+            let sink_fn: &mut dyn FnMut(PipelineEvent) = &mut **slot;
+            sink_fn(PipelineEvent {
+                job_id,
+                stage: Stage::Restoring,
+                progress: Some(report),
+                eta,
+                message: None,
+            });
+        };
+        let fallback_tracker = std::rc::Rc::clone(&tracker);
+        let fallback_reason_cell = std::rc::Rc::clone(&fallback_cell);
+        let mut on_fallback = |fallback: &Fallback| {
+            fallback_tracker.borrow_mut().reset();
+            *fallback_reason_cell.borrow_mut() = Some(fallback.reason.to_string());
+            opener.latch_from(&fallback.reason);
+            opener.evict(Device::Gpu);
+            let mut slot = sink.borrow_mut();
+            let sink_fn: &mut dyn FnMut(PipelineEvent) = &mut **slot;
+            sink_fn(PipelineEvent {
+                job_id,
+                stage: Stage::Restoring,
+                progress: None,
+                eta: None,
+                message: Some(format!(
+                    "the GPU restore failed: {}. Falling back to the CPU.",
+                    fallback.reason
+                )),
+            });
+        };
+        let report = restore_on_device(
+            opener,
+            config.device,
+            audio.channels(),
+            &settings_for,
+            &mut progress,
+            &mut on_fallback,
+            &job_token,
+        );
+        settings_used = chosen_settings.take();
+        budget_line = chosen_line.take();
+        if fallback_reason.is_none() {
+            fallback_reason = fallback_cell.borrow_mut().take();
+        }
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                opener.latch_from(&error);
+                if let InferenceError::BothFailed { gpu, cpu: _ } = &error {
+                    opener.latch_from(gpu);
+                }
+                opener.evict(Device::Gpu);
+                opener.evict(Device::Cpu);
+                let mut failed_base = base.clone();
+                failed_base.fallback_reason = fallback_reason.clone();
+                return finish_failed(
+                    store,
+                    spec,
+                    Some(hash),
+                    budget_line,
+                    error.to_string(),
+                    events,
+                    &failed_base,
+                );
+            }
+        };
+        if let Some(fallback) = &report.fallback {
+            fallback_reason = Some(fallback.reason.to_string());
+        }
+        let channels = match report.outcome {
+            RestoreOutcome::Cancelled => {
+                return finish_cancelled(store, spec, events, base);
+            }
+            RestoreOutcome::Complete(channels) => channels,
+        };
+        device_used = Some(report.device);
+        crate::decode::AudioBuffer::new(audio.sample_rate(), channels)
+    } else {
+        audio
+    };
+
+    if let Err(error) = store.transition_job(spec.job_id, JobState::Encoding) {
+        return finish_failed(
+            store,
+            spec,
+            Some(hash),
+            budget_line,
+            format!("move the job to encoding: {error}"),
+            events,
+            base,
+        );
+    }
+    emit(events, spec.job_id, Stage::Encoding, None, None, None);
+    if handle.cancelled(spec.job_id) {
+        return finish_cancelled(store, spec, events, base);
+    }
+
+    let provenance = Provenance {
+        restore: if spec.restore_enabled {
+            Some(ProvRestore {
+                device: device_used.unwrap_or(Device::Cpu),
+                settings: settings_used.clone().unwrap_or_default(),
+            })
+        } else {
+            None
+        },
+        date: SystemTime::now(),
+    };
+    let value = provenance.value();
+    stamp(&mut tags, &value, config.format);
+
+    let (result, unsupported) = match encode(
+        &restored_audio,
+        &output,
+        config.format,
+        Some(&tags),
+        Some(&job_token),
+    ) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            return finish_failed(
+                store,
+                spec,
+                Some(hash),
+                budget_line,
+                error.to_string(),
+                events,
+                base,
+            );
+        }
+    };
+    match result {
+        EncodeResult::Cancelled => finish_cancelled(store, spec, events, base),
+        EncodeResult::OutputExists => finish_skipped(
+            store,
+            spec,
+            hash,
+            "exists already".to_string(),
+            events,
+            base,
+        ),
+        EncodeResult::Complete(encode_outcome) => {
+            // The publish inside the encode is the completion boundary. A
+            // cancel set after it does not undo the file. The job finishes.
+            emit(events, spec.job_id, Stage::Tagging, None, None, None);
+            winners.insert(canonical_prefix(&output), spec.input_path.clone());
+            let row = history_row(
+                spec,
+                Some(hash),
+                budget_line,
+                Some(value),
+                HistoryResult::Restored,
+            );
+            match store.finish_job(spec.job_id, Some(&row), JobState::Done, None) {
+                Ok(()) => {
+                    emit(events, spec.job_id, Stage::Done, None, None, None);
+                    JobOutcome {
+                        result: JobResult::Restored,
+                        unsupported_fields: unsupported,
+                        clamped: encode_outcome.clamped,
+                        device: device_used,
+                        fallback_reason,
+                        ..base.clone()
+                    }
+                }
+                Err(error) => finish_failed(
+                    store,
+                    spec,
+                    row.input_sha256.clone(),
+                    row.settings.clone(),
+                    format!("record the finished job: {error}"),
+                    events,
+                    base,
+                ),
+            }
+        }
+    }
+}
+
+/// Runs the specs one at a time under one cached opener and one winner registry.
+fn run_specs(
+    store: &Store,
+    config: &PipelineConfig,
+    specs: Vec<JobSpec>,
+    opener: &dyn BackendOpener,
+    handle: &BatchHandle,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> BatchReport {
+    // A GPU start failure latches across the batch. The latch lives on the
+    // cached opener, so later files fall back without a repeated failed start.
+    let cached = CachedOpener::new(opener);
+    let mut winners: HashMap<String, PathBuf> = HashMap::new();
+    let mut outcomes = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        handle.register_job(spec.job_id);
+        outcomes.push(run_one_job(
+            store,
+            config,
+            spec,
+            &cached,
+            handle,
+            &mut winners,
+            events,
+        ));
+    }
+    BatchReport { outcomes }
+}
+
+/// Plans, inserts, and runs one batch from items (SRS sections 8 and 9).
+///
+/// Items run in input path order, so a second run decides a shared output name
+/// the same way. The first input that completes for an output owns the name.
+/// A later input for the same output skips with the reason
+/// `same output name as {input}` (ticket 17 Q2). When the first input fails,
+/// the next one takes its place. One failed job does not stop the batch.
+pub fn run_batch(
+    store: &Store,
+    config: &PipelineConfig,
+    items: &[PipelineItem],
+    opener: &dyn BackendOpener,
+    handle: &BatchHandle,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> Result<BatchReport, PipelineError> {
+    let mut sorted: Vec<PipelineItem> = items.to_vec();
+    sorted.sort_by(|left, right| {
+        left.input_path
+            .cmp(&right.input_path)
+            .then_with(|| left.input_root.cmp(&right.input_root))
+    });
+
+    let mut planned = Vec::with_capacity(sorted.len());
+    for item in &sorted {
+        planned.push(plan_output_path(
+            &item.input_root,
+            &config.output_root,
+            &item.input_path,
+            config.format,
+        )?);
+    }
+    // No planned output may resolve to any input file of the batch.
+    for output in &planned {
+        for item in &sorted {
+            if same_resolved_path(output, &item.input_path) {
+                return Err(PipelineError::Plan(format!(
+                    "the output `{}` is the input file `{}`. Melomae never writes to an input file. \
+                     Choose an output folder outside the input folder.",
+                    output.display(),
+                    item.input_path.display()
+                )));
+            }
+        }
+    }
+
+    let mut specs = Vec::with_capacity(sorted.len());
+    for (item, output) in sorted.iter().zip(planned.iter()) {
+        let job_id = store.insert_job(&item.input_path.to_string_lossy(), item.restore_enabled)?;
+        store.set_job_output_path(job_id, &output.to_string_lossy())?;
+        handle.register_job(job_id);
+        specs.push(JobSpec {
+            job_id,
+            input_path: item.input_path.clone(),
+            output_path: Some(output.clone()),
+            verdict: item.verdict,
+            restore_enabled: item.restore_enabled,
+        });
+    }
+    Ok(run_specs(store, config, specs, opener, handle, events))
+}
+
+/// Runs the jobs a previous batch left queued, on their existing rows.
+///
+/// This is the resume path after [`recover_and_clean`]. A resumed job has no
+/// verdict, because the jobs table holds none. Its history row verdict is
+/// empty. The output path comes from the job row.
+pub fn run_pending_jobs(
+    store: &Store,
+    config: &PipelineConfig,
+    opener: &dyn BackendOpener,
+    handle: &BatchHandle,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> Result<BatchReport, PipelineError> {
+    let specs: Vec<JobSpec> = store
+        .jobs()?
+        .into_iter()
+        .filter(|job| job.state == JobState::Queued)
+        .map(|job| JobSpec {
+            job_id: job.id,
+            input_path: PathBuf::from(&job.input_path),
+            output_path: job.output_path.as_deref().map(PathBuf::from),
+            verdict: None,
+            restore_enabled: job.restore_enabled,
+        })
+        .collect();
+    Ok(run_specs(store, config, specs, opener, handle, events))
+}
+
+/// Retries a failed or cancelled job as a new job row (ticket 17 Q4).
+///
+/// The old row keeps its state and its history row. The retry gets a new ID,
+/// a new history row when it ends, and the recorded output path of the old
+/// job. A job in any other state returns
+/// [`PipelineError::JobNotRetryable`].
+pub fn retry_failed_job(
+    store: &Store,
+    config: &PipelineConfig,
+    job_id: JobId,
+    opener: &dyn BackendOpener,
+    handle: &BatchHandle,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> Result<JobOutcome, PipelineError> {
+    let job = match store.job(job_id) {
+        Ok(job) => job,
+        Err(StoreError::JobNotFound(id)) => return Err(PipelineError::JobNotFound(id)),
+        Err(error) => return Err(PipelineError::Store(error)),
+    };
+    if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
+        return Err(PipelineError::JobNotRetryable {
+            job_id,
+            state: job.state,
+        });
+    }
+    let Some(output) = job.output_path.clone() else {
+        return Err(PipelineError::Plan(format!(
+            "job {job_id} has no recorded output path, so it cannot be retried. \
+             Start the batch again."
+        )));
+    };
+    let new_id = store.insert_job(&job.input_path, job.restore_enabled)?;
+    store.set_job_output_path(new_id, &output)?;
+    handle.register_job(new_id);
+    let spec = JobSpec {
+        job_id: new_id,
+        input_path: PathBuf::from(&job.input_path),
+        output_path: Some(PathBuf::from(&output)),
+        verdict: None,
+        restore_enabled: job.restore_enabled,
+    };
+    let mut report = run_specs(store, config, vec![spec], opener, handle, events);
+    Ok(report.outcomes.remove(0))
+}
+
+/// What startup recovery did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryReport {
+    /// Jobs moved from an active state back to `queued`.
+    pub requeued: usize,
+    /// Jobs whose finished output recovery repaired into a restored ending.
+    pub repaired: usize,
+    /// Temporary files of the dead run that recovery removed.
+    pub removed_temporaries: Vec<PathBuf>,
+}
+
+/// The last provenance value of `output` when it fits `job`, else `None`.
+///
+/// Fit means the app version matches this build, the model matches the job
+/// restore flag, and the provenance date is not before the job creation time.
+/// The caller only asks for jobs in `encoding` or `tagging`, which passed the
+/// check that no output existed. An output that fits is therefore its own.
+fn fitting_provenance(job: &crate::store::Job, output: &Path) -> Option<String> {
+    let tags = read_tags(output).ok()?;
+    let field = tags
+        .custom()
+        .iter()
+        .find(|field| field.name().eq_ignore_ascii_case("MELOMAE_PROVENANCE"))?;
+    let value = field.values().last()?;
+    let pairs = parse_provenance(value).ok()?;
+    let get = |key: &str| {
+        pairs
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, found)| found.as_str())
+    };
+    if get("melomae") != Some(crate::VERSION) {
+        return None;
+    }
+    let model = get("model")?;
+    if job.restore_enabled && model != "apollo" {
+        return None;
+    }
+    if !job.restore_enabled && model != "none" {
+        return None;
+    }
+    let began = crate::provenance::utc_iso8601(
+        UNIX_EPOCH + Duration::from_secs(job.created_at.max(0) as u64),
+    );
+    if get("date")? < began.as_str() {
+        return None;
+    }
+    Some(value.clone())
+}
+
+/// Removes the encode temporary files of one output target in its own folder.
+///
+/// A temporary file is named `.{target}.melomae-{pid}-{stamp}.tmp` by the
+/// encoder. Only that name pattern for that target is removed.
+fn remove_temporaries_for(target: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Vec::new();
+    };
+    let Some(name) = name.to_str() else {
+        return Vec::new();
+    };
+    let prefix = format!(".{name}.melomae-");
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(text) = file_name.to_str() else {
+            continue;
+        };
+        if text.starts_with(&prefix) && text.ends_with(".tmp") {
+            let path = entry.path();
+            if fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+    }
+    removed
+}
+
+/// Startup recovery: repair finished outputs, requeue the rest, clean dead temps.
+///
+/// Call once at startup, before any worker runs. A job left in `encoding` or
+/// `tagging` whose output fits it (see [`fitting_provenance`]) ends as restored
+/// in the same transaction shape as a live ending. Every other active job
+/// returns to `queued` through [`Store::recover_interrupted_jobs`]. The
+/// temporary files of requeued jobs are removed, and only those.
+pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
+    let active: Vec<crate::store::Job> = store
+        .jobs()?
+        .into_iter()
+        .filter(|job| {
+            matches!(
+                job.state,
+                JobState::Restoring | JobState::Encoding | JobState::Tagging
+            )
+        })
+        .collect();
+
+    let mut repaired_ids: HashSet<JobId> = HashSet::new();
+    for job in &active {
+        if !matches!(job.state, JobState::Encoding | JobState::Tagging) {
+            continue;
+        }
+        let Some(output_text) = job.output_path.as_deref() else {
+            continue;
+        };
+        let output = PathBuf::from(output_text);
+        if !output.is_file() {
+            continue;
+        }
+        let Some(value) = fitting_provenance(job, &output) else {
+            continue;
+        };
+        let Ok(hash) = hash_file(&job.input_path) else {
+            continue;
+        };
+        let row = HistoryRow {
+            input_path: job.input_path.clone(),
+            input_sha256: Some(hash),
+            output_path: Some(output_text.to_string()),
+            verdict: None,
+            settings: None,
+            provenance: Some(value),
+            result: HistoryResult::Restored,
+            recorded_at: now_unix(),
+        };
+        if store
+            .finish_job(job.id, Some(&row), JobState::Done, None)
+            .is_ok()
+        {
+            repaired_ids.insert(job.id);
+        }
+    }
+    let repaired = repaired_ids.len();
+
+    let requeued = store.recover_interrupted_jobs()?;
+
+    let mut removed_temporaries = Vec::new();
+    for job in &active {
+        if repaired_ids.contains(&job.id) {
+            continue;
+        }
+        if let Some(output_text) = job.output_path.as_deref() {
+            removed_temporaries.extend(remove_temporaries_for(Path::new(output_text)));
+        }
+    }
+    removed_temporaries.sort();
+
+    Ok(RecoveryReport {
+        requeued,
+        repaired,
+        removed_temporaries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn pipeline_eta_is_none_before_a_measurement_and_scales_after_it() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(10);
+        assert_eq!(eta_for(start, 0, 4, later), None);
+        assert_eq!(eta_for(start, 2, 0, later), None);
+        assert_eq!(eta_for(start, 4, 4, later), Some(Duration::ZERO));
+        assert_eq!(
+            eta_for(start, 1, 4, later),
+            Some(Duration::from_secs(30)),
+            "one chunk done of four leaves three times the elapsed time"
+        );
+        assert_eq!(
+            eta_for(start, 3, 4, later),
+            Some(Duration::from_secs(10) / 3),
+            "three chunks done of four leaves a third of the elapsed time"
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_tracker_resets_on_a_fallback() {
+        let mut tracker = EtaTracker::default();
+        let start = Instant::now();
+        let first = tracker.on_progress(
+            RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 0,
+            },
+            start,
+        );
+        assert_eq!(first, None);
+        let second = tracker.on_progress(
+            RestoreProgress {
+                chunk: 1,
+                chunks: 2,
+                channel: 0,
+            },
+            start + Duration::from_secs(4),
+        );
+        assert_eq!(second, Some(Duration::from_secs(4)));
+        tracker.reset();
+        let restarted = tracker.on_progress(
+            RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 0,
+            },
+            start + Duration::from_secs(9),
+        );
+        assert_eq!(restarted, None, "the clock starts again after a fallback");
+    }
+}

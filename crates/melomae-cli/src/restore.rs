@@ -19,13 +19,12 @@ use clap::{Args, ValueEnum};
 use melomae_core::decode::{decode_file, AudioBuffer};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
-    choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
-    MAX_CHUNK_SECONDS, MIN_CHUNK_SECONDS,
+    choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape, MAX_CHUNK_SECONDS,
+    MIN_CHUNK_SECONDS,
 };
 use melomae_core::inference::{
-    chunk_override_error, chunk_settings, restore_on_device, vram_bytes,
-    Device as CoreDevice, Fallback, InferenceError, OnnxOpener, RestoreOutcome, RestoreProgress,
-    RestoreSettings,
+    chunk_override_error, chunk_settings, restore_on_device, vram_bytes, Device as CoreDevice,
+    Fallback, InferenceError, OnnxOpener, RestoreOutcome, RestoreProgress, RestoreSettings,
 };
 use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -393,26 +392,7 @@ fn resolves_to_the_input(input: &Path, output: &Path) -> bool {
     if let Ok(true) = same_file::is_same_file(input, output) {
         return true;
     }
-    match (comparable_path(input), comparable_path(output)) {
-        (Some(input), Some(output)) => input == output,
-        _ => false,
-    }
-}
-
-/// The canonical parent directory plus file name, lower-cased on Windows.
-fn comparable_path(path: &Path) -> Option<String> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let parent = parent.canonicalize().ok()?;
-    let name = path.file_name()?;
-    let text = parent.join(name).to_string_lossy().into_owned();
-    Some(if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text
-    })
+    melomae_core::pipeline::same_resolved_path(input, output)
 }
 
 /// Install the process cancel handler once.

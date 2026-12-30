@@ -45,6 +45,10 @@ impl OnnxOpener {
 }
 
 impl BackendOpener for OnnxOpener {
+    fn gpu_vram_bytes(&self) -> Option<u64> {
+        vram_bytes(self.cuda_folder())
+    }
+
     fn gpu_available(&self) -> bool {
         self.cuda_folder()
             .is_some_and(|folder| gpu_provider_available(&self.runtime, folder))

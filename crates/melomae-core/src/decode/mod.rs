@@ -277,8 +277,8 @@ pub fn decode_file_with_sha256(
 /// to its end returns an [`DecodeErrorKind::Io`] error and no hash.
 pub fn hash_file(path: impl AsRef<Path>) -> Result<String, DecodeError> {
     let path = path.as_ref();
-    let file = File::open(path)
-        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+    let file =
+        File::open(path).map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
     let (source, hash) = hash::hashing(file)
         .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
     drop(source);

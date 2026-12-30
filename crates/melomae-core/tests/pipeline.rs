@@ -1,0 +1,1513 @@
+//! The job pipeline end to end, with a fake restore backend (ticket 17).
+//!
+//! The decode, encode, tag, provenance, and store stages are the real ones on small
+//! files. Only the restore backend is fake. The heavy real model run lives in
+//! `pipeline_e2e.rs`.
+
+mod common;
+mod setup;
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use melomae_core::decode::{decode_file_with_sha256, hash_file, AudioBuffer};
+use melomae_core::encode::{encode, OutputFormat};
+use melomae_core::inference::{
+    BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
+    RestoreSettings,
+};
+use melomae_core::pipeline::{
+    plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
+    validate_roots, BatchHandle, JobResult, PipelineConfig, PipelineError, PipelineEvent,
+    PipelineItem, Stage,
+};
+use melomae_core::provenance::{
+    parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
+};
+use melomae_core::store::{HistoryResult, JobState, Store, Verdict};
+use melomae_core::tag_copy::read_tags;
+
+use common::{sine, write_wav_f32};
+use setup::TempDir;
+
+/// A temporary database file that is deleted when it drops.
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "melomae-pipeline-{tag}-{}-{nanos}-{sequence}.db",
+            std::process::id()
+        ));
+        Self { path }
+    }
+
+    fn open(&self) -> Store {
+        Store::open(&self.path).expect("open the temporary store")
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut sidecar = self.path.clone().into_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+}
+
+/// One scripted restore of the fake backend.
+#[derive(Clone)]
+struct Behavior {
+    progress: Vec<RestoreProgress>,
+    error: Option<InferenceError>,
+    side_effect: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Behavior {
+    fn ok() -> Self {
+        Self {
+            progress: vec![RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            }],
+            error: None,
+            side_effect: None,
+        }
+    }
+
+    fn fail(error: InferenceError) -> Self {
+        Self {
+            progress: Vec::new(),
+            error: Some(error),
+            side_effect: None,
+        }
+    }
+}
+
+/// The shared script and counters of the fake opener.
+#[derive(Default)]
+struct FakeState {
+    cpu_opens: usize,
+    gpu_opens: usize,
+    gpu_open_error: Option<InferenceError>,
+    cpu: VecDeque<Behavior>,
+    gpu: VecDeque<Behavior>,
+}
+
+struct FakeBackend {
+    state: Arc<Mutex<FakeState>>,
+    device: Device,
+}
+
+impl RestoreBackend for FakeBackend {
+    fn restore(
+        &self,
+        channels: &[Vec<f32>],
+        _settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RestoreOutcome::Cancelled);
+        }
+        let behavior = {
+            let mut state = self.state.lock().expect("the fake state");
+            let queue = match self.device {
+                Device::Gpu | Device::Auto => &mut state.gpu,
+                Device::Cpu => &mut state.cpu,
+            };
+            queue.pop_front().unwrap_or_else(Behavior::ok)
+        };
+        if let Some(side_effect) = &behavior.side_effect {
+            side_effect();
+        }
+        for report in &behavior.progress {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(RestoreOutcome::Cancelled);
+            }
+            progress(*report);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RestoreOutcome::Cancelled);
+        }
+        if let Some(error) = &behavior.error {
+            return Err(error.clone());
+        }
+        Ok(RestoreOutcome::Complete(channels.to_vec()))
+    }
+}
+
+struct FakeOpener {
+    state: Arc<Mutex<FakeState>>,
+}
+
+impl FakeOpener {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FakeState::default())),
+        }
+    }
+
+    fn script(&self, device: Device, behaviors: Vec<Behavior>) {
+        let mut state = self.state.lock().expect("the fake state");
+        match device {
+            Device::Cpu => state.cpu = behaviors.into(),
+            Device::Gpu | Device::Auto => state.gpu = behaviors.into(),
+        }
+    }
+
+    fn opens(&self, device: Device) -> usize {
+        let state = self.state.lock().expect("the fake state");
+        match device {
+            Device::Cpu => state.cpu_opens,
+            Device::Gpu | Device::Auto => state.gpu_opens,
+        }
+    }
+}
+
+impl BackendOpener for FakeOpener {
+    fn gpu_available(&self) -> bool {
+        true
+    }
+
+    fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        let mut state = self.state.lock().expect("the fake state");
+        match device {
+            Device::Cpu => state.cpu_opens += 1,
+            Device::Gpu | Device::Auto => {
+                state.gpu_opens += 1;
+                if let Some(error) = &state.gpu_open_error {
+                    return Err(error.clone());
+                }
+            }
+        }
+        Ok(Box::new(FakeBackend {
+            state: Arc::clone(&self.state),
+            device,
+        }))
+    }
+}
+
+/// Write a one second stereo sine WAV at `path`, with parent folders.
+fn write_tone_wav(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create the input folder");
+    }
+    let left = sine(44_100, 440.0, 0.4, 44_100);
+    let right = sine(44_100, 660.0, 0.4, 44_100);
+    write_wav_f32(path, 44_100, &[left, right]);
+}
+
+/// Write a one second stereo sine FLAC at `path`, with the real encoder.
+fn write_tone_flac(path: &Path) {
+    let left = sine(44_100, 440.0, 0.4, 44_100);
+    let right = sine(44_100, 660.0, 0.4, 44_100);
+    let audio = AudioBuffer::new(44_100, vec![left, right]);
+    let (result, _) =
+        encode(&audio, path, OutputFormat::Flac, None, None).expect("encode the FLAC fixture");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
+/// One pipeline item under `root` with restore on.
+fn item(root: &Path, path: PathBuf) -> PipelineItem {
+    PipelineItem {
+        input_root: root.to_path_buf(),
+        input_path: path,
+        verdict: Some(Verdict::Restore),
+        restore_enabled: true,
+    }
+}
+
+/// The pipeline config the light tests use: FLAC out, fixed chunk, CPU.
+fn config(output_root: PathBuf) -> PipelineConfig {
+    PipelineConfig {
+        output_root,
+        format: OutputFormat::Flac,
+        device: Device::Cpu,
+        chunk_seconds: Some(6.0),
+    }
+}
+
+/// Run a batch and collect its events.
+fn run(
+    store: &Store,
+    config: &PipelineConfig,
+    items: &[PipelineItem],
+    opener: &FakeOpener,
+    handle: &BatchHandle,
+) -> (melomae_core::pipeline::BatchReport, Vec<PipelineEvent>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let report = run_batch(store, config, items, opener, handle, &mut move |event| {
+        sink.lock().expect("the event list").push(event)
+    })
+    .expect("the batch must run");
+    let collected = events.lock().expect("the event list").clone();
+    (report, collected)
+}
+
+/// The last provenance value of an output file, as key value pairs.
+fn provenance_pairs(path: &Path) -> Vec<(String, String)> {
+    let tags = read_tags(path).expect("read the output tags");
+    let field = tags
+        .custom()
+        .iter()
+        .find(|field| field.name().eq_ignore_ascii_case("MELOMAE_PROVENANCE"))
+        .expect("the output holds a provenance field");
+    let value = field.values().last().expect("the field holds a value");
+    parse_provenance(value).expect("the provenance value parses")
+}
+
+fn pair<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+        .expect("the key exists")
+}
+
+/// Names of the encode temporary files in `dir`, sorted.
+fn temporary_files(dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains(".melomae-") {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn pipeline_plans_mirrored_outputs_for_nested_inputs() {
+    let dir = TempDir::new("melomae-pipeline-plan");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let nested = input_root.join("a/b/song.wav");
+    let planned = plan_output_path(&input_root, &output_root, &nested, OutputFormat::Flac)
+        .expect("a nested input plans");
+    assert_eq!(planned, output_root.join("a/b/song.flac"));
+
+    let planned = plan_output_path(&input_root, &output_root, &input_root, OutputFormat::Wav)
+        .expect("a single file root plans to its file name");
+    assert_eq!(planned, output_root.join("in.wav"));
+}
+
+#[test]
+fn pipeline_validate_roots_rejects_equal_and_nested_output_roots() {
+    let dir = TempDir::new("melomae-pipeline-roots");
+    let input_root = dir.join("in");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+
+    let error = validate_roots(&input_root, &input_root).expect_err("equal roots must fail");
+    assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("outside the input folder"),
+        "{error}"
+    );
+
+    let inside = input_root.join("out");
+    let error = validate_roots(&input_root, &inside).expect_err("a nested output must fail");
+    assert!(
+        error.to_string().contains("outside the input folder"),
+        "{error}"
+    );
+
+    let parent = dir.path().to_path_buf();
+    validate_roots(&input_root, &parent)
+        .expect("an input folder inside the output folder is allowed");
+}
+
+#[test]
+fn pipeline_runs_real_small_files_end_to_end_with_a_fake_restore() {
+    let dir = TempDir::new("melomae-pipeline-e2e-light");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("a/b/song.wav");
+    write_tone_wav(&input);
+    let bytes_before = fs::read(&input).expect("read the input");
+    let expected_hash = hash_file(&input).expect("hash the input");
+
+    let db = TempDb::new("e2e");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let (report, events) = run(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input.clone())],
+        &opener,
+        &handle,
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let outcome = &report.outcomes[0];
+    let output = output_root.join("a/b/song.flac");
+    assert_eq!(outcome.output_path.as_deref(), Some(output.as_path()));
+    assert_eq!(outcome.device, Some(Device::Cpu));
+    assert!(output.is_file(), "the mirrored FLAC must exist");
+    assert_eq!(
+        fs::read(&input).expect("read the input again"),
+        bytes_before,
+        "the input bytes must not change"
+    );
+
+    let (_, decoded_hash) = decode_file_with_sha256(&input).expect("decode the input again");
+    assert_eq!(decoded_hash, expected_hash, "the hash reads must agree");
+
+    let pairs = provenance_pairs(&output);
+    assert_eq!(pair(&pairs, "model"), "apollo");
+    assert_eq!(pair(&pairs, "device"), "cpu");
+    assert_eq!(pair(&pairs, "chunk"), "6/1/1");
+    assert_ne!(pair(&pairs, "sha256"), "none");
+
+    let job = store.job(outcome.job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Done);
+    assert_eq!(
+        job.output_path.as_deref(),
+        Some(output.to_string_lossy().as_ref())
+    );
+
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Restored);
+    assert_eq!(
+        history[0].input_sha256.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(history[0].verdict, Some(Verdict::Restore));
+    assert!(history[0].provenance.is_some(), "the row holds the value");
+
+    // The report counts agree with the history rows.
+    let restored_rows = history
+        .iter()
+        .filter(|row| row.result == HistoryResult::Restored)
+        .count();
+    assert_eq!(report.count(JobResult::Restored), restored_rows);
+
+    // The stage order is decode, restore, encode, tagging, done.
+    let stages: Vec<Stage> = events
+        .iter()
+        .filter(|event| event.job_id == outcome.job_id)
+        .map(|event| event.stage)
+        .collect();
+    let position = |stage: Stage| stages.iter().position(|seen| *seen == stage);
+    let decode_at = position(Stage::Decoding).expect("a decoding event");
+    let restore_at = position(Stage::Restoring).expect("a restoring event");
+    let encode_at = position(Stage::Encoding).expect("an encoding event");
+    let tagging_at = position(Stage::Tagging).expect("a tagging event");
+    let done_at = position(Stage::Done).expect("a done event");
+    assert!(decode_at < restore_at, "{stages:?}");
+    assert!(restore_at < encode_at, "{stages:?}");
+    assert!(encode_at < tagging_at, "{stages:?}");
+    assert!(tagging_at < done_at, "{stages:?}");
+    assert!(
+        events.iter().any(|event| event.progress.is_some()),
+        "a restore progress event must carry the chunk counts"
+    );
+    assert_eq!(opener.opens(Device::Cpu), 1, "the CPU backend opens once");
+}
+
+#[test]
+fn pipeline_restore_off_needs_no_backend_and_writes_model_none() {
+    let dir = TempDir::new("melomae-pipeline-restore-off");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+
+    let db = TempDb::new("restore-off");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let mut off = item(&input_root, input);
+    off.restore_enabled = false;
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[off],
+        &opener,
+        &handle,
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(opener.opens(Device::Cpu), 0, "restore off opens no backend");
+    assert_eq!(opener.opens(Device::Gpu), 0, "restore off opens no backend");
+
+    let output = output_root.join("song.flac");
+    let pairs = provenance_pairs(&output);
+    assert_eq!(pair(&pairs, "model"), "none");
+    assert_eq!(pair(&pairs, "sha256"), "none");
+    assert_eq!(pair(&pairs, "device"), "none");
+    assert_eq!(pair(&pairs, "chunk"), "none");
+
+    let native = melomae_core::decode::decode_file_native(&output)
+        .expect("decode the output at its native rate");
+    assert_eq!(
+        native.sample_rate(),
+        44_100,
+        "the output follows SRS section 7"
+    );
+}
+
+#[test]
+fn pipeline_skips_an_existing_output_before_decode() {
+    let dir = TempDir::new("melomae-pipeline-skip-early");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    // Garbage bytes would fail a decode. The skip must win before the decode.
+    let input = input_root.join("song.wav");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    fs::write(&input, b"not audio at all").expect("write the garbage input");
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::write(&output, b"keep me").expect("write the existing output");
+    let expected_hash = hash_file(&input).expect("hash by reading only");
+
+    let db = TempDb::new("skip-early");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input.clone())],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    let outcome = &report.outcomes[0];
+    assert_eq!(outcome.skip_reason.as_deref(), Some("exists already"));
+    assert_eq!(fs::read(&output).expect("read the output"), b"keep me");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Skipped);
+    assert_eq!(
+        history[0].input_sha256.as_deref(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(
+        store.job(outcome.job_id).expect("read the job").state,
+        JobState::Done
+    );
+}
+
+#[test]
+fn pipeline_skip_with_an_unreadable_input_fails_the_job() {
+    let dir = TempDir::new("melomae-pipeline-skip-unreadable");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    let missing = input_root.join("gone.wav");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::write(output_root.join("gone.flac"), b"keep me").expect("write the output");
+
+    let db = TempDb::new("skip-unreadable");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root),
+        &[item(&input_root, missing)],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Failed);
+    assert_eq!(history[0].input_sha256, None, "no hash may be invented");
+}
+
+#[test]
+fn pipeline_cancel_before_decode_leaves_no_output() {
+    let dir = TempDir::new("melomae-pipeline-cancel-early");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+
+    let db = TempDb::new("cancel-early");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &handle,
+        &mut move |event| {
+            if event.stage == Stage::Decoding {
+                cancelling.cancel_job(event.job_id);
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    assert!(!output_root.join("song.flac").exists());
+    assert!(store.history().expect("read the history").is_empty());
+    let job = store.job(report.outcomes[0].job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
+}
+
+#[test]
+fn pipeline_cancel_during_restore_leaves_no_output_no_temp_no_history() {
+    let dir = TempDir::new("melomae-pipeline-cancel-restore");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+
+    let db = TempDb::new("cancel-restore");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut first = true;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &handle,
+        &mut move |event| {
+            if first && event.stage == Stage::Restoring && event.progress.is_none() {
+                first = false;
+                cancelling.cancel_job(event.job_id);
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    assert!(!output_root.join("song.flac").exists());
+    assert_eq!(
+        temporary_files(&output_root),
+        Vec::<String>::new(),
+        "no temporary file may remain"
+    );
+    assert!(
+        store.history().expect("read the history").is_empty(),
+        "a cancelled job writes no history row"
+    );
+    let job = store.job(report.outcomes[0].job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
+}
+
+#[test]
+fn pipeline_cancel_all_cancels_the_running_and_waiting_jobs() {
+    let dir = TempDir::new("melomae-pipeline-cancel-all");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first_input = input_root.join("a.wav");
+    let second_input = input_root.join("b.wav");
+    write_tone_wav(&first_input);
+    write_tone_wav(&second_input);
+
+    let db = TempDb::new("cancel-all");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut done = false;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, first_input),
+            item(&input_root, second_input),
+        ],
+        &opener,
+        &handle,
+        &mut move |event| {
+            if !done && event.stage == Stage::Restoring && event.progress.is_none() {
+                done = true;
+                cancelling.cancel_all();
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert_eq!(report.count(JobResult::Cancelled), 2, "{report:?}");
+    for outcome in &report.outcomes {
+        assert_eq!(
+            store.job(outcome.job_id).expect("read the job").state,
+            JobState::Cancelled
+        );
+    }
+    assert!(!output_root.join("a.flac").exists());
+    assert!(!output_root.join("b.flac").exists());
+    assert!(store.history().expect("read the history").is_empty());
+}
+
+#[test]
+fn pipeline_failure_isolation_truncated_input_fails_with_its_hash_and_batch_goes_on() {
+    let dir = TempDir::new("melomae-pipeline-isolation");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let bad = input_root.join("bad.wav");
+    write_tone_wav(&bad);
+    let mut bytes = fs::read(&bad).expect("read the input");
+    bytes.truncate(bytes.len() / 2);
+    fs::write(&bad, &bytes).expect("truncate the input");
+    let bad_hash = hash_file(&bad).expect("hash the truncated input");
+    let good = input_root.join("good.wav");
+    write_tone_wav(&good);
+
+    let db = TempDb::new("isolation");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, bad.clone()), item(&input_root, good)],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert!(output_root.join("good.flac").is_file());
+    assert!(!output_root.join("bad.flac").exists());
+    let failed = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Failed)
+        .expect("a failed outcome");
+    assert!(failed.error.is_some(), "the failure reason is recorded");
+    let history = store.history().expect("read the history");
+    let bad_row = history
+        .iter()
+        .find(|row| row.result == HistoryResult::Failed)
+        .expect("a failed row");
+    assert_eq!(bad_row.input_sha256.as_deref(), Some(bad_hash.as_str()));
+}
+
+#[test]
+fn pipeline_missing_input_writes_a_failed_row_without_a_hash() {
+    let dir = TempDir::new("melomae-pipeline-missing");
+    let input_root = dir.join("in");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+
+    let db = TempDb::new("missing");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(dir.join("out")),
+        &[item(&input_root, input_root.join("gone.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Failed);
+    assert_eq!(history[0].input_sha256, None);
+}
+
+#[test]
+fn pipeline_duplicate_outputs_first_in_path_order_wins() {
+    let dir = TempDir::new("melomae-pipeline-duplicate");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    // Both inputs plan to out/song.flac. Path order puts a.flac first.
+    let flac_input = input_root.join("song.flac");
+    write_tone_flac(&flac_input);
+    let wav_input = input_root.join("song.wav");
+    write_tone_wav(&wav_input);
+
+    let db = TempDb::new("duplicate");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, wav_input),
+            item(&input_root, flac_input.clone()),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    let skipped = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Skipped)
+        .expect("a skipped outcome");
+    let reason = skipped.skip_reason.clone().expect("a skip reason");
+    assert!(
+        reason.contains(&flac_input.display().to_string()),
+        "the reason must name the owning input: {reason}"
+    );
+    assert!(reason.contains("same output name as"), "{reason}");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 2);
+    assert!(history
+        .iter()
+        .any(|row| row.result == HistoryResult::Restored));
+    assert!(history
+        .iter()
+        .any(|row| row.result == HistoryResult::Skipped));
+}
+
+#[test]
+fn pipeline_duplicate_takes_place_when_the_first_input_fails() {
+    let dir = TempDir::new("melomae-pipeline-duplicate-fail");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    fs::write(input_root.join("song.flac"), b"garbage bytes").expect("write the bad flac");
+    write_tone_wav(&input_root.join("song.wav"));
+
+    let db = TempDb::new("duplicate-fail");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, input_root.join("song.wav")),
+            item(&input_root, input_root.join("song.flac")),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert!(output_root.join("song.flac").is_file());
+}
+
+#[test]
+fn pipeline_two_roots_with_the_same_relative_path_share_one_output() {
+    let dir = TempDir::new("melomae-pipeline-two-roots");
+    let output_root = dir.join("out");
+    let root_one = dir.join("one");
+    let root_two = dir.join("two");
+    let first = root_one.join("a.wav");
+    let second = root_two.join("a.wav");
+    write_tone_wav(&first);
+    write_tone_wav(&second);
+
+    let db = TempDb::new("two-roots");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[item(&root_two, second), item(&root_one, first)],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert!(output_root.join("a.flac").is_file());
+}
+
+#[test]
+fn pipeline_encode_failure_from_a_blocked_output_folder_fails_one_job() {
+    let dir = TempDir::new("melomae-pipeline-blocked");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("sub/a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+    // A regular file where the output subfolder must go. The encode cannot create it.
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::write(output_root.join("sub"), b"block").expect("write the blocking file");
+
+    let db = TempDb::new("blocked");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, input_root.join("sub/a.wav")),
+            item(&input_root, input_root.join("b.wav")),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert!(output_root.join("b.flac").is_file());
+    let failed = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Failed)
+        .expect("a failed outcome");
+    assert!(
+        failed.error.as_deref().is_some_and(|text| !text.is_empty()),
+        "the encode reason must be recorded"
+    );
+    assert_eq!(temporary_files(&output_root), Vec::<String>::new());
+}
+
+#[test]
+fn pipeline_output_appearing_during_restore_is_not_replaced() {
+    let dir = TempDir::new("melomae-pipeline-race");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    let raced = output.clone();
+    let mut behavior = Behavior::ok();
+    behavior.side_effect = Some(Arc::new(move || {
+        fs::create_dir_all(raced.parent().expect("a parent")).expect("create the folder");
+        fs::write(&raced, b"user file").expect("write the racing file");
+    }));
+
+    let db = TempDb::new("race");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.script(Device::Cpu, vec![behavior]);
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(
+        fs::read(&output).expect("read the output"),
+        b"user file",
+        "the racing file must survive byte for byte"
+    );
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Skipped);
+    assert!(history[0].input_sha256.is_some());
+}
+
+#[test]
+fn pipeline_gpu_start_failure_latches_to_cpu_for_the_batch() {
+    let dir = TempDir::new("melomae-pipeline-gpu-latch");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+
+    let db = TempDb::new("gpu-latch");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.state.lock().expect("the fake state").gpu_open_error = Some(
+        InferenceError::ProviderStart("no CUDA provider".to_string()),
+    );
+    let mut cfg = config(output_root.clone());
+    cfg.device = Device::Gpu;
+    let (report, _) = run(
+        &store,
+        &cfg,
+        &[
+            item(&input_root, input_root.join("a.wav")),
+            item(&input_root, input_root.join("b.wav")),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 2, "{report:?}");
+    for outcome in &report.outcomes {
+        assert_eq!(outcome.device, Some(Device::Cpu));
+        assert!(
+            outcome
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|text| text.contains("no CUDA provider")),
+            "each outcome must say the GPU fell back: {outcome:?}"
+        );
+    }
+    assert_eq!(
+        opener.opens(Device::Gpu),
+        1,
+        "the failed GPU start must not repeat"
+    );
+    assert_eq!(opener.opens(Device::Cpu), 1, "the CPU backend stays loaded");
+}
+
+#[test]
+fn pipeline_gpu_run_failure_falls_back_and_next_file_retries_gpu() {
+    let dir = TempDir::new("melomae-pipeline-gpu-retry");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+
+    let db = TempDb::new("gpu-retry");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.script(
+        Device::Gpu,
+        vec![
+            Behavior::fail(InferenceError::OutOfMemory("VRAM full".to_string())),
+            Behavior::ok(),
+        ],
+    );
+    let mut cfg = config(output_root.clone());
+    cfg.device = Device::Gpu;
+    let (report, _) = run(
+        &store,
+        &cfg,
+        &[
+            item(&input_root, input_root.join("a.wav")),
+            item(&input_root, input_root.join("b.wav")),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 2, "{report:?}");
+    let by_file = |name: &str| {
+        report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.input_path.ends_with(name))
+            .expect("an outcome per file")
+    };
+    assert_eq!(by_file("a.wav").device, Some(Device::Cpu));
+    assert!(by_file("a.wav").fallback_reason.is_some());
+    assert_eq!(by_file("b.wav").device, Some(Device::Gpu));
+    assert_eq!(by_file("b.wav").fallback_reason, None);
+    assert_eq!(
+        opener.opens(Device::Gpu),
+        2,
+        "the GPU reopens after a run failure"
+    );
+    assert_eq!(opener.opens(Device::Cpu), 1, "the CPU backend stays loaded");
+}
+
+#[test]
+fn pipeline_loads_each_device_backend_once_per_batch() {
+    let dir = TempDir::new("melomae-pipeline-load-once");
+    let input_root = dir.join("in");
+    write_tone_wav(&input_root.join("a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+
+    let db = TempDb::new("load-once");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let (report, _) = run(
+        &store,
+        &config(dir.join("out")),
+        &[
+            item(&input_root, input_root.join("a.wav")),
+            item(&input_root, input_root.join("b.wav")),
+        ],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 2, "{report:?}");
+    assert_eq!(opener.opens(Device::Cpu), 1);
+}
+
+#[test]
+fn pipeline_eta_resets_after_a_fallback() {
+    let dir = TempDir::new("melomae-pipeline-eta");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+
+    let db = TempDb::new("eta");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    opener.script(
+        Device::Gpu,
+        vec![Behavior {
+            progress: vec![RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 0,
+            }],
+            error: Some(InferenceError::OutOfMemory("VRAM full".to_string())),
+            side_effect: None,
+        }],
+    );
+    opener.script(
+        Device::Cpu,
+        vec![Behavior {
+            progress: vec![
+                RestoreProgress {
+                    chunk: 0,
+                    chunks: 2,
+                    channel: 0,
+                },
+                RestoreProgress {
+                    chunk: 1,
+                    chunks: 2,
+                    channel: 0,
+                },
+            ],
+            error: None,
+            side_effect: None,
+        }],
+    );
+    let mut cfg = config(output_root);
+    cfg.device = Device::Gpu;
+    let (report, events) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input_root.join("a.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let etas: Vec<Option<std::time::Duration>> = events
+        .iter()
+        .filter(|event| event.stage == Stage::Restoring && event.progress.is_some())
+        .map(|event| event.eta)
+        .collect();
+    assert_eq!(etas.len(), 3, "one GPU and two CPU progress events");
+    assert_eq!(etas[0], None, "no ETA before the first measurement");
+    assert_eq!(etas[1], None, "the fallback resets the ETA clock");
+    assert!(etas[2].is_some(), "a measured ETA exists after a chunk");
+}
+
+/// Write a FLAC at `path` with one stamped provenance value.
+fn write_stamped_flac(path: &Path, value: &str) {
+    let left = sine(44_100, 440.0, 0.4, 44_100);
+    let right = sine(44_100, 660.0, 0.4, 44_100);
+    let audio = AudioBuffer::new(44_100, vec![left, right]);
+    let mut tags = melomae_core::tag_copy::TagSet::default();
+    stamp(&mut tags, value, OutputFormat::Flac);
+    let (result, _) = encode(&audio, path, OutputFormat::Flac, Some(&tags), None)
+        .expect("encode the stamped fixture");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
+/// A provenance value for a restore on the CPU at `date`, or restore off.
+fn stamped_value(restore: bool, date: SystemTime) -> String {
+    Provenance {
+        restore: restore.then_some(ProvRestore {
+            device: Device::Cpu,
+            settings: RestoreSettings {
+                chunk_seconds: Some(6.0),
+                overlap_seconds: 1.0,
+                chunk_pad_seconds: 1.0,
+            },
+        }),
+        date,
+    }
+    .value()
+}
+
+#[test]
+fn pipeline_recovers_a_crashed_job_and_removes_only_its_temporary_files() {
+    let dir = TempDir::new("melomae-pipeline-recover");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("recover");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the crashed job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("move to restoring");
+    // The dead run temp for this output, plus files that must stay.
+    fs::write(output_root.join(".song.flac.melomae-999-1.tmp"), b"x").expect("write temp");
+    fs::write(output_root.join("keep.tmp"), b"x").expect("write unrelated");
+    fs::write(output_root.join(".other.flac.melomae-999-1.tmp"), b"x").expect("write other");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.requeued, 1, "{recovery:?}");
+    assert_eq!(recovery.repaired, 0, "{recovery:?}");
+    assert_eq!(recovery.removed_temporaries.len(), 1);
+    assert!(!output_root.join(".song.flac.melomae-999-1.tmp").exists());
+    assert!(
+        output_root.join("keep.tmp").exists(),
+        "unrelated files stay"
+    );
+    assert!(
+        output_root.join(".other.flac.melomae-999-1.tmp").exists(),
+        "a temp of another target stays"
+    );
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Queued
+    );
+
+    let opener = FakeOpener::new();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut move |event| sink.lock().expect("the event list").push(event),
+    )
+    .expect("run the pending jobs");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(
+        report.outcomes[0].job_id, job_id,
+        "the same job row resumes"
+    );
+    assert!(output.is_file());
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+}
+
+#[test]
+fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
+    let dir = TempDir::new("melomae-pipeline-repair");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    let expected_hash = hash_file(&input).expect("hash the input");
+
+    // The job row comes first, as in a live batch. The stamp of the finished
+    // encode is then never dated before the job began.
+    let db = TempDb::new("repair");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the crashed job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("move to restoring");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("move to encoding");
+    let value = stamped_value(true, SystemTime::now());
+    write_stamped_flac(&output, &value);
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(recovery.requeued, 0, "{recovery:?}");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Restored);
+    assert_eq!(history[0].provenance.as_deref(), Some(value.as_str()));
+    assert_eq!(
+        history[0].input_sha256.as_deref(),
+        Some(expected_hash.as_str())
+    );
+}
+
+#[test]
+fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
+    let dir = TempDir::new("melomae-pipeline-foreign");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    // The stamp says restore was off, but the job has restore on. It cannot be its own.
+    let value = stamped_value(false, SystemTime::now());
+    write_stamped_flac(&output, &value);
+    let foreign_bytes = fs::read(&output).expect("read the foreign output");
+
+    let db = TempDb::new("foreign");
+    let store = db.open();
+    let job_id = store
+        .insert_job(&input.to_string_lossy(), true)
+        .expect("insert the crashed job");
+    store
+        .set_job_output_path(job_id, &output.to_string_lossy())
+        .expect("record the output path");
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("restoring");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("encoding");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 0, "{recovery:?}");
+    assert_eq!(recovery.requeued, 1, "{recovery:?}");
+    assert_eq!(
+        fs::read(&output).expect("read the output again"),
+        foreign_bytes,
+        "the foreign file stays untouched"
+    );
+
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the pending jobs");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(
+        report.outcomes[0].skip_reason.as_deref(),
+        Some("exists already")
+    );
+    assert_eq!(
+        fs::read(&output).expect("read the output last"),
+        foreign_bytes
+    );
+}
+
+#[test]
+fn pipeline_retry_runs_a_failed_job_as_a_new_job() {
+    let dir = TempDir::new("melomae-pipeline-retry");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("bad.wav");
+    write_tone_wav(&input);
+    let mut bytes = fs::read(&input).expect("read the input");
+    bytes.truncate(16);
+    fs::write(&input, &bytes).expect("truncate the input");
+
+    let db = TempDb::new("retry");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let cfg = config(output_root.clone());
+    let (report, _) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input.clone())],
+        &opener,
+        &BatchHandle::new(),
+    );
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    let failed_id = report.outcomes[0].job_id;
+
+    // The user fixes the file. The retry runs it as a new job row.
+    write_tone_wav(&input);
+    let outcome = retry_failed_job(
+        &store,
+        &cfg,
+        failed_id,
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("retry the failed job");
+    assert_eq!(outcome.result, JobResult::Restored);
+    assert_ne!(outcome.job_id, failed_id);
+    assert_eq!(
+        store.job(failed_id).expect("read the old job").state,
+        JobState::Failed
+    );
+    assert_eq!(
+        store.job(outcome.job_id).expect("read the new job").state,
+        JobState::Done
+    );
+    assert!(output_root.join("bad.flac").is_file());
+
+    let input_rows: Vec<HistoryResult> = store
+        .history()
+        .expect("read the history")
+        .iter()
+        .filter(|row| row.input_path == input.to_string_lossy())
+        .map(|row| row.result)
+        .collect();
+    assert_eq!(
+        input_rows,
+        vec![HistoryResult::Failed, HistoryResult::Restored],
+        "one row per ended run"
+    );
+
+    let error = retry_failed_job(
+        &store,
+        &cfg,
+        outcome.job_id,
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect_err("a done job cannot be retried");
+    assert!(
+        matches!(error, PipelineError::JobNotRetryable { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn pipeline_mixed_batch_report_counts_match_the_history_rows() {
+    let dir = TempDir::new("melomae-pipeline-mixed");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+    write_tone_wav(&input_root.join("c.wav"));
+    let mut truncated = fs::read(input_root.join("c.wav")).expect("read c");
+    truncated.truncate(20);
+    fs::write(input_root.join("c.wav"), truncated).expect("truncate c");
+    write_tone_wav(&input_root.join("d.wav"));
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::write(output_root.join("b.flac"), b"taken").expect("write the taken output");
+
+    let db = TempDb::new("mixed");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut decoding_seen = 0usize;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, input_root.join("a.wav")),
+            item(&input_root, input_root.join("b.wav")),
+            item(&input_root, input_root.join("c.wav")),
+            item(&input_root, input_root.join("d.wav")),
+        ],
+        &opener,
+        &handle,
+        &mut move |event| {
+            // Jobs run in path order. The fourth decoding event is d.wav.
+            if event.stage == Stage::Decoding {
+                decoding_seen += 1;
+                if decoding_seen == 4 {
+                    cancelling.cancel_job(event.job_id);
+                }
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+
+    let history = store.history().expect("read the history");
+    let count = |result: HistoryResult| history.iter().filter(|row| row.result == result).count();
+    assert_eq!(
+        report.count(JobResult::Restored),
+        count(HistoryResult::Restored)
+    );
+    assert_eq!(
+        report.count(JobResult::Skipped),
+        count(HistoryResult::Skipped)
+    );
+    assert_eq!(
+        report.count(JobResult::Failed),
+        count(HistoryResult::Failed)
+    );
+    assert!(
+        history.iter().all(|row| !row.input_path.ends_with("d.wav")),
+        "the cancelled job has no row"
+    );
+}
+
+#[test]
+fn pipeline_finish_job_writes_history_state_and_error_together() {
+    let db = TempDb::new("finish-job");
+    let store = db.open();
+    let job_id = store
+        .insert_job("/music/a.wav", true)
+        .expect("insert the job");
+
+    // A restored row with no hash is refused, and nothing is written.
+    let bad = melomae_core::store::HistoryRow {
+        input_path: "/music/a.wav".to_string(),
+        input_sha256: None,
+        output_path: Some("/music/out/a.flac".to_string()),
+        verdict: None,
+        settings: None,
+        provenance: None,
+        result: HistoryResult::Restored,
+        recorded_at: 1,
+    };
+    let error = store
+        .finish_job(job_id, Some(&bad), JobState::Done, None)
+        .expect_err("a restored row needs a hash");
+    assert!(matches!(
+        error,
+        melomae_core::store::StoreError::MissingInputHash { .. }
+    ));
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Queued
+    );
+    assert!(store.history().expect("read the history").is_empty());
+
+    // A non terminal final state is refused.
+    let good = melomae_core::store::HistoryRow {
+        input_sha256: Some("abc".to_string()),
+        ..bad
+    };
+    assert!(
+        store
+            .finish_job(job_id, Some(&good), JobState::Encoding, None)
+            .is_err(),
+        "the final state must be terminal"
+    );
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Queued
+    );
+
+    // The walk from queued to done lands with its row in one step.
+    store
+        .finish_job(job_id, Some(&good), JobState::Done, None)
+        .expect("finish the job");
+    let job = store.job(job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Done);
+    assert_eq!(job.error, None);
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].result, HistoryResult::Restored);
+}

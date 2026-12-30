@@ -36,11 +36,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub use device::{restore_on_device, BackendOpener, Device, DeviceReport, Fallback};
+pub use onnx::{cuda_device_info, runtime_version, CudaDeviceInfo, OnnxModel, OnnxOptions};
 pub use opener::{
     chunk_choice, chunk_override_error, chunk_settings, vram_bytes, ChunkChoice, OnnxOpener,
     CHUNK_PAD_SECONDS, OVERLAP_SECONDS,
 };
-pub use onnx::{cuda_device_info, runtime_version, CudaDeviceInfo, OnnxModel, OnnxOptions};
 
 /// The production restore backend: the chunked engine over the ONNX model.
 ///
