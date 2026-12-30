@@ -12,6 +12,8 @@ pub mod settings;
 pub mod types;
 
 pub use self::batch::batch_report_view;
+#[cfg(test)]
+use self::cuda::{cuda_final_outcome, decline_sets_cancel};
 pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 

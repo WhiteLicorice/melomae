@@ -1,14 +1,15 @@
 //! CUDA setup state, download worker, and download commands (ticket 18).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use melomae_core::cuda_download::{
     agreements as cuda_agreements, consent_from_store, default_plan, ensure_cuda_libraries,
-    record_consent, CudaConsent, CudaDownloadError, CudaProbe, DownloadProgress, EnsureOutcome,
-    NvidiaSmiProbe, ProgressStage, UseCpuReason,
+    record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe, DownloadProgress,
+    EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
 };
+use melomae_core::store::Store;
 
 use super::hub::EventHub;
 use super::types::{
@@ -104,6 +105,7 @@ impl BridgeService {
     }
 
     /// Record the consent choice. Decline means the CPU and no download.
+    /// A decline also stops a running download at once.
     pub fn set_cuda_consent(&self, accepted: bool) -> Result<CudaView, CommandError> {
         let consent = if accepted {
             CudaConsent::Accepted
@@ -111,6 +113,12 @@ impl BridgeService {
             CudaConsent::Declined
         };
         self.store_retry(|store| record_consent(store, consent))?;
+        if !accepted {
+            let slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = slot.as_ref() {
+                running.cancel.store(true, Ordering::SeqCst);
+            }
+        }
         self.get_cuda_state()
     }
 
@@ -140,32 +148,10 @@ impl BridgeService {
         sink: Arc<dyn EventSink>,
         probe: Arc<dyn CudaProbe + Send + Sync>,
     ) -> Result<CudaAck, CommandError> {
-        {
-            let slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(running) = slot.as_ref() {
-                return Err(CommandError::new(
-                    ErrorCode::CudaAlreadyRunning,
-                    format!("cuda download attempt {} is running", running.attempt_id),
-                ));
-            }
-        }
-        let consent = self.store_retry(consent_from_store)?;
-        if consent != CudaConsent::Accepted {
-            let word = match consent {
-                CudaConsent::NotAsked => "not_asked",
-                CudaConsent::Accepted => "accepted",
-                CudaConsent::Declined => "declined",
-            };
-            return Err(CommandError::new(
-                ErrorCode::CudaConsentRequired,
-                format!("stored consent is {word}"),
-            ));
-        }
-        let attempt_id = self.mint_attempt();
-        let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
-        hub.add_sink(sink);
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
+        // The consent read and the slot take share one lock hold. A
+        // decline that lands before this block is seen in the read. A
+        // decline after it sets the cancel flag of the running slot.
+        let (attempt_id, hub, cancel) = {
             let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
                 return Err(CommandError::new(
@@ -173,12 +159,29 @@ impl BridgeService {
                     format!("cuda download attempt {} is running", running.attempt_id),
                 ));
             }
+            let consent = self.store_retry(consent_from_store)?;
+            if consent != CudaConsent::Accepted {
+                let word = match consent {
+                    CudaConsent::NotAsked => "not_asked",
+                    CudaConsent::Accepted => "accepted",
+                    CudaConsent::Declined => "declined",
+                };
+                return Err(CommandError::new(
+                    ErrorCode::CudaConsentRequired,
+                    format!("stored consent is {word}"),
+                ));
+            }
+            let attempt_id = self.mint_attempt();
+            let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
+            hub.add_sink(sink);
+            let cancel = Arc::new(AtomicBool::new(false));
             *slot = Some(RunningCuda {
                 hub: hub.clone(),
                 cancel: cancel.clone(),
                 attempt_id,
             });
-        }
+            (attempt_id, hub, cancel)
+        };
         *self.last_cuda_hub.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((attempt_id, hub.clone()));
         let service = self.clone();
@@ -230,6 +233,75 @@ impl BridgeService {
     }
 }
 
+/// True when the store now says declined. A decline also sets the
+/// cancel flag, so a running download stops at its next check.
+pub(crate) fn decline_sets_cancel(store: &Store, cancel: &AtomicBool) -> bool {
+    let declined = matches!(consent_from_store(store), Ok(CudaConsent::Declined));
+    if declined {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    declined
+}
+
+fn consent_declined_now(db_path: &Path) -> bool {
+    match Store::open(db_path) {
+        Ok(store) => matches!(consent_from_store(&store), Ok(CudaConsent::Declined)),
+        Err(_) => false,
+    }
+}
+
+/// A probe that re-reads the stored consent first. A decline that
+/// landed during the probe answers no device and sets the cancel flag,
+/// so no download request follows.
+struct ConsentProbe {
+    inner: Arc<dyn CudaProbe + Send + Sync>,
+    db_path: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+impl CudaProbe for ConsentProbe {
+    fn probe(&self) -> Option<CudaDevice> {
+        match Store::open(&self.db_path) {
+            Ok(store) if decline_sets_cancel(&store, &self.cancel) => None,
+            _ => self.inner.probe(),
+        }
+    }
+}
+
+/// The terminal event of a CUDA run. A stored decline wins over every
+/// late result: the run ends as declined and nothing counts as ready.
+pub(crate) fn cuda_final_outcome(
+    declined_now: bool,
+    result: Result<EnsureOutcome, CudaDownloadError>,
+) -> (EventStage, BridgeEventPayload) {
+    if declined_now {
+        return (
+            EventStage::Finished,
+            BridgeEventPayload::CudaFinished {
+                outcome: EnsureOutcomeView {
+                    kind: EnsureKindView::UseCpu,
+                    lib_dir: None,
+                    reason: Some(UseCpuReasonView::Declined),
+                },
+            },
+        );
+    }
+    match result {
+        Ok(outcome) => (
+            EventStage::Finished,
+            BridgeEventPayload::CudaFinished {
+                outcome: ensure_outcome_view(&outcome),
+            },
+        ),
+        Err(error) => (
+            EventStage::Failed,
+            BridgeEventPayload::Failed {
+                error: cuda_error(error),
+            },
+        ),
+    }
+}
+
 fn run_cuda_worker(
     service: Arc<BridgeService>,
     hub: Arc<EventHub>,
@@ -241,35 +313,43 @@ fn run_cuda_worker(
     let hub_in = hub.clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let hub = hub_in.clone();
+        // The worker reads the stored consent on its own connection.
+        // A read failure fails closed: nothing downloads.
+        let consent_now = match Store::open(&service_in.db_path) {
+            Ok(store) => consent_from_store(&store).unwrap_or(CudaConsent::Declined),
+            Err(_) => CudaConsent::Declined,
+        };
+        let probe = ConsentProbe {
+            inner: probe,
+            db_path: service_in.db_path.clone(),
+            cancel: cancel.clone(),
+        };
+        let check_store = Store::open(&service_in.db_path).ok();
+        let mut last_check: Option<(DownloadStageView, usize)> = None;
         ensure_cuda_libraries(
             &service_in.cache_dir,
-            CudaConsent::Accepted,
-            probe.as_ref(),
+            consent_now,
+            &probe,
             &cancel,
             &mut |progress| {
+                let view = download_progress_view(progress);
+                let key = (view.stage, view.archive_index);
+                if last_check != Some(key) {
+                    last_check = Some(key);
+                    if let Some(store) = check_store.as_ref() {
+                        decline_sets_cancel(store, &cancel);
+                    }
+                }
                 hub.emit(
                     None,
                     EventStage::Downloading,
-                    BridgeEventPayload::CudaProgress {
-                        progress: download_progress_view(progress),
-                    },
+                    BridgeEventPayload::CudaProgress { progress: view },
                 );
             },
         )
     }));
     let (stage, payload) = match outcome {
-        Ok(Ok(outcome)) => (
-            EventStage::Finished,
-            BridgeEventPayload::CudaFinished {
-                outcome: ensure_outcome_view(&outcome),
-            },
-        ),
-        Ok(Err(error)) => (
-            EventStage::Failed,
-            BridgeEventPayload::Failed {
-                error: cuda_error(error),
-            },
-        ),
+        Ok(result) => cuda_final_outcome(consent_declined_now(&service.db_path), result),
         Err(panic) => (
             EventStage::Failed,
             BridgeEventPayload::Failed {
