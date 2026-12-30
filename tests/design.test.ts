@@ -15,7 +15,11 @@ const THEMES: Theme[] = ["light", "dark"];
 const THEME_SUFFIX = /-(light|dark)$/;
 const TEXT_MINIMUM = 4.5;
 const NON_TEXT_MINIMUM = 3;
-const NON_TEXT_FOREGROUNDS = new Set(["control-edge", "focus"]);
+const NON_TEXT_FOREGROUNDS = new Set([
+  "control-edge",
+  "focus",
+  "progress-fill",
+]);
 const REQUIRED_BACKGROUNDS = ["canvas", "surface"] as const;
 
 function readFrontmatter(source: string): string {
@@ -165,8 +169,19 @@ describe("DESIGN.md", () => {
     requirePinnedMinimums(pairs);
   });
 
-  it("requires a canvas row and a surface row for control-edge and focus", () => {
+  it("requires a canvas row and a surface row for control-edge, focus, and progress-fill", () => {
     requireBackgroundRows(pairs);
+  });
+
+  it("defines the progress fill token for both themes", () => {
+    expect(
+      tokens.has("progress-fill-light"),
+      "progress-fill has no light value.",
+    ).toBe(true);
+    expect(
+      tokens.has("progress-fill-dark"),
+      "progress-fill has no dark value.",
+    ).toBe(true);
   });
 
   it.each(THEMES)("meets every stated minimum in the %s theme", (theme) => {
@@ -198,6 +213,8 @@ describe("weakened contrast tables", () => {
     "| Control edge on surface | control-edge | surface | 3 |",
     "| Focus ring on canvas | focus | canvas | 3 |",
     "| Focus ring on surface | focus | surface | 3 |",
+    "| Progress fill on canvas | progress-fill | canvas | 3 |",
+    "| Progress fill on surface | progress-fill | surface | 3 |",
   ];
 
   function inlineTable(rows: string[]): string {

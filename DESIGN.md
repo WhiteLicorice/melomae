@@ -20,6 +20,8 @@ colors:
   accent-ink-dark: "#171614"
   focus-light: "#7C3806"
   focus-dark: "#FFC598"
+  progress-fill-light: "#9A4708"
+  progress-fill-dark: "#E9A66B"
   cutoff-light: "#0F6E7A"
   cutoff-dark: "#7FD6DE"
   ok-light: "#2F6B4F"
@@ -118,6 +120,9 @@ no manual override (B-051 holds the override).
 - **Banked Ember** (`focus`): the focus ring. It is the accent taken one step
   deeper in the light theme and one step paler in the dark theme, so the ring
   stays visible on the canvas beside an accent-filled button.
+- **Progress Fill** (`progress-fill`): the filled portion of a progress bar.
+  It takes the Warm Ember value so the bar reads as the running action. It
+  reaches 3:1 against both the canvas and the surface in both themes.
 
 ### Secondary
 
@@ -173,6 +178,8 @@ and every result also has a word and a shape.
 | Control edge on surface | control-edge | surface | 3 |
 | Focus ring on canvas | focus | canvas | 3 |
 | Focus ring on surface | focus | surface | 3 |
+| Progress fill on canvas | progress-fill | canvas | 3 |
+| Progress fill on surface | progress-fill | surface | 3 |
 
 This table is the contract. `tests/design.test.ts` reads the rows and the
 frontmatter, computes each pair in both themes, and fails below the stated
