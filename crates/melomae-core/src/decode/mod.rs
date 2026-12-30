@@ -326,6 +326,12 @@ pub fn decode_file_native(path: &Path) -> Result<AudioBuffer, DecodeError> {
     decode_native_with_cancel(path, &AtomicBool::new(false))
 }
 
+/// The count of real resamples on this thread. Test seam for the triage scan test.
+#[cfg(test)]
+pub(crate) fn resample_calls_for_test() -> usize {
+    resample::resample_calls_for_test()
+}
+
 /// Decode a file at its native rate, unless `cancel` is set between packets.
 fn decode_native_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<AudioBuffer, DecodeError> {
     let file =

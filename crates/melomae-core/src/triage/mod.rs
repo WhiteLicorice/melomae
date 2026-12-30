@@ -2276,6 +2276,84 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_does_not_resample_a_file_at_48k() {
+        let dir = temp_dir("nativeresample");
+        let path = dir.join("noise48.wav");
+        // 48001 frames make the native duration differ from the resampled duration.
+        write_guard_wav(&path, &guard_noise(48_001, 0x5eed_0001));
+        let before = crate::decode::resample_calls_for_test();
+        let item = triage_file_with(&path, &AtomicBool::new(false), None)
+            .expect("triage the 48 kHz file");
+        assert_eq!(
+            crate::decode::resample_calls_for_test(),
+            before,
+            "the scan resampled the file"
+        );
+        assert_eq!(
+            item.duration_seconds,
+            Some(48_001.0 / 48_000.0),
+            "duration comes from the native frames"
+        );
+        assert_eq!(item.sample_rate_hz, Some(48_000));
+        // Control: the counter moves when a resample really runs.
+        let _ = crate::decode::decode_file(&path).expect("decode with a resample");
+        assert!(
+            crate::decode::resample_calls_for_test() > before,
+            "the counter missed a real resample"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preset_cancel_stops_the_native_decode() {
+        let dir = temp_dir("nativecancel");
+        let path = dir.join("noise48.wav");
+        write_guard_wav(&path, &guard_noise(48_000, 0x5eed_0002));
+        let error = triage_file_with(&path, &AtomicBool::new(true), None)
+            .expect_err("a cancelled scan");
+        assert!(matches!(error, TriageError::Cancelled), "got {error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_with_version_1_is_read_again() {
+        assert_eq!(ANALYSIS_VERSION, 2, "the native scan writes version 2");
+        let dir = temp_dir("version1row");
+        let file = dir.join("one.wav");
+        write_tone_wav(&file);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        let mut old = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        old.analysis_version = 1;
+        store
+            .upsert_triage_item(&old)
+            .expect("store the version 1 row");
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let reads = AtomicUsize::new(0);
+        let report = scan_roots_with(&store, &roots, |path, stored| {
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
+        })
+        .expect("the rescan");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            1,
+            "a version 1 row reads again"
+        );
+        assert_eq!(report.scanned, 1);
+        let row = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        assert_eq!(row.analysis_version, ANALYSIS_VERSION);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_old_version_row_survives_when_its_root_goes_away_mid_scan() {
         let dir = temp_dir("versiondeadroot");
         let drive = dir.join("a-drive");

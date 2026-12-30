@@ -287,6 +287,78 @@ mod tests {
     }
 
     #[test]
+    fn ultrasonic_content_does_not_move_the_cutoff_past_the_measured_band() {
+        use std::f64::consts::PI;
+
+        let mut samples = band_limited_noise(96_000, 96_000, 12_000.0);
+        let clean = AudioBuffer::new(96_000, vec![samples.clone()]);
+        for (index, sample) in samples.iter_mut().enumerate() {
+            let t = index as f64 / 96_000.0;
+            *sample += (2.0 * PI * 35_000.0 * t).sin() as f32 * 0.9;
+        }
+        let dirty = AudioBuffer::new(96_000, vec![samples]);
+        let clean_cutoff = measure_cutoff_hz(&clean);
+        let dirty_cutoff = measure_cutoff_hz(&dirty);
+        assert!(
+            dirty_cutoff <= 22_050.0,
+            "an ultrasonic tone measured at {dirty_cutoff} Hz"
+        );
+        assert!(
+            (dirty_cutoff - clean_cutoff).abs() < 1_000.0,
+            "clean {clean_cutoff} Hz, with the tone {dirty_cutoff} Hz"
+        );
+    }
+
+    #[test]
+    fn a_brick_wall_low_pass_at_96k_is_found_at_its_corner() {
+        for corner in [8_000.0, 16_000.0] {
+            let samples = band_limited_noise(96_000, 96_000, corner);
+            let audio = AudioBuffer::new(96_000, vec![samples]);
+            let cutoff = measure_cutoff_hz(&audio);
+            assert!(
+                (cutoff - corner).abs() < 500.0,
+                "the {corner} Hz low-pass at 96 kHz was measured at {cutoff} Hz"
+            );
+            assert!(
+                cutoff <= 22_050.0,
+                "the {corner} Hz low-pass at 96 kHz measured past the band at {cutoff} Hz"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_band_signal_at_48k_reaches_the_measured_band_top() {
+        let audio = AudioBuffer::new(48_000, vec![noise(48_000, 0x5eed_0005)]);
+        let cutoff = measure_cutoff_hz(&audio);
+        assert!(
+            cutoff > 21_000.0 && cutoff <= 22_050.0,
+            "full-band noise at 48 kHz measured at {cutoff} Hz"
+        );
+    }
+
+    #[test]
+    fn a_full_band_signal_at_a_low_rate_stays_below_its_nyquist() {
+        let audio = AudioBuffer::new(8_000, vec![noise(64_000, 0x5eed_0004)]);
+        let cutoff = measure_cutoff_hz(&audio);
+        assert!(
+            cutoff > 3_000.0 && cutoff <= 4_000.0,
+            "full-band noise at 8 kHz measured at {cutoff} Hz"
+        );
+    }
+
+    #[test]
+    fn a_short_signal_at_a_low_rate_still_measures() {
+        // 400 frames at 8 kHz is 50 ms. The old path resampled it to about
+        // 2205 frames at 44.1 kHz, past the frame floor.
+        let audio = AudioBuffer::new(8_000, vec![noise(400, 0x5eed_0003)]);
+        let cutoff = measure_cutoff_hz(&audio);
+        assert!(
+            cutoff > 3_000.0 && cutoff <= 4_000.0,
+            "a short 8 kHz signal measured at {cutoff} Hz"
+        );
+    }
+
+    #[test]
     fn analysis_starts_include_the_first_central_and_last_start() {
         let window = 8192usize;
         let hop = window / 2;
