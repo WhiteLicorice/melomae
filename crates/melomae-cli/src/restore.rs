@@ -20,7 +20,8 @@ use melomae_core::decode::{decode_file, AudioBuffer};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, host_available_bytes,
-    predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget, FileShape, MAX_CHUNK_SECONDS,
+    predicted_gpu_host_peak_bytes, predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget,
+    FileShape, MAX_CHUNK_SECONDS,
     MIN_CHUNK_SECONDS,
 };
 use melomae_core::inference::{
@@ -239,9 +240,10 @@ impl ChunkChoice {
                 // GPU line names the two pools apart and prints no total.
                 match device {
                     CoreDevice::Gpu => format!(
-                        "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
-                         {predicted} bytes for the {rounded} s chunk, \
-                         fixed by --chunk-seconds ({seconds}s)"
+                        "chunk {rounded}s: reserve {reserve} bytes, predicted video memory peak \
+                         {predicted} bytes for the {rounded} s chunk, host total {} bytes in \
+                         host memory, fixed by --chunk-seconds ({seconds}s)",
+                        reserve + predicted_gpu_host_peak_bytes(rounded)
                     ),
                     _ => format!(
                         "chunk {rounded}s: reserve {reserve} bytes, predicted inference peak \
@@ -944,19 +946,28 @@ mod tests {
 
     #[test]
     fn a_gpu_fixed_line_does_not_add_the_host_reserve_to_the_video_peak() {
-        // The reserve is host memory and the GPU peak is video memory. Their sum
-        // is not a footprint on one device, so the line names them separately.
+        // The line uses the chooser words for the two pools. The host total is
+        // the reserve plus the predicted host cost. The video peak stays apart.
         let shape = stereo_shape(13);
         let reserve = file_reserve_bytes(shape);
         let peak = predicted_gpu_peak_bytes(7);
+        let host_total = reserve + predicted_gpu_host_peak_bytes(7);
         let line = ChunkChoice::Fixed(6.5).describe(shape, CoreDevice::Gpu);
         assert!(
-            line.contains(&reserve.to_string()),
-            "the line must name the host reserve: {line}"
+            line.contains("predicted video memory peak"),
+            "the line must name the video pool: {line}"
         );
         assert!(
             line.contains(&peak.to_string()),
             "the line must name the video peak: {line}"
+        );
+        assert!(
+            line.contains("host total") && line.contains("in host memory"),
+            "the line must name the host pool: {line}"
+        );
+        assert!(
+            line.contains(&host_total.to_string()),
+            "the line must name the host total: {line}"
         );
         assert!(
             !line.contains(&(reserve + peak).to_string()),
