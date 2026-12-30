@@ -118,6 +118,8 @@ struct FakeState {
     gpu_open_error: Option<InferenceError>,
     cpu: VecDeque<Behavior>,
     gpu: VecDeque<Behavior>,
+    vram: VecDeque<Option<u64>>,
+    vram_reads: usize,
 }
 
 struct FakeBackend {
@@ -182,6 +184,15 @@ impl FakeOpener {
         }
     }
 
+    fn script_vram(&self, values: Vec<Option<u64>>) {
+        let mut state = self.state.lock().expect("the fake state");
+        state.vram = values.into();
+    }
+
+    fn vram_reads(&self) -> usize {
+        self.state.lock().expect("the fake state").vram_reads
+    }
+
     fn opens(&self, device: Device) -> usize {
         let state = self.state.lock().expect("the fake state");
         match device {
@@ -194,6 +205,12 @@ impl FakeOpener {
 impl BackendOpener for FakeOpener {
     fn gpu_available(&self) -> bool {
         true
+    }
+
+    fn gpu_vram_bytes(&self) -> Option<u64> {
+        let mut state = self.state.lock().expect("the fake state");
+        state.vram_reads += 1;
+        state.vram.pop_front().unwrap_or(None)
     }
 
     fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
@@ -2078,6 +2095,146 @@ fn pipeline_cancel_after_a_fallback_names_the_device() {
     assert!(
         outcome.fallback_reason.is_some(),
         "the fallback reason survives the cancel: {outcome:?}"
+    );
+}
+
+#[test]
+fn pipeline_second_file_reuses_the_video_memory_snapshot_of_the_session() {
+    let dir = TempDir::new("melomae-pipeline-vram-snapshot");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first = input_root.join("a-song.wav");
+    let second = input_root.join("b-song.wav");
+    write_tone_wav(&first);
+    write_tone_wav(&second);
+
+    let db = TempDb::new("vram-snapshot");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    // The live free memory drops after the first file, as it does while the
+    // cached session holds its arena. The pipeline must not read it again.
+    opener.script_vram(vec![Some(6_000_000_000), Some(1_000_000_000)]);
+    let mut cfg = config(output_root);
+    cfg.device = Device::Gpu;
+    cfg.chunk_seconds = None;
+    let report = run_batch(
+        &store,
+        &cfg,
+        &[item(&input_root, first), item(&input_root, second)],
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the batch");
+
+    assert_eq!(report.count(JobResult::Restored), 2, "{report:?}");
+    assert_eq!(
+        opener.opens(Device::Gpu),
+        1,
+        "one cached session for the batch"
+    );
+    assert_eq!(
+        opener.vram_reads(),
+        1,
+        "free video memory is read once, right before the session opens"
+    );
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 2);
+    for row in &history {
+        let settings = row.settings.as_deref().expect("a settings line");
+        assert!(
+            settings.contains("free video memory 6000000000 bytes"),
+            "both files choose with the snapshot figure: {settings}"
+        );
+        assert!(
+            settings.contains("free host memory"),
+            "host memory is read for each file: {settings}"
+        );
+    }
+}
+
+#[test]
+fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
+    fn deep(base: PathBuf, wanted: usize) -> PathBuf {
+        let mut dir = base;
+        let mut step = 0;
+        while dir.to_string_lossy().len() < wanted {
+            step += 1;
+            dir.push(format!("segment-{step}-{}", "x".repeat(28)));
+        }
+        fs::create_dir_all(&dir).expect("create the deep folders");
+        dir
+    }
+
+    let dir = TempDir::new("melomae-pipeline-longjob");
+    let input_root = deep(dir.join("in"), 300);
+    let output_root = deep(dir.join("out"), 300);
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    assert!(
+        input.to_string_lossy().len() > 300,
+        "the input path is long"
+    );
+    let output = output_root.join("song.flac");
+    assert!(
+        output.to_string_lossy().len() > 300,
+        "the output path is long"
+    );
+
+    let db = TempDb::new("longjob");
+    let store = db.open();
+    // Scan step over the long root.
+    melomae_core::triage::scan_roots(
+        &store,
+        &[input_root.clone()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .expect("scan the long root");
+    assert_eq!(store.triage_items().expect("read the rows").len(), 1);
+
+    // Decode, tag read, encode, and publish over the long paths. Restore is
+    // off, so no backend runs.
+    let mut job_item = item(&input_root, input.clone());
+    job_item.restore_enabled = false;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[job_item],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the long job");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert!(output.is_file(), "the long output exists");
+
+    // Recovery step: a crashed job at the long output path, repaired by the
+    // exact recorded provenance value.
+    let crashed_output = output_root.join("crashed.flac");
+    let value = stamped_value(false, SystemTime::now());
+    let temp_path = output_root.join(".crashed.flac.melomae-999-1.tmp");
+    let job_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            false,
+            Some(crashed_output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the crashed job")[0];
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("encoding");
+    store
+        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .expect("record provenance and temp path");
+    write_stamped_flac(&crashed_output, &value);
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
     );
 }
 
