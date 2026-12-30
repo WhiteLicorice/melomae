@@ -195,6 +195,22 @@ pub struct ScanSkip {
     pub not_found: bool,
 }
 
+/// The reason a scan gives for a name that is not valid Unicode.
+pub(crate) const INVALID_NAME_REASON: &str =
+    "The name of this file is not valid Unicode. Rename it and scan again.";
+
+/// The skip for a path whose name is not valid Unicode.
+///
+/// The path holds the lossy spelling for display only. No row ever stores it. A
+/// stored lossy row could name a different file, so the scan stores no changed path.
+fn invalid_unicode_skip(path: &Path) -> ScanSkip {
+    ScanSkip {
+        path: PathBuf::from(path.to_string_lossy().into_owned()),
+        reason: INVALID_NAME_REASON.to_string(),
+        not_found: false,
+    }
+}
+
 /// What one scan did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanReport {
@@ -208,6 +224,7 @@ pub struct ScanReport {
     /// Of `scanned`, the files that did not decode or could not be read.
     pub unreadable: usize,
     /// The paths the walk could not open, with the reason. The scan continues past each one.
+    /// A file or folder whose name is not valid Unicode stands here too. It gets no row.
     ///
     /// The skips of a cancelled scan are not complete. A cancel caught in the candidate
     /// pass or before the held writes returns before the root check, so a root that went
@@ -244,7 +261,16 @@ fn triage_file_with(
     let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
     let modified_at = modified_at_nanos(&metadata);
     let scanned_at = now_unix();
-    let path_string = path.to_string_lossy().into_owned();
+    if path.to_str().is_none() {
+        return Err(TriageError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, INVALID_NAME_REASON),
+        });
+    }
+    let path_string = path
+        .to_str()
+        .expect("the invalid-name check above passed")
+        .to_owned();
 
     let source = probe_source(path);
 
@@ -321,7 +347,8 @@ fn triage_file_with(
 /// in one transaction. A root that no longer answers keeps its rows and adds a skip.
 ///
 /// One file that cannot be read gets an `unreadable` row, and one folder that cannot be opened is
-/// a recorded skip. Either way the scan continues (SRS §4.3). The scan returns an error only when
+/// a recorded skip. Either way the scan continues (SRS §4.3). A file or folder whose name is
+/// not valid Unicode gets no row and a recorded skip. The scan returns an error only when
 /// no root can be opened. Known limit: a mount or share below a root that goes away during the
 /// visits can leave unreadable rows over good rows, and the next scan after it comes back repairs
 /// them.
@@ -479,12 +506,15 @@ fn scan_roots_with_hooks(
     // fails that question (N1, task 56). A skip that is `NotFound` holds back only the rows
     // strictly under its path. An unplugged drive and a deleted folder look the same, so a stale
     // row stays and costs less than a lost library. Only the row at the missing path itself can
-    // go, and the proof rule below decides for it.
+    // go, and the proof rule below decides for it. A name that is not valid Unicode holds back
+    // no row. The scan saw that file. The proof rule below decides an old row under it. A lossy
+    // row goes away unless a real file has that name.
     let protected: Vec<Vec<String>> = report
         .skipped_paths
         .iter()
         .filter(|skip| !skip.not_found)
         .map(|skip| path_key(&skip.path))
+        .filter(|key| !collected.invalid_names.contains(key))
         .collect();
     let missing: Vec<Vec<String>> = report
         .skipped_paths
@@ -663,6 +693,12 @@ fn visit_counted(
     cancel: &AtomicBool,
     reads: Option<&AtomicUsize>,
 ) -> Visit {
+    // A name that is not valid Unicode gets no row. The collect pass filters these paths.
+    // This guard covers a rename between the collect pass and the visit. The candidate pass
+    // then decides any old row by the proof rule.
+    if path.to_str().is_none() {
+        return Visit::Gone;
+    }
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
@@ -1060,8 +1096,34 @@ fn has_audio_extension(path: &Path) -> bool {
 struct Collected {
     files: Vec<PathBuf>,
     skipped: Vec<ScanSkip>,
+    /// Path keys of names that are not valid Unicode. Their skips hold back no row.
+    invalid_names: Vec<Vec<String>>,
     /// Whether the caller cancelled the walk. The file list is partial then.
     cancelled: bool,
+}
+
+/// Record one root whose name is not valid Unicode. The root opens no file and holds no row.
+/// A sole such root fails the collect pass, like a root that does not answer.
+fn invalid_root_failure(
+    root: &Path,
+    skipped: &mut Vec<ScanSkip>,
+    first_failure: &mut Option<TriageError>,
+) {
+    skipped.push(invalid_unicode_skip(root));
+    first_failure.get_or_insert_with(|| TriageError::Io {
+        path: root.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, INVALID_NAME_REASON),
+    });
+}
+
+/// The path keys of the invalid-name skips in `skipped`. One producer writes the reason,
+/// so the reason text identifies each such skip.
+fn invalid_name_keys(skipped: &[ScanSkip]) -> Vec<Vec<String>> {
+    skipped
+        .iter()
+        .filter(|skip| skip.reason == INVALID_NAME_REASON)
+        .map(|skip| path_key(&skip.path))
+        .collect()
 }
 
 /// Collect the files under `roots`, deduplicated and sorted.
@@ -1089,31 +1151,39 @@ fn collect_files(
         }
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_file() => {
-                opened += 1;
-                if seen.insert(root.clone()) {
-                    files.push(root.clone());
-                    let elapsed = state.last_report.elapsed();
-                    state.maybe_report_found(files.len(), elapsed, progress);
+                if root.to_str().is_none() {
+                    invalid_root_failure(root, &mut skipped, &mut first_failure);
+                } else {
+                    opened += 1;
+                    if seen.insert(root.clone()) {
+                        files.push(root.clone());
+                        let elapsed = state.last_report.elapsed();
+                        state.maybe_report_found(files.len(), elapsed, progress);
+                    }
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
-                match walk(
-                    root,
-                    &mut files,
-                    &mut seen,
-                    &mut skipped,
-                    progress,
-                    cancel,
-                    &mut state,
-                ) {
-                    Ok(()) => opened += 1,
-                    Err(error) => {
-                        first_failure.get_or_insert(error);
+                if root.to_str().is_none() {
+                    invalid_root_failure(root, &mut skipped, &mut first_failure);
+                } else {
+                    match walk(
+                        root,
+                        &mut files,
+                        &mut seen,
+                        &mut skipped,
+                        progress,
+                        cancel,
+                        &mut state,
+                    ) {
+                        Ok(()) => opened += 1,
+                        Err(error) => {
+                            first_failure.get_or_insert(error);
+                        }
                     }
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -1136,6 +1206,7 @@ fn collect_files(
     if cancelled {
         return Ok(Collected {
             files,
+            invalid_names: invalid_name_keys(&skipped),
             skipped,
             cancelled: true,
         });
@@ -1150,12 +1221,14 @@ fn collect_files(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Collected {
             files,
+            invalid_names: invalid_name_keys(&skipped),
             skipped,
             cancelled: true,
         });
     }
     Ok(Collected {
         files,
+        invalid_names: invalid_name_keys(&skipped),
         skipped,
         cancelled: false,
     })
@@ -1219,6 +1292,15 @@ fn walk(
         // not `stat` without a row and without a skip, and lets the removal pass delete its stored
         // row (B1).
         let entry_is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if path.to_str().is_none() {
+            // A folder with an invalid name holds no reachable valid path. A file with an
+            // invalid name stores no row. Both report here and the walk goes on. A file with
+            // no audio extension makes no row in any case, so it passes in silence.
+            if entry_is_dir || has_audio_extension(&path) {
+                skipped.push(invalid_unicode_skip(&path));
+            }
+            continue;
+        }
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
@@ -2350,6 +2432,177 @@ mod tests {
             .expect("read the row")
             .expect("the file has a row");
         assert_eq!(row.analysis_version, ANALYSIS_VERSION);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file name that is not valid Unicode, with `suffix` on it.
+    #[cfg(any(windows, unix))]
+    fn invalid_unicode_name(suffix: &str) -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_wide(&[0xD800]);
+            name.push(suffix);
+            name
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_vec(vec![0xFF]);
+            name.push(suffix);
+            name
+        }
+    }
+
+    /// The bytes of one tone WAV, written and read back, then removed.
+    #[cfg(any(windows, unix))]
+    fn tone_bytes(dir: &Path) -> Vec<u8> {
+        let tone = dir.join("tone-source.wav");
+        write_tone_wav(&tone);
+        let bytes = fs::read(&tone).expect("read the tone");
+        let _ = fs::remove_file(&tone);
+        bytes
+    }
+
+    /// An old row for the invalid-name file, as an earlier scan stored it. Its
+    /// stored path is the lossy spelling. Size and time match the real file.
+    #[cfg(any(windows, unix))]
+    fn store_old_lossy_row(store: &Store, file: &Path) {
+        let metadata = fs::metadata(file).expect("stat the file");
+        store
+            .upsert_triage_item(&TriageItem {
+                path: file.to_string_lossy().into_owned(),
+                size_bytes: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                modified_at: modified_at_nanos(&metadata),
+                container: None,
+                codec: None,
+                bitrate_kbps: None,
+                sample_rate_hz: None,
+                bit_depth: None,
+                duration_seconds: None,
+                spectral_cutoff_hz: None,
+                verdict: Verdict::SuspectLossless,
+                reason: None,
+                scanned_at: 0,
+                analysis_version: ANALYSIS_VERSION,
+            })
+            .expect("store the old row");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_file_gets_no_row_and_reports_a_skip() {
+        let dir = temp_dir("invalidname");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        let neighbour = dir.join("\u{FFFD}.wav");
+        fs::write(&invalid, tone_bytes(&dir)).expect("write the invalid-name file");
+        fs::write(&neighbour, b"not audio").expect("write the neighbour file");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &invalid);
+
+        assert!(
+            matches!(triage_file(&invalid), Err(TriageError::Io { .. })),
+            "direct triage of an invalid name makes no row"
+        );
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(
+            report.skipped_paths[0].reason,
+            "The name of this file is not valid Unicode. Rename it and scan again."
+        );
+        assert_eq!(
+            report.skipped_paths[0].path, neighbour,
+            "the skip shows the lossy name"
+        );
+        let row = store
+            .triage_item(&neighbour.to_string_lossy())
+            .expect("read the row")
+            .expect("the neighbour row stands");
+        assert_eq!(
+            row.verdict,
+            Verdict::Unreadable,
+            "the row now describes the neighbour file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_old_row_for_an_invalid_unicode_file_goes_by_proof() {
+        let dir = temp_dir("invalidalone");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        fs::write(&invalid, tone_bytes(&dir)).expect("write the invalid-name file");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &invalid);
+
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(
+            store
+                .triage_item(&invalid.to_string_lossy())
+                .expect("read the row"),
+            None,
+            "the old lossy row goes away"
+        );
+        assert_eq!(report.removed, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_folder_gets_no_rows_and_its_old_row_goes() {
+        let dir = temp_dir("invalidfolder");
+        let folder = dir.join(invalid_unicode_name(""));
+        fs::create_dir_all(&folder).expect("create the invalid-name folder");
+        let file = folder.join("tone.wav");
+        fs::write(&file, tone_bytes(&dir)).expect("write the file in the folder");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &file);
+
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(report.skipped_paths[0].path, dir.join("\u{FFFD}"));
+        assert_eq!(
+            store
+                .triage_item(&file.to_string_lossy())
+                .expect("read the row"),
+            None,
+            "the old lossy row goes away"
+        );
+        assert_eq!(report.removed, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

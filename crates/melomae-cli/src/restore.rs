@@ -589,20 +589,27 @@ fn resolves_to_the_input(input: &Path, output: &Path) -> bool {
     }
 }
 
-/// The canonical parent directory plus file name, lower-cased on Windows.
-fn comparable_path(path: &Path) -> Option<String> {
+/// The canonical parent directory plus file name, lower-cased on Windows when
+/// the name is valid Unicode. An invalid name keeps its exact bytes.
+fn comparable_path(path: &Path) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
     let parent = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
     };
     let parent = parent.canonicalize().ok()?;
     let name = path.file_name()?;
-    let text = parent.join(name).to_string_lossy().into_owned();
-    Some(if cfg!(windows) {
-        text.to_lowercase()
-    } else {
-        text
-    })
+    Some((os_compare_key(parent.as_os_str()), os_compare_key(name)))
+}
+
+/// One compare key for a path part. A valid name lowers on Windows. An invalid
+/// name keeps its exact bytes, so a replacement-name neighbour stays distinct.
+fn os_compare_key(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    if cfg!(windows) {
+        if let Some(text) = part.to_str() {
+            return std::ffi::OsString::from(text.to_lowercase());
+        }
+    }
+    part.to_os_string()
 }
 
 /// Install the process cancel handler once.
@@ -715,6 +722,43 @@ mod tests {
             error.falls_back_to_cpu(),
             "a provider-start failure must trigger the CPU fallback"
         );
+    }
+
+    /// A file name that is not valid Unicode, with `suffix` on it.
+    #[cfg(any(windows, unix))]
+    fn invalid_unicode_name(suffix: &str) -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_wide(&[0xD800]);
+            name.push(suffix);
+            name
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_vec(vec![0xFF]);
+            name.push(suffix);
+            name
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_output_name_is_not_the_input() {
+        let dir = std::env::temp_dir().join(format!("melomae-cli-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the folder");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        let neighbour = dir.join("\u{FFFD}.wav");
+        assert!(
+            !resolves_to_the_input(&invalid, &neighbour),
+            "a replacement-name neighbour is a different output"
+        );
+        assert!(
+            resolves_to_the_input(&invalid, &invalid),
+            "the same invalid name is the same output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

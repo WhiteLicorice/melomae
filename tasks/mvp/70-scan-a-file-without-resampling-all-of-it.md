@@ -19,6 +19,8 @@ Speed, release build in a heavy slot, three alternating runs each. One-hour ster
 
 Adjacent defect found and fixed in the same files. The stored sample rate came from the probe first. A 96 kHz AAC track probes at 48 kHz. The row stored 48 kHz for 96 kHz audio. The row now stores the decoded rate. The final probe run stores 96000 Hz for each 96 kHz fixture.
 
+Follow-up on invalid Unicode names (R33 F1). The scan stores no changed path. A file or folder whose name is not valid Unicode gets no row. The scan records a skip for the path with the reason "The name of this file is not valid Unicode. Rename it and scan again." The skip shows the lossy name for display only. The scan goes on with the other files. An old row that an earlier scan stored under the lossy spelling goes away by the proof rule, like a deleted file. It stands only when a real file has that name. The same guard covers the library entry `triage_file` and a rename between the collect pass and the visit. SRS section 4 gains item 8 for this rule. The audit of lossy conversions, with a verdict for each hit, and the red and green runs stand in `.claygo/rep/X-report.md` (addendum) and `.claygo/rep/70-unicode-red.txt`.
+
 ## Impact
 
 A folder scan is slow for files that are not at 44.1 kHz. A one-hour file at 48 kHz takes about one minute. At the same rate a library of 1000 songs of four minutes at 48 kHz takes about 70 minutes for its first scan. That second figure is computed and not measured. A file at 44.1 kHz does not pay this cost.
@@ -50,3 +52,4 @@ The scan decodes at the native rate and does not resample. It measures the cutof
 - [x] A test fails before the change and passes after it.
 - [x] A stored row with analysis version 1 is read again at the next scan.
 - [x] The restore path still gives Apollo 44.1 kHz, bit for bit as before.
+- [x] A file or folder whose name is not valid Unicode gets no row, and an old lossy row goes away by proof.
