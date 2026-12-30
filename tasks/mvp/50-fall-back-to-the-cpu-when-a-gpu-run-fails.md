@@ -6,8 +6,8 @@
 **SRS:** §6
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30
+**Outcome:** DONE. `classify_run_error` in `crates/melomae-core/src/inference/onnx.rs` maps a `session.run` failure to `InferenceError::OutOfMemory` for the measured BFC arena allocation text. It maps every other run failure to the new `InferenceError::Run`. `falls_back_to_cpu` in `inference/mod.rs` includes `Run`. `restore_on_device` in `inference/device.rs` retries a GPU run failure, a GPU out-of-memory failure, and a provider start failure on the CPU exactly once. A cancel that races a run error stays a cancel and never falls back. The fallback notice reaches the caller before the CPU run. The GPU backend drops before the CPU settings are chosen. The CPU progress restarts at chunk one with the CPU chunk count after the notice. The CLI resets its elapsed clock at the notice. Red first: `a_cancel_during_a_gpu_run_never_falls_back` failed because the run completed on the CPU (`.claygo/rep/50-red.txt`). The probe forced a real CUDA allocation failure at 48 s on the 6 GB GPU. The code was `GenericFailure` and the text named the BFC arena allocation (`.claygo/rep/50-oom-probe.txt`). Green: 54 inference unit tests passed. The heavy run passed the new GPU out-of-memory fallback test and the CLI GPU fallback e2e test (`.claygo/rep/50-heavy.txt`). `cargo fmt --check` passed. Clippy passed with `-D warnings`.
 
 ## Goal
 
@@ -35,6 +35,6 @@ Retry a job on the CPU when the GPU fails during inference, not only when the pr
 
 ## Acceptance criteria
 
-- [ ] A GPU run failure and a GPU out-of-memory failure both retry on the CPU and report it.
-- [ ] The new tests failed first for the expected reason.
+- [x] A GPU run failure and a GPU out-of-memory failure both retry on the CPU and report it.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.

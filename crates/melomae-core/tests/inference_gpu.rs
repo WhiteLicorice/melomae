@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use melomae_core::decode::decode_file;
@@ -347,6 +347,104 @@ fn gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1() {
 
     assert_within_srs_12_1(&gpu_output, &cpu_output, "GPU vs CPU");
     assert_within_srs_12_1(&gpu_output, &golden, "GPU vs golden");
+}
+
+/// The total VRAM, in MiB, through `nvidia-smi`.
+fn vram_total_mib() -> Option<u64> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Task 50: a GPU run that runs out of memory falls back to the CPU and reports it.
+///
+/// One segment sizes past the free VRAM, so the single GPU inference fails with
+/// the allocation failure the task 50 probe measured on this card. The segment
+/// scales with the total VRAM. The CPU run uses small chunks and must finish.
+#[test]
+fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
+    let Some((runtime, cuda)) = gpu_context() else {
+        eprintln!("skipping: no NVIDIA GPU was found on this machine");
+        return;
+    };
+    let model = model_path();
+    committed_bytes(&model);
+
+    // The probe measured the failure at 48 s on the 6 GB card. Take 56 s there,
+    // and scale by the total VRAM on a larger card.
+    let total_mib = vram_total_mib().unwrap_or(6144);
+    let seconds = (56 * total_mib / 6144).clamp(56, 240) as usize;
+    println!(
+        "forcing a GPU out-of-memory failure with one {seconds} s segment on a {total_mib} MiB GPU"
+    );
+    let input = vec![vec![0.0f32; seconds * SAMPLE_RATE as usize]];
+
+    let opener = GpuOpener {
+        runtime,
+        model,
+        cuda,
+    };
+    let settings_for = |device: Device| {
+        Ok(RestoreSettings {
+            chunk_seconds: Some(match device {
+                Device::Gpu => seconds as f64 + 30.0,
+                _ => 6.0,
+            }),
+            overlap_seconds: OVERLAP_SECONDS,
+            chunk_pad_seconds: CHUNK_PAD_SECONDS,
+        })
+    };
+    let notified: Mutex<Vec<InferenceError>> = Mutex::new(Vec::new());
+
+    let report = restore_on_device(
+        &opener,
+        Device::Gpu,
+        &input,
+        &settings_for,
+        &mut |_| {},
+        &mut |fallback| {
+            notified
+                .lock()
+                .expect("the notified list")
+                .push(fallback.reason.clone());
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("the GPU out-of-memory failure must fall back to the CPU");
+
+    assert_eq!(report.device, Device::Cpu, "the CPU must run the restore");
+    let fallback = report.fallback.expect("the fallback must be reported");
+    assert!(
+        matches!(fallback.reason, InferenceError::OutOfMemory(_)),
+        "the forced allocation failure must classify as out of memory, got: {}",
+        fallback.reason
+    );
+    assert_eq!(
+        notified.lock().expect("the notified list").len(),
+        1,
+        "the caller must be told once"
+    );
+    match report.outcome {
+        RestoreOutcome::Complete(channels) => {
+            assert_eq!(channels.len(), input.len());
+            assert_eq!(channels[0].len(), input[0].len());
+            assert!(
+                channels[0].iter().all(|sample| sample.is_finite()),
+                "the CPU output must be finite"
+            );
+        }
+        RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+    }
 }
 
 /// The peak and final VRAM in use, in MiB, through `nvidia-smi`.

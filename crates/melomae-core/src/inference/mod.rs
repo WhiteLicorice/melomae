@@ -151,6 +151,8 @@ pub enum InferenceError {
     },
     /// The model failed.
     Model(String),
+    /// The inference run failed in ONNX Runtime.
+    Run(String),
     /// A file operation failed.
     Io(String),
     /// The ONNX Runtime shared library failed to load.
@@ -187,6 +189,7 @@ impl std::fmt::Display for InferenceError {
                  which is half of the {available} bytes available"
             ),
             Self::Model(reason) => write!(f, "the model failed: {reason}"),
+            Self::Run(reason) => write!(f, "the inference run failed: {reason}"),
             Self::Io(reason) => write!(f, "{reason}"),
             Self::Runtime(reason) => {
                 write!(f, "the ONNX Runtime library failed to load: {reason}")
@@ -206,11 +209,15 @@ impl std::error::Error for InferenceError {}
 impl InferenceError {
     /// Whether a repeated run can recover on the CPU (SRS §6.3).
     ///
-    /// A provider that fails to start and a provider that runs out of memory
-    /// are the two failures that [`restore_on_device`] retries on the CPU. Every
-    /// other error is returned unchanged.
+    /// A provider that fails to start, a run that fails during inference, and a
+    /// run that runs out of memory are the failures that [`restore_on_device`]
+    /// retries on the CPU. Every other error is returned unchanged. The retry
+    /// runs once, so a CPU failure of the same kinds stays a job error.
     pub fn falls_back_to_cpu(&self) -> bool {
-        matches!(self, Self::ProviderStart(_) | Self::OutOfMemory(_))
+        matches!(
+            self,
+            Self::ProviderStart(_) | Self::OutOfMemory(_) | Self::Run(_)
+        )
     }
 }
 
@@ -906,6 +913,31 @@ mod tests {
         assert!(
             error.to_string().contains("shorter"),
             "the error must name the short output, got: {error}"
+        );
+    }
+
+    #[test]
+    fn only_the_provider_run_and_out_of_memory_errors_fall_back_to_the_cpu() {
+        assert!(InferenceError::ProviderStart("x".to_string()).falls_back_to_cpu());
+        assert!(InferenceError::Run("x".to_string()).falls_back_to_cpu());
+        assert!(InferenceError::OutOfMemory("x".to_string()).falls_back_to_cpu());
+        assert!(!InferenceError::Model("x".to_string()).falls_back_to_cpu());
+        assert!(!InferenceError::Runtime("x".to_string()).falls_back_to_cpu());
+        assert!(!InferenceError::Io("x".to_string()).falls_back_to_cpu());
+        assert!(!InferenceError::UncoveredOutput.falls_back_to_cpu());
+    }
+
+    #[test]
+    fn the_run_and_out_of_memory_messages_name_the_reason_in_plain_words() {
+        let run = InferenceError::Run("CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED".to_string());
+        assert_eq!(
+            run.to_string(),
+            "the inference run failed: CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED"
+        );
+        let memory = InferenceError::OutOfMemory("CUDA out of memory".to_string());
+        assert_eq!(
+            memory.to_string(),
+            "the GPU execution provider ran out of memory: CUDA out of memory"
         );
     }
 
