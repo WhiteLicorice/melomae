@@ -880,9 +880,10 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
 }
 
 /// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
-/// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
-/// `EOPNOTSUPP` mean the kernel or file system does not know the flag,
-/// so the caller falls back.
+/// `EEXIST` (17) when the destination exists, and with `ENOTEMPTY` (39)
+/// when a directory sits there, so both mean the target exists. `ENOSYS`,
+/// `EINVAL`, and `EOPNOTSUPP` mean the kernel or file system does not know
+/// the flag, so the caller falls back.
 #[cfg(target_os = "linux")]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     use std::ffi::CString;
@@ -922,7 +923,7 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     }
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
-        Some(17) => NoReplace::Exists,
+        Some(17 | 39) => NoReplace::Exists,
         Some(38 | 22 | 95) => NoReplace::Unsupported,
         _ => NoReplace::Io(error),
     }
