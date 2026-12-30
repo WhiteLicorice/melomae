@@ -453,7 +453,10 @@ impl BridgeService {
         })
     }
 
-    /// Cancel one running job. It stops within one chunk.
+    /// Cancel one job of the running batch. A job the worker has not
+    /// reached yet cancels too: the recorded flag stops it at its turn.
+    /// A queued job outside this batch keeps its queued state. The flag
+    /// lands in this batch handle and does nothing there.
     pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
         self.store_retry(|store| store.job(job_id).map(|_| ()))?;
         let handle = {

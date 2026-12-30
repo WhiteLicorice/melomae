@@ -263,19 +263,20 @@ impl BatchHandle {
         }
     }
 
-    /// Cancels one job. Returns `false` when the handle holds no such job.
+    /// Cancels one job. The cancel is recorded even when the worker has
+    /// not reached the job yet. Registration later inherits the set
+    /// flag. Returns `true` once the flag is recorded.
     pub fn cancel_job(&self, job_id: JobId) -> bool {
-        let jobs = match self.job_cancels.lock() {
+        let mut jobs = match self.job_cancels.lock() {
             Ok(jobs) => jobs,
             Err(poisoned) => poisoned.into_inner(),
         };
-        match jobs.get(&job_id) {
-            Some(flag) => {
-                flag.store(true, Ordering::Relaxed);
-                true
-            }
-            None => false,
-        }
+        let flag = jobs
+            .entry(job_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
+        flag.store(true, Ordering::Relaxed);
+        true
     }
 
     /// The cancel flag of one job, or `None` when the handle holds no such job.
