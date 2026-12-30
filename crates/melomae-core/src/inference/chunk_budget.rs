@@ -184,22 +184,42 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
 /// Choose a GPU chunk from the VRAM the caller could read.
 ///
 /// `vram_bytes` is the free VRAM of the execution device, or `None` when the app
-/// cannot query it (task 08 scope 5). When it is `Some`, the chooser picks the
-/// largest chunk whose predicted GPU peak fits half the VRAM, the same
-/// [`BUDGET_DIVISOR`] the CPU chooser uses. The whole-file reserve lives in
-/// host RAM, so it does not charge the VRAM budget (task 53). When the half
-/// budget cannot fit the minimum chunk, the chooser returns the minimum
-/// chunk. The provider then runs that chunk or reports out of memory. When
-/// the value is `None`, the chooser returns the fixed
-/// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk, and the result carries a zero
-/// `available_bytes` and `budget_bytes` to mark the unknown VRAM.
+/// cannot query it (task 08 scope 5). `host_available_bytes` is the free host
+/// memory at job start. Both budgets use the same [`BUDGET_DIVISOR`] as the
+/// CPU chooser.
+///
+/// When `vram_bytes` is `Some`, the chooser picks the largest chunk whose
+/// predicted GPU peak fits half the VRAM and whose reserve plus predicted GPU
+/// peak fits half the host memory. The whole-file reserve lives in host RAM,
+/// so it does not charge the VRAM budget (task 53). When the reserve plus the
+/// minimum peak exceeds the host budget, the chooser returns
+/// [`InferenceError::InsufficientMemory`] with the host numbers (task 51).
+/// When the VRAM half budget cannot fit the minimum chunk and the host check
+/// passes at the minimum chunk, the chooser returns the minimum chunk. The
+/// provider then runs that chunk or reports out of memory.
+///
+/// When `vram_bytes` is `None`, the chooser returns the fixed
+/// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk only when its reserve plus predicted
+/// GPU peak fits the host budget. Otherwise it returns the same host error.
+/// A fixed chunk result carries a zero `available_bytes` and `budget_bytes`
+/// to mark the unknown VRAM.
 pub fn choose_gpu_chunk(
     vram_bytes: Option<u64>,
+    host_available_bytes: u64,
     shape: FileShape,
 ) -> Result<ChunkBudget, InferenceError> {
     let reserve_bytes = file_reserve_bytes(shape);
+    let host_budget_bytes = host_available_bytes / BUDGET_DIVISOR;
     let Some(vram) = vram_bytes else {
         let chunk_seconds = GPU_FALLBACK_CHUNK_SECONDS.clamp(MIN_CHUNK_SECONDS, MAX_CHUNK_SECONDS);
+        let needed = reserve_bytes + predicted_gpu_peak_bytes(chunk_seconds);
+        if needed > host_budget_bytes {
+            return Err(InferenceError::InsufficientMemory {
+                needed,
+                budget: host_budget_bytes,
+                available: host_available_bytes,
+            });
+        }
         return Ok(ChunkBudget {
             chunk_seconds,
             reserve_bytes,
@@ -209,8 +229,19 @@ pub fn choose_gpu_chunk(
         });
     };
     let budget_bytes = vram / BUDGET_DIVISOR;
-    let chunk_seconds = largest_chunk_within_peak(budget_bytes, 0, predicted_gpu_peak_bytes)
-        .unwrap_or(MIN_CHUNK_SECONDS);
+    let host_peak_budget = host_budget_bytes.saturating_sub(reserve_bytes);
+    let peak_budget = budget_bytes.min(host_peak_budget);
+    let chunk_seconds = match largest_chunk_within_peak(peak_budget, 0, predicted_gpu_peak_bytes) {
+        Some(chunk) => chunk,
+        None if reserve_bytes + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) > host_budget_bytes => {
+            return Err(InferenceError::InsufficientMemory {
+                needed: reserve_bytes + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS),
+                budget: host_budget_bytes,
+                available: host_available_bytes,
+            });
+        }
+        None => MIN_CHUNK_SECONDS,
+    };
     Ok(ChunkBudget {
         chunk_seconds,
         reserve_bytes,
@@ -247,13 +278,18 @@ pub fn choose_chunk(available_bytes: u64, shape: FileShape) -> Result<ChunkBudge
     })
 }
 
+/// Read the host memory available on this machine, in bytes.
+pub fn host_available_bytes() -> u64 {
+    let mut system = sysinfo::System::new();
+    system.refresh_memory();
+    system.available_memory()
+}
+
 /// Read the memory available on this machine and choose a chunk.
 ///
 /// The pipeline calls this once at job start (task 05 scope 2).
 pub fn choose_chunk_for_machine(shape: FileShape) -> Result<ChunkBudget, InferenceError> {
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
-    choose_chunk(system.available_memory(), shape)
+    choose_chunk(host_available_bytes(), shape)
 }
 
 #[cfg(test)]
@@ -502,7 +538,8 @@ mod tests {
     fn gpu_chunk_is_the_largest_that_fits_the_vram_budget() {
         let short = shape(60, 2);
         let vram = 6 * GIB;
-        let budget = choose_gpu_chunk(Some(vram), short).expect("the VRAM must fit a chunk");
+        let budget =
+            choose_gpu_chunk(Some(vram), 64 * GIB, short).expect("the VRAM must fit a chunk");
         assert_eq!(budget.available_bytes, vram);
         assert_eq!(budget.budget_bytes, vram / BUDGET_DIVISOR);
         assert_eq!(budget.reserve_bytes, file_reserve_bytes(short));
@@ -523,8 +560,8 @@ mod tests {
 
     #[test]
     fn gpu_chunk_is_a_fixed_conservative_chunk_when_vram_is_unknown() {
-        let budget =
-            choose_gpu_chunk(None, shape(600, 2)).expect("the fixed fallback must be picked");
+        let budget = choose_gpu_chunk(None, 64 * GIB, shape(600, 2))
+            .expect("the fixed fallback must be picked");
         assert_eq!(budget.chunk_seconds, GPU_FALLBACK_CHUNK_SECONDS);
         assert_eq!(
             budget.available_bytes, 0,
@@ -546,7 +583,7 @@ mod tests {
         // back to the CPU.
         let just_below_floor = 2 * predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) - 1;
         for vram in [256 * MIB, 2 * GIB, just_below_floor] {
-            let budget = choose_gpu_chunk(Some(vram), short)
+            let budget = choose_gpu_chunk(Some(vram), 64 * GIB, short)
                 .expect("a small free value must still pick the minimum chunk");
             assert_eq!(budget.chunk_seconds, MIN_CHUNK_SECONDS, "vram {vram}");
             assert_eq!(budget.available_bytes, vram);
@@ -569,7 +606,7 @@ mod tests {
             file_reserve_bytes(long) + predicted_gpu_peak_bytes(5) > budget_bytes,
             "the case must prove the old reserve charge breaks the fit"
         );
-        let budget = choose_gpu_chunk(Some(vram), long)
+        let budget = choose_gpu_chunk(Some(vram), 64 * GIB, long)
             .expect("the GPU peak alone must fit the VRAM budget");
         assert_eq!(budget.chunk_seconds, 5);
         assert_eq!(budget.reserve_bytes, file_reserve_bytes(long));
@@ -579,12 +616,76 @@ mod tests {
     #[test]
     fn gpu_chunk_never_grows_as_the_vram_shrinks() {
         let short = shape(60, 2);
-        let big = choose_gpu_chunk(Some(24 * GIB), short)
+        let big = choose_gpu_chunk(Some(24 * GIB), 64 * GIB, short)
             .expect("the big VRAM must fit")
             .chunk_seconds;
-        let small = choose_gpu_chunk(Some(12 * GIB), short)
+        let small = choose_gpu_chunk(Some(12 * GIB), 64 * GIB, short)
             .expect("the small VRAM must fit")
             .chunk_seconds;
         assert!(small <= big, "less VRAM must not allow a larger chunk");
+    }
+
+    #[test]
+    fn gpu_chunk_rejects_a_reserve_over_the_host_budget_when_vram_is_unknown() {
+        // Task 51 scope 1: the fixed chunk must pass the host check that the
+        // CPU chooser uses.
+        let long = shape(600, 2);
+        let host = 512 * MIB;
+        let error = choose_gpu_chunk(None, host, long)
+            .expect_err("the reserve must not fit the host budget");
+        let message = error.to_string();
+        let needed =
+            file_reserve_bytes(long) + predicted_gpu_peak_bytes(GPU_FALLBACK_CHUNK_SECONDS);
+        assert!(
+            message.contains(&needed.to_string()),
+            "the message must name {needed}: {message}"
+        );
+        assert!(
+            message.contains(&(host / BUDGET_DIVISOR).to_string()),
+            "the message must name the host budget {}: {message}",
+            host / BUDGET_DIVISOR
+        );
+        assert!(
+            message.contains(&host.to_string()),
+            "the message must name the host available {host}: {message}"
+        );
+    }
+
+    #[test]
+    fn gpu_chunk_rejects_a_reserve_over_the_host_budget_when_vram_is_known() {
+        // The known VRAM branch had the same gap. Ample VRAM must not hide a
+        // reserve that exceeds the host budget at the minimum chunk.
+        let long = shape(600, 2);
+        let host = 512 * MIB;
+        let error = choose_gpu_chunk(Some(24 * GIB), host, long)
+            .expect_err("the reserve must not fit the host budget");
+        let message = error.to_string();
+        let needed = file_reserve_bytes(long) + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS);
+        assert!(
+            message.contains(&needed.to_string()),
+            "the message must name {needed}: {message}"
+        );
+        assert!(
+            message.contains(&(host / BUDGET_DIVISOR).to_string()),
+            "the message must name the host budget {}: {message}",
+            host / BUDGET_DIVISOR
+        );
+    }
+
+    #[test]
+    fn gpu_chunk_shortens_for_the_host_budget_when_vram_is_known() {
+        // Both budgets bind at once. The host budget picks the smaller chunk
+        // even when the VRAM budget would allow the largest chunk.
+        let short = shape(60, 2);
+        let host = 5_800_000_000u64;
+        let budget = choose_gpu_chunk(Some(24 * GIB), host, short)
+            .expect("the minimum chunk must fit both budgets");
+        assert_eq!(budget.chunk_seconds, 4);
+        assert!(
+            budget.total_bytes() <= host / BUDGET_DIVISOR,
+            "reserve plus peak {} must fit the host budget {}",
+            budget.total_bytes(),
+            host / BUDGET_DIVISOR
+        );
     }
 }

@@ -19,8 +19,8 @@ use clap::{Args, ValueEnum};
 use melomae_core::decode::{decode_file, AudioBuffer};
 use melomae_core::encode::{encode_with_cancel, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
-    choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, predicted_gpu_peak_bytes,
-    predicted_peak_bytes, ChunkBudget, FileShape,
+    choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, host_available_bytes,
+    predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget, FileShape,
 };
 use melomae_core::inference::{
     cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
@@ -358,7 +358,11 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     let settings_for = |device: CoreDevice| -> Result<RestoreSettings, InferenceError> {
         let (settings, budget_line) =
             chunk_settings(args.chunk_seconds, shape, device, || match device {
-                CoreDevice::Gpu => choose_gpu_chunk(vram_bytes(opener.cuda_folder()), shape),
+                CoreDevice::Gpu => choose_gpu_chunk(
+                    vram_bytes(opener.cuda_folder()),
+                    host_available_bytes(),
+                    shape,
+                ),
                 _ => choose_chunk_for_machine(shape),
             })?;
         eprintln!("melomae-cli: chunk budget: {budget_line}");

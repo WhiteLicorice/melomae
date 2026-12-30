@@ -6,8 +6,8 @@
 **SRS:** §6
 **Stack:** §C
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 on branch `lane/gpu-query` at base `a31614c691b4584f54da9e4a29331d5272c44e7b`, in worktree `.claygo/wA`, on top of the task 53 commit.
+**Outcome:** Both GPU branches in `choose_gpu_chunk` in `crates/melomae-core/src/inference/chunk_budget.rs` now check host memory. The function takes `host_available_bytes` beside the VRAM value. The CLI caller in `crates/melomae-cli/src/restore.rs` passes `host_available_bytes()` from the same module. In the unknown VRAM branch the fixed chunk runs only when the reserve plus its predicted GPU peak fits half the host memory. Otherwise the chooser returns `InsufficientMemory` with the needed total, the host budget, and the host available bytes. In the known VRAM branch the chooser picks the largest chunk that fits half the VRAM by predicted GPU peak and half the host memory by reserve plus predicted GPU peak. When the reserve plus the minimum peak exceeds the host budget, it returns the same host error. When the VRAM half budget sits below the minimum peak and the host check passes at the minimum chunk, it returns the minimum chunk under the task 53 rule. Red first in `.claygo/rep/51-red.txt` with 5 GPU tests passed and 3 failed. The three new tests are `gpu_chunk_rejects_a_reserve_over_the_host_budget_when_vram_is_unknown` and `gpu_chunk_rejects_a_reserve_over_the_host_budget_when_vram_is_known` and `gpu_chunk_shortens_for_the_host_budget_when_vram_is_known`. Green after the fix with chunk budget tests at 20 passed and CLI binary tests at 16 passed. A live GPU restore with ample host memory printed the chunk budget line and ran on the GPU in `.claygo/rep/51-cli-live.log`. A search with `git grep choose_gpu_chunk` shows the CLI caller and the unit tests as the only callers. All of them carry the host value now. The `inference_gpu` tests set chunk settings directly and do not call the chooser, so they stay outside this check by design.
 
 ## Goal
 
@@ -28,6 +28,6 @@ Refuse a GPU job whose whole-file reserve does not fit in host memory, as the CP
 
 ## Acceptance criteria
 
-- [ ] A GPU job that cannot fit in host memory stops with `InsufficientMemory`.
-- [ ] The new test failed first.
+- [x] A GPU job that cannot fit in host memory stops with `InsufficientMemory`.
+- [x] The new test failed first.
 - [ ] `pnpm verify` passes.
