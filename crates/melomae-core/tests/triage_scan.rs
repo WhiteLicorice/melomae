@@ -710,11 +710,7 @@ fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
         44_100,
         0.4,
     );
-    write_fixture_at(
-        &dir.path().join("locked").join("hidden.wav"),
-        44_100,
-        0.4,
-    );
+    write_fixture_at(&dir.path().join("locked").join("hidden.wav"), 44_100, 0.4);
     let deep = dir.path().join("locked").join("sub").join("deep.wav");
     let inner = dir.path().join("locked").join("pack.mp3").join("inner.wav");
 
@@ -723,7 +719,10 @@ fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
     let roots = [dir.path().to_path_buf()];
 
     let first = scan_roots(&store, &roots).expect("the first scan must not fail");
-    assert_eq!(first.scanned, 4, "every file is triaged while the folder opens");
+    assert_eq!(
+        first.scanned, 4,
+        "every file is triaged while the folder opens"
+    );
 
     let _denied = deny::DeniedPath::traversal(&dir.join("locked"));
     let second = scan_roots(&store, &roots).expect("the second scan must not fail");
@@ -733,11 +732,17 @@ fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
         "a folder whose entries cannot be stat'ed is not a deletion"
     );
     assert!(
-        store.triage_item(&deep.to_string_lossy()).unwrap().is_some(),
+        store
+            .triage_item(&deep.to_string_lossy())
+            .unwrap()
+            .is_some(),
         "the row under the plain subfolder stays"
     );
     assert!(
-        store.triage_item(&inner.to_string_lossy()).unwrap().is_some(),
+        store
+            .triage_item(&inner.to_string_lossy())
+            .unwrap()
+            .is_some(),
         "the row under the audio-named subfolder stays"
     );
 }
