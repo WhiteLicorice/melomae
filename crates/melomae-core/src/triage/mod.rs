@@ -90,7 +90,7 @@ const PROGRESS_EVERY: usize = 1024;
 
 /// Whether a progress report is due at `count` items.
 fn progress_due(count: usize) -> bool {
-    count == 1 || (count > 0 && count % PROGRESS_EVERY == 0)
+    count == 1 || (count > 0 && count.is_multiple_of(PROGRESS_EVERY))
 }
 
 /// A failure from triage.
