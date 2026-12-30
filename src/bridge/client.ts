@@ -18,28 +18,4 @@ export function makeEventChannel(
   return channel;
 }
 
-/**
- * Reattach to whatever runs now. Each attach call replays the latest
- * event of each stage, then streams live events on the new Channel.
- * Returns the running attempt IDs it attached to.
- */
-export async function attachAll(
-  onEvent: (event: Envelope) => void,
-): Promise<number[]> {
-  const attempts: number[] = [];
-  const batch = await commands.attachBatch(makeEventChannel(onEvent));
-  if (batch !== null) {
-    attempts.push(batch);
-  }
-  const scan = await commands.attachScan(makeEventChannel(onEvent));
-  if (scan !== null) {
-    attempts.push(scan);
-  }
-  const cuda = await commands.attachCudaDownload(makeEventChannel(onEvent));
-  if (cuda !== null) {
-    attempts.push(cuda);
-  }
-  return attempts;
-}
-
 export { commands };

@@ -53,19 +53,26 @@ const readyState = {
   },
 };
 
-function Probe() {
+function Probe({ onRender }: { onRender?: () => void }) {
+  onRender?.();
   const app = useApp();
+  const latestSeq = app.bridge.streams["batch:1"]?.lastSeq ?? "";
   return (
     <div>
       <span data-testid="route">{app.route}</span>
       <span data-testid="jobs">{app.jobs.length}</span>
+      <span data-testid="jobs-loaded">{String(app.jobsLoaded)}</span>
+      <span data-testid="jobs-error">{app.jobsError?.message ?? ""}</span>
       <span data-testid="triage">{app.triageItems.length}</span>
+      <span data-testid="triage-loaded">{String(app.triageLoaded)}</span>
+      <span data-testid="triage-error">{app.triageError?.message ?? ""}</span>
       <span data-testid="history-version">{app.historyVersion}</span>
       <span data-testid="streams">{Object.keys(app.bridge.streams).join(",")}</span>
+      <span data-testid="latest-seq">{String(latestSeq)}</span>
       <button type="button" onClick={() => app.navigate("queue")}>
         Go Queue
       </button>
-      <button type="button" onClick={() => void app.startScan(["D:\\Music"])}>
+      <button type="button" onClick={() => void app.startScan(["D:\\Music"]).catch(() => {})}>
         Start Scan
       </button>
       <button type="button" onClick={() => void app.attachScan()}>
@@ -74,14 +81,22 @@ function Probe() {
       <button
         type="button"
         onClick={() =>
-          void app.startBatch([
-            { inputRoot: "D:\\Music", inputPath: "D:\\Music\\a.mp3", restoreEnabled: true },
-          ])
+          void app
+            .startBatch([
+              { inputRoot: "D:\\Music", inputPath: "D:\\Music\\a.mp3", restoreEnabled: true },
+            ])
+            .catch(() => {})
         }
       >
         Start Batch
       </button>
-      <button type="button" onClick={() => void app.startCudaDownload()}>
+      <button type="button" onClick={() => void app.refreshJobs().catch(() => {})}>
+        Refresh Jobs
+      </button>
+      <button type="button" onClick={() => void app.refreshTriage().catch(() => {})}>
+        Refresh Triage
+      </button>
+      <button type="button" onClick={() => void app.startCudaDownload().catch(() => {})}>
         Start CUDA
       </button>
     </div>
@@ -97,6 +112,7 @@ describe("AppStateProvider", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it("throws when useApp is called outside AppStateProvider", () => {
@@ -132,6 +148,7 @@ describe("AppStateProvider", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
     });
+    expect(screen.getByTestId("triage-loaded")).toHaveTextContent("false");
 
     fireEvent.click(screen.getByRole("button", { name: "Start Scan" }));
     await waitFor(() => {
@@ -143,7 +160,6 @@ describe("AppStateProvider", () => {
     });
     expect(createdChannels).toHaveLength(1);
 
-    // Attaching while the scan is already active must not open a second channel.
     fireEvent.click(screen.getByRole("button", { name: "Attach Scan" }));
     expect(invokeMock).not.toHaveBeenCalledWith("attach_scan", expect.anything(), undefined);
     expect(createdChannels).toHaveLength(1);
@@ -165,9 +181,249 @@ describe("AppStateProvider", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("triage")).toHaveTextContent("1");
+      expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
     });
     expect(screen.getByTestId("streams")).toHaveTextContent("scan");
-    expect(invokeMock).toHaveBeenCalledWith("list_triage_items", undefined, undefined);
+  });
+
+  it("keeps the live batch channel when a second start is refused", async () => {
+    let startCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "start_batch") {
+        startCalls++;
+        if (startCalls === 1) {
+          return Promise.resolve({ attemptId: 1 });
+        }
+        return Promise.reject({
+          code: "batch_already_running",
+          message: "A batch is already running.",
+          detail: "busy",
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => {
+      expect(createdChannels).toHaveLength(1);
+    });
+    const liveChannel = createdChannels[0];
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => {
+      expect(startCalls).toBe(2);
+    });
+
+    act(() => {
+      liveChannel.onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 2,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: { jobId: 1, stage: "restoring", chunk: 1, chunks: 2, channel: 0 },
+        },
+      });
+      liveChannel.onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 3,
+        stage: "finished",
+        payload: { kind: "batchFinished", report: { outcomes: [], storeFailure: null } },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("latest-seq")).toHaveTextContent("2");
+      expect(screen.getByTestId("history-version")).toHaveTextContent("1");
+    });
+  });
+
+  it("batches progress events per animation frame and flushes end events immediately", async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "start_batch") return Promise.resolve({ attemptId: 3 });
+      if (command === "list_jobs") return Promise.resolve([]);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    let renders = 0;
+    render(
+      <AppStateProvider>
+        <Probe onRender={() => { renders++; }} />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => {
+      expect(createdChannels).toHaveLength(1);
+    });
+
+    const rendersBefore = renders;
+    const ch = createdChannels[0];
+    act(() => {
+      for (let seq = 1; seq <= 3; seq++) {
+        ch.onmessage?.({
+          jobId: 1,
+          runKind: "batch",
+          attemptId: 3,
+          seq,
+          stage: "restoring",
+          payload: {
+            kind: "batchProgress",
+            event: { jobId: 1, stage: "restoring", chunk: seq, chunks: 10, channel: 0 },
+          },
+        });
+      }
+    });
+
+    // No state flush before animation frame fires.
+    expect(renders).toBe(rendersBefore);
+    expect(rafCallbacks).toHaveLength(1);
+
+    act(() => {
+      rafCallbacks[0](16);
+    });
+    expect(screen.getByTestId("latest-seq")).toHaveTextContent("3");
+    expect(renders).toBe(rendersBefore + 1);
+
+    // End event flushes synchronously without needing another animation frame.
+    act(() => {
+      ch.onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 3,
+        seq: 4,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: { jobId: 1, stage: "restoring", chunk: 4, chunks: 10, channel: 0 },
+        },
+      });
+      ch.onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 3,
+        seq: 5,
+        stage: "finished",
+        payload: { kind: "batchFinished", report: { outcomes: [], storeFailure: null } },
+      });
+    });
+
+    expect(screen.getByTestId("latest-seq")).toHaveTextContent("4");
+    expect(screen.getByTestId("streams")).toHaveTextContent("batch:null");
+  });
+
+  it("exposes failed list reads instead of swallowing errors", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Could not read jobs.",
+          detail: "locked",
+        });
+      }
+      if (command === "list_triage_items") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Could not read triage items.",
+          detail: "locked",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Jobs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Triage" }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("jobs-error")).toHaveTextContent("Could not read jobs.");
+      expect(screen.getByTestId("triage-error")).toHaveTextContent("Could not read triage items.");
+    });
+    expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("false");
+    expect(screen.getByTestId("triage-loaded")).toHaveTextContent("false");
+  });
+
+  it("ignores older out-of-order list responses", async () => {
+    const resolvers: Array<(rows: unknown) => void> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Jobs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Jobs" }));
+    expect(resolvers).toHaveLength(2);
+
+    // Second (newer) read resolves first with 2 jobs.
+    act(() => {
+      resolvers[1]([
+        { id: 1, inputPath: "a", restoreEnabled: true, state: "done", createdAt: 1 },
+        { id: 2, inputPath: "b", restoreEnabled: true, state: "done", createdAt: 2 },
+      ]);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("jobs")).toHaveTextContent("2");
+      expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
+    });
+
+    // First (older) read resolves later with 0 jobs and must be ignored.
+    act(() => {
+      resolvers[0]([]);
+    });
+    expect(screen.getByTestId("jobs")).toHaveTextContent("2");
   });
 
   it("refreshes jobs and bumps history version when a batch finishes", async () => {
@@ -196,6 +452,7 @@ describe("AppStateProvider", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
     });
+    expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("false");
 
     fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
     await waitFor(() => {
@@ -218,6 +475,7 @@ describe("AppStateProvider", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("jobs")).toHaveTextContent("1");
+      expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
       expect(screen.getByTestId("history-version")).toHaveTextContent("1");
     });
     expect(screen.getByTestId("streams")).toHaveTextContent("batch:null");
