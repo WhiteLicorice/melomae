@@ -23,9 +23,9 @@ use melomae_core::inference::chunk_budget::{
     predicted_peak_bytes, ChunkBudget, FileShape,
 };
 use melomae_core::inference::{
-    gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device, restore_on_device,
-    BackendOpener, Device as CoreDevice, Fallback, InferenceError, RestoreBackend, RestoreOutcome,
-    RestoreProgress, RestoreSettings,
+    cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
+    restore_on_device, BackendOpener, Device as CoreDevice, Fallback, InferenceError,
+    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
 };
 
 /// The output format of a restore (SRS §7).
@@ -155,10 +155,13 @@ impl BackendOpener for OnnxBackends {
 
 /// The free VRAM of the execution device, in bytes, or `None` when it cannot be read.
 ///
-/// The VRAM query arrives with the GPU execution provider (task 08). Until then the chooser uses
-/// the fixed conservative chunk of `choose_gpu_chunk(None, ..)`.
-fn vram_bytes() -> Option<u64> {
-    None
+/// The query reads device 0 in CUDA order through the runtime library in the
+/// CUDA folder (task 65 and task 53). The chooser then sizes the GPU chunk
+/// from the free VRAM and prints the budget. When the query fails, the
+/// chooser uses the fixed conservative chunk of `choose_gpu_chunk(None, ..)`.
+fn vram_bytes(cuda_folder: Option<&Path>) -> Option<u64> {
+    let folder = cuda_folder?;
+    cuda_device_info(folder).map(|info| info.free_bytes)
 }
 
 /// The `restore` subcommand arguments.
@@ -355,7 +358,7 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     let settings_for = |device: CoreDevice| -> Result<RestoreSettings, InferenceError> {
         let (settings, budget_line) =
             chunk_settings(args.chunk_seconds, shape, device, || match device {
-                CoreDevice::Gpu => choose_gpu_chunk(vram_bytes(), shape),
+                CoreDevice::Gpu => choose_gpu_chunk(vram_bytes(opener.cuda_folder()), shape),
                 _ => choose_chunk_for_machine(shape),
             })?;
         eprintln!("melomae-cli: chunk budget: {budget_line}");

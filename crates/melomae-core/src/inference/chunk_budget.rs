@@ -154,14 +154,17 @@ fn largest_chunk_within_peak(
 
 /// The GPU peak baseline, in bytes (task 08 scope 5).
 ///
-/// Fitted on the shipping GPU path measured in `SCRATCH/evidence-08/`. The
-/// measurement loads `apollo.onnx` through the execution provider and measures
-/// the peak VRAM of one padded chunk.
+/// Fitted on the shipping GPU path in task 08. Task 53 re-measured the peak
+/// through the shipping provider. The task 53 record holds the numbers and
+/// the log path in `.claygo/rep/53-peak-probe.log`. The line models the live
+/// peak of one padded chunk. The reserved peak through `nvidia-smi` measured
+/// higher in task 53. The half budget in [`choose_gpu_chunk`] absorbs the
+/// difference.
 pub const GPU_PEAK_BASE_BYTES: u64 = 268_435_456;
 
 /// The GPU peak growth per padded channel-second, in bytes (task 08 scope 5).
 ///
-/// Fitted on the shipping GPU path measured in `SCRATCH/evidence-08/`.
+/// Fitted in task 08 and re-measured in task 53. See [`GPU_PEAK_BASE_BYTES`].
 pub const GPU_PEAK_BYTES_PER_CHANNEL_SECOND: u64 = 402_653_184;
 
 /// The chunk used when the VRAM cannot be queried (task 08 scope 5).
@@ -182,10 +185,14 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
 ///
 /// `vram_bytes` is the free VRAM of the execution device, or `None` when the app
 /// cannot query it (task 08 scope 5). When it is `Some`, the chooser picks the
-/// largest chunk whose whole-file reserve plus predicted GPU peak fits half the
-/// VRAM, the same [`BUDGET_DIVISOR`] the CPU chooser uses. When it is `None`, the
-/// chooser returns the fixed [`GPU_FALLBACK_CHUNK_SECONDS`] chunk, and the result
-/// carries a zero `available_bytes` and `budget_bytes` to mark the unknown VRAM.
+/// largest chunk whose predicted GPU peak fits half the VRAM, the same
+/// [`BUDGET_DIVISOR`] the CPU chooser uses. The whole-file reserve lives in
+/// host RAM, so it does not charge the VRAM budget (task 53). When the half
+/// budget cannot fit the minimum chunk, the chooser returns the minimum
+/// chunk. The provider then runs that chunk or reports out of memory. When
+/// the value is `None`, the chooser returns the fixed
+/// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk, and the result carries a zero
+/// `available_bytes` and `budget_bytes` to mark the unknown VRAM.
 pub fn choose_gpu_chunk(
     vram_bytes: Option<u64>,
     shape: FileShape,
@@ -202,15 +209,8 @@ pub fn choose_gpu_chunk(
         });
     };
     let budget_bytes = vram / BUDGET_DIVISOR;
-    let Some(chunk_seconds) =
-        largest_chunk_within_peak(budget_bytes, reserve_bytes, predicted_gpu_peak_bytes)
-    else {
-        return Err(InferenceError::InsufficientMemory {
-            needed: reserve_bytes + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS),
-            budget: budget_bytes,
-            available: vram,
-        });
-    };
+    let chunk_seconds = largest_chunk_within_peak(budget_bytes, 0, predicted_gpu_peak_bytes)
+        .unwrap_or(MIN_CHUNK_SECONDS);
     Ok(ChunkBudget {
         chunk_seconds,
         reserve_bytes,
@@ -510,12 +510,11 @@ mod tests {
             budget.predicted_peak_bytes,
             predicted_gpu_peak_bytes(budget.chunk_seconds)
         );
-        assert!(budget.total_bytes() <= budget.budget_bytes);
-        // The next chunk up, when there is one, must not fit.
+        assert!(budget.predicted_peak_bytes <= budget.budget_bytes);
+        // The next chunk up, when there is one, must not fit the VRAM budget.
         if budget.chunk_seconds < MAX_CHUNK_SECONDS {
             assert!(
-                budget.reserve_bytes + predicted_gpu_peak_bytes(budget.chunk_seconds + 1)
-                    > budget.budget_bytes,
+                predicted_gpu_peak_bytes(budget.chunk_seconds + 1) > budget.budget_bytes,
                 "chunk {} must not fit",
                 budget.chunk_seconds + 1
             );
@@ -539,20 +538,42 @@ mod tests {
     }
 
     #[test]
-    fn gpu_chunk_reports_insufficient_vram_below_the_floor() {
+    fn gpu_chunk_uses_the_minimum_chunk_when_the_budget_is_below_the_floor() {
         let short = shape(60, 2);
-        let vram = 256 * MIB;
-        let error = choose_gpu_chunk(Some(vram), short).expect_err("the VRAM must be too small");
-        let message = error.to_string();
-        let needed = file_reserve_bytes(short) + predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS);
+        // The desktop uses part of a 6 GB GPU. A small free value must still
+        // give the minimum chunk instead of failing the GPU job. The provider
+        // runs that chunk, or it reports out of memory and the caller falls
+        // back to the CPU.
+        let just_below_floor = 2 * predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) - 1;
+        for vram in [256 * MIB, 2 * GIB, just_below_floor] {
+            let budget = choose_gpu_chunk(Some(vram), short)
+                .expect("a small free value must still pick the minimum chunk");
+            assert_eq!(budget.chunk_seconds, MIN_CHUNK_SECONDS, "vram {vram}");
+            assert_eq!(budget.available_bytes, vram);
+            assert_eq!(budget.budget_bytes, vram / BUDGET_DIVISOR);
+            assert_eq!(
+                budget.predicted_peak_bytes,
+                predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS)
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_chunk_ignores_the_host_reserve_against_the_vram_budget() {
+        // The whole-file reserve lives in host RAM. The VRAM budget must charge
+        // only the predicted GPU peak against the free VRAM.
+        let long = shape(600, 2);
+        let vram = 6 * GIB;
+        let budget_bytes = vram / BUDGET_DIVISOR;
         assert!(
-            message.contains(&needed.to_string()),
-            "the message must name {needed}: {message}"
+            file_reserve_bytes(long) + predicted_gpu_peak_bytes(5) > budget_bytes,
+            "the case must prove the old reserve charge breaks the fit"
         );
-        assert!(
-            message.contains(&vram.to_string()),
-            "the message must name the VRAM {vram}: {message}"
-        );
+        let budget = choose_gpu_chunk(Some(vram), long)
+            .expect("the GPU peak alone must fit the VRAM budget");
+        assert_eq!(budget.chunk_seconds, 5);
+        assert_eq!(budget.reserve_bytes, file_reserve_bytes(long));
+        assert!(budget.predicted_peak_bytes <= budget.budget_bytes);
     }
 
     #[test]
