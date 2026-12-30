@@ -1358,6 +1358,99 @@ mod tests {
         assert_eq!(outcome.reason, Some(UseCpuReasonView::NoCudaDevice));
     }
 
+    struct BlockingProbe {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl melomae_core::cuda_download::CudaProbe for BlockingProbe {
+        fn probe(&self) -> Option<melomae_core::cuda_download::CudaDevice> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        }
+    }
+
+    fn finished_cuda_outcome(
+        sink: &CollectSink,
+    ) -> Option<crate::bridge::EnsureOutcomeView> {
+        sink.events().iter().find_map(|event| match &event.payload {
+            BridgeEventPayload::CudaFinished { outcome } => Some(outcome.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn cuda_decline_during_the_probe_ends_as_declined() {
+        let work = TempWorkspace::new("cuda-decline-probe");
+        let service = service_in(&work);
+        service.set_cuda_consent(true).expect("accept records");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_cuda_download_with_probe(
+                sink.clone(),
+                Arc::new(BlockingProbe {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+            )
+            .expect("download starts");
+        wait_for("probe entered", || entered.load(Ordering::SeqCst));
+        service.set_cuda_consent(false).expect("decline records");
+        release.store(true, Ordering::SeqCst);
+        wait_for("cuda finished event", || {
+            finished_cuda_outcome(&sink).is_some()
+        });
+        let outcome = finished_cuda_outcome(&sink).expect("cuda outcome");
+        assert_eq!(outcome.kind, EnsureKindView::UseCpu);
+        assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+    }
+
+    #[test]
+    fn cuda_decline_wins_over_every_late_outcome() {
+        use melomae_core::cuda_download::{CudaDownloadError, EnsureOutcome};
+        let ready = EnsureOutcome::Ready {
+            lib_dir: PathBuf::from("libs"),
+        };
+        let (stage, payload) = cuda_final_outcome(true, Ok(ready));
+        assert_eq!(stage, EventStage::Finished);
+        match payload {
+            BridgeEventPayload::CudaFinished { outcome } => {
+                assert_eq!(outcome.kind, EnsureKindView::UseCpu);
+                assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+            }
+            other => panic!("expected the declined finish, got {other:?}"),
+        }
+        let (stage, payload) =
+            cuda_final_outcome(true, Err(CudaDownloadError::Cancelled));
+        assert_eq!(stage, EventStage::Finished);
+        match payload {
+            BridgeEventPayload::CudaFinished { outcome } => {
+                assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+            }
+            other => panic!("expected the declined finish, got {other:?}"),
+        }
+        let (stage, _) = cuda_final_outcome(false, Err(CudaDownloadError::Cancelled));
+        assert_eq!(stage, EventStage::Failed);
+    }
+
+    #[test]
+    fn cuda_consent_recheck_sets_the_cancel_flag_on_decline() {
+        let work = TempWorkspace::new("cuda-recheck");
+        let service = service_in(&work);
+        let store = Store::open(work.db_path()).expect("store opens");
+        let cancel = AtomicBool::new(false);
+        assert!(!decline_sets_cancel(&store, &cancel));
+        assert!(!cancel.load(Ordering::SeqCst));
+        service.set_cuda_consent(false).expect("decline records");
+        assert!(decline_sets_cancel(&store, &cancel));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {
