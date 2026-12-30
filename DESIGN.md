@@ -306,7 +306,7 @@ marker.
   and its edge sit between the fill and a primary button.
 - **Text:** the percent text sits to the right of the track in `ink`. An `xs`
   gap (8 px) separates the text from the track. The text uses tabular
-  figures. It keeps a fixed width of 4ch. The track stays still when the
+  figures. It keeps a fixed width of 5ch. The track stays still when the
   value changes. The filled width shows the fraction. The percent text
   gives the value.
 - **Unknown value:** before the first percent value arrives, the track stays
