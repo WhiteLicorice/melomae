@@ -676,7 +676,7 @@ fn decode_with_symphonia(
     let accept_eof_at_end = if format.format_info().short_name == "mkv" {
         let mut reader = File::open(path)
             .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
-        matroska::opus_trim(path, &mut reader, 0, sample_rate)?.valid_eof
+        matroska::opus_trim(path, &mut reader, 0, sample_rate, cancel)?.valid_eof
     } else {
         false
     };
@@ -808,7 +808,13 @@ fn decode_opus(
     let matroska = {
         let mut reader = File::open(path)
             .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
-        matroska::opus_trim(path, &mut reader, u64::from(track_id), OPUS_SAMPLE_RATE)?
+        matroska::opus_trim(
+            path,
+            &mut reader,
+            u64::from(track_id),
+            OPUS_SAMPLE_RATE,
+            cancel,
+        )?
     };
     // A clean end of file is only a valid boundary for a Matroska stream whose structural scan
     // proved it. A truncated WebM fails the scan above, before this loop runs.
