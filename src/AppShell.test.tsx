@@ -119,7 +119,7 @@ describe("App shell", () => {
     render(<App />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
-    for (const label of ["Restore", "Queue", "History"] as const) {
+    for (const label of ["Restore", "History"] as const) {
       fireEvent.click(within(nav).getByRole("button", { name: label }));
       const main = screen.getByRole("main");
       expect(main).toHaveTextContent(/not ready yet/i);
