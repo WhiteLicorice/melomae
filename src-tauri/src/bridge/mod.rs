@@ -330,9 +330,13 @@ pub struct BridgeService {
     last_batch_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     last_scan_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
-    model_cache: Mutex<Option<(Option<(SystemTime, u64)>, ModelView)>>,
+    model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<bool>>,
 }
+
+/// The model state cache entry: the fingerprint (mtime, size) it was
+/// loaded at, and the loaded state.
+type LastLoadedModel = (Option<(SystemTime, u64)>, ModelView);
 
 impl BridgeService {
     /// Open the service on one database file. The parent folder is created.
@@ -712,9 +716,10 @@ mod tests {
     }
 
     fn fixture_wav() -> PathBuf {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/ori_wav.wav");
-        let canonical = path.canonicalize().expect("fixture wav exists");
-        canonical
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../fixtures/ori_wav.wav")
+            .canonicalize()
+            .expect("fixture wav exists")
     }
 
     fn service_in(work: &TempWorkspace) -> Arc<BridgeService> {
@@ -1489,9 +1494,13 @@ mod tests {
         let store = Store::open(work.db_path()).expect("store opens");
         let cancelled = AtomicBool::new(false);
         let mut sink = |_: melomae_core::triage::ScanProgress| {};
-        let report =
-            melomae_core::triage::scan_roots(&store, &[music.clone()], &mut sink, &cancelled)
-                .expect("scan completes");
+        let report = melomae_core::triage::scan_roots(
+            &store,
+            std::slice::from_ref(&music),
+            &mut sink,
+            &cancelled,
+        )
+        .expect("scan completes");
         assert_eq!(report.scanned, 1);
         let rows = store.triage_items().expect("rows read");
         assert_eq!(rows.len(), 1);
