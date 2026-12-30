@@ -208,6 +208,10 @@ pub struct ScanReport {
     /// Of `scanned`, the files that did not decode or could not be read.
     pub unreadable: usize,
     /// The paths the walk could not open, with the reason. The scan continues past each one.
+    ///
+    /// The skips of a cancelled scan are not complete. A cancel caught in the candidate
+    /// pass or before the held writes returns before the root check, so a root that went
+    /// away can stand missing from this list. The next scan derives the skip again.
     pub skipped_paths: Vec<ScanSkip>,
     /// Whether the caller cancelled the scan. A cancelled scan keeps each row it wrote and
     /// deletes no row.
