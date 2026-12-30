@@ -29,7 +29,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
    1. Show the Apollo caveat (§1.3).
    2. Ask for the default output folder.
    3. Measure the machine's restore speed. Show the expected minutes for a 4-minute track on CPU, and on GPU when one exists.
-4. The app needs no network access, at first run or later.
+4. The app needs no network access to install or run, at first run or later. The only network use in the app is the optional CUDA download of §11.12. That download runs only after the consent screen. It needs no account.
 5. The first Windows release ships unsigned. Code signing comes later. The release publishes a SHA-256 checksum for the installer. The release docs tell the user about the Windows warning for an unsigned installer and how to verify the checksum. The owner decided this on 2026-12-31.
 
 ## §4 — Triage
