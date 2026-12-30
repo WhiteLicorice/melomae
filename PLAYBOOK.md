@@ -32,11 +32,20 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - `.cache` is not in Git. A new worktree needs it. In Git Bash, `cp -rl .cache <worktree>/.cache` makes hard links and uses no extra disk. Never write into an existing file there, because every worktree shares it.
 - A worktree that copies `.cache` hides a dead download URL. Test the fetch scripts from an empty cache (task 62).
 
+## Linux work in WSL2
+
+- WSL2 is not a native Linux system. This machine reports glibc 2.39, so a WSL2 run proves nothing about the glibc 2.35 baseline of SRS §2. Name the native driver path and a native `nvidia-smi` path as untested in the record (B-069).
+- WSL2 here has about 7.8 GiB of RAM. Build with `-j 4`. Keep the Windows and Linux Cargo target folders apart. One target folder cannot serve both systems.
+- A login shell here does not put `~/.cargo/bin` on `PATH`. Add it in the script, or source `~/.cargo/env`.
+- `git lfs` is broken in WSL2 here. Clone with `GIT_LFS_SKIP_SMUDGE=1` and copy the real LFS files from Windows. Never commit audio or a model from the clone.
+- The NVIDIA manifests use the platform key `linux-x86_64`. The Linux archives are `.tar.xz` files. Extraction must keep the soname symlinks. The verify gate runs clippy without `--all-targets`, so a test-only clippy lint passes CI until a lane runs `--all-targets` (B-069, Rust 1.101).
+
 ## GPU
 
 - ONNX Runtime turns TF32 on by default in the CUDA provider. The doc comment in `ort` 2.0.0-rc.15 says the opposite and is wrong (task 64).
 - TF32 results depend on the GPU generation. An RTX 5050 Laptop (compute capability 12.0, driver 617.71) fails SRS §12.1 with TF32 on, with a max abs of 0.263 (task 64). An RTX 3060 Laptop (8.6, driver 621.47) passes at `3827c67` on 2026-12-30: the max abs is 5.49e-4 against the CPU and 6.75e-4 against the golden, and the limit is 1e-3. Name the GPU, its compute capability, and the driver with every GPU number.
 - The GPU path uses CUDA 12. The package of the same name on nuget.org is a CUDA 13 build. `tools/fetch_cuda.py` holds the correct source.
+- On Linux, preload each CUDA library by full path with `RTLD_GLOBAL` in dependency order before ONNX Runtime loads its provider. `LD_LIBRARY_PATH` takes effect only at process start, so a folder the caller gives at run time needs the global preload (B-069). Prove it from a clean shell with that variable unset.
 
 ## Tests
 

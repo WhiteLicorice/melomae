@@ -3,6 +3,12 @@
 **Status:** TODO
 **Severity:** Future-deferred non-MVP
 **Depends on:** 08
+**Started:** 2026-12-31, base `2376a72a9a5b4d6afada41472c8169c7cbf7b1f0`, branch `lane/linux-gpu`.
+**Outcome:** On Linux, `--device gpu` and `--device auto` use the CUDA execution provider when the libraries preload. `preload_cuda_dylibs` now loads each library on Unix with `RTLD_NOW | RTLD_GLOBAL` in dependency order before ONNX Runtime loads its provider. No `LD_LIBRARY_PATH` entry is needed. A missing library, a provider that cannot start, and a run with no visible GPU all fall back to the CPU and say so (SRS §6.3). The Windows preload keeps its behavior.
+WSL2 is not a native Linux system. The tests ran in WSL2 (Ubuntu, glibc 2.39, RTX 3060 Laptop 6 GB, driver 621.47, compute capability 8.6, rustc 1.101.0). The native driver path, the native `nvidia-smi` path, and the glibc 2.35 baseline of Ubuntu 22.04 stay untested.
+The GPU parity test passed within the SRS §12.1 limits (1e-3 max abs, 1e-4 RMSE). GPU against CPU gave max abs 4.904866e-4 and 5.388260e-4 with RMSE 5.701748e-5 and 5.679926e-5. GPU against golden gave max abs 5.943924e-4 and 6.750226e-4 with RMSE 6.199942e-5 and 6.015578e-5. The CLI runs on the 6 s fixture reported `ran on device gpu` with `--device gpu` and with `--device auto`. The sampler read a peak of 3570 MiB of used video memory for each CLI run. No speed number is a result in this record.
+The library folder came from a developer assembly in WSL2. The NVIDIA archives came from the manifests `redistrib_12.9.1.json` and `redistrib_9.27.0.json` under `linux-x86_64`. Each download matched its manifest SHA-256. The ONNX Runtime build came from the GitHub `v1.31.1` `gpu_cuda12` Linux asset with its API digest. The user-facing Linux download needs more than platform names and archive names. B-071 holds the missing pieces.
+Clippy 1.101 on Linux rejected `chunks_exact` with a constant size in test code. The three sites now use `as_chunks`. The verify gate runs clippy without `--all-targets`, so CI does not lint the test targets and does not see that lint. The first acceptance box stays open until a native Linux run proves it. The `pnpm verify` box stays open for the orchestrator gate. Red runs are in `.claygo/rep/B-069-red.txt`.
 
 ## Impact
 
