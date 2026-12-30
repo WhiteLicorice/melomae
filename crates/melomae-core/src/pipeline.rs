@@ -583,6 +583,16 @@ pub fn plan_output_path(
     format: OutputFormat,
 ) -> Result<PathBuf, PipelineError> {
     validate_roots(input_root, output_root)?;
+    plan_one(input_root, output_root, input, format)
+}
+
+/// Plans one output without the root check. The caller validated the roots.
+fn plan_one(
+    input_root: &Path,
+    output_root: &Path,
+    input: &Path,
+    format: OutputFormat,
+) -> Result<PathBuf, PipelineError> {
     let relative = relative_mirror(input_root, input)?;
     let mut output = output_root.join(relative);
     output.set_extension(format.extension());
@@ -594,6 +604,52 @@ pub fn plan_output_path(
         )));
     }
     Ok(output)
+}
+
+/// Plans the outputs of a batch in item order, in one pass over the items.
+///
+/// Each distinct input root is validated once. Each input path resolves once
+/// into a key set. Each planned output then looks its key up in that set, so
+/// the cross check costs one resolution per file and not one per pair. Task
+/// 41 reuses this planner for its batch preview.
+pub fn plan_batch(
+    items: &[PipelineItem],
+    output_root: &Path,
+    format: OutputFormat,
+) -> Result<Vec<PathBuf>, PipelineError> {
+    let mut planned = Vec::with_capacity(items.len());
+    let mut validated_roots: HashSet<String> = HashSet::new();
+    for item in items {
+        if validated_roots.insert(canonical_prefix(&item.input_root)) {
+            validate_roots(&item.input_root, output_root)?;
+        }
+        planned.push(plan_one(
+            &item.input_root,
+            output_root,
+            &item.input_path,
+            format,
+        )?);
+    }
+    let input_by_key: HashMap<String, &Path> = items
+        .iter()
+        .map(|item| {
+            (
+                canonical_prefix(&item.input_path),
+                item.input_path.as_path(),
+            )
+        })
+        .collect();
+    for output in &planned {
+        if let Some(input) = input_by_key.get(&canonical_prefix(output)) {
+            return Err(PipelineError::Plan(format!(
+                "the output `{}` is the input file `{}`. Melomae never writes to an input file. \
+                 Choose an output folder outside the input folder.",
+                output.display(),
+                input.display()
+            )));
+        }
+    }
+    Ok(planned)
 }
 
 /// The output format a recorded output path names, from its extension.
@@ -1238,36 +1294,28 @@ pub fn run_batch(
             .then_with(|| left.input_root.cmp(&right.input_root))
     });
 
-    let mut planned = Vec::with_capacity(sorted.len());
-    for item in &sorted {
-        planned.push(plan_output_path(
-            &item.input_root,
-            &config.output_root,
-            &item.input_path,
-            config.format,
-        )?);
-    }
-    // No planned output may resolve to any input file of the batch.
-    for output in &planned {
-        for item in &sorted {
-            if same_resolved_path(output, &item.input_path) {
-                return Err(PipelineError::Plan(format!(
-                    "the output `{}` is the input file `{}`. Melomae never writes to an input file. \
-                     Choose an output folder outside the input folder.",
-                    output.display(),
-                    item.input_path.display()
-                )));
-            }
-        }
-    }
+    let planned = plan_batch(&sorted, &config.output_root, config.format)?;
+
+    // One transaction inserts the whole batch with its output paths. A crash
+    // leaves no half batch and no job without a path.
+    let rows: Vec<(String, bool, Option<String>)> = sorted
+        .iter()
+        .zip(planned.iter())
+        .map(|(item, output)| {
+            (
+                item.input_path.to_string_lossy().into_owned(),
+                item.restore_enabled,
+                Some(output.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let job_ids = store.insert_jobs(&rows)?;
 
     let mut specs = Vec::with_capacity(sorted.len());
-    for (item, output) in sorted.iter().zip(planned.iter()) {
-        let job_id = store.insert_job(&item.input_path.to_string_lossy(), item.restore_enabled)?;
-        store.set_job_output_path(job_id, &output.to_string_lossy())?;
-        handle.register_job(job_id);
+    for ((item, output), job_id) in sorted.iter().zip(planned.iter()).zip(job_ids.iter()) {
+        handle.register_job(*job_id);
         specs.push(JobSpec {
-            job_id,
+            job_id: *job_id,
             input_path: item.input_path.clone(),
             output_path: Some(output.clone()),
             verdict: item.verdict,

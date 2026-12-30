@@ -1712,35 +1712,56 @@ fn pipeline_recovery_counts_only_the_last_provenance_value() {
 }
 
 #[test]
-fn pipeline_batch_planning_and_insert_timing_250() {
-    let dir = TempDir::new("melomae-pipeline-timing250");
+fn pipeline_plans_and_inserts_ten_thousand_items_in_one_pass() {
+    let dir = TempDir::new("melomae-pipeline-timing10000");
     let input_root = dir.join("in");
     fs::create_dir_all(&input_root).expect("create the input folder");
-    let items: Vec<PipelineItem> = (0..250)
+    let items: Vec<PipelineItem> = (0..10_000)
         .map(|index| item(&input_root, input_root.join(format!("song{index}.wav"))))
         .collect();
+    let output_root = dir.join("out");
 
-    let db = TempDb::new("timing250");
+    let db = TempDb::new("timing10000");
     let store = db.open();
-    let opener = FakeOpener::new();
-    let handle = BatchHandle::new();
-    handle.cancel_all();
     let started = std::time::Instant::now();
-    let report = run_batch(
-        &store,
-        &config(dir.join("out")),
-        &items,
-        &opener,
-        &handle,
-        &mut |_| {},
-    )
-    .expect("run the timed batch");
+    let planned = melomae_core::pipeline::plan_batch(&items, &output_root, OutputFormat::Flac)
+        .expect("plan ten thousand items");
+    let rows: Vec<(String, bool, Option<String>)> = items
+        .iter()
+        .zip(planned.iter())
+        .map(|(item, output)| {
+            (
+                item.input_path.to_string_lossy().into_owned(),
+                item.restore_enabled,
+                Some(output.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    let ids = store.insert_jobs(&rows).expect("insert ten thousand jobs");
     let elapsed = started.elapsed();
     eprintln!(
-        "TIMING250 elapsed={elapsed:?} outcomes={}",
-        report.outcomes.len()
+        "TIMING10000 elapsed={elapsed:?} planned={} ids={}",
+        planned.len(),
+        ids.len()
     );
-    assert_eq!(report.outcomes.len(), 250);
+    assert_eq!(planned.len(), 10_000);
+    assert_eq!(ids.len(), 10_000);
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "planning and inserting ten thousand items took {elapsed:?}"
+    );
+
+    let jobs = store.jobs().expect("read the jobs");
+    assert_eq!(jobs.len(), 10_000);
+    assert_eq!(
+        jobs[0].output_path.as_deref(),
+        Some(planned[0].to_string_lossy().as_ref()),
+        "each inserted job carries its planned output path"
+    );
+    assert_eq!(
+        jobs[9_999].output_path.as_deref(),
+        Some(planned[9_999].to_string_lossy().as_ref())
+    );
 }
 
 #[test]

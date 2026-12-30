@@ -612,6 +612,29 @@ impl Store {
         Ok(items)
     }
 
+    /// Inserts a whole batch of queued jobs with their output paths in one transaction.
+    ///
+    /// Each item is `(input path, restore enabled, output path)`. The commit
+    /// is all or nothing, so a crash cannot leave a batch half inserted or a
+    /// job without its output path. The returned IDs follow the item order.
+    pub fn insert_jobs(
+        &self,
+        items: &[(String, bool, Option<String>)],
+    ) -> Result<Vec<JobId>, StoreError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(items.len());
+        for (input_path, restore_enabled, output_path) in items {
+            transaction.execute(
+                "INSERT INTO jobs (input_path, output_path, restore_enabled, state, created_at)
+                 VALUES (?1, ?2, ?3, 'queued', ?4)",
+                params![input_path, output_path, restore_enabled, now_unix()],
+            )?;
+            ids.push(transaction.last_insert_rowid());
+        }
+        transaction.commit()?;
+        Ok(ids)
+    }
+
     /// Records the planned output path of a job.
     ///
     /// The pipeline writes the path at batch start, before any stage runs. Recovery reads it
