@@ -104,30 +104,31 @@ The validator rejects any other status value.
 | 07 | [Add the restore command-line entry](mvp/07-add-the-restore-command-line-entry.md) | DONE | 04, 05, 06, 33 |
 | 08 | [Add GPU execution with CPU fallback](mvp/08-add-gpu-execution-with-cpu-fallback.md) | DONE | 07 |
 | 36 | [Fix the restore output when a chunk is shorter than the input](mvp/36-fix-the-restore-output-when-a-chunk-is-shorter-than-the-input.md) | DONE | 04, 05, 07 |
-| 37 | [Download the CUDA runtime on demand](mvp/37-download-the-cuda-runtime-on-demand.md) | TODO | 08, 38 |
+| 37 | [Download the CUDA runtime on demand](mvp/37-download-the-cuda-runtime-on-demand.md) | DONE | 08, 38 |
 | 33 | [Load ONNX Runtime dynamically for the glibc 2.35 baseline](mvp/33-load-onnx-runtime-dynamically-on-linux.md) | DONE | 04 |
 | 34 | [Make test temporary directories unique](mvp/34-make-test-temporary-directories-unique.md) | DONE | 03 |
 | 45 | [Measure and stop the MP3 trim to an estimated length](mvp/45-measure-and-stop-the-mp3-trim-to-an-estimated-length.md) | DONE | 03 |
 | 46 | [Stop the restore tests sizing from free memory](mvp/46-stop-the-restore-tests-sizing-from-free-memory.md) | DONE | 36 |
-| 47 | [Cap the chunk-seconds override](mvp/47-cap-the-chunk-seconds-override.md) | TODO | 36 |
-| 48 | [Guard the last-chunk clamp with tests](mvp/48-guard-the-last-chunk-clamp-with-tests.md) | TODO | 36 |
-| 49 | [Make the Xing MP3 test detect the padding trim](mvp/49-make-the-xing-mp3-test-detect-the-padding-trim.md) | TODO | 45 |
-| 50 | [Fall back to the CPU when a GPU run fails](mvp/50-fall-back-to-the-cpu-when-a-gpu-run-fails.md) | TODO | 08 |
-| 51 | [Check host memory for the fixed GPU chunk](mvp/51-check-host-memory-for-the-fixed-gpu-chunk.md) | TODO | 08 |
-| 52 | [Test the CUDA download script](mvp/52-test-the-cuda-download-script.md) | TODO | 08 |
-| 53 | [Size the GPU chunk from free video memory](mvp/53-size-the-gpu-chunk-from-free-video-memory.md) | TODO | 08 |
+| 47 | [Cap the chunk-seconds override](mvp/47-cap-the-chunk-seconds-override.md) | DONE | 36 |
+| 48 | [Guard the last-chunk clamp with tests](mvp/48-guard-the-last-chunk-clamp-with-tests.md) | DONE | 36 |
+| 49 | [Make the Xing MP3 test detect the padding trim](mvp/49-make-the-xing-mp3-test-detect-the-padding-trim.md) | DONE | 45 |
+| 50 | [Fall back to the CPU when a GPU run fails](mvp/50-fall-back-to-the-cpu-when-a-gpu-run-fails.md) | DONE | 08 |
+| 51 | [Check host memory for the fixed GPU chunk](mvp/51-check-host-memory-for-the-fixed-gpu-chunk.md) | DONE | 08 |
+| 52 | [Test the CUDA download script](mvp/52-test-the-cuda-download-script.md) | DONE | 08 |
+| 53 | [Size the GPU chunk from free video memory](mvp/53-size-the-gpu-chunk-from-free-video-memory.md) | DONE | 08 |
 | 54 | [Measure the GPU speed in a release build](mvp/54-measure-the-gpu-speed-in-a-release-build.md) | TODO | 08 |
-| 55 | [Retry an unreadable file on the next scan](mvp/55-retry-an-unreadable-file-on-the-next-scan.md) | TODO | 44 |
-| 56 | [Keep the rows under a folder the scan cannot stat](mvp/56-keep-the-rows-under-a-folder-the-scan-cannot-stat.md) | TODO | 44 |
-| 57 | [Make the contrast test fail on a weakened row](mvp/57-make-the-contrast-test-fail-on-a-weakened-row.md) | TODO | 39 |
-| 58 | [Give the progress bar a contrast token](mvp/58-give-the-progress-bar-a-contrast-token.md) | TODO | 39 |
-| 59 | [Give the engine lock its real reason](mvp/59-give-the-engine-lock-its-real-reason.md) | TODO | 46 |
-| 60 | [Print the chunk the fixed peak uses](mvp/60-print-the-chunk-the-fixed-peak-uses.md) | TODO | 46 |
+| 55 | [Retry an unreadable file on the next scan](mvp/55-retry-an-unreadable-file-on-the-next-scan.md) | DONE | 44 |
+| 56 | [Keep the rows under a folder the scan cannot stat](mvp/56-keep-the-rows-under-a-folder-the-scan-cannot-stat.md) | DONE | 44 |
+| 57 | [Make the contrast test fail on a weakened row](mvp/57-make-the-contrast-test-fail-on-a-weakened-row.md) | DONE | 39 |
+| 58 | [Give the progress bar a contrast token](mvp/58-give-the-progress-bar-a-contrast-token.md) | DONE | 39 |
+| 59 | [Give the engine lock its real reason](mvp/59-give-the-engine-lock-its-real-reason.md) | DONE | 46 |
+| 60 | [Print the chunk the fixed peak uses](mvp/60-print-the-chunk-the-fixed-peak-uses.md) | DONE | 46 |
 | 61 | [Compare the four-minute peak with its total](mvp/61-compare-the-four-minute-peak-with-its-total.md) | TODO | 46 |
 | 62 | [Fetch ONNX Runtime from a live source](mvp/62-fetch-onnx-runtime-from-a-live-source.md) | DONE | — |
 | 63 | [Move to ONNX Runtime 1.31 and ort rc.15](mvp/63-move-to-onnx-runtime-1-31-and-ort-rc-15.md) | DONE | 62 |
 | 64 | [Turn off TF32 on the CUDA provider](mvp/64-turn-off-tf32-on-the-cuda-provider.md) | DONE | 63 |
-| 65 | [Choose TF32 by GPU generation](mvp/65-choose-tf32-by-gpu-generation.md) | TODO | 64 |
+| 65 | [Choose TF32 by GPU generation](mvp/65-choose-tf32-by-gpu-generation.md) | DONE | 64 |
+| 67 | [Replace the ported chunking code with an independent implementation](mvp/67-replace-the-ported-chunking-code-with-an-independent-implementation.md) | TODO | 04, 36, 48 |
 
 ## Phase 2 — Metadata, triage, and provenance
 
@@ -136,9 +137,9 @@ The validator rejects any other status value.
 | 15 | [Preserve tags and pictures across formats](mvp/15-preserve-tags-and-pictures-across-formats.md) | DONE | 06 |
 | 16 | [Triage input files for restoration](mvp/16-triage-input-files-for-restoration.md) | DONE | 03, 14 |
 | 31 | [Record restore provenance in tags and history](mvp/31-record-restore-provenance-in-tags-and-history.md) | DONE | 14, 15 |
-| 43 | [Copy tags and pictures on the CLI restore path](mvp/43-copy-tags-and-pictures-on-the-cli-restore-path.md) | TODO | 07, 15 |
+| 43 | [Copy tags and pictures on the CLI restore path](mvp/43-copy-tags-and-pictures-on-the-cli-restore-path.md) | DONE | 07, 15 |
 | 44 | [Keep the triage scan running when a file or folder cannot be read](mvp/44-keep-the-triage-scan-running-when-a-file-or-folder-cannot-be-read.md) | DONE | 16 |
-| 68 | [Keep the provenance field name and the input hash of a failed file](mvp/68-keep-the-provenance-field-name-and-the-input-hash-of-a-failed-file.md) | TODO | 31 |
+| 68 | [Keep the provenance field name and the input hash of a failed file](mvp/68-keep-the-provenance-field-name-and-the-input-hash-of-a-failed-file.md) | DONE | 31 |
 | 69 | [Scan a file again when the analysis changes](mvp/69-scan-a-file-again-when-the-analysis-changes.md) | TODO | 16 |
 
 ## Phase 3 — Jobs and pipeline
@@ -173,10 +174,11 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | 26 | [Publish third-party notices and the model attribution](mvp/26-publish-third-party-notices-and-the-model-attribution.md) | DONE | 03, 04, 06 |
-| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | TODO | 25, 26, 35 |
-| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | TODO | 25, 26, 35 |
+| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | TODO | 25, 26, 35, 66 |
+| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | TODO | 25, 26, 35, 66 |
 | 35 | [Settle the license terms of the shipped app](mvp/35-settle-the-license-terms-of-the-shipped-app.md) | DONE | 26 |
-| 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | TODO | 08 |
+| 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | DONE | 08 |
+| 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | TODO | 67 |
 | 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32 |
 
 ## Cancelled by the 2026-10-10 pivot

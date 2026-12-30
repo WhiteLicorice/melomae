@@ -103,20 +103,22 @@ fn store_recover_interrupted_jobs_requeues_in_flight_and_keeps_terminal() {
 #[test]
 fn store_a_newer_schema_returns_a_typed_error_naming_both_versions() {
     let db = TempDb::new("future-typed");
-    {
+    let current = {
         let store = Store::open(db.path()).unwrap();
         store.set_setting("output_dir", "/music").unwrap();
-    }
+        store.schema_version().unwrap()
+    };
+    let newer = current + 1;
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch("PRAGMA user_version = 3;").unwrap();
+    raw.pragma_update(None, "user_version", newer).unwrap();
 
     let error = Store::open(db.path())
         .err()
         .expect("a newer schema must be rejected");
     match error {
         StoreError::UnsupportedSchema { found, supported } => {
-            assert_eq!(found, 3);
-            assert_eq!(supported, 2);
+            assert_eq!(found, newer);
+            assert_eq!(supported, current);
         }
         other => panic!("expected UnsupportedSchema, got {other:?}"),
     }
