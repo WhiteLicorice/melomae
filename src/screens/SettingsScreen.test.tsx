@@ -85,7 +85,8 @@ describe("SettingsForm", () => {
     expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeDisabled();
     expect(screen.getByText("No GPU")).toBeInTheDocument();
 
-    expect(screen.getByText("Model ready")).toBeInTheDocument();
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Model ready")).not.toBeInTheDocument();
     expect(
       screen.getByRole("switch", { name: "Equal loudness when comparing" }),
     ).toBeChecked();
@@ -291,8 +292,11 @@ describe("SettingsForm", () => {
 
     const deviceGroup = screen.getByRole("radiogroup", { name: "Device" });
     expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeEnabled();
-    expect(screen.getByText("Model missing")).toBeInTheDocument();
+    expect(screen.getByText("Missing")).toBeInTheDocument();
     expect(screen.getByText("GPU ready")).toBeInTheDocument();
+    expect(screen.queryByText(/models\/apollo\.onnx/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByText(/models\/apollo\.onnx/)).toBeInTheDocument();
 
     rerender(
@@ -309,7 +313,7 @@ describe("SettingsForm", () => {
       />,
     );
 
-    expect(screen.getByText("Hash mismatch")).toBeInTheDocument();
+    expect(screen.getByText("Wrong file")).toBeInTheDocument();
     expect(screen.getByText(/def456/)).toBeInTheDocument();
   });
 });
