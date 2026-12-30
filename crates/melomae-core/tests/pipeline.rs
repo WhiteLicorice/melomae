@@ -1262,7 +1262,12 @@ fn pipeline_recovers_a_crashed_job_and_removes_only_its_temporary_files() {
     // The dead run temp recorded in the job row, plus files that must stay.
     let recorded_temp = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, "recorded value", &recorded_temp.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            "recorded value",
+            &recorded_temp.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     fs::write(&recorded_temp, b"x").expect("write temp");
     fs::write(output_root.join("keep.tmp"), b"x").expect("write unrelated");
@@ -1344,9 +1349,12 @@ fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
     let value = stamped_value(true, SystemTime::now());
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy(), &expected_hash)
         .expect("record provenance and temp path");
     write_stamped_flac(&output, &value);
+    // The input changes after the encode. The repaired row must carry the
+    // hash recorded before the encode, not a fresh hash of the new bytes.
+    fs::write(&input, b"changed after the crash").expect("change the input");
 
     let recovery = recover_and_clean(&store).expect("recover");
     assert_eq!(recovery.repaired, 1, "{recovery:?}");
@@ -1402,7 +1410,12 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
         .expect("encoding");
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &recorded, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &recorded,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
 
     let recovery = recover_and_clean(&store).expect("recover");
@@ -2208,6 +2221,16 @@ fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
     .expect("run the long job");
     assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
     assert!(output.is_file(), "the long output exists");
+    let finished = store
+        .job(report.outcomes[0].job_id)
+        .expect("read the finished job");
+    assert_eq!(
+        finished.input_sha256.as_deref(),
+        store.history().expect("read the history")[0]
+            .input_sha256
+            .as_deref(),
+        "the job row records the decode hash before the encode"
+    );
 
     // Recovery step: a crashed job at the long output path, repaired by the
     // exact recorded provenance value.
@@ -2226,7 +2249,12 @@ fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
         .transition_job(job_id, JobState::Encoding)
         .expect("encoding");
     store
-        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &value,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     write_stamped_flac(&crashed_output, &value);
 
@@ -2284,7 +2312,12 @@ fn pipeline_recovery_counts_only_the_last_provenance_value() {
     let last = stamped_value(false, SystemTime::now());
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &fitting, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &fitting,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     write_stamped_flac_values(&output, &[&fitting, &last]);
     let foreign_bytes = fs::read(&output).expect("read the output");

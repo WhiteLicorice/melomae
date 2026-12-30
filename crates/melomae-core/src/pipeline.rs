@@ -1331,7 +1331,7 @@ fn run_restored(
     // job by that exact value and removes only that temporary file.
     let temporary = crate::encode::temporary_path_for(&output);
     if let Err(error) =
-        store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy())
+        store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy(), &hash)
     {
         return Err(stop(spec, error));
     }
@@ -1639,12 +1639,15 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         if last_provenance_value(&output).as_deref() != Some(recorded) {
             continue;
         }
-        let Ok(hash) = hash_file(&job.input_path, &AtomicBool::new(false)) else {
+        // The recorded hash is the input this job decoded. Recovery never
+        // reads the input again, so a changed or vanished input cannot
+        // enter the row. A job with no recorded hash cannot repair.
+        let Some(recorded_hash) = job.input_sha256.as_deref() else {
             continue;
         };
         let row = HistoryRow {
             input_path: job.input_path.clone(),
-            input_sha256: Some(hash),
+            input_sha256: Some(recorded_hash.to_string()),
             output_path: Some(output_text.to_string()),
             verdict: job.verdict,
             settings: job.settings.clone(),
