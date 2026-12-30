@@ -53,6 +53,50 @@ describe("NvidiaSetupView", () => {
     cleanup();
   });
 
+  it("groups duplicate agreements into one row with full legal name and components under it", () => {
+    const groupedCuda: CudaView = {
+      consent: "not_asked",
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "CUDA cuBLAS 12.9.1.4",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "CUDA cuFFT 11.4.1.4",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "cuDNN 9.27.0.42 (cuda12)",
+          agreement: "NVIDIA SDK License Agreement and cuDNN Supplement (v. February 22, 2022)",
+          url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+        },
+      ],
+      installed: false,
+      libDir: null,
+    };
+    const props = makeProps({ cuda: groupedCuda });
+    render(<NvidiaSetupView {...props} />);
+
+    const agreementButtons = screen.getAllByRole("button", { name: /view agreement/i });
+    expect(agreementButtons).toHaveLength(2);
+    expect(
+      screen.getByText("CUDA Runtime 12.9.79 (cudart), CUDA cuBLAS 12.9.1.4, CUDA cuFFT 11.4.1.4"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("cuDNN 9.27.0.42 (cuda12)")).toBeInTheDocument();
+
+    fireEvent.click(agreementButtons[0]);
+    expect(props.onOpenAgreement).toHaveBeenCalledWith(0);
+    fireEvent.click(agreementButtons[1]);
+    expect(props.onOpenAgreement).toHaveBeenCalledWith(3);
+  });
+
   it("lists agreements with links, equal-weight Accept and Use CPU buttons, and no invented sizes", () => {
     const props = makeProps();
     render(<NvidiaSetupView {...props} />);

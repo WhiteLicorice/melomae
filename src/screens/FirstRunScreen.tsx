@@ -120,7 +120,7 @@ function SpectrumPicture() {
           width="134"
           height="46"
           fill="none"
-          stroke="var(--color-border)"
+          stroke="var(--color-control-edge)"
           strokeWidth="1.5"
           strokeDasharray="4 3"
         />

@@ -3,6 +3,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -47,10 +48,21 @@ describe("AboutView", () => {
     expect(screen.getByText("0.1.0")).toBeInTheDocument();
     expect(screen.getByText(/Kai Li, Yi Luo/)).toBeInTheDocument();
     expect(screen.getByText(/Converted to ONNX/)).toBeInTheDocument();
-    expect(screen.getByText(/No endorsement/i)).toBeInTheDocument();
-    expect(screen.getByText(/No endorsement.*Tsinghua University/i)).toBeInTheDocument();
-    expect(screen.getByText(/No endorsement.*Tencent AI Lab/i)).toBeInTheDocument();
-    expect(screen.getByText(/does not restore lost original data/i)).toBeInTheDocument();
+    const apolloSection = screen.getByRole("region", { name: "Apollo" });
+    expect(within(apolloSection).getByText(/No endorsement/i)).toBeInTheDocument();
+    expect(
+      within(apolloSection).getByText(/No endorsement.*Tsinghua University/i),
+    ).toBeInTheDocument();
+    expect(
+      within(apolloSection).getByText(/No endorsement.*Tencent AI Lab/i),
+    ).toBeInTheDocument();
+    expect(
+      within(apolloSection).getByText(/does not restore lost original data/i),
+    ).toBeInTheDocument();
+    const melomaeSection = screen.getByRole("region", { name: "Melomae" });
+    expect(
+      within(melomaeSection).queryByText(/does not restore lost original data/i),
+    ).not.toBeInTheDocument();
 
     // NVIDIA section must stay hidden before acceptance.
     expect(screen.queryByRole("heading", { name: "NVIDIA" })).not.toBeInTheDocument();

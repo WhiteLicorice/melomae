@@ -95,14 +95,6 @@ export function AboutView({
               </button>
             </div>
           </div>
-          <div className="about-caveat">
-            <p className="body-text">
-              Melomae generates plausible high frequencies from patterns in its training data.
-            </p>
-            <p className="body-text">
-              It does not restore lost original data, so the result is an approximation.
-            </p>
-          </div>
         </div>
       </section>
 
@@ -165,6 +157,14 @@ export function AboutView({
             <span className="about-value body-text">
               Provided as-is, without warranty.
             </span>
+          </div>
+          <div className="about-caveat">
+            <p className="body-text">
+              Melomae generates plausible high frequencies from patterns in its training data.
+            </p>
+            <p className="body-text">
+              It does not restore lost original data, so the result is an approximation.
+            </p>
           </div>
         </div>
       </section>

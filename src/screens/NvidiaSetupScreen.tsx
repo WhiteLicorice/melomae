@@ -81,6 +81,35 @@ function cudaHeaderChip(
   return { label: "Not set up", tone: "muted" };
 }
 
+interface GroupedAgreement {
+  agreement: string;
+  url: string;
+  firstIndex: number;
+  components: string[];
+}
+
+function groupAgreements(agreements: CudaView["agreements"]): GroupedAgreement[] {
+  const groups: GroupedAgreement[] = [];
+  const byKey = new Map<string, GroupedAgreement>();
+  agreements.forEach((item, index) => {
+    const key = `${item.agreement}\0${item.url}`;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.components.push(item.component);
+    } else {
+      const next: GroupedAgreement = {
+        agreement: item.agreement,
+        url: item.url,
+        firstIndex: index,
+        components: [item.component],
+      };
+      byKey.set(key, next);
+      groups.push(next);
+    }
+  });
+  return groups;
+}
+
 export function NvidiaSetupView({
   cuda,
   latestEvent,
@@ -221,16 +250,21 @@ export function NvidiaSetupView({
           </p>
         ) : (
           <div className="nvidia-agreement-list">
-            {cuda.agreements.map((item, index) => (
-              <div key={item.component} className="nvidia-agreement-row">
+            {groupAgreements(cuda.agreements).map((group) => (
+              <div
+                key={`${group.agreement}-${group.firstIndex}`}
+                className="nvidia-agreement-row"
+              >
                 <div className="nvidia-agreement-meta">
-                  <span className="field-label">{item.component}</span>
-                  <span className="muted-text">{item.agreement}</span>
+                  <span className="field-label">{group.agreement}</span>
+                  <span className="muted-text">
+                    {group.components.join(", ")}
+                  </span>
                 </div>
                 <button
                   type="button"
                   className="link-btn"
-                  onClick={() => void handleOpenAgreement(index)}
+                  onClick={() => void handleOpenAgreement(group.firstIndex)}
                 >
                   View agreement
                 </button>

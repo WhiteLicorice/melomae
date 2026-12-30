@@ -224,6 +224,8 @@ async function measureAndCapture(browser, screenName, theme, measurements) {
         };
       });
       const main = document.querySelector("#main-content") ?? document.querySelector(".setup-frame");
+      const topbar = document.querySelector(".setup-topbar");
+      const card = document.querySelector(".setup-card");
       return {
         innerWidth: window.innerWidth,
         innerHeight: window.innerHeight,
@@ -232,6 +234,9 @@ async function measureAndCapture(browser, screenName, theme, measurements) {
         docOverflow,
         mainScrollHeight: main ? main.scrollHeight : null,
         mainClientHeight: main ? main.clientHeight : null,
+        setupTopbarTop: topbar ? Number(topbar.getBoundingClientRect().top.toFixed(1)) : null,
+        setupCardTop: card ? Number(card.getBoundingClientRect().top.toFixed(1)) : null,
+        hoveredText: [...document.querySelectorAll("button:hover")].map((b) => (b.textContent ?? "").trim()),
         buttons,
       };
     });
@@ -300,6 +305,9 @@ async function run() {
     measurements.step1ShownWithoutSidebar = true;
 
     await measureAndCapture(browser, "firstrun-1-caveat", "light", measurements);
+    const step1Top = measurements.screenshots.find(
+      (s) => s.screen === "firstrun-1-caveat" && s.theme === "light" && s.size === "1100x720",
+    ).metrics.setupCardTop;
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "firstrun-1-caveat", "dark", measurements);
     await setColorScheme(browser, ports.driverPort, "light");
@@ -360,6 +368,12 @@ async function run() {
     await folderInput.setValue(E2E_OUT_DIR);
     await sleep(100);
     await measureAndCapture(browser, "firstrun-2-folder", "light", measurements);
+    const step2Top = measurements.screenshots.find(
+      (s) => s.screen === "firstrun-2-folder" && s.theme === "light" && s.size === "1100x720",
+    ).metrics.setupCardTop;
+    if (Math.abs(step2Top - step1Top) > 0.5) {
+      throw new Error(`FirstRun card jumped vertically between step 1 (${step1Top}) and step 2 (${step2Top})`);
+    }
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "firstrun-2-folder", "dark", measurements);
     await setColorScheme(browser, ports.driverPort, "light");
@@ -382,6 +396,12 @@ async function run() {
     measurements.step3MissingModelShownNoSkip = true;
 
     await measureAndCapture(browser, "firstrun-3-benchmark-failed", "light", measurements);
+    const step3Top = measurements.screenshots.find(
+      (s) => s.screen === "firstrun-3-benchmark-failed" && s.theme === "light" && s.size === "1100x720",
+    ).metrics.setupCardTop;
+    if (Math.abs(step3Top - step1Top) > 0.5) {
+      throw new Error(`FirstRun card jumped vertically between step 1 (${step1Top}) and step 3 (${step3Top})`);
+    }
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "firstrun-3-benchmark-failed", "dark", measurements);
     await setColorScheme(browser, ports.driverPort, "light");
@@ -402,6 +422,11 @@ async function run() {
       { timeout: 10000 },
     );
     await measureAndCapture(browser, "settings", "light", measurements);
+    const settingsMetrics = measurements.screenshots.find(
+      (s) => s.screen === "settings" && s.theme === "light" && s.size === "1100x720",
+    ).metrics;
+    measurements.settingsVerticalScroll1100x720 =
+      settingsMetrics.mainScrollHeight > settingsMetrics.mainClientHeight;
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "settings", "dark", measurements);
     await setColorScheme(browser, ports.driverPort, "light");
@@ -461,6 +486,21 @@ async function run() {
       throw new Error(`NVIDIA consent buttons are not equal weight: ${JSON.stringify(equalCheck)}`);
     }
 
+    // Move pointer away from the old Set up GPU button position before capturing.
+    await browser.performActions([
+      {
+        type: "pointer",
+        id: "mouse",
+        parameters: { pointerType: "mouse" },
+        actions: [{ type: "pointerMove", duration: 0, x: 0, y: 0 }],
+      },
+    ]);
+    await sleep(120);
+    const groupedRowCount = (await browser.$$(".nvidia-agreement-row")).length;
+    measurements.nvidiaGroupedAgreementCount = groupedRowCount;
+    if (groupedRowCount !== 3) {
+      throw new Error(`Expected 3 grouped NVIDIA agreement rows, found ${groupedRowCount}`);
+    }
     await measureAndCapture(browser, "nvidia-setup", "light", measurements);
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "nvidia-setup", "dark", measurements);
