@@ -9,9 +9,9 @@ export const SETUP_STEP_ORDER: readonly SetupStep[] = [
 ];
 
 export type BenchmarkView = {
-  cpuMinutes: number;
-  gpuMinutes: number | null;
-  gpuFailed: string | null;
+  cpuMinutes: number | null;
+  gpuMinutes?: number | null;
+  gpuFailed?: string | null;
   measuredAt: string;
 };
 
@@ -19,7 +19,7 @@ export type BenchmarkStage = "opening" | "cpu" | "gpu";
 
 export type SetupView = {
   completedSteps: SetupStep[];
-  benchmark: BenchmarkView | null;
+  benchmark?: BenchmarkView | null;
 };
 
 export type LinkId =

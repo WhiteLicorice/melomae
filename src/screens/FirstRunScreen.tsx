@@ -67,15 +67,11 @@ function SpectrumPicture() {
             width="8"
             height="8"
             patternUnits="userSpaceOnUse"
-            patternTransform="rotate(-45)"
           >
-            <line
-              x1="0"
-              y1="0"
-              x2="0"
-              y2="8"
+            <path
+              d="M-2,2 L2,-2 M0,8 L8,0 M6,10 L10,6"
               stroke="var(--color-warn)"
-              strokeWidth="2.5"
+              strokeWidth="2"
             />
           </pattern>
         </defs>
@@ -593,13 +589,15 @@ export function FirstRunScreen({
                 <div className="setup-bench-results">
                   <span className="label-text">4-minute track</span>
                   <div className="setup-metric-grid">
-                    <div className="setup-metric-tile">
-                      <span className="label-text">CPU</span>
-                      <span className="setup-metric-value tabular">
-                        {benchResult.cpuMinutes.toFixed(1)} min
-                      </span>
-                    </div>
-                    {benchResult.gpuMinutes !== null ? (
+                    {benchResult.cpuMinutes !== null ? (
+                      <div className="setup-metric-tile">
+                        <span className="label-text">CPU</span>
+                        <span className="setup-metric-value tabular">
+                          {benchResult.cpuMinutes.toFixed(1)} min
+                        </span>
+                      </div>
+                    ) : null}
+                    {benchResult.gpuMinutes !== null && benchResult.gpuMinutes !== undefined ? (
                       <div className="setup-metric-tile">
                         <span className="label-text">GPU</span>
                         <span className="setup-metric-value tabular">
@@ -608,7 +606,7 @@ export function FirstRunScreen({
                       </div>
                     ) : null}
                   </div>
-                  {benchResult.gpuFailed !== null ? (
+                  {benchResult.gpuFailed ? (
                     <div>
                       <StatusChip tone="warn" label={benchResult.gpuFailed} />
                     </div>
