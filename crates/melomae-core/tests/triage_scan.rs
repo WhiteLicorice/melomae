@@ -480,6 +480,49 @@ fn triage_scan_gives_an_unopenable_file_an_unreadable_row() {
 }
 
 #[test]
+fn triage_scan_retries_a_file_that_is_readable_again() {
+    if !deny::deny_blocks_this_user() {
+        eprintln!("skip: this user ignores a deny, so the file stays readable");
+        return;
+    }
+    let dir = TempDir::new("melomae-triage-retry");
+    write_fixture(&dir, "locked.wav", 44_100, 0.4);
+    let locked = dir.join("locked.wav");
+
+    let db = TempDb::new("retry");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    // The guard drops on unwind, so a failed assert still lifts the deny.
+    let denied = deny::DeniedPath::read(&locked);
+    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    assert_eq!(first.scanned, 1, "the denied file gets a row");
+    assert_eq!(first.unreadable, 1, "the denied file is unreadable");
+    let row = store
+        .triage_item(&locked.to_string_lossy())
+        .unwrap()
+        .expect("the denied file has a row");
+    assert_eq!(row.verdict, Verdict::Unreadable);
+
+    drop(denied);
+    let second = scan_roots(&store, &roots).expect("the second scan must not fail");
+    assert_eq!(
+        second.scanned, 1,
+        "a file that is readable again is read on the next scan"
+    );
+    assert_eq!(second.unreadable, 0, "the file decodes on the next scan");
+    let row = store
+        .triage_item(&locked.to_string_lossy())
+        .unwrap()
+        .expect("the file keeps its row");
+    assert_ne!(
+        row.verdict,
+        Verdict::Unreadable,
+        "the readable file gets a real verdict"
+    );
+}
+
+#[test]
 fn triage_scan_records_an_unopenable_folder_and_continues() {
     if !deny::deny_blocks_this_user() {
         eprintln!("skip: this user ignores a deny, so the folder stays readable");

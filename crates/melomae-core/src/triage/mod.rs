@@ -281,8 +281,13 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
     let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
     let modified_at = modified_at_nanos(&metadata);
 
+    // An `unreadable` row never takes the shortcut. The file may be readable again with the same
+    // size and time, so each scan reads it until a real verdict replaces the `unreadable` row.
     if let Some(existing) = stored {
-        if existing.size_bytes == size_bytes && existing.modified_at == modified_at {
+        if existing.verdict != Verdict::Unreadable
+            && existing.size_bytes == size_bytes
+            && existing.modified_at == modified_at
+        {
             return Visit::Unchanged;
         }
     }
