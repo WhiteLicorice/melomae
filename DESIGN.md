@@ -20,6 +20,8 @@ colors:
   accent-ink-dark: "#171614"
   focus-light: "#7C3806"
   focus-dark: "#FFC598"
+  progress-fill-light: "#4B4A1E"
+  progress-fill-dark: "#E3DCAC"
   cutoff-light: "#0F6E7A"
   cutoff-dark: "#7FD6DE"
   ok-light: "#2F6B4F"
@@ -81,9 +83,10 @@ nothing on it is decoration. Melomae takes that posture. The file list, the
 measured cutoff, and the plain verdict carry the screen. The chrome stays out
 of the way.
 
-The palette is a warm neutral range with one ember accent and one instrument
-teal. The accent marks the action the user takes. The teal marks the
-measurement the app records. Neither color fills a large area. Depth comes
+The palette is a warm neutral range with one ember accent, one instrument
+teal, and one olive bronze progress fill. The accent marks the action the
+user takes. The teal marks the measurement the app records. The bronze
+marks the progress of a running job. No color fills a large area. Depth comes
 from a tonal step and a 1 px edge, never from a shadow. The type is the
 system font, so the app looks native on Windows and on Linux and needs no
 font file.
@@ -93,7 +96,8 @@ a streaming service, a media browser, or an "AI" product.
 
 **Key Characteristics:**
 
-- A warm neutral canvas, one accent, and one measurement color.
+- A warm neutral canvas, one accent, one measurement color, and one progress
+  color.
 - A measurement first, and a verdict in plain words after it.
 - Flat surfaces with 1 px edges and no shadow.
 - The system font, tabular numerals, and a mono face for technical strings.
@@ -118,6 +122,16 @@ no manual override (B-051 holds the override).
 - **Banked Ember** (`focus`): the focus ring. It is the accent taken one step
   deeper in the light theme and one step paler in the dark theme, so the ring
   stays visible on the canvas beside an accent-filled button.
+- **Progress Fill** (`progress-fill`): the filled portion of a progress bar.
+  It is a muted olive bronze. It differs from the accent, the teal, and the
+  status colors. It reaches 3:1 against both the canvas and the surface in
+  both themes. No color reaches 3:1 against the dark accent and the dark
+  surface at the same time. The surface needs a luminance of at least
+  0.1394. The accent allows a luminance of at most 0.1189. No luminance
+  meets both bounds at the same time. The
+  Components rule gives the fill a track and an edge instead. Lightness
+  separates the fill from the accent by 1.43 in light and by 1.49 in dark.
+  Hue never carries the state alone.
 
 ### Secondary
 
@@ -135,8 +149,8 @@ no manual override (B-051 holds the override).
 - **Divider** (`border`): a rule between rows, between table columns, and
   between a header and its content. It is a divider and nothing else.
 - **Control Edge** (`control-edge`): the outline of an input, a select, a
-  checkbox, a secondary button, and a chip. It reaches 3:1 against both the
-  canvas and the surface.
+  checkbox, a secondary button, a chip, and the progress track. It reaches
+  3:1 against both the canvas and the surface.
 - **Restored Green** (`ok`): a done job and a restored file.
 - **Caution Amber** (`warn`): a low-benefit verdict, a skipped file, and a
   measurement that is still running.
@@ -144,7 +158,8 @@ no manual override (B-051 holds the override).
 
 ### Named Rules
 
-**The Edge Rule.** `border` divides content. `control-edge` outlines a control.
+**The Edge Rule.** `border` divides content. `control-edge` outlines a control
+and the progress track.
 A divider is never the only edge of something a user can operate.
 
 **The Word and Shape Rule.** No state is carried by color alone. Every verdict
@@ -173,6 +188,8 @@ and every result also has a word and a shape.
 | Control edge on surface | control-edge | surface | 3 |
 | Focus ring on canvas | focus | canvas | 3 |
 | Focus ring on surface | focus | surface | 3 |
+| Progress fill on canvas | progress-fill | canvas | 3 |
+| Progress fill on surface | progress-fill | surface | 3 |
 
 This table is the contract. `tests/design.test.ts` reads the rows and the
 frontmatter, computes each pair in both themes, and fails below the stated
@@ -279,6 +296,26 @@ marker.
 - **Unreadable:** the row is not selectable, shows `Can't read` in
   `danger`, and keeps the decoder reason on the row.
 
+### Progress bars
+
+- **Shape:** a square-cornered meter track. The track is 8 px high with its
+  1 px outline included. It sits on `surface` and keeps the outline on every
+  side. The fill spans the full inner height with no inset. It grows from
+  the left edge of the track.
+- **Separation:** the fill never touches an accent fill directly. The track
+  and its edge sit between the fill and a primary button.
+- **Text:** the percent text sits to the right of the track in `ink`. An `xs`
+  gap (8 px) separates the text from the track. The text uses tabular
+  figures. It keeps a fixed width of 5ch. The track stays still when the
+  value changes. The filled width shows the fraction. The percent text
+  gives the value.
+- **Unknown value:** before the first percent value arrives, the track stays
+  empty. The stage word stands beside the track in place of the percent
+  text. No animation runs. The fill width changes at once with each new
+  value and takes no transition.
+- **Alignment:** beside a primary button, the 8 px track centers on the
+  button height.
+
 ### Motion
 
 Motion is short and quiet. The A/B switch in the compare player has no
@@ -297,7 +334,7 @@ state and they do not move. No component is exempt.
 ### Do:
 
 - **Do** use `control-edge` for the outline of every input, select, checkbox,
-  chip, and secondary button. Leave `border` for dividers.
+  chip, secondary button, and progress track. Leave `border` for dividers.
 - **Do** pair every state color with a word and a shape.
 - **Do** use the system font stacks and tabular figures in a numeric column.
 - **Do** keep a focus ring at 2 px with a 2 px offset on every control.

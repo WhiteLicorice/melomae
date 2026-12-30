@@ -6,8 +6,11 @@
 **SRS:** §1, §3
 **Stack:** §A
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30. Base `a31614c691b4584f54da9e4a29331d5272c44e7b` on `lane/design-contrast` in worktree `wF`.
+**Outcome:** DONE. `tests/design.test.ts` now pins each row minimum. Text pairs must require at least 4.5. The `control-edge` and `focus` pairs must require at least 3. A row that does not split into 4 columns throws a malformed row error. The `control-edge` and `focus` pairs each need a `canvas` row and a `surface` row. A valid inline table passes. Three inline weakened tables fail. Each one fails by its own message. The lowered table lowers a text minimum to 1 and a control edge minimum to 1 in turn. The malformed table drops a trailing pipe. The missing table drops the `focus` surface row. Red first in `.claygo/rep/57-red.txt`. The run had 6 passed and 3 failed. Each failure shows that the checker returned pairs and did not throw. Green after the fix. The design file had 10 passed and 0 failed. Typecheck and lint passed on the changed file. The `pnpm verify` box stays open for the orchestrator gate.
+**Outcome, fix round 1:** DONE 2026-12-30. The scope line now says four columns. A valid row splits into six parts. Four cells plus two outer empty parts make six. The review found four silent passes. A malformed or duplicate color token passed. A deleted text row passed. A duplicate row passed. An indented row passed. The test now throws on each case. The token parser throws on a malformed or duplicate token line. The required pair list covers all 21 rows exactly once. The table parser throws on a duplicate pair and on an indented row. Red first in `.claygo/rep/57-red-2.txt`. The run had 15 passed and 6 failed. Green after the fix. The design file had 21 passed and 0 failed. Typecheck and lint passed on the changed file. The `pnpm verify` box stays open for the orchestrator gate.
+
+**Outcome, fix round 2:** DONE 2026-12-30. The readers now accept one exact format. Exactly one colors block and exactly one contrast heading may stand in the file. The colors block ends only at the next bare top-level key. Every other non-blank line in the block must be a valid token line. The first pipe line in the contrast section must be the exact header. The second pipe line must be the exact separator. Every other line with a pipe must be a valid row. A second contrast header after the section throws. Other tables elsewhere stay legal. Every color token base name now needs a contrast row as a foreground or a background. The border token has a named exemption with a reason. Red first in `.claygo/rep/57-red-3.txt`. The run had 23 passed and 9 failed. Green after the fix. The design file had 32 passed and 0 failed. Typecheck and lint passed on the changed file. The `pnpm verify` box stays open for the orchestrator gate.
 
 ## Goal
 
@@ -21,7 +24,7 @@ Make `tests/design.test.ts` fail when a row of the `DESIGN.md` contrast table lo
 ## Scope
 
 1. Require a minimum of 4.5 for every text pair, and of 3 for `control-edge` and `focus`.
-2. Fail on a table line that does not split into five columns.
+2. Fail on a table line that does not split into four columns.
 3. Require a `canvas` row and a `surface` row for `control-edge` and for `focus`.
 
 ## Test-first plan
@@ -30,6 +33,6 @@ Make `tests/design.test.ts` fail when a row of the `DESIGN.md` contrast table lo
 
 ## Acceptance criteria
 
-- [ ] A lowered minimum, a malformed row, and a missing background row each fail the test.
-- [ ] The new checks failed first.
+- [x] A lowered minimum, a malformed row, and a missing background row each fail the test.
+- [x] The new checks failed first.
 - [ ] `pnpm verify` passes.
