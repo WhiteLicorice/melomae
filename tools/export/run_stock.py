@@ -19,18 +19,22 @@ HERE = Path(__file__).resolve().parent
 if str(HERE.parent) not in sys.path:
     sys.path.insert(0, str(HERE.parent))
 
-WAV = Path(r"C:\Lab\Apollo\asserts\input_wav.wav")
+WAV = HERE.parent / "parity" / "input_wav.wav"
+INPUT_SHA256 = "3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771"
 
 
 def run(output: Path) -> None:
     import soundfile as sf
     import torch
 
-    from export.export import ensure_checkpoint, load_apollo
+    from export.export import ensure_checkpoint, load_apollo, sha256_file
 
     checkpoint = ensure_checkpoint()
     if checkpoint is None:
         raise FileNotFoundError("No verified Apollo checkpoint is available.")
+    actual = sha256_file(WAV)
+    if actual != INPUT_SHA256:
+        raise ValueError(f"the input does not match its SHA-256: {WAV} has {actual}")
     audio, _ = sf.read(str(WAV), dtype="float32", always_2d=True)
     model = load_apollo(checkpoint)
     with torch.no_grad():

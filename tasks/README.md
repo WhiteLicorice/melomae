@@ -30,7 +30,7 @@ For documentation-only or one-line configuration work, record the manual check i
 
 If the tree contains unrelated changes, preserve them. Do not stage, revert, or edit them. If a dependency is missing, leave the task `TODO` and report the mismatch.
 
-The Apollo clone at `C:\Lab\Apollo` is read-only. Do not write to it. When you run Python from it, set `PYTHONDONTWRITEBYTECODE=1`.
+The former Apollo clone at `C:\Lab\Apollo` is gone. The owner deleted it on 2026-12-31. No tool uses that folder. The committed `tools/parity/golden.wav` stays the reference. It came from the stock `inference.py` at upstream commit `e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6` (`tools/export/vendor/PROVENANCE.md`).
 
 ### Spike tasks
 
