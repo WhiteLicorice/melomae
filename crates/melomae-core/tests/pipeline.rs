@@ -2186,7 +2186,7 @@ fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
     // Scan step over the long root.
     melomae_core::triage::scan_roots(
         &store,
-        &[input_root.clone()],
+        std::slice::from_ref(&input_root),
         &mut |_| {},
         &AtomicBool::new(false),
     )
