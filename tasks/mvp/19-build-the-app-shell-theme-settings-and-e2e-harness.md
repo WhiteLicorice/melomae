@@ -6,8 +6,8 @@
 **SRS:** §2, §6, §7
 **Stack:** §A, §I
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30
+**Outcome:** Complete on Windows at `4e27a569190fd98eba7c49ac99c28c5c2a90a658` (merged lane T `3d06576` and `fa81ef4b9fe39c53955a34e0888debd257627397`). Built-app E2E (`src-tauri/tauri.e2e.conf.json`, isolated `e2e-data` folder) passed with real app data folders unchanged. Light contrast: `bodyRatio` 15.41, `activeRatio` 5.68, `railBodyRatio` 16.52. Dark contrast (via CDP `Emulation.setEmulatedMedia`): `bodyRatio` 15.53, `activeRatio` 8.72, `railBodyRatio` 14.28. Minimum window track size via `WM_GETMINMAXINFO` at 144 DPI (1.5x): track 1222 x 956, frame 15 x 37, client 1207 x 919 (at or above 1200 x 900). Below 640 px effective width (400 x 300 viewport for 800 x 600 at 200% zoom), the rail becomes one horizontal row with zero horizontal overflow, and both `Melomae` and the page title start at 12 px. Focus rings (`2px solid`, `2px` offset) are verified in computed style and screenshots for sidebar, input, button, select, and switch in both light (`rgb(124, 56, 6)`) and dark (`rgb(255, 197, 152)`) themes. Settings persistence passed across a full app restart (`outputFormat: "opus"` after waiting for `Saved`, stopping `tauri-driver`, and restarting against the same `e2e-data` folder). Applied the screen text rule (`DESIGN.md` Text and Tooltips) with a shared `HelpTip` component verified inside an 8 px viewport margin at `1100x720` (light and dark) and `400x300` (200% zoom). Linux WebKitGTK theme check is open: WSL returned an error on this machine, so Linux was not tested. CI needs `tauri-driver 2.2.0`, matching `msedgedriver` (Windows) or `WebKitWebDriver` plus `xvfb` (Linux), an E2E binary built with `src-tauri/tauri.e2e.conf.json`, and `pnpm test:e2e` as a separate job outside `pnpm verify`.
 
 ## Goal
 
@@ -61,12 +61,12 @@ Run the tests. They fail because the shell does not exist.
 
 ## Acceptance criteria
 
-- [ ] The E2E test passes against the built app, not the dev server.
-- [ ] `Outcome` records a contrast check for both themes.
-- [ ] A focused control shows a ring in the built app, in both themes.
-- [ ] The window cannot go below the minimum size, and no text clips there at 200% zoom.
+- [x] The E2E test passes against the built app, not the dev server.
+- [x] `Outcome` records a contrast check for both themes.
+- [x] A focused control shows a ring in the built app, in both themes.
+- [x] The window cannot go below the minimum size, and no text clips there at 200% zoom.
 - [ ] `Outcome` records the Linux theme check.
-- [ ] The new tests failed first for the expected reason.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
@@ -75,3 +75,12 @@ Run the tests. They fail because the shell does not exist.
 pnpm test:e2e
 pnpm verify
 ```
+
+### Updating the pinned Edge WebDriver (Windows)
+
+When WebView2 updates automatically, `pnpm test:e2e` stops before launch and prints the mismatched major versions.
+
+1. Read the installed WebView2 version from the error message (or registry `HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}` value `pv`).
+2. Download `https://msedgedriver.microsoft.com/<version>/edgedriver_win64.zip` and compute its SHA-256 hash.
+3. Update `VERSION` and `EXPECTED_SHA256` in `tools/fetch_e2e_drivers.py` and `PINNED_EDGE_DRIVER_VERSION` in `tests/e2e/run.mjs`.
+4. Run `python tools/fetch_e2e_drivers.py` and then run `pnpm test:e2e`.
