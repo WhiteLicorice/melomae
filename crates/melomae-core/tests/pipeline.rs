@@ -26,7 +26,7 @@ use melomae_core::inference::{
     RestoreSettings,
 };
 use melomae_core::pipeline::{
-    plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
+    plan_batch, plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
     validate_roots, BatchHandle, JobResult, PipelineConfig, PipelineError, PipelineEvent,
     PipelineItem, Stage,
 };
@@ -1599,6 +1599,54 @@ fn pipeline_recovery_stops_at_a_refused_repair() {
     assert_eq!(job.provenance.as_deref(), Some(value.as_str()));
     assert!(temp_path.is_file(), "the refused repair deletes no file");
     assert!(store.history().expect("read the history").is_empty());
+}
+
+/// Fix round 5 (point 15): a path with no exact Unicode text is refused in
+/// the plan, because the store keeps paths as text and a lossy text can
+/// name a different file.
+#[cfg(windows)]
+#[test]
+fn pipeline_plan_refuses_a_non_unicode_input_or_output_path() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let dir = TempDir::new("melomae-pipeline-unicode");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let bad_input = input_root.join(std::ffi::OsString::from_wide(&[
+        0xD800, 0x002E, 0x0077, 0x0061, 0x0076,
+    ]));
+    let error = plan_batch(
+        &[PipelineItem {
+            input_root: input_root.clone(),
+            input_path: bad_input,
+            verdict: Some(Verdict::Restore),
+            restore_enabled: true,
+        }],
+        &output_root,
+        OutputFormat::Flac,
+    )
+    .expect_err("a non-Unicode input path is refused");
+    assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+    assert!(error.to_string().contains("Unicode"), "{error}");
+
+    let bad_output_root = output_root.join(std::ffi::OsString::from_wide(&[0xD800, 0x006F]));
+    let good_input = input_root.join("song.wav");
+    let error = plan_batch(
+        &[PipelineItem {
+            input_root: input_root.clone(),
+            input_path: good_input,
+            verdict: Some(Verdict::Restore),
+            restore_enabled: true,
+        }],
+        &bad_output_root,
+        OutputFormat::Flac,
+    )
+    .expect_err("a non-Unicode output path is refused");
+    assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+    assert!(error.to_string().contains("Unicode"), "{error}");
 }
 
 #[test]

@@ -788,6 +788,16 @@ pub fn plan_batch(
     let mut planned: Vec<PlannedOutput> = Vec::with_capacity(items.len());
     let mut resolved_roots: HashMap<PathBuf, PathBuf> = HashMap::new();
     for item in items {
+        // The store keeps paths as text. A path with no exact Unicode text
+        // would be stored lossily and could name a different file, so the
+        // plan refuses it (fix round 5, point 15).
+        if item.input_path.to_str().is_none() {
+            return Err(PipelineError::Plan(format!(
+                "the input path `{}` is not valid Unicode text. Melomae stores paths as text \
+                 and cannot name this file exactly. Rename the file to a Unicode name.",
+                item.input_path.display()
+            )));
+        }
         let resolved_root = match resolved_roots.get(&item.input_root) {
             Some(resolved) => resolved.clone(),
             None => {
@@ -804,6 +814,19 @@ pub fn plan_batch(
             &item.input_path,
             format,
         )?);
+        if planned
+            .last()
+            .expect("one planned output")
+            .path
+            .to_str()
+            .is_none()
+        {
+            return Err(PipelineError::Plan(format!(
+                "the output path `{}` is not valid Unicode text. Melomae stores paths as text \
+                 and cannot name this file exactly. Choose an output folder with a Unicode name.",
+                planned.last().expect("one planned output").path.display()
+            )));
+        }
     }
     let input_by_key: HashMap<Vec<String>, &Path> = items
         .iter()
