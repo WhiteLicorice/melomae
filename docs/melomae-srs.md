@@ -141,13 +141,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - Whether restored audio is Adapted Material (§1(a)) is not settled. The backend credits Apollo and obeys §11.4.
     - If the backend sends the model to clients, §3(a) and §3(b) apply. The backend then must not encrypt the model.
     - CC BY-SA 4.0 §2(b)(2) grants no patent or trademark rights.
-11. **Ported Apollo code.** The owner decided this on 2026-10-11.
-    - `crates/melomae-core/src/inference/mod.rs` translates `resolve_chunking`, `chunk_starts`, `crossfade_weights`, and `run_model` from upstream `inference.py` into Rust. Upstream contributors other than the Apollo authors wrote these functions (Part 1 table).
-    - `tools/export/real_dsp.py` computes the same mathematics as `Apollo.spec_band_split`, `Apollo.feature_extractor`, and `Apollo.forward` (`tools/export/vendor/look2hear/models/apollo.py:250-299`), in the same order. It copies no upstream text. The owner treats it as adapted, so that no argument is needed.
-    - The upstream repository is CC BY-SA 4.0. CC BY-SA 4.0 §1(a) names translation as a form of adaptation.
-    - Both files use GPL-3.0-only as the Adapter's License (§3(b)(1)). Both files carry the §3(a) attribution.
-    - Before 2026-10-11, both files carried GPL-3.0-or-later and had no attribution. `mod.rs` named only a local path. Under §6(a), a breach can end the rights. Under §6(b)(1), the rights come back if the breach is cured within 30 days of its discovery. The owner discovered it on 2026-10-11. **Cure deadline: 2026-11-10.** This applies only if the files are Adapted Material.
-    - Optional: the owner can ask the upstream copyright holders for other terms (§6(c)). For `inference.py`, those holders include Djshinshin and zbitouzakaria, as well as JusperLee.
+11. **Independent chunking code.** Task 67 replaced the chunk settings conversion, the chunk starts, the blend weights, and the per channel restore logic in `crates/melomae-core/src/inference/mod.rs` with an independent implementation. The change date is 2026-12-31. The specification is `SPEC.md` at the repository root. The implementing agent is `melomae-impl67`. That agent worked in a folder without the earlier functions and without their history. Earlier versions in the Git history keep their attribution. `tools/export/real_dsp.py` keeps its attribution and stays as it is.
 
 ## §12 — Quality targets
 

@@ -1,30 +1,14 @@
-//! Chunked Apollo inference.
+//! Chunked inference for audio restore.
 //!
-//! This module ports the chunked restore algorithm of the stock Apollo
-//! `inference.py` (https://github.com/JusperLee/Apollo/blob/e84bcac/inference.py).
-//! Task 01 exported the model with the STFT and iSTFT inside the graph, so this
-//! module holds only the chunking, the overlap-add, and the model call. It holds
-//! no DSP.
-//!
-//! Portions of this file translate `resolve_chunking`, `chunk_starts`,
-//! `crossfade_weights`, and `run_model` from `inference.py` in Apollo
-//! (https://github.com/JusperLee/Apollo/blob/e84bcac/inference.py),
-//! by Kai Li, Yi Luo, and the Apollo contributors, licensed CC BY-SA 4.0
-//! (https://creativecommons.org/licenses/by-sa/4.0/). Changes: translated
-//! from Python to Rust, with batch size one, and the last segment stops at the
-//! file end instead of padding with silence. This file is licensed
-//! GPL-3.0-only under CC BY-SA 4.0 Section 3(b)(1).
-//!
-//! [`RestoreBackend`] is the file-level entry the pipeline calls. It takes one
-//! file's 44.1 kHz float channels, the settings, a progress callback, and a
-//! cancel flag. It returns the restored channels. [`OnnxBackend`] is the only
-//! production implementation. The engine runs one channel at a time to halve
-//! peak memory (Stack §C).
+//! This module turns duration settings into sample counts.
+//! It runs the model on one channel at a time in chunks.
+//! It pads each chunk, discards the pad, and blends overlaps.
+//! [`RestoreBackend`] is the file level entry the pipeline calls.
 //!
 //! The engine loads ONNX Runtime at run time from a library path the caller
 //! gives. [`init_runtime`] does that once per process, so the engine keeps the
-//! glibc 2.35 baseline of SRS §2. [`load_onnx_backend`] loads the model after
-//! the runtime is up.
+//! glibc 2.35 baseline of SRS section 2. [`load_onnx_backend`] loads the model
+//! after the runtime is up.
 
 pub mod chunk_budget;
 mod device;
