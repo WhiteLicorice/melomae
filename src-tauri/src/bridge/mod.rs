@@ -90,6 +90,11 @@ pub fn check_output_folder(path: &Path) -> Result<OutputFolderView, CommandError
     })
 }
 
+/// The text form of a path for views. The result is exact when the path
+/// holds valid Unicode. A path that is not valid Unicode becomes lossy
+/// text with replacement characters. This text is for display only. The
+/// bridge never opens a file by this text. It opens files by the path
+/// values that come from the page and from the store rows.
 fn display_path(path: &Path) -> String {
     match path.to_str() {
         Some(text) => text.to_string(),
@@ -1413,6 +1418,22 @@ mod tests {
         let resolved = resolve_model_path(&work.dir("exe"));
         std::env::remove_var("MELOMAE_MODEL");
         assert_eq!(resolved, overridden);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn display_path_is_exact_for_valid_utf8_and_lossy_otherwise() {
+        let valid = PathBuf::from("music").join("song.wav");
+        let shown = display_path(&valid);
+        assert_eq!(shown, valid.to_str().expect("valid utf8 path"));
+        assert!(!shown.contains('\u{FFFD}'));
+
+        let work = TempWorkspace::new("display-path");
+        let music = work.dir("music");
+        let original = non_unicode_wav_path(&music);
+        let shown = display_path(&original);
+        assert_eq!(shown, original.to_string_lossy().into_owned());
+        assert!(shown.contains('\u{FFFD}'));
     }
 
     #[cfg(any(windows, unix))]
