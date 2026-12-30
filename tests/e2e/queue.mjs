@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import {
   existsSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
   rmSync,
   statSync,
@@ -16,8 +18,11 @@ import { assertE2eBinary, assertWebView2MatchesDriver } from "./preflight.mjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
 
-const DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4446");
-const NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4447");
+const BASE_DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4446");
+const BASE_NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4447");
+let DRIVER_PORT = BASE_DRIVER_PORT;
+let NATIVE_PORT = BASE_NATIVE_PORT;
+let driverLaunchCount = 0;
 const HOST = "127.0.0.1";
 const APP_ID = "io.github.whitelicorice.melomae";
 const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
@@ -137,7 +142,7 @@ function readInstalledWebView2Version() {
   return result.status === 0 ? result.stdout.trim() || null : null;
 }
 
-async function waitForDriver(url, timeoutMs = 15000) {
+async function waitForDriver(url, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -285,6 +290,9 @@ conn.close()
 }
 
 function spawnDriver() {
+  DRIVER_PORT = BASE_DRIVER_PORT + driverLaunchCount * 2;
+  NATIVE_PORT = BASE_NATIVE_PORT + driverLaunchCount * 2;
+  driverLaunchCount += 1;
   return spawn(
     TAURI_DRIVER,
     [
@@ -326,7 +334,11 @@ async function run() {
   const outDir = join(WORK_DIR, "out");
   const cancelInDir = join(WORK_DIR, "in-cancel");
   const cancelOutDir = join(WORK_DIR, "out-cancel");
-  for (const d of [inDir, outDir, cancelInDir, cancelOutDir]) mkdirSync(d, { recursive: true });
+  const crashInDir = join(WORK_DIR, "in-crash");
+  const crashOutDir = join(WORK_DIR, "out-crash");
+  for (const d of [inDir, outDir, cancelInDir, cancelOutDir, crashInDir, crashOutDir]) {
+    mkdirSync(d, { recursive: true });
+  }
 
   // Short WAVs for completed restore-off batch
   for (let i = 1; i <= 3; i++) {
@@ -336,12 +348,18 @@ async function run() {
   for (let i = 1; i <= 3; i++) {
     writeSineWav(join(cancelInDir, `long-${i}.wav`), 120);
   }
+  // Crash-and-Continue batch: 1 short WAV finishes first, 3 medium Opus WAVs leave work waiting on kill
+  writeSineWav(join(crashInDir, "crash-1.wav"), 0.5);
+  for (let i = 2; i <= 4; i++) {
+    writeSineWav(join(crashInDir, `crash-${i}.wav`), 5);
+  }
 
   const measurements = {
     appBinary: APP_BINARY,
     e2eDataDir: E2E_DATA_DIR,
     restoreOffBatch: null,
     cancelAllTest: null,
+    continueAfterCrashTest: null,
     screenshots: [],
     virtual500RowsRendered: null,
   };
@@ -433,6 +451,9 @@ async function run() {
     await navToQueue(browser);
     const firstCancel = await browser.$(".queue-active-card button.btn-danger");
     await firstCancel.waitForClickable({ timeout: 10000 });
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await browser.saveScreenshot(join(SHOT_DIR, "queue-active-live-light-1100x720.png"));
     await firstCancel.click();
     await browser.waitUntil(
       async () => {
@@ -449,7 +470,7 @@ async function run() {
     await cancelAllBtn.click();
     const confirmDialog = await browser.$("[role='dialog']");
     await confirmDialog.waitForDisplayed({ timeout: 5000 });
-    const confirmBtn = await confirmDialog.$("//button[normalize-space(.)='Cancel all']");
+    const confirmBtn = await confirmDialog.$(".//button[normalize-space(.)='Cancel all']");
     await confirmBtn.click();
     await browser.waitUntil(
       async () => {
@@ -498,11 +519,11 @@ async function run() {
         // Also capture Details disclosure opened on the long error row
         await browser.setWindowSize(1100, 720);
         await sleep(150);
-        const summary = await browser.$("details.disclosure > summary");
-        await summary.click();
+        const detailsBtn = await browser.$("button[aria-expanded]");
+        await detailsBtn.click();
         await sleep(150);
         await browser.saveScreenshot(join(SHOT_DIR, "queue-mixed-error-open-light-1100x720.png"));
-        await summary.click();
+        await detailsBtn.click();
         await sleep(100);
       }
       await captureMatrix(browser, mode, measurements);
@@ -510,6 +531,296 @@ async function run() {
       browser = null;
       await stopProcessTree(driver);
       driver = null;
+      await sleep(500);
+    }
+
+    // 5. Recorded event streams in the real WebView2 window (serving compiled dist/ with a
+    //    recorded IPC replay stub so Tauri's non-writable __TAURI_INTERNALS__ lock is respected):
+    //    (a) active GPU restore job above the fixed-column list
+    //    (b) active job after GPU-to-CPU fallback ("CPU instead of GPU")
+    const distDir = join(repoRoot, "dist");
+    const makeReplayScript = (isFallback) => `
+<script>
+(() => {
+  const isFallback = ${isFallback ? "true" : "false"};
+  const activePath = isFallback
+    ? "D:\\\\Music\\\\Album\\\\04 - Live Session (Tape Master).mp3"
+    : "D:\\\\Music\\\\Album\\\\01 - Midnight Signal.mp3";
+  const longName = "D:\\\\Music\\\\VeryLongFolderNameThatGoesOnAndOn\\\\02_An_Extremely_Long_Audio_File_Name_To_Verify_Ellipsis_In_Its_Fixed_Column.mp3";
+  const longErr = "decode error: symphonia::core::errors::Error::DecodeError: invalid MPEG audio frame header at byte offset 0x0048A21F";
+  const jobs = [
+    { id: 1, inputPath: activePath, outputPath: "D:\\\\Out\\\\active.flac", restoreEnabled: true, state: "restoring", error: null, createdAt: 1700000001, verdict: "restore", settings: "chunk=20/1/1", provenance: null },
+    { id: 2, inputPath: longName, outputPath: null, restoreEnabled: true, state: "queued", error: null, createdAt: 1700000002, verdict: "restore", settings: null, provenance: null },
+    { id: 3, inputPath: "D:\\\\Music\\\\Finished Song.mp3", outputPath: "D:\\\\Out\\\\Finished Song.flac", restoreEnabled: true, state: "done", error: null, createdAt: 1700000003, verdict: "low-benefit", settings: "chunk=20/1/1", provenance: "melomae=0.1.0 model=apollo sha256=abc device=cpu chunk=20/1/1 date=2026-12-30T00:00:00Z" },
+    { id: 4, inputPath: "D:\\\\Music\\\\Broken Track.mp3", outputPath: null, restoreEnabled: true, state: "failed", error: longErr, createdAt: 1700000004, verdict: "restore", settings: null, provenance: null },
+    { id: 5, inputPath: "D:\\\\Music\\\\Cancelled Track.mp3", outputPath: null, restoreEnabled: true, state: "cancelled", error: null, createdAt: 1700000005, verdict: "suspect-lossless", settings: null, provenance: null }
+  ];
+  const triage = [
+    { path: activePath, sizeBytes: 4200000, modifiedAt: 1, container: "mp3", codec: "mp3", bitrateKbps: 128, sampleRateHz: 44100, bitDepth: null, durationSeconds: 242, spectralCutoffHz: 15800, verdict: "restore", reason: null, scannedAt: 1 }
+  ];
+  const cbs = new Map();
+  let nextCbId = 1;
+  const emitStream = (rawChannel) => {
+    const events = isFallback
+      ? [
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 2, chunks: 12, channel: 0, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 2, chunks: 12, channel: 0, etaSeconds: 1080 } } }
+        ]
+      : [
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 4, chunks: 12, channel: 0, etaSeconds: 312 } } }
+        ];
+    if (rawChannel && typeof rawChannel.onmessage === "function") {
+      events.forEach((env) => rawChannel.onmessage(env));
+      return;
+    }
+    const s = rawChannel && typeof rawChannel.toJSON === "function" ? rawChannel.toJSON() : String(rawChannel ?? "");
+    const m = /^__CHANNEL__:(\\d+)$/.exec(s);
+    const cb = m ? cbs.get(Number(m[1])) : null;
+    if (cb) events.forEach((env, idx) => cb({ index: idx, message: env }));
+  };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback(cb) {
+      const id = nextCbId++;
+      cbs.set(id, cb);
+      return id;
+    },
+    unregisterCallback(id) {
+      cbs.delete(id);
+    },
+    convertFileSrc(path) {
+      return path;
+    },
+    async invoke(cmd, args) {
+      if (cmd === "get_app_state") {
+        return {
+          processStartId: 100,
+          recovery: null,
+          recoveryPending: false,
+          pendingJobs: [],
+          running: [{ kind: "batch", attemptId: 10, lastSeq: isFallback ? 2 : 1 }],
+          settings: { outputFolder: "D:\\\\Out", outputFormat: "flac", restoreDefault: true, device: "auto", volumeMatching: true, invalidKeys: [] },
+          device: { configured: "auto", gpuAvailable: true },
+          model: { state: "ready", path: "apollo.onnx", expectedSha256: "pin", actualSha256: "pin" },
+          cuda: { consent: "accepted", agreements: [], installed: true, libDir: "C:\\\\cuda" }
+        };
+      }
+      if (cmd === "list_jobs") return jobs;
+      if (cmd === "list_triage_items") return triage;
+      if (cmd === "attach_batch") {
+        setTimeout(() => emitStream(args?.onEvent), 50);
+        return 10;
+      }
+      return null;
+    }
+  };
+})();
+</script>`;
+    const indexHtml = readFileSync(join(distDir, "index.html"), "utf8");
+    const mimeFor = (p) =>
+      p.endsWith(".js")
+        ? "application/javascript; charset=utf-8"
+        : p.endsWith(".css")
+          ? "text/css; charset=utf-8"
+          : p.endsWith(".svg")
+            ? "image/svg+xml"
+            : "application/octet-stream";
+
+    for (const scene of ["active-gpu", "active-fallback"]) {
+      const isFallback = scene === "active-fallback";
+      const server = createServer((req, res) => {
+        const reqPath = (req.url ?? "/").split("?")[0];
+        if (reqPath === "/" || reqPath === "/index.html") {
+          const html = indexHtml.replace("</head>", `${makeReplayScript(isFallback)}</head>`);
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(html);
+          return;
+        }
+        const safeRel = reqPath.replace(/^\/+/, "");
+        const filePath = join(distDir, safeRel);
+        if (existsSync(filePath)) {
+          res.writeHead(200, { "content-type": mimeFor(filePath) });
+          res.end(readFileSync(filePath));
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+      await new Promise((resolvePromise) => server.listen(0, HOST, resolvePromise));
+      const { port } = server.address();
+
+      const edgePort = BASE_DRIVER_PORT + driverLaunchCount * 2;
+      driverLaunchCount += 1;
+      const edgeDriver = spawn(NATIVE_DRIVER, [`--port=${edgePort}`], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+      await waitForDriver(`http://${HOST}:${edgePort}`);
+      const edgeBrowser = await remote({
+        hostname: HOST,
+        port: edgePort,
+        path: "/",
+        logLevel: "error",
+        capabilities: {
+          browserName: "MicrosoftEdge",
+          "ms:edgeOptions": {
+            args: ["--headless=new", "--disable-gpu", "--window-size=1100,720"],
+          },
+        },
+      });
+      try {
+        await edgeBrowser.setWindowSize(1100, 720);
+        await edgeBrowser.url(`http://${HOST}:${port}/#/queue`);
+        await edgeBrowser.waitUntil(
+          async () => (await edgeBrowser.$(".queue-active-card")).isDisplayed(),
+          { timeout: 10000, timeoutMsg: `Active job card did not appear for ${scene}` },
+        );
+        await edgeBrowser.waitUntil(
+          async () => {
+            const text = await edgeBrowser.$(".queue-active-card").getText();
+            return isFallback ? text.includes("CPU instead of GPU") : text.includes("4 / 12");
+          },
+          { timeout: 10000, timeoutMsg: `Recorded stream did not render for ${scene}` },
+        );
+        for (const theme of ["light", "dark"]) {
+          let themeOk = false;
+          for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+            const res = await fetch(
+              `http://${HOST}:${edgePort}/session/${edgeBrowser.sessionId}/${endpoint}`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({
+                  cmd: "Emulation.setEmulatedMedia",
+                  params: { features: [{ name: "prefers-color-scheme", value: theme }] },
+                }),
+              },
+            );
+            if (res.ok) {
+              themeOk = true;
+              break;
+            }
+          }
+          if (!themeOk) throw new Error(`Failed to set Edge color scheme ${theme}`);
+          await sleep(200);
+          const layout = await edgeBrowser.execute(() => ({
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+            activeCardText: document.querySelector(".queue-active-card")?.textContent ?? "",
+          }));
+          if (layout.scrollWidth > layout.clientWidth) {
+            throw new Error(`Horizontal overflow in queue-${scene}-${theme}-1100x720`);
+          }
+          const file = join(SHOT_DIR, `queue-${scene}-${theme}-1100x720.png`);
+          await edgeBrowser.saveScreenshot(file);
+          measurements.screenshots.push({ label: scene, theme, size: "1100x720", layout, file });
+        }
+      } finally {
+        server.close();
+        try {
+          await edgeBrowser.deleteSession();
+        } catch {
+          // Already closed.
+        }
+        await stopProcessTree(edgeDriver);
+      }
+    }
+
+    // 6. Crash mid-batch (restore off) -> restart -> Continue -> verify outputs
+    if (existsSync(E2E_DATA_DIR)) rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+    mkdirSync(E2E_DATA_DIR, { recursive: true });
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+    browser = await startSession();
+    await waitForFile(dbPath);
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000 },
+    );
+    await browser.execute(
+      async (folder, rootDir, files) => {
+        await window.__TAURI_INTERNALS__.invoke("set_settings", {
+          patch: { outputFolder: folder, outputFormat: "opus" },
+        });
+        const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
+        await window.__TAURI_INTERNALS__.invoke("start_batch", {
+          items: files.map((inputPath) => ({
+            inputRoot: rootDir,
+            inputPath,
+            restoreEnabled: false,
+          })),
+          onEvent: `__CHANNEL__:${id}`,
+        });
+      },
+      crashOutDir,
+      crashInDir,
+      [1, 2, 3, 4].map((i) => join(crashInDir, `crash-${i}.wav`)),
+    );
+    await browser.waitUntil(
+      async () => {
+        const jobs = await browser.execute(async () =>
+          window.__TAURI_INTERNALS__.invoke("list_jobs"),
+        );
+        const first = jobs.find((j) => j.inputPath.endsWith("crash-1.wav"));
+        const remaining = jobs.filter((j) => !j.inputPath.endsWith("crash-1.wav"));
+        return first?.state === "done" && remaining.some((j) => j.state !== "done");
+      },
+      { timeout: 30000, timeoutMsg: "First job did not finish before simulated crash" },
+    );
+    const firstOutPath = listFilesRecursive(crashOutDir).find((p) => p.includes("crash-1."));
+    if (!firstOutPath) {
+      throw new Error("Expected crash-1 output file to exist before simulated crash");
+    }
+    const beforeStat = statSync(firstOutPath);
+    // Simulate closing/crashing the app mid-batch (kills driver and melomae.exe tree).
+    await stopProcessTree(driver);
+    browser = null;
+    driver = null;
+    await sleep(300);
+
+    // Restart against the same DB and press Continue.
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+    browser = await startSession();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000 },
+    );
+    await navToQueue(browser);
+    const continueBtn = await browser.$("//button[normalize-space(.)='Continue']");
+    await continueBtn.waitForClickable({ timeout: 10000 });
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await browser.saveScreenshot(join(SHOT_DIR, "queue-continue-light-1100x720.png"));
+    await continueBtn.click();
+    await browser.waitUntil(
+      async () => {
+        const jobs = await browser.execute(async () =>
+          window.__TAURI_INTERNALS__.invoke("list_jobs"),
+        );
+        return jobs.length === 4 && jobs.every((j) => j.state === "done");
+      },
+      { timeout: 120000, timeoutMsg: "Continued batch did not finish all 4 jobs" },
+    );
+    const crashOutFiles = listFilesRecursive(crashOutDir);
+    const afterStat = statSync(firstOutPath);
+    const uniqueNames = new Set(crashOutFiles.map((p) => p.toLowerCase()));
+    measurements.continueAfterCrashTest = {
+      outFilesCount: crashOutFiles.length,
+      uniqueCount: uniqueNames.size,
+      firstOutPath,
+      firstSizeBefore: beforeStat.size,
+      firstSizeAfter: afterStat.size,
+      firstMtimeBefore: beforeStat.mtimeMs,
+      firstMtimeAfter: afterStat.mtimeMs,
+      outFiles: crashOutFiles,
+    };
+    if (crashOutFiles.length !== 4 || uniqueNames.size !== 4) {
+      throw new Error(`Expected 4 unique output files after Continue, got: ${crashOutFiles.join(", ")}`);
+    }
+    if (beforeStat.size !== afterStat.size || beforeStat.mtimeMs !== afterStat.mtimeMs) {
+      throw new Error(
+        `Finished output crash-1 was rewritten after Continue: before=(${beforeStat.size}, ${beforeStat.mtimeMs}) after=(${afterStat.size}, ${afterStat.mtimeMs})`,
+      );
     }
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");

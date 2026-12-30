@@ -154,18 +154,20 @@ function setupInvoke(opts: {
   triage?: TriageView[];
   cancelJob?: (jobId: number) => Promise<null>;
   cancelBatch?: () => Promise<null>;
+  resumeBatch?: () => Promise<{ attemptId: number }>;
   retryJob?: (jobId: number) => Promise<{ attemptId: number; oldJobId: number }>;
   attachBatch?: () => Promise<number | null>;
 }) {
   const jobsRef = { current: opts.jobs ?? [] };
+  const appStateRef = { current: opts.appState ?? makeAppState() };
   invokeMock.mockImplementation((command: string, args?: Record<string, unknown>) => {
-    if (command === "get_app_state") return Promise.resolve(opts.appState ?? makeAppState());
+    if (command === "get_app_state") return Promise.resolve(appStateRef.current);
     if (command === "list_jobs") return Promise.resolve(jobsRef.current);
     if (command === "list_triage_items") return Promise.resolve(opts.triage ?? []);
     if (command === "attach_batch") {
       return opts.attachBatch
         ? opts.attachBatch()
-        : Promise.resolve(opts.appState?.running[0]?.attemptId ?? null);
+        : Promise.resolve(appStateRef.current.running[0]?.attemptId ?? null);
     }
     if (command === "cancel_job") {
       return opts.cancelJob
@@ -174,6 +176,18 @@ function setupInvoke(opts: {
     }
     if (command === "cancel_batch") {
       return opts.cancelBatch ? opts.cancelBatch() : Promise.resolve(null);
+    }
+    if (command === "resume_batch") {
+      if (opts.resumeBatch) {
+        return opts.resumeBatch().then((ack) => {
+          appStateRef.current = makeAppState({
+            ...appStateRef.current,
+            running: [{ kind: "batch", attemptId: ack.attemptId, lastSeq: 0 }],
+          });
+          return ack;
+        });
+      }
+      return Promise.resolve({ attemptId: 77 });
     }
     if (command === "retry_job") {
       return opts.retryJob
@@ -314,7 +328,9 @@ describe("QueueScreen", () => {
     });
 
     // Polite live region announces stage change, never chunk counts.
-    expect(live?.textContent).toMatch(/Restoring/);
+    await waitFor(() => {
+      expect(live?.textContent).toMatch(/Restoring/);
+    });
     expect(live?.textContent).not.toMatch(/4 \/ 12|33%/);
 
     // Another chunk must not change the live region text.
@@ -345,7 +361,15 @@ describe("QueueScreen", () => {
     act(() => {
       ch.onmessage?.(progressEvent(10, 7, 6, "done"));
     });
-    await waitFor(() => expect(screen.getByText("Done")).toBeInTheDocument());
+    await waitFor(() => {
+      const row = screen.getByLabelText("track-01.mp3");
+      expect(within(row).getByText("Done")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Done\s*1/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Waiting/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Failed/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Cancelled/i })).not.toBeInTheDocument();
+    });
   });
 
   it("handles a restore-off job without a restoring stage or GPU chip", async () => {
@@ -490,9 +514,10 @@ describe("QueueScreen", () => {
       plainMsg.compareDocumentPosition(retryBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
-    const details = screen.getByText("Details").closest("details");
-    expect(details).not.toHaveAttribute("open");
-    fireEvent.click(screen.getByText("Details"));
+    const detailsBtn = screen.getByRole("button", { name: "Details" });
+    expect(detailsBtn).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(detailsBtn);
+    expect(detailsBtn).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText(/symphonia malformed packet 0xdead/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
@@ -605,8 +630,14 @@ describe("QueueScreen", () => {
 
     expect(await screen.findByText("one.mp3")).toBeInTheDocument();
 
-    // Filter chips show counts.
+    // Filter chips show counts; zero-count chips hide when the queue is non-empty.
     const failedChip = screen.getByRole("button", { name: /Failed\s*1/i });
+    const cancelledRow = screen.getByLabelText("five.mp3");
+    expect(within(cancelledRow).queryByRole("button", { name: "Open location" })).not.toBeInTheDocument();
+    const failedRow = screen.getByLabelText("four.mp3");
+    expect(within(failedRow).getByRole("button", { name: "Retry" }).className).toBe(
+      within(cancelledRow).getByRole("button", { name: "Retry" }).className,
+    );
     fireEvent.click(failedChip);
     expect(screen.getByText("four.mp3")).toBeInTheDocument();
     expect(screen.queryByText("two.mp3")).not.toBeInTheDocument();
@@ -627,6 +658,49 @@ describe("QueueScreen", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel all" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("cancel_batch", undefined, undefined);
+    });
+  });
+
+  it("shows Continue when jobs wait after restart, shows errors, and hides Continue once running", async () => {
+    let calls = 0;
+    const resumeSpy = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw {
+          code: "model_missing",
+          message: "The restore model is missing.",
+          detail: "apollo.onnx not found at D:\\models\\apollo.onnx",
+        };
+      }
+      return { attemptId: 42 };
+    });
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\a.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\b.mp3", state: "queued" }),
+      ],
+      resumeBatch: resumeSpy,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    expect(screen.getByRole("button", { name: "Cancel all" })).toBeEnabled();
+
+    // First click fails (e.g. missing model): show error and keep Continue visible.
+    fireEvent.click(continueBtn);
+    expect(await screen.findByText("The restore model is missing.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeInTheDocument();
+
+    // Second click succeeds: batch starts running and Continue disappears.
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(resumeSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
     });
   });
 

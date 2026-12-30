@@ -71,14 +71,15 @@ export function ActiveJobCard({
           </div>
         </div>
         <div className="queue-active-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={!item.hasOutput}
-            onClick={() => onOpenLocation(item.id)}
-          >
-            Open location
-          </button>
+          {item.hasOutput ? (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onOpenLocation(item.id)}
+            >
+              Open location
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn-danger"

@@ -64,6 +64,13 @@
   border-color: var(--color-accent);
 }
 
+.queue-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  flex: 0 0 auto;
+}
+
 .queue-cancel-all {
   flex: 0 0 auto;
 }
@@ -172,7 +179,7 @@
 
 .queue-list-viewport {
   position: relative;
-  height: min(60vh, 520px);
+  max-height: calc(100vh - 150px);
   overflow-y: auto;
   overflow-x: hidden;
   border: 1px solid var(--color-border);
@@ -193,13 +200,24 @@
 }
 
 .queue-row {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-xs);
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) 104px 148px 140px 144px;
+  grid-template-areas:
+    "name status device verdict actions"
+    "message message message message actions"
+    "details details details details details";
+  align-items: center;
+  column-gap: var(--space-xs);
+  row-gap: var(--space-2xs);
+  min-height: 52px;
   padding: var(--space-xs) var(--space-sm);
   background-color: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
   min-width: 0;
+}
+
+.queue-row[data-last-row="true"] {
+  border-bottom: none;
 }
 
 .queue-row-waiting {
@@ -210,25 +228,8 @@
   border-left: 2px solid var(--color-danger);
 }
 
-.queue-row-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-xs) var(--space-sm);
-  min-width: 0;
-}
-
-.queue-row-primary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-xs) var(--space-sm);
-  min-width: 0;
-  flex: 1 1 220px;
-}
-
 .queue-row-name {
+  grid-area: name;
   font-size: var(--text-body-size);
   font-weight: 500;
   line-height: var(--text-body-line);
@@ -237,7 +238,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
-  max-width: 100%;
 }
 
 .queue-row-waiting .queue-row-name {
@@ -245,27 +245,63 @@
   color: var(--color-ink-muted);
 }
 
-.queue-row-meta {
+.queue-row-meta-group {
+  display: contents;
+}
+
+.queue-row-col {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-xs);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.queue-row-col-status {
+  grid-area: status;
+}
+
+.queue-row-col-device {
+  grid-area: device;
+}
+
+.queue-row-col-verdict {
+  grid-area: verdict;
+}
+
+.queue-verdict-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   min-width: 0;
 }
 
-.queue-row-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-xs);
-  flex: 0 0 auto;
-}
-
-.queue-row-error-block {
+.queue-row-message {
+  grid-area: message;
   display: flex;
   flex-direction: column;
   gap: var(--space-2xs);
   min-width: 0;
+}
+
+.queue-row-notes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.queue-row-actions {
+  grid-area: actions;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-xs);
+  align-self: center;
+  white-space: nowrap;
+}
+
+.queue-row-failed .queue-row-actions {
+  align-self: start;
 }
 
 .queue-error-msg {
@@ -273,11 +309,13 @@
   overflow-wrap: anywhere;
 }
 
-.queue-row-error-actions {
+.queue-row-details {
+  grid-area: details;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  flex-direction: column;
   gap: var(--space-xs);
+  padding-top: var(--space-2xs);
+  min-width: 0;
 }
 
 .queue-inline-error {
@@ -285,4 +323,50 @@
   font-size: var(--text-body-size);
   color: var(--color-danger);
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 980px) {
+  .queue-header-left {
+    display: contents;
+  }
+
+  .queue-header .screen-title {
+    order: 1;
+  }
+
+  .queue-header-actions {
+    order: 2;
+  }
+
+  .queue-chip-group {
+    order: 3;
+    flex: 1 0 100%;
+  }
+
+  .queue-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name actions"
+      "meta meta"
+      "message message"
+      "details details";
+    min-height: 0;
+  }
+
+  .queue-row-meta-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-xs);
+    grid-area: meta;
+    min-width: 0;
+  }
+
+  .queue-row-col {
+    overflow: visible;
+  }
+
+  .queue-row-actions {
+    align-self: center;
+  }
 }

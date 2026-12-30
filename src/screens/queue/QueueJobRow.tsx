@@ -6,6 +6,7 @@ import { verdictDisplay, type QueueJobItem } from "./queueModel";
 
 interface QueueJobRowProps {
   item: QueueJobItem;
+  isLast?: boolean;
   onCancel: (jobId: number) => void;
   onRetry: (jobId: number) => void;
   onOpenLocation: (jobId: number) => void;
@@ -14,15 +15,18 @@ interface QueueJobRowProps {
 
 export function QueueJobRow({
   item,
+  isLast = false,
   onCancel,
   onRetry,
   onOpenLocation,
   locationError,
 }: QueueJobRowProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
   const technicalDetail = item.errorDetail ?? fallbackDetail;
+  const detailsId = `queue-details-${item.id}`;
 
   const handleCopy = () => {
     if (!technicalDetail || !navigator.clipboard?.writeText) {
@@ -37,6 +41,11 @@ export function QueueJobRow({
   const isFailed = item.bucket === "failed";
   const isWaiting = item.bucket === "waiting";
   const isCancelled = item.bucket === "cancelled";
+  const hasSecondary =
+    (isFailed && Boolean(item.errorMessage)) ||
+    item.clamped > 0 ||
+    item.unsupportedFields.length > 0 ||
+    Boolean(locationError);
 
   return (
     <article
@@ -49,132 +58,133 @@ export function QueueJobRow({
       }
       data-job-id={item.id}
       data-virtual-job=""
+      data-last-row={isLast ? "true" : undefined}
       tabIndex={-1}
       aria-label={item.fileName}
     >
-      <div className="queue-row-main">
-        <div className="queue-row-primary">
-          <span className="queue-row-name" title={item.fileName}>
-            {item.fileName}
-          </span>
-          <div className="queue-row-meta">
-            {isCancelled ? (
-              <span className="status-chip status-chip-muted">
-                <span aria-hidden="true">⊘</span> {item.stageLabel}
-              </span>
-            ) : (
-              <StatusChip tone={item.tone} shape={item.shape} label={item.stageLabel} />
-            )}
-            {item.deviceChip && !isWaiting ? (
-              <StatusChip
-                tone={item.deviceChip.tone}
-                shape={item.deviceChip.shape}
-                label={item.deviceChip.label}
-              />
-            ) : null}
-            {item.formatLabel ? (
-              <span className="queue-meta-text tabular">{item.formatLabel}</span>
-            ) : null}
-            {verdict ? (
-              <span className="queue-meta-text">
-                <span aria-hidden="true">{verdict.shape}</span> {verdict.label}
-              </span>
-            ) : null}
-            {item.clamped > 0 ? (
-              <span className="label-with-tip">
-                <StatusChip
-                  tone="warn"
-                  shape="triangle"
-                  label={`${item.clamped.toLocaleString()} clamped`}
-                />
-                <HelpTip
-                  id={`tip-clamped-${item.id}`}
-                  label="Clamped samples"
-                  text="Samples outside ±1.0 were limited to fit the integer output format."
-                />
-              </span>
-            ) : null}
-            {item.unsupportedFields.length > 0 ? (
-              <span className="label-with-tip">
-                <StatusChip
-                  tone="warn"
-                  shape="triangle"
-                  label={`${item.unsupportedFields.length} tag fields`}
-                />
-                <HelpTip
-                  id={`tip-tags-${item.id}`}
-                  label="Unsupported tag fields"
-                  text={`Output format cannot store: ${item.unsupportedFields.join(", ")}.`}
-                />
-              </span>
-            ) : null}
-          </div>
+      <span className="queue-row-name" title={item.fileName}>
+        {item.fileName}
+      </span>
+
+      <div className="queue-row-meta-group">
+        <div className="queue-row-col queue-row-col-status">
+          {isCancelled ? (
+            <span className="status-chip status-chip-muted">
+              <span aria-hidden="true">⊘</span> {item.stageLabel}
+            </span>
+          ) : (
+            <StatusChip tone={item.tone} shape={item.shape} label={item.stageLabel} />
+          )}
         </div>
 
-        <div className="queue-row-actions">
-          {isCancelled ? (
-            <button type="button" className="btn" onClick={() => onRetry(item.id)}>
-              Retry
-            </button>
+        <div className="queue-row-col queue-row-col-device">
+          {item.deviceChip && !isWaiting ? (
+            <StatusChip
+              tone={item.deviceChip.tone}
+              shape={item.deviceChip.shape}
+              label={item.deviceChip.label}
+            />
           ) : null}
-          {isWaiting ? (
-            <button type="button" className="btn" onClick={() => onCancel(item.id)}>
-              Cancel
-            </button>
-          ) : null}
-          {!isWaiting && !isFailed ? (
-            <button
-              type="button"
-              className="btn"
-              disabled={!item.hasOutput}
-              onClick={() => onOpenLocation(item.id)}
-            >
-              Open location
-            </button>
+        </div>
+
+        <div className="queue-row-col queue-row-col-verdict">
+          {verdict ? (
+            <span className="queue-meta-text queue-verdict-text" title={verdict.label}>
+              <span aria-hidden="true">{verdict.shape}</span> {verdict.label}
+            </span>
           ) : null}
         </div>
       </div>
 
-      {isFailed && item.errorMessage ? (
-        <div className="queue-row-error-block">
-          <p className="body-text queue-error-msg" role="alert">
-            {item.errorMessage}
-          </p>
-          <div className="queue-row-error-actions">
-            <button type="button" className="btn btn-primary" onClick={() => onRetry(item.id)}>
-              Retry
-            </button>
-            {technicalDetail ? (
-              <details className="disclosure">
-                <summary className="disclosure-summary">Details</summary>
-                <pre className="detail-pre mono">{technicalDetail}</pre>
-                <div>
-                  <button type="button" className="btn" onClick={handleCopy}>
-                    {copied ? "Copied" : "Copy"}
-                  </button>
-                </div>
-              </details>
-            ) : null}
-          </div>
+      {hasSecondary ? (
+        <div className="queue-row-message">
+          {isFailed && item.errorMessage ? (
+            <p className="body-text queue-error-msg" role="alert">
+              {item.errorMessage}
+            </p>
+          ) : null}
+          {item.clamped > 0 || item.unsupportedFields.length > 0 ? (
+            <div className="queue-row-notes">
+              {item.clamped > 0 ? (
+                <span className="label-with-tip">
+                  <StatusChip
+                    tone="warn"
+                    shape="triangle"
+                    label={`${item.clamped.toLocaleString()} clamped`}
+                  />
+                  <HelpTip
+                    id={`tip-clamped-${item.id}`}
+                    label="Clamped samples"
+                    text="Samples outside ±1.0 were limited to fit the integer output format."
+                  />
+                </span>
+              ) : null}
+              {item.unsupportedFields.length > 0 ? (
+                <span className="label-with-tip">
+                  <StatusChip
+                    tone="warn"
+                    shape="triangle"
+                    label={`${item.unsupportedFields.length} tag fields`}
+                  />
+                  <HelpTip
+                    id={`tip-tags-${item.id}`}
+                    label="Unsupported tag fields"
+                    text={`Output format cannot store: ${item.unsupportedFields.join(", ")}.`}
+                  />
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {locationError ? (
+            <p className="queue-inline-error" role="alert">
+              {locationError}
+            </p>
+          ) : null}
         </div>
       ) : null}
 
-      {!isFailed && fallbackDetail ? (
-        <details className="disclosure">
-          <summary className="disclosure-summary">Details</summary>
-          <pre className="detail-pre mono">{fallbackDetail}</pre>
+      <div className="queue-row-actions">
+        {isCancelled || isFailed ? (
+          <button type="button" className="btn" onClick={() => onRetry(item.id)}>
+            Retry
+          </button>
+        ) : null}
+        {isWaiting ? (
+          <button type="button" className="btn" onClick={() => onCancel(item.id)}>
+            Cancel
+          </button>
+        ) : null}
+        {item.bucket === "done" && item.hasOutput ? (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => onOpenLocation(item.id)}
+          >
+            Open location
+          </button>
+        ) : null}
+        {technicalDetail ? (
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={detailsOpen}
+            aria-controls={detailsId}
+            onClick={() => setDetailsOpen((open) => !open)}
+          >
+            Details
+          </button>
+        ) : null}
+      </div>
+
+      {detailsOpen && technicalDetail ? (
+        <div id={detailsId} className="queue-row-details" role="region" aria-label="Technical details">
+          <pre className="detail-pre mono">{technicalDetail}</pre>
           <div>
             <button type="button" className="btn" onClick={handleCopy}>
               {copied ? "Copied" : "Copy"}
             </button>
           </div>
-        </details>
-      ) : null}
-
-      {locationError ? (
-        <p className="queue-inline-error" role="alert">
-          {locationError}
-        </p>
+        </div>
       ) : null}
     </article>
   );

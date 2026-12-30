@@ -25,7 +25,7 @@ interface FilterChipSpec {
 }
 
 const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
-  { bucket: "active", label: "Active", shape: "◌", countKey: "active" },
+  { bucket: "active", label: "Active", shape: "◉", countKey: "active" },
   { bucket: "waiting", label: "Waiting", shape: "○", countKey: "waiting" },
   { bucket: "done", label: "Done", shape: "●", countKey: "done" },
   { bucket: "failed", label: "Failed", shape: "✕", countKey: "failed" },
@@ -52,8 +52,10 @@ export function QueueScreen() {
     triageItems,
     triageError,
     navigate,
+    refresh,
     refreshJobs,
     refreshTriage,
+    resumeBatch,
     retryJob,
     attachBatch,
   } = useApp();
@@ -235,7 +237,7 @@ export function QueueScreen() {
     count: listItems.length,
     getScrollElement: () => scrollEl,
     getItemKey: (index) => listItems[index]?.id ?? index,
-    estimateSize: (index) => (listItems[index]?.bucket === "failed" ? 124 : 52),
+    estimateSize: (index) => (listItems[index]?.bucket === "failed" ? 96 : 52),
     overscan: 6,
     initialRect: { width: 800, height: 480 },
   });
@@ -309,6 +311,18 @@ export function QueueScreen() {
     [retryJob, refreshJobs],
   );
 
+  const handleContinue = useCallback(async () => {
+    setBannerError(null);
+    try {
+      await resumeBatch();
+      await refresh();
+    } catch (caught: unknown) {
+      if (isCommandError(caught)) {
+        setBannerError(caught);
+      }
+    }
+  }, [resumeBatch, refresh]);
+
   const handleReconnect = useCallback(async () => {
     setBannerError(null);
     const now = Date.now();
@@ -347,7 +361,12 @@ export function QueueScreen() {
   }, []);
 
   const hasCancellable = counts.active + counts.waiting > 0;
+  const canContinue = counts.waiting > 0 && !batchRunning;
   const visibleError = bannerError ?? jobsError ?? triageError;
+  const visibleChips =
+    items.length === 0
+      ? FILTER_CHIPS
+      : FILTER_CHIPS.filter((chip) => counts[chip.countKey] > 0 || filter === chip.bucket);
 
   return (
     <section className="screen queue-screen" aria-labelledby="heading-queue">
@@ -357,7 +376,7 @@ export function QueueScreen() {
             Queue
           </h1>
           <div className="queue-chip-group" role="group" aria-label="Job filters">
-            {FILTER_CHIPS.map((chip) => {
+            {visibleChips.map((chip) => {
               const selected = filter === chip.bucket;
               const count = counts[chip.countKey];
               return (
@@ -378,14 +397,25 @@ export function QueueScreen() {
             })}
           </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-danger queue-cancel-all"
-          disabled={!hasCancellable}
-          onClick={() => setConfirmCancelAll(true)}
-        >
-          Cancel all
-        </button>
+        <div className="queue-header-actions">
+          {canContinue ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleContinue()}
+            >
+              Continue
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-danger queue-cancel-all"
+            disabled={!hasCancellable}
+            onClick={() => setConfirmCancelAll(true)}
+          >
+            Cancel all
+          </button>
+        </div>
       </header>
 
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -458,6 +488,7 @@ export function QueueScreen() {
                     >
                       <QueueJobRow
                         item={item}
+                        isLast={virtualRow.index === listItems.length - 1}
                         onCancel={(id) => void handleCancelJob(id)}
                         onRetry={(id) => void handleRetry(id)}
                         onOpenLocation={(id) => void handleOpenLocation(id)}
