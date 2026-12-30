@@ -365,7 +365,7 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     let channels = audio.channel_count();
     // The fallback resets this clock. The CPU run then starts its chunk count and its
     // elapsed basis again, so the caller can show a fresh ETA for the CPU run.
-    let started = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+    let started = std::cell::Cell::new(Instant::now());
     let mut progress = |report: RestoreProgress| {
         // One line per temporal chunk. The channels run one after the other, so the chunk is
         // reported when its last channel starts.

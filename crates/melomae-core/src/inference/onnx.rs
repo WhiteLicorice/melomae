@@ -261,7 +261,9 @@ fn model_error(error: impl std::fmt::Display) -> InferenceError {
 /// ONNX Runtime 1.31.1 has no out-of-memory error code. A forced CUDA allocation
 /// failure on a 6 GB GPU returned `GenericFailure` with the BFC arena text
 /// `Failed to allocate memory for requested buffer of size ...` (measured
-/// 2026-12-30). An allocation failure under `ExecutionProviderFailure` takes
+/// 2026-12-30). The plain text `out of memory` was only read in the CUDA
+/// runtime library text. No run here produced it. An allocation failure under
+/// `ExecutionProviderFailure` takes
 /// the same path. Every other run failure is a plain run error. Both kinds
 /// fall back to the CPU after a GPU attempt, and neither loops after a CPU
 /// attempt.
@@ -304,11 +306,12 @@ fn classify_load_error(
     InferenceError::ProviderStart(message.to_owned())
 }
 
-/// Whether the message carries the measured BFC arena allocation text.
+/// Whether the message carries an allocation failure text. The BFC arena
+/// text was measured in a forced failure. The plain `out of memory` text was
+/// only read in the CUDA runtime library.
 fn allocation_failed(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("failed to allocate memory")
+    let lower = message.to_ascii_lowercase();
+    lower.contains("failed to allocate memory") || lower.contains("out of memory")
 }
 
 /// Whether the code can carry a provider allocation or execution failure.
@@ -392,6 +395,28 @@ mod tests {
     #[test]
     fn an_allocation_text_under_an_unrelated_code_stays_a_run_error() {
         let error = classify_run_error(ort::error::ErrorCode::InvalidArgument, CUDA_OOM_MESSAGE);
+        assert!(matches!(error, InferenceError::Run(_)), "got: {error}");
+    }
+
+    #[test]
+    fn a_cuda_out_of_memory_text_is_out_of_memory() {
+        let error = classify_run_error(
+            ort::error::ErrorCode::GenericFailure,
+            "CUDA failure 2: out of memory",
+        );
+        assert!(
+            matches!(error, InferenceError::OutOfMemory(_)),
+            "got: {error}"
+        );
+        assert!(error.falls_back_to_cpu());
+    }
+
+    #[test]
+    fn an_out_of_memory_text_under_an_unrelated_code_stays_a_run_error() {
+        let error = classify_run_error(
+            ort::error::ErrorCode::InvalidArgument,
+            "CUDA failure 2: out of memory",
+        );
         assert!(matches!(error, InferenceError::Run(_)), "got: {error}");
     }
 

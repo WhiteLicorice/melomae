@@ -2,8 +2,9 @@
 //!
 //! The device has three values: [`Device::Auto`], [`Device::Cpu`], and [`Device::Gpu`].
 //! [`restore_on_device`] runs the job on the requested device. When the GPU provider fails
-//! to start, fails during inference, or runs out of memory, it runs the job again on the
-//! CPU and reports the fallback to the caller, which tells the user (SRS §6.3).
+//! to start, fails during inference, runs out of memory, or returns a non-finite output,
+//! it runs the job again on the CPU and reports the fallback to the caller, which tells
+//! the user (SRS §6.3).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -77,16 +78,18 @@ pub struct DeviceReport {
 ///
 /// The function tries the GPU first for [`Device::Gpu`], and for
 /// [`Device::Auto`] only when [`BackendOpener::gpu_available`] is true. When the
-/// GPU path fails to start, fails during inference, or runs out of memory, the
-/// function runs the job again on the CPU, reports the fallback to
-/// `on_fallback`, and returns a [`DeviceReport`] whose `device` is
-/// [`Device::Cpu`]. The GPU backend drops before the CPU settings are chosen,
-/// so the CPU chooser reads the memory the GPU session freed. A cancel that
-/// lands during a run stays a cancel: the function never falls back after a
-/// cancel, and a run error that races a cancel returns
-/// [`RestoreOutcome::Cancelled`]. Every other error is returned unchanged,
-/// and the CPU does not run. The CPU runs at most once, so a CPU failure
-/// stays a job error and never loops.
+/// GPU path fails to start, fails during inference, runs out of memory, or
+/// returns a non-finite output, the function runs the job again on the CPU,
+/// reports the fallback to `on_fallback`, and returns a [`DeviceReport`]
+/// whose `device` is [`Device::Cpu`]. The GPU backend drops before the CPU
+/// settings are chosen, so the CPU chooser reads the memory the GPU session
+/// freed. A cancel that lands during a run stays a cancel: the function
+/// never falls back after a cancel, and a run error that races a cancel
+/// returns [`RestoreOutcome::Cancelled`]. Every other error is returned
+/// unchanged, and the CPU does not run. The CPU runs at most once. When the
+/// CPU retry also fails, the function returns
+/// [`BothFailed`](InferenceError::BothFailed), which names the GPU reason
+/// and the CPU reason with both kinds readable.
 ///
 /// `settings_for` chooses the settings for the device that will run, so a GPU
 /// run can use a GPU-sized chunk and a fallback can use a CPU-sized chunk. It is
@@ -141,7 +144,12 @@ pub fn restore_on_device(
                 ) {
                     Ok(outcome) => outcome,
                     Err(_error) if cancel.load(Ordering::Relaxed) => RestoreOutcome::Cancelled,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(InferenceError::BothFailed {
+                            gpu: Box::new(fallback.reason.clone()),
+                            cpu: Box::new(error),
+                        });
+                    }
                 };
                 return Ok(DeviceReport {
                     outcome,
@@ -247,6 +255,7 @@ mod tests {
         gpu_progress: Vec<RestoreProgress>,
         cpu_progress: Vec<RestoreProgress>,
         gpu_cancel_on_run: Option<Arc<AtomicBool>>,
+        cpu_cancel_on_run: Option<Arc<AtomicBool>>,
         gpu_dropped: Option<Arc<AtomicBool>>,
         opened: Mutex<Vec<Device>>,
     }
@@ -262,6 +271,7 @@ mod tests {
                 gpu_progress: Vec::new(),
                 cpu_progress: Vec::new(),
                 gpu_cancel_on_run: None,
+                cpu_cancel_on_run: None,
                 gpu_dropped: None,
                 opened: Mutex::new(Vec::new()),
             }
@@ -290,7 +300,7 @@ mod tests {
                         Device::Cpu => (
                             self.cpu_run_error.clone(),
                             self.cpu_progress.clone(),
-                            None,
+                            self.cpu_cancel_on_run.clone(),
                             None,
                         ),
                         Device::Gpu => (
@@ -573,7 +583,14 @@ mod tests {
             &AtomicBool::new(false),
         )
         .expect_err("a CPU failure must stay a job error");
-        assert!(matches!(error, InferenceError::Model(_)), "{error}");
+        assert!(
+            matches!(error, InferenceError::BothFailed { gpu: _, cpu: _ }),
+            "{error}"
+        );
+        assert!(
+            !error.falls_back_to_cpu(),
+            "a both-failed error must not loop"
+        );
         assert_eq!(
             opener.opened(),
             vec![Device::Gpu, Device::Cpu],
@@ -734,11 +751,196 @@ mod tests {
             &AtomicBool::new(false),
         )
         .expect_err("a CPU run failure must stay a job error");
-        assert_eq!(error, InferenceError::Run("cpu boom".to_string()));
+        assert_eq!(
+            error,
+            InferenceError::BothFailed {
+                gpu: Box::new(InferenceError::Run("gpu boom".to_string())),
+                cpu: Box::new(InferenceError::Run("cpu boom".to_string())),
+            }
+        );
         assert_eq!(
             opener.opened(),
             vec![Device::Gpu, Device::Cpu],
             "the CPU must run exactly once and never loop"
         );
+    }
+
+    #[test]
+    fn a_non_finite_gpu_output_falls_back_to_the_cpu_and_reports_it() {
+        let mut opener = FakeOpener::new(true);
+        opener.gpu_run_error = Some(InferenceError::NonFinite {
+            channel: 0,
+            index: 5,
+        });
+        let seen = Mutex::new(Vec::new());
+        let notices = Mutex::new(0usize);
+        let report = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &recording_settings(&seen),
+            &mut |_| {},
+            &mut |_fallback| {
+                *notices.lock().expect("the notices") += 1;
+            },
+            &AtomicBool::new(false),
+        )
+        .expect("the fallback must succeed");
+        assert_eq!(report.device, Device::Cpu);
+        assert_eq!(marker(&report), 0.0, "the CPU backend must have run");
+        match &report.outcome {
+            RestoreOutcome::Complete(channels) => assert!(
+                channels
+                    .iter()
+                    .all(|channel| channel.iter().all(|s| s.is_finite())),
+                "the CPU result must be finite"
+            ),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
+        let fallback = report.fallback.expect("the fallback must be reported");
+        assert!(
+            matches!(fallback.reason, InferenceError::NonFinite { .. }),
+            "got: {}",
+            fallback.reason
+        );
+        assert_eq!(
+            *notices.lock().expect("the notices"),
+            1,
+            "the caller must be told once"
+        );
+        assert_eq!(opener.opened(), vec![Device::Gpu, Device::Cpu]);
+    }
+
+    #[test]
+    fn a_non_finite_cpu_output_after_a_fallback_stays_an_error() {
+        let mut opener = FakeOpener::new(true);
+        opener.gpu_run_error = Some(InferenceError::NonFinite {
+            channel: 0,
+            index: 5,
+        });
+        opener.cpu_run_error = Some(InferenceError::NonFinite {
+            channel: 0,
+            index: 9,
+        });
+        let seen = Mutex::new(Vec::new());
+        let error = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &recording_settings(&seen),
+            &mut |_| {},
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect_err("a CPU non-finite output must stay a job error");
+        match &error {
+            InferenceError::BothFailed { gpu, cpu } => {
+                assert!(
+                    matches!(**gpu, InferenceError::NonFinite { index: 5, .. }),
+                    "got: {error}"
+                );
+                assert!(
+                    matches!(**cpu, InferenceError::NonFinite { index: 9, .. }),
+                    "got: {error}"
+                );
+            }
+            other => panic!("got: {other}"),
+        }
+        assert_eq!(
+            opener.opened(),
+            vec![Device::Gpu, Device::Cpu],
+            "the CPU must run exactly once and never loop"
+        );
+    }
+
+    #[test]
+    fn a_cpu_failure_after_a_fallback_names_both_reasons() {
+        let mut opener = FakeOpener::new(true);
+        opener.gpu_open = Err(InferenceError::ProviderStart(
+            "gpu provider gone".to_string(),
+        ));
+        opener.cpu_run_error = Some(InferenceError::Model("cpu model boom".to_string()));
+        let seen = Mutex::new(Vec::new());
+        let error = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &recording_settings(&seen),
+            &mut |_| {},
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect_err("a CPU failure after a fallback must return both reasons");
+        match &error {
+            InferenceError::BothFailed { gpu, cpu } => {
+                assert!(
+                    matches!(**gpu, InferenceError::ProviderStart(_)),
+                    "got: {error}"
+                );
+                assert!(matches!(**cpu, InferenceError::Model(_)), "got: {error}");
+            }
+            other => panic!("got: {other}"),
+        }
+        assert!(!error.falls_back_to_cpu());
+        let text = error.to_string();
+        assert!(
+            text.contains("gpu provider gone"),
+            "the error must name the GPU reason, got: {text}"
+        );
+        assert!(
+            text.contains("cpu model boom"),
+            "the error must name the CPU reason, got: {text}"
+        );
+        assert_eq!(opener.opened(), vec![Device::Gpu, Device::Cpu]);
+    }
+
+    #[test]
+    fn a_cancel_during_the_cpu_run_after_a_fallback_stays_a_cancel() {
+        let mut opener = FakeOpener::new(true);
+        let cancel = Arc::new(AtomicBool::new(false));
+        opener.gpu_open = Err(InferenceError::ProviderStart("no GPU provider".to_string()));
+        opener.cpu_cancel_on_run = Some(Arc::clone(&cancel));
+        opener.cpu_run_error = Some(InferenceError::Model("cpu boom".to_string()));
+        let seen = Mutex::new(Vec::new());
+        let report = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &recording_settings(&seen),
+            &mut |_| {},
+            &mut |_| {},
+            &cancel,
+        )
+        .expect("a cancel must stay a cancel");
+        assert_eq!(report.outcome, RestoreOutcome::Cancelled);
+        assert_eq!(report.device, Device::Cpu);
+        let fallback = report
+            .fallback
+            .expect("the fallback must stay in the report");
+        assert!(matches!(fallback.reason, InferenceError::ProviderStart(_)));
+        assert_eq!(opener.opened(), vec![Device::Gpu, Device::Cpu]);
+    }
+
+    #[test]
+    fn a_cancel_during_a_direct_cpu_run_stays_a_cancel() {
+        let mut opener = FakeOpener::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
+        opener.cpu_cancel_on_run = Some(Arc::clone(&cancel));
+        opener.cpu_run_error = Some(InferenceError::Model("cpu boom".to_string()));
+        let seen = Mutex::new(Vec::new());
+        let report = restore_on_device(
+            &opener,
+            Device::Cpu,
+            &audio(),
+            &recording_settings(&seen),
+            &mut |_| {},
+            &mut |_| {},
+            &cancel,
+        )
+        .expect("a cancel must stay a cancel");
+        assert_eq!(report.outcome, RestoreOutcome::Cancelled);
+        assert_eq!(report.device, Device::Cpu);
+        assert!(report.fallback.is_none());
+        assert_eq!(opener.opened(), vec![Device::Cpu]);
     }
 }

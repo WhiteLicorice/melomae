@@ -161,6 +161,13 @@ pub enum InferenceError {
     ProviderStart(String),
     /// A run ran out of memory.
     OutOfMemory(String),
+    /// Both the GPU attempt and the CPU retry failed.
+    BothFailed {
+        /// The GPU attempt error. Its kind stays readable for a caller.
+        gpu: Box<InferenceError>,
+        /// The CPU retry error. Its kind stays readable for a caller.
+        cpu: Box<InferenceError>,
+    },
 }
 
 impl std::fmt::Display for InferenceError {
@@ -198,6 +205,12 @@ impl std::fmt::Display for InferenceError {
                 write!(f, "the GPU execution provider failed to start: {reason}")
             }
             Self::OutOfMemory(reason) => write!(f, "out of memory: {reason}"),
+            Self::BothFailed { gpu, cpu } => {
+                write!(
+                    f,
+                    "the GPU run failed: {gpu}, and the CPU run also failed: {cpu}"
+                )
+            }
         }
     }
 }
@@ -207,14 +220,19 @@ impl std::error::Error for InferenceError {}
 impl InferenceError {
     /// Whether a repeated run can recover on the CPU (SRS §6.3).
     ///
-    /// A provider that fails to start, a run that fails during inference, and a
-    /// run that runs out of memory are the failures that [`restore_on_device`]
-    /// retries on the CPU. Every other error is returned unchanged. The retry
-    /// runs once, so a CPU failure of the same kinds stays a job error.
+    /// A provider that fails to start, a run that fails during inference, a
+    /// run that runs out of memory, and a run that returns a non-finite output
+    /// are the failures that [`restore_on_device`] retries on the CPU (SRS
+    /// 6.3). A non-finite output describes a run result only, so the retry
+    /// can avoid it. A short output stays out, because it names a model
+    /// mismatch and the CPU run hits the same mismatch. Every other error is
+    /// returned unchanged. The retry runs once, so a CPU failure of the same
+    /// kinds stays a job error. [`BothFailed`](Self::BothFailed) never falls
+    /// back, because both attempts already ran.
     pub fn falls_back_to_cpu(&self) -> bool {
         matches!(
             self,
-            Self::ProviderStart(_) | Self::OutOfMemory(_) | Self::Run(_)
+            Self::ProviderStart(_) | Self::OutOfMemory(_) | Self::Run(_) | Self::NonFinite { .. }
         )
     }
 }
@@ -915,14 +933,29 @@ mod tests {
     }
 
     #[test]
-    fn only_the_provider_run_and_out_of_memory_errors_fall_back_to_the_cpu() {
+    fn only_the_provider_run_memory_and_non_finite_errors_fall_back_to_the_cpu() {
         assert!(InferenceError::ProviderStart("x".to_string()).falls_back_to_cpu());
         assert!(InferenceError::Run("x".to_string()).falls_back_to_cpu());
         assert!(InferenceError::OutOfMemory("x".to_string()).falls_back_to_cpu());
+        assert!(InferenceError::NonFinite {
+            channel: 0,
+            index: 0
+        }
+        .falls_back_to_cpu());
         assert!(!InferenceError::Model("x".to_string()).falls_back_to_cpu());
+        assert!(!InferenceError::ShortOutput {
+            expected: 1,
+            got: 0
+        }
+        .falls_back_to_cpu());
         assert!(!InferenceError::Runtime("x".to_string()).falls_back_to_cpu());
         assert!(!InferenceError::Io("x".to_string()).falls_back_to_cpu());
         assert!(!InferenceError::UncoveredOutput.falls_back_to_cpu());
+        assert!(!InferenceError::BothFailed {
+            gpu: Box::new(InferenceError::ProviderStart("x".to_string())),
+            cpu: Box::new(InferenceError::Model("x".to_string())),
+        }
+        .falls_back_to_cpu());
     }
 
     #[test]
