@@ -6,8 +6,8 @@
 **SRS:** §5
 **Stack:** §G
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30. Base `a31614c691b4584f54da9e4a29331d5272c44e7b` on branch `lane/cli-restore`.
+**Outcome:** DONE, apart from `pnpm verify`. The orchestrator gate owns that box. `encode` in `crates/melomae-core/src/encode/mod.rs` is now the one encode entry. It takes `Option<&TagSet>` and `Option<&AtomicBool>` and returns `(EncodeResult, Vec<String>)`. The old `encode_with_tags` and `encode_with_cancel` entries are gone. Callers with no tags or no cancel flag pass `None`. The tests in `tag_copy.rs`, `provenance.rs`, and `encode_formats.rs` call the new entry. The CLI reads the source tags with `read_tags` after the decode. It passes the tags and the cancel flag to `encode`. It prints one stderr line per field in the returned list. A source with unreadable tags fails with a `read the tags` message that names the file and the reason. It writes no output. A container with no tag reader in this stack gives an empty tag set. WebM is that container today. The restored WebM fixture in `restore_e2e` proves the point. The CLI does not write the provenance field in this ticket. Red first in `43-red.txt` at the base: the tag test found no title in the output, the WAV test found no field name on stderr, and the unreadable-tags run exited 0. Green in the build slot: `encode_formats` 16 passed, `provenance` 4 passed, and `tag_copy` 38 passed. Green in the heavy slot: `restore_tags` 4 passed, `restore_e2e` 5 passed and 1 ignored, and `restore_signals` 3 passed. The cancel tests prove that a cancel with tags leaves no target and no temporary file. Clippy with `-D warnings` and `cargo fmt --check` pass.
 
 ## Goal
 
@@ -46,9 +46,9 @@ Run the tests. They fail because the CLI writes no tags.
 
 ## Acceptance criteria
 
-- [ ] A CLI restore of the tag fixture keeps its standard fields, its custom fields, and its front cover.
-- [ ] The run prints each field that the output format could not hold.
-- [ ] The new tests failed first for the expected reason, or `Outcome` says why not.
+- [x] A CLI restore of the tag fixture keeps its standard fields, its custom fields, and its front cover.
+- [x] The run prints each field that the output format could not hold.
+- [x] The new tests failed first for the expected reason, or `Outcome` says why not.
 - [ ] `pnpm verify` passes.
 
 ## Verify

@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 use melomae_core::decode::{decode_file, AudioBuffer};
-use melomae_core::encode::{encode_with_cancel, EncodeResult, OutputFormat as EncodeFormat};
+use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, predicted_gpu_peak_bytes,
     predicted_peak_bytes, ChunkBudget, FileShape,
@@ -27,6 +27,7 @@ use melomae_core::inference::{
     BackendOpener, Device as CoreDevice, Fallback, InferenceError, RestoreBackend, RestoreOutcome,
     RestoreProgress, RestoreSettings,
 };
+use melomae_core::tag_copy::{read_tags, TagSet};
 
 /// The output format of a restore (SRS §7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -336,6 +337,11 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     let audio = decode_file(&args.input).map_err(|error| stage_error(error.to_string()))?;
     check_cancelled()?;
 
+    // Read the source tags before the model runs. A source whose tags cannot be
+    // read fails here. It must not give an untagged output after a full restore.
+    let tags = source_tags(&args.input).map_err(stage_error)?;
+    check_cancelled()?;
+
     let shape = FileShape {
         frames: audio.frames() as u64,
         channels: audio.channel_count() as u64,
@@ -406,11 +412,24 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         RestoreOutcome::Complete(restored) => AudioBuffer::new(audio.sample_rate(), restored),
     };
 
-    match encode_with_cancel(&restored, &args.output, args.format.as_encode(), &CANCELLED)
-        .map_err(|error| Failure::Message(error.to_string()))?
-    {
+    let (result, unsupported) = encode(
+        &restored,
+        &args.output,
+        args.format.as_encode(),
+        Some(&tags),
+        Some(&CANCELLED),
+    )
+    .map_err(|error| Failure::Message(error.to_string()))?;
+    match result {
         EncodeResult::Cancelled => Err(Failure::Cancelled),
         EncodeResult::Complete(outcome) => {
+            // SRS §5.5: name each field that the output format cannot hold.
+            for field in &unsupported {
+                eprintln!(
+                    "melomae-cli: the {} output cannot hold the tag field {field}",
+                    args.format.label()
+                );
+            }
             // SRS §7.4: report how many samples the integer format clamped.
             if args.format.as_encode().is_integer() && outcome.clamped > 0 {
                 eprintln!("melomae-cli: clamped {} samples", outcome.clamped);
@@ -437,6 +456,30 @@ fn stage_error(message: String) -> Failure {
     } else {
         Failure::Message(message)
     }
+}
+
+/// The tags of the source file.
+///
+/// A container that carries tags gives a typed failure when the reader cannot
+/// read them. The run writes no output in that case. A container with no tag
+/// reader in this stack holds no tags to copy. It gives an empty set, so the
+/// restore still runs. WebM is that container today.
+fn source_tags(input: &Path) -> Result<TagSet, String> {
+    if !carries_tags(input) {
+        return Ok(TagSet::default());
+    }
+    read_tags(input).map_err(|error| format!("read the tags: {error}"))
+}
+
+/// Whether the file name names a container that carries tags this stack reads.
+fn carries_tags(input: &Path) -> bool {
+    let extension = input
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_lowercase());
+    matches!(
+        extension.as_deref(),
+        Some("mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "aiff")
+    )
 }
 
 /// Reject an output the CLI must not write, before any input is read or model is loaded.

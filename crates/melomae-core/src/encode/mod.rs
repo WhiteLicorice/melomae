@@ -151,10 +151,14 @@ type WriteResult = Result<EncodeOutcome, EncodeFailure>;
 /// The one sample rate the output formats are defined at. Every input is checked against it.
 pub const INPUT_SAMPLE_RATE: u32 = 44_100;
 
-/// A flag that is never set, for callers that cannot cancel.
+/// A flag that is never set, for callers that pass no cancel flag.
 static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
-/// Encode `source` to `target` in the given format.
+/// Encode `source` to `target` in `format`, with `tags` and a cancel flag.
+///
+/// This is the one encode entry. A caller passes the tags of the source and its
+/// cancel flag here. A caller with no tags passes `None` for `tags`. A caller
+/// that cannot cancel passes `None` for `cancel`.
 ///
 /// The input must hold at least one frame and one channel, must be at [`INPUT_SAMPLE_RATE`], and
 /// must hold only finite samples. A rejected input returns an [`EncodeError`] before the output
@@ -162,51 +166,27 @@ static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 ///
 /// The encoder writes a temporary file in the target directory and renames it to `target` only
 /// when the stream is complete. An incomplete stream never reaches `target`, and the temporary
-/// file is removed on any error.
+/// file is removed on any error. The tags land in the temporary file, so `target` never appears
+/// without its tags.
+///
+/// `cancel` is checked while the stream is written, after the audio, after the
+/// tags, and once more before the final rename. The final rename is the
+/// completion boundary. A cancel before it returns [`EncodeResult::Cancelled`]
+/// with an empty list. It removes the temporary file and leaves `target`
+/// untouched. A cancel after the rename is ignored, so a completed encode can
+/// report success.
+///
+/// The returned list names each field that the output format cannot hold. A
+/// field is never dropped in silence.
 pub fn encode(
     source: &AudioBuffer,
     target: &Path,
     format: OutputFormat,
-) -> Result<EncodeOutcome, EncodeError> {
-    match encode_with_cancel(source, target, format, &NEVER_CANCELLED)? {
-        EncodeResult::Complete(outcome) => Ok(outcome),
-        EncodeResult::Cancelled => unreachable!("the never-cancelled flag cannot be set"),
-    }
-}
-
-/// Encode `source` to `target`, and write `tags` into the same file before it is renamed into
-/// place.
-///
-/// The tags land in the temporary file, so `target` never appears without its tags. A tag that the
-/// output format cannot hold is named in the returned list, and never dropped in silence. Pass
-/// `None` to write no tag; [`encode`] does that.
-pub fn encode_with_tags(
-    source: &AudioBuffer,
-    target: &Path,
-    format: OutputFormat,
     tags: Option<&TagSet>,
-) -> Result<(EncodeOutcome, Vec<String>), EncodeError> {
-    let (result, unsupported) = encode_transaction(source, target, format, tags, &NEVER_CANCELLED)?;
-    match result {
-        EncodeResult::Complete(outcome) => Ok((outcome, unsupported)),
-        EncodeResult::Cancelled => unreachable!("the never-cancelled flag cannot be set"),
-    }
-}
-
-/// Encode `source` to `target`, checking `cancel` while the stream is written and once more before
-/// the final rename.
-///
-/// The final rename is the completion boundary. A cancel before it returns
-/// [`EncodeResult::Cancelled`], removes the temporary file, and leaves `target` untouched. A cancel
-/// after it is ignored, so a completed encode can report success. `target` is never written
-/// directly, so an existing file at `target` is only replaced by a completed encode.
-pub fn encode_with_cancel(
-    source: &AudioBuffer,
-    target: &Path,
-    format: OutputFormat,
-    cancel: &AtomicBool,
-) -> Result<EncodeResult, EncodeError> {
-    encode_transaction(source, target, format, None, cancel).map(|(result, _unsupported)| result)
+    cancel: Option<&AtomicBool>,
+) -> Result<(EncodeResult, Vec<String>), EncodeError> {
+    let cancel = cancel.unwrap_or(&NEVER_CANCELLED);
+    encode_transaction(source, target, format, tags, cancel)
 }
 
 /// Encode one stream and, when given, its tags, in the one order that keeps the completion

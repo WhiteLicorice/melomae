@@ -11,6 +11,7 @@ melomae-core = { path = "../melomae-core" }
 same-file = "1.0.6"
 
 [dev-dependencies]
+lofty = "0.25.4"
 sha2 = "0.10.9"
 
 [target.'cfg(windows)'.dev-dependencies]

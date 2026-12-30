@@ -17,7 +17,7 @@ use lofty::prelude::TagExt;
 use sha2::{Digest, Sha256};
 
 use melomae_core::decode::{decode_file_with_sha256, AudioBuffer};
-use melomae_core::encode::{encode, encode_with_tags, OutputFormat};
+use melomae_core::encode::{encode, OutputFormat};
 use melomae_core::inference::{Device, RestoreSettings};
 use melomae_core::provenance::{self, Provenance, Restore, CHECKPOINT_SHA256, FIELD, KEYS};
 use melomae_core::store::{HistoryResult, HistoryRow, Store, Verdict};
@@ -105,7 +105,7 @@ fn other_fields(tags: &TagSet) -> Vec<(String, String)> {
 /// lofty's own Vorbis writer, so the fixture does not depend on the code under test.
 fn source_with_history(dir: &Path) -> PathBuf {
     let source = dir.join("source.flac");
-    encode(&audio(), &source, OutputFormat::Flac).expect("encode the source");
+    encode(&audio(), &source, OutputFormat::Flac, None, None).expect("encode the source");
     let mut comments = VorbisComments::new();
     comments.push("TITLE".to_string(), TITLE.to_string());
     comments.push("COMMENT".to_string(), USER_COMMENT.to_string());
@@ -125,7 +125,7 @@ fn provenance_reads_back_and_parses_in_every_output_format() {
         provenance::stamp(&mut tags, &value);
         let output = dir.path().join(format!("out.{extension}"));
         let (_, unsupported) =
-            encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+            encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
         assert!(
             unsupported.is_empty(),
             "{extension}: the provenance field must fit: {unsupported:?}"
@@ -169,7 +169,7 @@ fn provenance_keeps_an_earlier_value_and_adds_the_new_one() {
         let mut tags = source_tags.clone();
         provenance::stamp(&mut tags, &value);
         let output = dir.path().join(format!("out.{extension}"));
-        encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+        encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
         assert_eq!(
             provenance_values(&output),
             vec![EARLIER.to_string(), value.clone()],
@@ -203,9 +203,9 @@ fn provenance_never_changes_a_user_comment_or_any_other_field() {
             "{extension}: the stamp changes only the provenance field"
         );
         let plain = dir.path().join(format!("plain.{extension}"));
-        encode_with_tags(&audio(), &plain, format, Some(&source_tags)).expect("encode plain");
+        encode(&audio(), &plain, format, Some(&source_tags), None).expect("encode plain");
         let stamped = dir.path().join(format!("stamped.{extension}"));
-        encode_with_tags(&audio(), &stamped, format, Some(&tags)).expect("encode stamped");
+        encode(&audio(), &stamped, format, Some(&tags), None).expect("encode stamped");
         let written = other_fields(&read_tags(&stamped).expect("read the stamped tags"));
         assert_eq!(
             written,
@@ -230,7 +230,7 @@ fn provenance_history_row_holds_the_input_sha256() {
     let input = dir.path().join("input.wav");
     let mut tags = TagSet::default();
     provenance::stamp(&mut tags, EARLIER);
-    encode_with_tags(&audio(), &input, OutputFormat::Wav, Some(&tags)).expect("encode the input");
+    encode(&audio(), &input, OutputFormat::Wav, Some(&tags), None).expect("encode the input");
     let bytes = fs::read(&input).expect("read the input");
     let data = bytes
         .windows(4)
