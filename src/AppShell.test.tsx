@@ -124,4 +124,43 @@ describe("App shell", () => {
       expect(main).toHaveTextContent(/not ready yet/i);
     }
   });
+
+  it("keeps the user on Settings and moves focus to main when activating the skip link", async () => {
+    render(<App />);
+
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    const settingsBtn = within(nav).getByRole("button", { name: "Settings" });
+    fireEvent.click(settingsBtn);
+    expect(settingsBtn).toHaveAttribute("aria-current", "page");
+
+    const skipLink = screen.getByRole("link", { name: "Skip to content" });
+    fireEvent.click(skipLink);
+    window.location.hash = "#main-content";
+    fireEvent(window, new HashChangeEvent("hashchange"));
+
+    expect(settingsBtn).toHaveAttribute("aria-current", "page");
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByRole("main"));
+  });
+
+  it("updates the window title and moves focus to the screen heading on navigation", async () => {
+    render(<App />);
+
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    expect(document.title).toBe("Restore - Melomae");
+
+    fireEvent.click(within(nav).getByRole("button", { name: "Queue" }));
+    expect(document.title).toBe("Queue - Melomae");
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { level: 1, name: "Queue" }),
+    );
+
+    fireEvent.click(within(nav).getByRole("button", { name: "History" }));
+    expect(document.title).toBe("History - Melomae");
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { level: 1, name: "History" }),
+    );
+  });
 });

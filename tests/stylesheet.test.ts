@@ -297,4 +297,22 @@ describe("stylesheet contract", () => {
       expect(progress).not.toBe(accent);
     }
   });
+
+  it("pins the frame to the window height so only main scrolls", () => {
+    expect(cleaned).toMatch(/\.app-frame\s*\{[^}]*\bheight\s*:\s*100%\s*;/);
+    expect(cleaned).not.toMatch(/\.app-frame\s*\{[^}]*\bmin-height\s*:\s*100%\s*;/);
+    expect(cleaned).toMatch(/\.app-main\s*\{[^}]*overflow-y\s*:\s*auto\s*;/);
+    expect(cleaned).toMatch(/\.app-main\s*\{[^}]*scroll-padding\s*:/);
+  });
+
+  it("keeps square corners on rail items so the active marker stays straight", () => {
+    expect(cleaned).not.toMatch(/\.rail-item\s*\{[^}]*border-radius\s*:\s*var\(--radius-/);
+  });
+
+  it("gives every control a 44 px hit area", () => {
+    expect(cleaned).toMatch(/\.btn::after\s*\{[^}]*top\s*:\s*-6px\s*;/);
+    expect(cleaned).toMatch(/\.field-input,\s*\.field-select\s*\{[^}]*min-height\s*:\s*var\(--hit-min\)\s*;/);
+    expect(cleaned).toMatch(/\.switch-input::after\s*\{[^}]*top\s*:\s*-12px\s*;/);
+    expect(cleaned).toMatch(/\.disclosure-summary\s*\{[^}]*min-height\s*:\s*var\(--hit-min\)\s*;/);
+  });
 });

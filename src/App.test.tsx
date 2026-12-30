@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
@@ -64,12 +64,14 @@ describe("App", () => {
     );
   });
 
-  it("shows the plain message first and the detail behind it", async () => {
-    invokeMock.mockRejectedValue({
-      code: "store_error",
-      message: "Melomae could not save to its database. Try again.",
-      detail: "database is locked (raw detail)",
-    });
+  it("replaces the screen with an error state and Try again action on failed first load", async () => {
+    invokeMock
+      .mockRejectedValueOnce({
+        code: "store_error",
+        message: "Melomae could not save to its database. Try again.",
+        detail: "database is locked (raw detail)",
+      })
+      .mockResolvedValueOnce(readyState);
     render(<App />);
 
     expect(
@@ -81,5 +83,13 @@ describe("App", () => {
     expect(
       screen.getByText("database is locked (raw detail)"),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/not ready yet/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/not ready yet/i)).toBeInTheDocument();
   });
 });

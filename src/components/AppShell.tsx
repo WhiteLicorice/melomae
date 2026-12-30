@@ -18,7 +18,17 @@ interface AppShellProps {
 export function AppShell({ route, onNavigate, children }: AppShellProps) {
   return (
     <div className="app-frame">
-      <a className="skip-link" href="#main-content">
+      <a
+        className="skip-link"
+        href="#main-content"
+        onClick={(event) => {
+          event.preventDefault();
+          const main = document.getElementById("main-content");
+          if (main) {
+            main.focus();
+          }
+        }}
+      >
         Skip to content
       </a>
       <aside className="app-rail">

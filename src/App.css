@@ -40,7 +40,8 @@ textarea {
 .app-frame {
   display: grid;
   grid-template-columns: var(--rail-width) minmax(0, 1fr);
-  min-height: 100%;
+  height: 100%;
+  overflow: hidden;
   background-color: var(--color-canvas);
   color: var(--color-ink);
 }
@@ -50,6 +51,9 @@ textarea {
   left: -9999px;
   top: var(--space-xs);
   z-index: 100;
+  min-height: var(--hit-min);
+  display: inline-flex;
+  align-items: center;
   padding: var(--space-xs) var(--space-sm);
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-control-edge);
@@ -67,6 +71,8 @@ textarea {
 .app-rail {
   width: var(--rail-width);
   min-width: var(--rail-width);
+  height: 100%;
+  overflow-y: auto;
   background-color: var(--color-surface);
   border-right: 1px solid var(--color-border);
   padding: var(--space-md) var(--space-sm);
@@ -101,7 +107,7 @@ textarea {
   padding: var(--space-xs) var(--space-sm);
   border: 1px solid transparent;
   border-left: 2px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: 0;
   background-color: transparent;
   color: var(--color-ink);
   font-size: var(--text-body-size);
@@ -128,10 +134,12 @@ textarea {
 /* Main work area */
 
 .app-main {
+  height: 100%;
   min-width: 0;
   padding: var(--space-md) var(--space-lg);
   overflow-x: hidden;
   overflow-y: auto;
+  scroll-padding: var(--space-md);
 }
 
 .work-area {
@@ -209,7 +217,8 @@ textarea {
 }
 
 .error-boundary {
-  min-height: 100%;
+  height: 100%;
+  overflow-y: auto;
   padding: var(--space-xl);
   display: flex;
   align-items: flex-start;
@@ -228,7 +237,7 @@ textarea {
 
 .error-actions {
   display: flex;
-  gap: var(--space-xs);
+  gap: var(--space-sm);
   flex-wrap: wrap;
 }
 
@@ -239,6 +248,9 @@ textarea {
 }
 
 .disclosure-summary {
+  min-height: var(--hit-min);
+  display: flex;
+  align-items: center;
   cursor: pointer;
   color: var(--color-accent);
   font-weight: 500;
@@ -259,6 +271,7 @@ textarea {
 /* Shared controls */
 
 .btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -276,6 +289,15 @@ textarea {
   transition: background-color var(--motion-fast) var(--ease-out),
     color var(--motion-fast) var(--ease-out),
     border-color var(--motion-fast) var(--ease-out);
+}
+
+.btn::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  bottom: -6px;
+  left: 0;
+  right: 0;
 }
 
 .btn-primary {
@@ -300,7 +322,7 @@ textarea {
 
 .field-input,
 .field-select {
-  min-height: 32px;
+  min-height: var(--hit-min);
   padding: var(--space-2xs) var(--space-xs);
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-control-edge);
@@ -324,4 +346,149 @@ textarea {
 .progress-fill {
   height: 100%;
   background-color: var(--color-progress-fill);
+}
+
+/* Settings screen */
+
+.settings-status-row {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+.settings-section {
+  gap: var(--space-md);
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.field-label {
+  font-size: var(--text-body-size);
+  font-weight: 600;
+  line-height: var(--text-body-line);
+  color: var(--color-ink);
+}
+
+.field-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  align-items: center;
+}
+
+.field-input-grow {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  min-height: var(--hit-min);
+  flex-wrap: wrap;
+}
+
+.switch-input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 40px;
+  height: 22px;
+  margin: 0;
+  flex: 0 0 auto;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-control-edge);
+  background-color: var(--color-canvas);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.switch-input::after {
+  content: "";
+  position: absolute;
+  top: -12px;
+  bottom: -12px;
+  left: -2px;
+  right: -2px;
+}
+
+.switch-input::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  background-color: var(--color-ink);
+  transition: background-color var(--motion-fast) var(--ease-out);
+}
+
+.switch-input:checked {
+  background-color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.switch-input:checked::before {
+  left: 20px;
+  background-color: var(--color-accent-ink);
+}
+
+.switch-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  padding: 2px var(--space-xs);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-control-edge);
+  background-color: var(--color-surface);
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: var(--text-label-line);
+  letter-spacing: var(--text-label-tracking);
+}
+
+.status-chip-ok {
+  color: var(--color-ok);
+}
+
+.status-chip-danger {
+  color: var(--color-danger);
+}
+
+.status-chip-muted {
+  color: var(--color-ink-muted);
+}
+
+.status-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.status-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.status-value {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
 }

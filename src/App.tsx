@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { AppStateView_Serialize, CommandError } from "./bindings";
 import { attachAll, loadAppState } from "./bridge/client";
@@ -10,6 +10,13 @@ import {
 } from "./bridge/reducer";
 import { AppShell, type RouteId } from "./components/AppShell";
 
+const ROUTE_LABELS: Record<RouteId, string> = {
+  restore: "Restore",
+  queue: "Queue",
+  history: "History",
+  settings: "Settings",
+};
+
 function isCommandError(value: unknown): value is CommandError {
   return (
     typeof value === "object" &&
@@ -20,8 +27,8 @@ function isCommandError(value: unknown): value is CommandError {
   );
 }
 
-function readHashRoute(): RouteId {
-  const raw = window.location.hash.replace(/^#\/?/, "").toLowerCase();
+function parseRoute(hash: string): RouteId | null {
+  const raw = hash.replace(/^#\/?/, "").toLowerCase();
   if (
     raw === "restore" ||
     raw === "queue" ||
@@ -30,20 +37,22 @@ function readHashRoute(): RouteId {
   ) {
     return raw;
   }
-  return "restore";
+  return null;
 }
 
 function PlaceholderScreen({
+  id,
   title,
   message,
 }: {
+  id: RouteId;
   title: string;
   message: string;
 }) {
   return (
-    <section className="screen" aria-labelledby={`heading-${title.toLowerCase()}`}>
+    <section className="screen" aria-labelledby={`heading-${id}`}>
       <header className="screen-header">
-        <h1 id={`heading-${title.toLowerCase()}`} className="screen-title">
+        <h1 id={`heading-${id}`} className="screen-title" tabIndex={-1}>
           {title}
         </h1>
       </header>
@@ -57,6 +66,7 @@ function renderScreen(route: RouteId) {
     case "restore":
       return (
         <PlaceholderScreen
+          id="restore"
           title="Restore"
           message="This screen is not ready yet. You will add folders, review file measurements, and start restore jobs here."
         />
@@ -64,6 +74,7 @@ function renderScreen(route: RouteId) {
     case "queue":
       return (
         <PlaceholderScreen
+          id="queue"
           title="Queue"
           message="This screen is not ready yet. Running and waiting jobs, progress, and cancel controls will appear here."
         />
@@ -71,6 +82,7 @@ function renderScreen(route: RouteId) {
     case "history":
       return (
         <PlaceholderScreen
+          id="history"
           title="History"
           message="This screen is not ready yet. Past restores and their details will appear here."
         />
@@ -78,6 +90,7 @@ function renderScreen(route: RouteId) {
     case "settings":
       return (
         <PlaceholderScreen
+          id="settings"
           title="Settings"
           message="This screen is not ready yet. Output, restore, and playback settings will appear here."
         />
@@ -86,16 +99,34 @@ function renderScreen(route: RouteId) {
 }
 
 function App() {
-  const [route, setRoute] = useState<RouteId>(readHashRoute);
-  const [, setAppState] = useState<AppStateView_Serialize | null>(null);
+  const [route, setRoute] = useState<RouteId>(
+    () => parseRoute(window.location.hash) ?? "restore",
+  );
+  const [appState, setAppState] = useState<AppStateView_Serialize | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [, setBridge] = useState<BridgeState>(createBridgeState);
+  const shouldFocusHeading = useRef(false);
 
   useEffect(() => {
-    const onHashChange = () => setRoute(readHashRoute());
+    const onHashChange = () => {
+      const parsed = parseRoute(window.location.hash);
+      if (parsed !== null) {
+        shouldFocusHeading.current = true;
+        setRoute(parsed);
+      }
+    };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    document.title = `${ROUTE_LABELS[route]} - Melomae`;
+    if (shouldFocusHeading.current) {
+      shouldFocusHeading.current = false;
+      document.getElementById(`heading-${route}`)?.focus();
+    }
+  }, [route]);
 
   useEffect(() => {
     let alive = true;
@@ -122,25 +153,46 @@ function App() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [loadAttempt]);
 
   const handleNavigate = (next: RouteId) => {
+    shouldFocusHeading.current = true;
     setRoute(next);
     window.location.hash = `#/${next}`;
   };
 
+  const handleRetry = () => {
+    setError(null);
+    setLoadAttempt((n) => n + 1);
+  };
+
   return (
     <AppShell route={route} onNavigate={handleNavigate}>
-      {error !== null ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{error.message}</p>
+      {error !== null && appState === null ? (
+        <section className="panel error-banner" aria-labelledby="heading-error">
+          <h1 id="heading-error" className="screen-title" tabIndex={-1}>
+            Melomae could not load
+          </h1>
+          <p className="body-text" role="alert">
+            {error.message}
+          </p>
+          <div className="error-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleRetry}
+            >
+              Try again
+            </button>
+          </div>
           <details className="disclosure">
             <summary className="disclosure-summary">Details</summary>
             <pre className="detail-pre mono">{error.detail}</pre>
           </details>
-        </div>
-      ) : null}
-      {renderScreen(route)}
+        </section>
+      ) : (
+        renderScreen(route)
+      )}
     </AppShell>
   );
 }
