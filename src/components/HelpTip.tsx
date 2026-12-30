@@ -22,6 +22,8 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
     if (!open || !triggerRef.current || !popupRef.current) {
       return;
     }
+    popupRef.current.style.left = "0px";
+    popupRef.current.style.top = "0px";
     const triggerRect = triggerRef.current.getBoundingClientRect();
     const popupRect = popupRef.current.getBoundingClientRect();
     const maxLeft = Math.max(

@@ -430,10 +430,10 @@ async function captureTooltip(browser, width, height, fileName, measurements) {
   });
   if (
     !bounds ||
-    bounds.left < 0 ||
-    bounds.top < 0 ||
-    bounds.right > bounds.innerWidth ||
-    bounds.bottom > bounds.innerHeight
+    bounds.left < 8 ||
+    bounds.top < 8 ||
+    bounds.right > bounds.innerWidth - 8 ||
+    bounds.bottom > bounds.innerHeight - 8
   ) {
     throw new Error(`Tooltip clipped or closed in ${fileName}: ${JSON.stringify(bounds)}`);
   }
