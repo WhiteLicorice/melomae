@@ -1,0 +1,265 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { CudaView, Envelope } from "../bindings";
+import type { SetupCommandError } from "../bridge/setupClient";
+import { NvidiaSetupView } from "./NvidiaSetupScreen";
+
+const baseAgreements = [
+  {
+    component: "CUDA Runtime 12.9.79 (cudart)",
+    agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+    url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+  },
+  {
+    component: "cuDNN 9.27.0.42 (cuda12)",
+    agreement: "NVIDIA SDK License Agreement and cuDNN Supplement",
+    url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+  },
+];
+
+const baseCuda: CudaView = {
+  consent: "not_asked",
+  agreements: baseAgreements,
+  installed: false,
+  libDir: null,
+};
+
+function makeProps(overrides: Partial<Parameters<typeof NvidiaSetupView>[0]> = {}) {
+  return {
+    cuda: baseCuda,
+    latestEvent: null as Envelope | null,
+    onSetConsent: vi.fn(async (accepted: boolean) => ({
+      ...baseCuda,
+      consent: accepted ? ("accepted" as const) : ("declined" as const),
+    })),
+    onStartDownload: vi.fn(async () => ({ attemptId: 1 })),
+    onCancelDownload: vi.fn(async () => {}),
+    onOpenAgreement: vi.fn(async () => {}),
+    onOpenLicenses: vi.fn(async () => {}),
+    onBack: vi.fn(),
+    ...overrides,
+  };
+}
+
+describe("NvidiaSetupView", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("groups duplicate agreements into one row with full legal name and components under it", () => {
+    const groupedCuda: CudaView = {
+      consent: "not_asked",
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "CUDA cuBLAS 12.9.1.4",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "CUDA cuFFT 11.4.1.4",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+        {
+          component: "cuDNN 9.27.0.42 (cuda12)",
+          agreement: "NVIDIA SDK License Agreement and cuDNN Supplement (v. February 22, 2022)",
+          url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+        },
+      ],
+      installed: false,
+      libDir: null,
+    };
+    const props = makeProps({ cuda: groupedCuda });
+    render(<NvidiaSetupView {...props} />);
+
+    const agreementButtons = screen.getAllByRole("button", { name: /view agreement/i });
+    expect(agreementButtons).toHaveLength(2);
+    expect(
+      screen.getByText("CUDA Runtime 12.9.79 (cudart), CUDA cuBLAS 12.9.1.4, CUDA cuFFT 11.4.1.4"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("cuDNN 9.27.0.42 (cuda12)")).toBeInTheDocument();
+
+    fireEvent.click(agreementButtons[0]);
+    expect(props.onOpenAgreement).toHaveBeenCalledWith(0);
+    fireEvent.click(agreementButtons[1]);
+    expect(props.onOpenAgreement).toHaveBeenCalledWith(3);
+  });
+
+  it("lists agreements with links, equal-weight Accept and Use CPU buttons, and no invented sizes", () => {
+    const props = makeProps();
+    render(<NvidiaSetupView {...props} />);
+
+    expect(
+      screen.getByRole("heading", { level: 1, name: "NVIDIA GPU setup" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("CUDA Runtime 12.9.79 (cudart)")).toBeInTheDocument();
+    expect(screen.getByText("cuDNN 9.27.0.42 (cuda12)")).toBeInTheDocument();
+
+    const agreementButtons = screen.getAllByRole("button", { name: /view agreement/i });
+    expect(agreementButtons).toHaveLength(2);
+    fireEvent.click(agreementButtons[1]);
+    expect(props.onOpenAgreement).toHaveBeenCalledWith(1);
+
+    // Must not invent download size or disk space when CudaView does not provide them.
+    expect(screen.queryByText(/\b\d+(\.\d+)?\s*(GB|MB)\b/i)).not.toBeInTheDocument();
+
+    const acceptBtn = screen.getByRole("button", { name: "Accept and download" });
+    const declineBtn = screen.getByRole("button", { name: "Use CPU" });
+    expect(acceptBtn.className).toBe(declineBtn.className);
+    expect(acceptBtn).not.toHaveClass("btn-primary");
+    expect(declineBtn).not.toHaveClass("btn-primary");
+  });
+
+  it("stores decline without starting download and still allows accepting later", async () => {
+    const props = makeProps();
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use CPU" }));
+    await waitFor(() => {
+      expect(props.onSetConsent).toHaveBeenCalledWith(false);
+    });
+    expect(props.onStartDownload).not.toHaveBeenCalled();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{ ...baseCuda, consent: "declined" }}
+      />,
+    );
+    expect(screen.getByText("Declined")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Accept and download" }));
+    await waitFor(() => {
+      expect(props.onSetConsent).toHaveBeenCalledWith(true);
+      expect(props.onStartDownload).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("shows live bytes, archive index, stage, and cancel during download", () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      latestEvent: {
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 4,
+        stage: "downloading",
+        payload: {
+          kind: "cudaProgress",
+          progress: {
+            stage: "downloading",
+            archiveIndex: 2,
+            archiveCount: 6,
+            bytesDone: 50 * 1024 * 1024,
+            bytesTotal: 100 * 1024 * 1024,
+          },
+        },
+      },
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    const bar = screen.getByRole("progressbar", { name: "GPU library download" });
+    expect(bar).toHaveAttribute("aria-valuenow", "50");
+    expect(
+      screen.getByRole("heading", { level: 2, name: "Downloading" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Archive 2 of 6")).toBeInTheDocument();
+    expect(screen.getByText("50.0 MB / 100.0 MB")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(props.onCancelDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows ready end state with Open licenses folder and use_cpu reason end state", () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" },
+      latestEvent: {
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 9,
+        stage: "finished",
+        payload: {
+          kind: "cudaFinished",
+          outcome: { kind: "ready", libDir: "C:\\cuda\\lib", reason: null },
+        },
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getAllByText(/Ready/).length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole("button", { name: "Open licenses folder" }));
+    expect(props.onOpenLicenses).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{ ...baseCuda, consent: "accepted", installed: false }}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 3,
+          seq: 2,
+          stage: "finished",
+          payload: {
+            kind: "cudaFinished",
+            outcome: { kind: "use_cpu", libDir: null, reason: "driver_too_old" },
+          },
+        }}
+      />,
+    );
+    expect(screen.getAllByText(/Using CPU/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("GPU driver too old")).toBeInTheDocument();
+  });
+
+  it("surfaces contract errors with plain text and Details disclosure", async () => {
+    const err: SetupCommandError = {
+      code: "link_unavailable",
+      message: "This agreement link is not available yet.",
+      detail: "open_cuda_agreement failed",
+    };
+    const props = makeProps({
+      onOpenAgreement: vi.fn().mockRejectedValue(err),
+      onStartDownload: vi.fn().mockRejectedValue({
+        code: "cuda_already_running",
+        message: "A GPU download is already running.",
+        detail: "attempt 4 active",
+      }),
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    fireEvent.click(screen.getAllByRole("button", { name: /view agreement/i })[0]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(err.message);
+    expect(screen.getByText(err.detail)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Accept and download" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "A GPU download is already running.",
+    );
+  });
+
+  it("disables Accept and download when no agreements exist for the platform", () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, agreements: [] },
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    expect(
+      screen.getByText("No GPU components available for this platform."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
+  });
+});

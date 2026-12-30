@@ -2,6 +2,28 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
+import type { SetupClient } from "./bridge/setupClient";
+
+const completedSetup: SetupClient = {
+  getSetup: async () => ({
+    completedSteps: ["caveat", "outputFolder", "benchmark"],
+    benchmark: null,
+  }),
+  completeSetupStep: async () => ({
+    completedSteps: ["caveat", "outputFolder", "benchmark"],
+    benchmark: null,
+  }),
+  runBenchmark: async () => ({
+    cpuMinutes: 12.0,
+    gpuMinutes: null,
+    gpuFailed: null,
+    measuredAt: "2026-12-31T00:00:00Z",
+  }),
+  cancelBenchmark: async () => {},
+  openLink: async () => {},
+  openCudaAgreement: async () => {},
+  openCudaLicenses: async () => {},
+};
 
 const invokeMock = vi.hoisted(() => vi.fn());
 
@@ -58,7 +80,7 @@ describe("App shell", () => {
   });
 
   it("renders a named nav landmark with the four destinations and no footer", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     const buttons = within(nav).getAllByRole("button");
@@ -72,7 +94,7 @@ describe("App shell", () => {
   });
 
   it("marks the active destination with aria-current='page' and switches screens", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     const restoreBtn = within(nav).getByRole("button", { name: "Restore" });
@@ -105,7 +127,7 @@ describe("App shell", () => {
   });
 
   it("makes the skip link the first focusable element targeting main content", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     await screen.findByRole("navigation", { name: "Primary" });
     const skipLink = screen.getByRole("link", { name: "Skip to content" });
@@ -121,7 +143,7 @@ describe("App shell", () => {
   });
 
   it("shows a plain sentence on each placeholder screen with no fake data", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     for (const label of ["Restore", "History"] as const) {
@@ -132,7 +154,7 @@ describe("App shell", () => {
   });
 
   it("keeps the user on Settings and moves focus to main when activating the skip link", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     const settingsBtn = within(nav).getByRole("button", { name: "Settings" });
@@ -152,7 +174,7 @@ describe("App shell", () => {
   });
 
   it("updates the window title and moves focus to the screen heading on navigation", async () => {
-    render(<App />);
+    render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     expect(document.title).toBe("Restore - Melomae");

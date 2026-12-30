@@ -1,0 +1,653 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+
+import {
+  SETUP_STEP_ORDER,
+  toSetupError,
+  type BenchmarkStage,
+  type BenchmarkView,
+  type SetupCommandError,
+  type SetupStep,
+  type SetupView,
+} from "../bridge/setupClient";
+import { StatusChip } from "../components/StatusChip";
+import "./FirstRunScreen.css";
+
+interface FirstRunScreenProps {
+  initialStep: SetupStep;
+  initialOutputFolder: string;
+  initialBenchmark: BenchmarkView | null;
+  completeStep: (step: SetupStep) => Promise<SetupView>;
+  validateOutputFolder: (path: string) => Promise<unknown>;
+  saveOutputFolder: (path: string) => Promise<void>;
+  runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
+  cancelBenchmark: () => Promise<void>;
+  onFinished: () => void;
+}
+
+const STEP_LABELS: Record<SetupStep, string> = {
+  caveat: "What it does",
+  outputFolder: "Where to save",
+  benchmark: "How fast",
+};
+
+const STAGE_LABELS: Record<BenchmarkStage, string> = {
+  opening: "Opening model",
+  cpu: "Testing CPU",
+  gpu: "Testing GPU",
+};
+
+function folderBasename(raw: string): string {
+  const trimmed = raw.trim().replace(/[\\/]+$/, "");
+  if (trimmed.length === 0) {
+    return "Output";
+  }
+  const parts = trimmed.split(/[\\/]/);
+  const last = parts[parts.length - 1];
+  return last && last.length > 0 ? last : "Output";
+}
+
+function SpectrumPicture() {
+  return (
+    <div className="setup-spectrum-box">
+      <svg
+        role="img"
+        aria-label="Spectrum comparison showing Original frequencies ending early and Generated detail filling the upper range"
+        viewBox="0 0 560 176"
+        className="setup-spectrum-svg"
+      >
+        <defs>
+          <pattern
+            id="generated-hatch"
+            width="8"
+            height="8"
+            patternUnits="userSpaceOnUse"
+          >
+            <path
+              d="M-2,2 L2,-2 M0,8 L8,0 M6,10 L10,6"
+              stroke="var(--color-warn)"
+              strokeWidth="2"
+            />
+          </pattern>
+        </defs>
+
+        {/* Axis guide lines */}
+        <line
+          x1="72"
+          y1="146"
+          x2="540"
+          y2="146"
+          stroke="var(--color-control-edge)"
+          strokeWidth="1"
+        />
+        <line
+          x1="406"
+          y1="16"
+          x2="406"
+          y2="146"
+          stroke="var(--color-ink-muted)"
+          strokeWidth="1"
+          strokeDasharray="4 4"
+        />
+
+        {/* Before row */}
+        <text
+          x="60"
+          y="50"
+          textAnchor="end"
+          fill="var(--color-ink)"
+          fontSize="12"
+          fontWeight="600"
+        >
+          Before
+        </text>
+        <rect
+          x="72"
+          y="22"
+          width="334"
+          height="46"
+          fill="var(--color-cutoff)"
+          opacity="0.88"
+        />
+        <rect
+          x="406"
+          y="22"
+          width="134"
+          height="46"
+          fill="none"
+          stroke="var(--color-control-edge)"
+          strokeWidth="1.5"
+          strokeDasharray="4 3"
+        />
+
+        {/* After row */}
+        <text
+          x="60"
+          y="112"
+          textAnchor="end"
+          fill="var(--color-ink)"
+          fontSize="12"
+          fontWeight="600"
+        >
+          After
+        </text>
+        <rect
+          x="72"
+          y="84"
+          width="334"
+          height="46"
+          fill="var(--color-cutoff)"
+          opacity="0.88"
+        />
+        <rect
+          x="406"
+          y="84"
+          width="134"
+          height="46"
+          fill="url(#generated-hatch)"
+          stroke="var(--color-warn)"
+          strokeWidth="1.5"
+          strokeDasharray="4 3"
+        />
+
+        {/* Frequency ticks */}
+        <text x="72" y="166" fill="var(--color-ink-muted)" fontSize="11">
+          0 kHz
+        </text>
+        <text
+          x="406"
+          y="166"
+          textAnchor="middle"
+          fill="var(--color-ink-muted)"
+          fontSize="11"
+        >
+          16 kHz
+        </text>
+        <text
+          x="540"
+          y="166"
+          textAnchor="end"
+          fill="var(--color-ink-muted)"
+          fontSize="11"
+        >
+          22.05 kHz
+        </text>
+      </svg>
+      <div className="setup-spectrum-legend">
+        <span className="setup-legend-item">
+          <span className="setup-swatch setup-swatch-original" aria-hidden="true" />
+          Original
+        </span>
+        <span className="setup-legend-item">
+          <span className="setup-swatch setup-swatch-generated" aria-hidden="true" />
+          Generated
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function FirstRunScreen({
+  initialStep,
+  initialOutputFolder,
+  initialBenchmark,
+  completeStep,
+  validateOutputFolder,
+  saveOutputFolder,
+  runBenchmark,
+  cancelBenchmark,
+  onFinished,
+}: FirstRunScreenProps) {
+  const [step, setStep] = useState<SetupStep>(initialStep);
+  const [announcement, setAnnouncement] = useState("");
+  const [folderDraft, setFolderDraft] = useState(initialOutputFolder);
+  const [stepError, setStepError] = useState<SetupCommandError | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [benchStage, setBenchStage] = useState<BenchmarkStage>("opening");
+  const [benchRunning, setBenchRunning] = useState(false);
+  const [benchResult, setBenchResult] = useState<BenchmarkView | null>(
+    initialBenchmark,
+  );
+  const [benchError, setBenchError] = useState<SetupCommandError | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const hasTransitionedRef = useRef(false);
+  const benchRunIdRef = useRef(0);
+  const benchAutoStartedRef = useRef(false);
+
+  const stepIndex = SETUP_STEP_ORDER.indexOf(step);
+
+  const goToStep = useCallback((next: SetupStep) => {
+    hasTransitionedRef.current = true;
+    setStepError(null);
+    setStep(next);
+    const nextNum = SETUP_STEP_ORDER.indexOf(next) + 1;
+    setAnnouncement(`Step ${nextNum} of 3: ${STEP_LABELS[next]}`);
+  }, []);
+
+  useEffect(() => {
+    document.title = `${STEP_LABELS[step]} - Melomae`;
+    if (hasTransitionedRef.current) {
+      headingRef.current?.focus();
+    }
+  }, [step]);
+
+  useEffect(() => {
+    if (!benchRunning) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [benchRunning]);
+
+  const startBenchmarkRun = useCallback(() => {
+    const runId = ++benchRunIdRef.current;
+    setBenchRunning(true);
+    setBenchError(null);
+    setBenchResult(null);
+    setBenchStage("opening");
+    setElapsedSeconds(0);
+
+    runBenchmark((stage) => {
+      if (benchRunIdRef.current === runId) {
+        setBenchStage(stage);
+      }
+    })
+      .then((result) => {
+        if (benchRunIdRef.current === runId) {
+          setBenchResult(result);
+          setBenchRunning(false);
+        }
+      })
+      .catch((caught: unknown) => {
+        if (benchRunIdRef.current === runId) {
+          setBenchError(
+            toSetupError(
+              caught,
+              "The speed test failed. Retry or continue.",
+            ),
+          );
+          setBenchRunning(false);
+        }
+      });
+  }, [runBenchmark]);
+
+  useEffect(() => {
+    if (step !== "benchmark") {
+      benchAutoStartedRef.current = false;
+      return;
+    }
+    if (benchResult !== null || benchError !== null || benchAutoStartedRef.current) {
+      return;
+    }
+    benchAutoStartedRef.current = true;
+    startBenchmarkRun();
+  }, [step, benchResult, benchError, startBenchmarkRun]);
+
+  useEffect(() => {
+    const runIdRef = benchRunIdRef;
+    return () => {
+      if (runIdRef.current > 0) {
+        void cancelBenchmark().catch(() => {});
+      }
+    };
+  }, [cancelBenchmark]);
+
+  const handleCaveatContinue = async () => {
+    if (submitting) {
+      return;
+    }
+    setSubmitting(true);
+    setStepError(null);
+    try {
+      await completeStep("caveat");
+      goToStep("outputFolder");
+    } catch (caught: unknown) {
+      setStepError(toSetupError(caught, "Melomae could not save setup progress. Try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleFolderContinue = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    if (submitting) {
+      return;
+    }
+    const trimmed = folderDraft.trim();
+    if (trimmed.length === 0) {
+      setStepError({
+        code: "output_folder_invalid",
+        message: "Choose an output folder to continue.",
+        detail: "The output folder field is empty.",
+      });
+      folderInputRef.current?.focus();
+      return;
+    }
+    setSubmitting(true);
+    setStepError(null);
+    try {
+      await validateOutputFolder(trimmed);
+      await saveOutputFolder(trimmed);
+      await completeStep("outputFolder");
+      goToStep("benchmark");
+    } catch (caught: unknown) {
+      setStepError(
+        toSetupError(
+          caught,
+          "Melomae cannot use this folder. Choose another folder.",
+        ),
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBenchmarkContinue = async () => {
+    if (submitting || benchRunning) {
+      return;
+    }
+    setSubmitting(true);
+    setStepError(null);
+    try {
+      await completeStep("benchmark");
+      onFinished();
+    } catch (caught: unknown) {
+      setStepError(toSetupError(caught, "Melomae could not save setup progress. Try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const outputLabel = folderBasename(folderDraft);
+
+  return (
+    <div className="setup-frame">
+      <a
+        className="skip-link"
+        href="#setup-content"
+        onClick={(event) => {
+          event.preventDefault();
+          headingRef.current?.focus();
+        }}
+      >
+        Skip to content
+      </a>
+
+      <div className="sr-only" role="status" aria-live="polite">
+        {announcement}
+      </div>
+
+      <main id="setup-content" className="setup-container" tabIndex={-1}>
+        <header className="setup-topbar">
+          <span className="setup-brand">Melomae</span>
+          <ol className="setup-steps" aria-label="Setup steps">
+            {SETUP_STEP_ORDER.map((item, idx) => {
+              const state =
+                idx < stepIndex ? "done" : idx === stepIndex ? "current" : "pending";
+              return (
+                <li
+                  key={item}
+                  className="setup-step-item"
+                  data-state={state}
+                  aria-current={state === "current" ? "step" : undefined}
+                >
+                  <span className="setup-step-num" aria-hidden="true">
+                    {state === "done" ? "✓" : idx + 1}
+                  </span>
+                  <span>{STEP_LABELS[item]}</span>
+                </li>
+              );
+            })}
+          </ol>
+        </header>
+
+        <section className="panel setup-card" aria-labelledby={`heading-setup-${step}`}>
+          <h1
+            ref={headingRef}
+            id={`heading-setup-${step}`}
+            className="screen-title"
+            tabIndex={-1}
+          >
+            {STEP_LABELS[step]}
+          </h1>
+
+          {stepError !== null ? (
+            <div className="panel error-banner" role="alert">
+              <p className="body-text">{stepError.message}</p>
+              <details className="disclosure">
+                <summary className="disclosure-summary">Details</summary>
+                <pre className="detail-pre mono">{stepError.detail}</pre>
+              </details>
+            </div>
+          ) : null}
+
+          {step === "caveat" ? (
+            <>
+              <SpectrumPicture />
+              <div className="setup-caveat-text">
+                <p className="body-text">
+                  Melomae generates plausible high frequencies from patterns in its training data.
+                </p>
+                <p className="body-text">
+                  It does not restore lost original data, so the result is an approximation.
+                </p>
+              </div>
+              <div className="setup-actions">
+                <div className="setup-actions-right">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={submitting}
+                    onClick={() => void handleCaveatContinue()}
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : null}
+
+          {step === "outputFolder" ? (
+            <form className="screen" onSubmit={(event) => void handleFolderContinue(event)}>
+              <div className="setup-field-group">
+                <label htmlFor="setup-output-folder" className="field-label">
+                  Output folder
+                </label>
+                <span
+                  className="setup-input-wrap"
+                  onClick={() => folderInputRef.current?.focus()}
+                >
+                  <input
+                    ref={folderInputRef}
+                    id="setup-output-folder"
+                    type="text"
+                    className="field-input setup-folder-input mono"
+                    value={folderDraft}
+                    aria-invalid={stepError !== null ? true : undefined}
+                    placeholder="D:\\Music\\Output"
+                    onChange={(event) => {
+                      setFolderDraft(event.target.value);
+                      if (stepError !== null) {
+                        setStepError(null);
+                      }
+                    }}
+                  />
+                </span>
+              </div>
+
+              <div className="setup-tree" aria-label="Folder structure preview">
+                <div className="setup-tree-col">
+                  <span className="label-text">Input</span>
+                  <span className="setup-tree-path mono">Music\Artist\Song.mp3</span>
+                </div>
+                <span className="setup-tree-arrow" aria-hidden="true">
+                  <svg
+                    className="setup-tree-arrow-right"
+                    width="20"
+                    height="20"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                  >
+                    <path
+                      d="M4 10H16M16 10L11 5M16 10L11 15"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <svg
+                    className="setup-tree-arrow-down"
+                    width="20"
+                    height="20"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                  >
+                    <path
+                      d="M10 4V16M10 16L5 11M10 16L15 11"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+                <div className="setup-tree-col">
+                  <span className="label-text">Output</span>
+                  <span className="setup-tree-path mono">{`${outputLabel}\\Artist\\Song.flac`}</span>
+                </div>
+              </div>
+
+              <div className="setup-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={submitting}
+                  onClick={() => goToStep("caveat")}
+                >
+                  Back
+                </button>
+                <div className="setup-actions-right">
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={submitting}
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : null}
+
+          {step === "benchmark" ? (
+            <>
+              {benchRunning ? (
+                <div className="setup-bench-running">
+                  <div className="progress-row">
+                    <div
+                      role="progressbar"
+                      aria-label="Speed test"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuetext={STAGE_LABELS[benchStage]}
+                      className="progress-track"
+                    >
+                      <div className="progress-fill progress-fill-indeterminate" />
+                    </div>
+                    <span className="progress-stage">{STAGE_LABELS[benchStage]}</span>
+                  </div>
+                  <div className="setup-elapsed-row">
+                    <span className="label-text">Elapsed</span>
+                    <span className="setup-elapsed mono tabular">{elapsedSeconds} s</span>
+                  </div>
+                </div>
+              ) : null}
+
+              {!benchRunning && benchError !== null ? (
+                <div className="panel error-banner" role="alert">
+                  <p className="body-text">{benchError.message}</p>
+                  <details className="disclosure">
+                    <summary className="disclosure-summary">Details</summary>
+                    <pre className="detail-pre mono">{benchError.detail}</pre>
+                  </details>
+                </div>
+              ) : null}
+
+              {!benchRunning && benchResult !== null ? (
+                <div className="setup-bench-results">
+                  <span className="label-text">4-minute track</span>
+                  <div className="setup-metric-grid">
+                    {benchResult.cpuMinutes !== null ? (
+                      <div className="setup-metric-tile">
+                        <span className="label-text">CPU</span>
+                        <span className="setup-metric-value tabular">
+                          {benchResult.cpuMinutes.toFixed(1)} min
+                        </span>
+                      </div>
+                    ) : null}
+                    {benchResult.gpuMinutes !== null && benchResult.gpuMinutes !== undefined ? (
+                      <div className="setup-metric-tile">
+                        <span className="label-text">GPU</span>
+                        <span className="setup-metric-value tabular">
+                          {benchResult.gpuMinutes.toFixed(1)} min
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                  {benchResult.gpuFailed ? (
+                    <div>
+                      <StatusChip tone="warn" label={benchResult.gpuFailed} />
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="setup-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={benchRunning || submitting}
+                  onClick={() => goToStep("outputFolder")}
+                >
+                  Back
+                </button>
+                <div className="setup-actions-right">
+                  {!benchRunning && benchError !== null ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={submitting}
+                      onClick={startBenchmarkRun}
+                    >
+                      Retry
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={benchRunning || submitting}
+                    onClick={() => void handleBenchmarkContinue()}
+                  >
+                    Continue
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : null}
+        </section>
+      </main>
+    </div>
+  );
+}

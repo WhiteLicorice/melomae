@@ -1,8 +1,12 @@
 /* Settings screen styles */
 
+.screen:has(> .settings-panel) {
+  gap: var(--space-sm);
+}
+
 .settings-panel {
-  padding: var(--space-sm) var(--space-md) var(--space-2xs);
-  gap: var(--space-2xs);
+  padding: var(--space-xs) var(--space-md) 0;
+  gap: 0;
 }
 
 .settings-panel-title {
@@ -19,15 +23,25 @@
 }
 
 .setting-folder-control {
-  flex: 1 1 320px;
+  flex: 1 1 280px;
   justify-content: flex-end;
   min-width: 0;
 }
 
-.setting-folder-input {
+.setting-input-wrap {
+  display: inline-flex;
+  align-items: center;
   flex: 1 1 200px;
   min-width: 0;
   max-width: 420px;
+  min-height: var(--hit-min);
+  cursor: text;
+}
+
+.setting-folder-input {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
 }
 
 .setting-meta {
@@ -41,8 +55,40 @@
   gap: var(--space-xs);
 }
 
-.setting-disclosure {
-  padding-bottom: var(--space-xs);
+.disclosure-inline-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 var(--space-xs);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-accent);
+  font-size: var(--text-body-size);
+  font-weight: 500;
+  line-height: var(--text-body-line);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    background-color var(--motion-fast) var(--ease-out);
+}
+
+.disclosure-inline-btn::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  bottom: -6px;
+  left: 0;
+  right: 0;
+}
+
+.disclosure-inline-btn:hover {
+  background-color: var(--color-canvas);
+}
+
+.setting-detail-pre {
+  width: 100%;
+  margin-bottom: var(--space-xs);
 }
 
 @media (max-width: 639px) {
@@ -51,7 +97,7 @@
     justify-content: flex-start;
   }
 
-  .setting-folder-input {
+  .setting-input-wrap {
     flex: 1 1 160px;
     max-width: none;
   }

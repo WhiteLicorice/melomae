@@ -427,12 +427,20 @@ async function measureSettingsHitAreas(browser, measurements) {
     const items = [];
     const overlaps = [];
     const hitRect = (el) => {
-      const r = el.getBoundingClientRect();
+      const target =
+        el.id === "setting-output-folder" && el.closest(".setting-input-wrap")
+          ? el.closest(".setting-input-wrap")
+          : el;
+      const r = target.getBoundingClientRect();
       let top = r.top;
       let bottom = r.bottom;
       let left = r.left;
       let right = r.right;
-      if (el.classList.contains("btn") || el.classList.contains("segmented-option")) {
+      if (
+        el.classList.contains("btn") ||
+        el.classList.contains("segmented-option") ||
+        el.classList.contains("disclosure-inline-btn")
+      ) {
         top -= 6;
         bottom += 6;
       } else if (el.classList.contains("switch-input")) {
@@ -457,6 +465,7 @@ async function measureSettingsHitAreas(browser, measurements) {
         right: Number(right.toFixed(1)),
         height: Number((bottom - top).toFixed(1)),
         width: Number((right - left).toFixed(1)),
+        drawnHeight: Number(el.getBoundingClientRect().height.toFixed(1)),
       };
     };
     const intersects = (a, b) =>
@@ -474,7 +483,13 @@ async function measureSettingsHitAreas(browser, measurements) {
       }
     }
     const undersized = items.filter((c) => c.height < 43.5);
-    return { count: items.length, undersized, overlaps, items };
+    const boxControls = items.filter((c) =>
+      ["setting-output-folder", "Save folder", "FLAC", "WAV", "Opus", "Auto", "CPU", "GPU"].includes(
+        c.label,
+      ),
+    );
+    const boxHeights = [...new Set(boxControls.map((c) => c.drawnHeight))];
+    return { count: items.length, undersized, overlaps, boxHeights, items };
   });
   measurements.hitAreaCheck = result;
   if (result.undersized.length > 0) {
@@ -482,6 +497,9 @@ async function measureSettingsHitAreas(browser, measurements) {
   }
   if (result.overlaps.length > 0) {
     throw new Error(`Overlapping hit areas in Settings: ${JSON.stringify(result.overlaps)}`);
+  }
+  if (result.boxHeights.length > 1) {
+    throw new Error(`Mismatched visible box heights in Settings: ${JSON.stringify(result.boxHeights)}`);
   }
 }
 
@@ -812,6 +830,18 @@ async function run() {
     // 6. Light-theme screenshots, hit-area checks, open tooltips, and contrast verification.
     await captureSuite(browser, "light", measurements);
     await measureSettingsHitAreas(browser, measurements);
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await (await navButton(browser, "Settings")).click();
+    await sleep(150);
+    if ((await browser.$$("button.disclosure-inline-btn")).length > 0) {
+      const detailsBtn = await browser.$("button.disclosure-inline-btn");
+      await detailsBtn.click();
+      await sleep(120);
+      await browser.saveScreenshot(join(SHOT_DIR, "settings-details-open-1100x720.png"));
+      await detailsBtn.click();
+      await sleep(100);
+    }
     await captureTooltip(browser, 1100, 720, "tooltip-light-1100x720.png", measurements);
     await captureTooltip(browser, 400, 300, "tooltip-light-800x600-200pct.png", measurements);
     await captureTooltip(
