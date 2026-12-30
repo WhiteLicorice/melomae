@@ -2,7 +2,7 @@
 
 **Status:** TODO
 **Phase:** 3 — Jobs and pipeline
-**Depends on:** 07, 14, 15, 16, 31
+**Depends on:** 07, 14, 15, 16, 31, 68
 **SRS:** §6, §7, §8, §9
 **Stack:** §B, §G
 **Assigned to:** Agent
