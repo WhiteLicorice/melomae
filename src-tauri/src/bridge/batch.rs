@@ -349,8 +349,25 @@ impl BridgeService {
             .any(|job| job.state == JobState::Queued && job.restore_enabled))
     }
 
-    fn retried_job_needs_restore(&self, job_id: i64) -> Result<bool, CommandError> {
+    /// The retry gate. The job must be failed or cancelled and must
+    /// hold an output path. Returns whether the retried job restores.
+    /// The worker repeats the check as a backstop.
+    fn check_retryable(&self, job_id: i64) -> Result<bool, CommandError> {
         let job = self.store_retry(|store| store.job(job_id))?;
+        if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
+            return Err(CommandError::from_pipeline(
+                melomae_core::pipeline::PipelineError::JobNotRetryable {
+                    job_id,
+                    state: job.state,
+                },
+            ));
+        }
+        if job.output_path.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::PlanInvalid,
+                format!("job {job_id} has no output path to retry"),
+            ));
+        }
         Ok(job.restore_enabled)
     }
 
@@ -410,7 +427,7 @@ impl BridgeService {
         job_id: i64,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
-        if self.retried_job_needs_restore(job_id)? {
+        if self.check_retryable(job_id)? {
             self.check_batch_files()?;
         }
         let opener = self.production_opener();
@@ -428,6 +445,7 @@ impl BridgeService {
         opener: Arc<dyn BackendOpener + Send + Sync>,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
+        let _ = self.check_retryable(job_id)?;
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
         Ok(RetryAck {
             attempt_id,
