@@ -80,13 +80,20 @@ impl OnnxModel {
                     )
                 })?;
                 preload_cuda_dylibs(folder)?;
-                // TF32 stays off (task 64). ONNX Runtime turns `use_tf32` on by default, although
-                // the `ort` rc.15 doc comment says it is off. With TF32 on, an RTX 5050 restore
-                // missed SRS §12.1 against the CPU by a max abs of 0.263.
+                // TF32 runs only on a tested generation (task 65). ONNX Runtime turns
+                // `use_tf32` on by default, although the `ort` rc.15 doc comment says it
+                // is off. With TF32 on, an RTX 5050 restore missed SRS §12.1 against
+                // the CPU by a max abs of 0.263, so every other generation stays off.
+                let tf32 = cuda_device_info(folder).is_some_and(|info| {
+                    tf32_enabled(Some((
+                        info.compute_capability_major,
+                        info.compute_capability_minor,
+                    )))
+                });
                 builder = builder
                     .with_execution_providers([
                         ort::ep::CUDA::default()
-                            .with_tf32(false)
+                            .with_tf32(tf32)
                             .build()
                             .error_on_failure(),
                         cpu_dispatch(options),
@@ -107,6 +114,16 @@ impl OnnxModel {
         let session = builder.commit_from_file(path).map_err(model_error)?;
         Ok(Self { session })
     }
+}
+
+/// Whether TF32 may run on a compute capability (task 65).
+///
+/// The list holds only generations with parity numbers in a task record. An
+/// unknown value gives `false`, so a failed query keeps TF32 off. To add a
+/// generation, run the `inference_gpu` parity test with TF32 on for that GPU
+/// and record the numbers in the task record first.
+fn tf32_enabled(compute_capability: Option<(i32, i32)>) -> bool {
+    matches!(compute_capability, Some((8, 6)))
 }
 
 /// The CPU execution provider with the engine's arena setting.
@@ -166,6 +183,63 @@ pub(crate) fn preload_cuda_dylibs(folder: &Path) -> Result<(), InferenceError> {
         std::mem::forget(library);
     }
     Ok(())
+}
+
+/// The CUDA device 0 properties the engine reads (tasks 65 and 53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaDeviceInfo {
+    /// The major part of the compute capability.
+    pub compute_capability_major: i32,
+    /// The minor part of the compute capability.
+    pub compute_capability_minor: i32,
+    /// The free video memory, in bytes.
+    pub free_bytes: u64,
+    /// The total video memory, in bytes.
+    pub total_bytes: u64,
+}
+
+/// The `cudaDeviceAttr` value for the compute capability major part.
+const CUDA_COMPUTE_CAPABILITY_MAJOR_ATTR: i32 = 75;
+/// The `cudaDeviceAttr` value for the compute capability minor part.
+const CUDA_COMPUTE_CAPABILITY_MINOR_ATTR: i32 = 76;
+
+/// Read device 0 in CUDA order from the CUDA runtime library in `cuda_folder`.
+///
+/// The query uses the runtime library the provider already preloads. It sets
+/// device 0 first, so it reads the device the CUDA provider uses. The runtime
+/// applies `CUDA_VISIBLE_DEVICES`, so device 0 is the first visible device.
+/// Any failed call gives `None`, and the caller keeps the safe fallback.
+pub fn cuda_device_info(cuda_folder: &Path) -> Option<CudaDeviceInfo> {
+    let cudart = CUDA_DYLIBS.iter().find(|name| name.contains("cudart"))?;
+    let library = unsafe { libloading::Library::new(cuda_folder.join(cudart)) }.ok()?;
+    let set_device: libloading::Symbol<unsafe extern "C" fn(i32) -> i32> =
+        unsafe { library.get(b"cudaSetDevice") }.ok()?;
+    let get_attribute: libloading::Symbol<unsafe extern "C" fn(*mut i32, i32, i32) -> i32> =
+        unsafe { library.get(b"cudaDeviceGetAttribute") }.ok()?;
+    let mem_get_info: libloading::Symbol<unsafe extern "C" fn(*mut usize, *mut usize) -> i32> =
+        unsafe { library.get(b"cudaMemGetInfo") }.ok()?;
+    if unsafe { set_device(0) } != 0 {
+        return None;
+    }
+    let mut major = -1;
+    if unsafe { get_attribute(&mut major, CUDA_COMPUTE_CAPABILITY_MAJOR_ATTR, 0) } != 0 {
+        return None;
+    }
+    let mut minor = -1;
+    if unsafe { get_attribute(&mut minor, CUDA_COMPUTE_CAPABILITY_MINOR_ATTR, 0) } != 0 {
+        return None;
+    }
+    let mut free_bytes = 0usize;
+    let mut total_bytes = 0usize;
+    if unsafe { mem_get_info(&mut free_bytes, &mut total_bytes) } != 0 {
+        return None;
+    }
+    Some(CudaDeviceInfo {
+        compute_capability_major: major,
+        compute_capability_minor: minor,
+        free_bytes: free_bytes as u64,
+        total_bytes: total_bytes as u64,
+    })
 }
 
 /// Put `folder` on the DLL search path, once per process (Windows).
@@ -281,5 +355,22 @@ mod tests {
             cudart < cublas_lt && cublas_lt < cublas,
             "CUDA_DYLIBS must load cudart before cublasLt before cublas: {CUDA_DYLIBS:?}"
         );
+    }
+
+    #[test]
+    fn tf32_is_on_only_for_compute_capability_8_6() {
+        // Task 65 measured 8.6 on the RTX 3060 Laptop within SRS §12.1.
+        assert!(tf32_enabled(Some((8, 6))));
+        // Blackwell 12.0 missed §12.1 with TF32 on in task 64.
+        assert!(!tf32_enabled(Some((12, 0))));
+        // Task 63 holds no parity numbers that name an 8.9 GPU, so 8.9 stays off.
+        assert!(!tf32_enabled(Some((8, 9))));
+        assert!(!tf32_enabled(Some((8, 0))));
+        assert!(!tf32_enabled(None));
+    }
+
+    #[test]
+    fn cuda_device_info_is_none_without_a_cudart_library() {
+        assert!(cuda_device_info(Path::new("no-such-cuda-folder")).is_none());
     }
 }
