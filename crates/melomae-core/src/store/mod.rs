@@ -593,27 +593,110 @@ impl Store {
     /// an empty string. Migration 3 keeps a version 2 row that holds one.
     /// No shipped code wrote such a row.
     pub fn insert_history(&self, row: &HistoryRow) -> Result<i64, StoreError> {
-        let empty_hash = row.input_sha256.as_deref() == Some("");
-        if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
-            return Err(StoreError::MissingInputHash { result: row.result });
-        }
-        self.connection.execute(
-            "INSERT INTO history (
-                 input_path, input_sha256, output_path, verdict, settings,
-                 provenance, result, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                row.input_path,
-                row.input_sha256.as_deref(),
-                row.output_path,
-                row.verdict.map(Verdict::as_str),
-                row.settings,
-                row.provenance,
-                row.result.as_str(),
-                row.recorded_at,
-            ],
-        )?;
+        validate_history_hash(row)?;
+        insert_history_row(&self.connection, row)?;
         Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Reads every job in insertion order.
+    pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+             FROM jobs ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(job_from_row(row)?);
+        }
+        Ok(items)
+    }
+
+    /// Records the planned output path of a job.
+    ///
+    /// The pipeline writes the path at batch start, before any stage runs. Recovery reads it
+    /// back to find the temporary files of a dead run and to pair a finished output with its
+    /// job. An unknown job id returns [`StoreError::JobNotFound`].
+    pub fn set_job_output_path(&self, id: JobId, output_path: &str) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET output_path = ?1 WHERE id = ?2",
+            params![output_path, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Ends a job in one transaction: the state walk, the error text, and the history row.
+    ///
+    /// `final_state` must be terminal. The walk from the current state to `final_state` uses
+    /// only legal edges of [`JobState::can_transition_to`]. It passes through `restoring` only
+    /// when the job has restore on, then `encoding`, then `tagging`, as far as the edges reach.
+    /// A target no legal walk can reach returns [`StoreError::IllegalTransition`] and writes
+    /// nothing. The history row, when given, passes the same hash rule as
+    /// [`Store::insert_history`]. When the rule fails, nothing is written. The job row error
+    /// becomes `error` in the same commit, so a failed job always carries its reason beside
+    /// its state. A crash cannot split the row from the state, and no rerun writes a second
+    /// row for the same ending.
+    pub fn finish_job(
+        &self,
+        id: JobId,
+        history: Option<&HistoryRow>,
+        final_state: JobState,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(row) = history {
+            validate_history_hash(row)?;
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let job = {
+            let mut statement = transaction.prepare(
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+                 FROM jobs WHERE id = ?1",
+            )?;
+            let mut rows = statement.query([id])?;
+            match rows.next()? {
+                Some(row) => job_from_row(row)?,
+                None => return Err(StoreError::JobNotFound(id)),
+            }
+        };
+        if !final_state.is_terminal() {
+            return Err(StoreError::IllegalTransition {
+                from: job.state,
+                to: final_state,
+            });
+        }
+        let mut path = vec![job.state];
+        let mut current = job.state;
+        for candidate in [JobState::Restoring, JobState::Encoding, JobState::Tagging] {
+            if current.can_transition_to(candidate, job.restore_enabled) {
+                path.push(candidate);
+                current = candidate;
+            }
+        }
+        if !current.can_transition_to(final_state, job.restore_enabled) {
+            return Err(StoreError::IllegalTransition {
+                from: current,
+                to: final_state,
+            });
+        }
+        path.push(final_state);
+        for step in &path[1..] {
+            transaction.execute(
+                "UPDATE jobs SET state = ?1 WHERE id = ?2",
+                params![step.as_str(), id],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE jobs SET error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        if let Some(row) = history {
+            insert_history_row(&transaction, row)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Reads the history in insertion order.
@@ -630,6 +713,37 @@ impl Store {
         }
         Ok(items)
     }
+}
+
+/// The hash rule of one history row. An empty string is not a hash under any result. A missing
+/// hash needs the `failed` result.
+fn validate_history_hash(row: &HistoryRow) -> Result<(), StoreError> {
+    let empty_hash = row.input_sha256.as_deref() == Some("");
+    if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
+        return Err(StoreError::MissingInputHash { result: row.result });
+    }
+    Ok(())
+}
+
+/// Inserts one validated history row through `connection`, which may be a transaction.
+fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO history (
+             input_path, input_sha256, output_path, verdict, settings,
+             provenance, result, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            row.input_path,
+            row.input_sha256.as_deref(),
+            row.output_path,
+            row.verdict.map(Verdict::as_str),
+            row.settings,
+            row.provenance,
+            row.result.as_str(),
+            row.recorded_at,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Runs every migration above the stored version, one time each.
