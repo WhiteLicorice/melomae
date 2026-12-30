@@ -6,8 +6,8 @@
 **SRS:** §4
 **Stack:** §D
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 on branch `lane/triage` at `89f3993`, in worktree `.claygo/wE`.
+**Outcome:** DONE in commits `29bf841` and `d8287e6` (formatting). `ScanSkip` in `crates/melomae-core/src/triage/mod.rs` now records `not_found` from the error kind at each construction site in `collect_files` and `walk`. The removal pass protects the rows under every skip with `not_found` false, in place of the `is_dir()` test. The walk also records a skip for an audio-named path it cannot stat, so the rows under a folder with an audio extension in its name stay too. The new test `triage_scan_keeps_rows_under_a_folder_it_cannot_stat` builds `locked/sub/deep.wav` and `locked/pack.mp3/inner.wav`, sets mode `0400` on `locked`, and expects both rows to stay. The mode guard restores the mode on drop. Red first on Linux: `.claygo/rep/56-red.txt` shows `assertion left == right failed: a folder whose entries cannot be stat'ed is not a deletion, left: 2, right: 0`. Linux ran in WSL `Ubuntu` as user `ren` (uid 1000). The WSL home had no `cargo` at the first check, so rustup stable 1.101.0 was installed for that user without sudo. The build clone is `/home/ren/melomae-e/wE`. The clone came from the repository through `/mnt/d` with branch `lane/triage` checked out, because the linked worktree `.claygo/wE` holds a Windows `gitdir` path that git in WSL cannot read. Green on Linux after the fix: the new test passes, `triage_scan_removes_the_row_of_a_deleted_file_root` passes, `triage_scan_reports_the_files_of_a_folder_it_cannot_traverse` passes, and the full `triage_scan` binary passes 15 tests. Git LFS does not run in that WSL home, so the real `fixtures/ori_wav.wav` was copied from the worktree into the clone and `tools/fetch_ffmpeg.py` fetched the pinned Linux ffmpeg into the clone. Green on Windows: the full `triage_scan` binary passes 13 tests. `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass. The full gate is left to the orchestrator.
 
 ## Goal
 
@@ -30,6 +30,6 @@ Keep the stored rows under a folder whose `metadata` call fails, because the fol
 
 ## Acceptance criteria
 
-- [ ] The rows under an unstattable folder stay, and the rows of a deleted root go.
-- [ ] The unix test ran and failed first on a Linux machine, with the log in the task record.
+- [x] The rows under an unstattable folder stay, and the rows of a deleted root go.
+- [x] The unix test ran and failed first on a Linux machine, with the log in the task record.
 - [ ] `pnpm verify` passes.
