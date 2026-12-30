@@ -2067,4 +2067,63 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].run_kind, RunKind::Cuda);
     }
+
+    #[test]
+    fn reveal_job_output_uses_the_stored_path_and_refuses_the_rest() {
+        let work = TempWorkspace::new("reveal-output");
+        let service = service_in(&work);
+        let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        service.set_reveal_opener(Arc::new(move |path: &Path| {
+            seen_in.lock().expect("seen lock").push(path.to_path_buf());
+            Ok(())
+        }));
+
+        let error = service
+            .reveal_job_output(9999)
+            .expect_err("unknown job fails");
+        assert_eq!(error.code, ErrorCode::JobNotFound);
+        assert!(seen.lock().expect("seen lock").is_empty());
+
+        let output_dir = work.dir("output");
+        let existing = output_dir.join("song.flac");
+        fs::write(&existing, b"fake audio").expect("output file writes");
+        let gone = output_dir.join("gone.flac");
+        let (no_output_id, gone_id, ready_id) = {
+            let store = service.store.lock().expect("store lock");
+            let ids = store
+                .insert_jobs(&[
+                    ("in.wav".to_string(), false, None, None),
+                    (
+                        "in.wav".to_string(),
+                        false,
+                        Some(gone.to_string_lossy().into_owned()),
+                        None,
+                    ),
+                    (
+                        "in.wav".to_string(),
+                        false,
+                        Some(existing.to_string_lossy().into_owned()),
+                        None,
+                    ),
+                ])
+                .expect("jobs insert");
+            (ids[0], ids[1], ids[2])
+        };
+
+        let error = service
+            .reveal_job_output(no_output_id)
+            .expect_err("no output fails");
+        assert_eq!(error.code, ErrorCode::JobNoOutput);
+        let error = service
+            .reveal_job_output(gone_id)
+            .expect_err("gone output fails");
+        assert_eq!(error.code, ErrorCode::JobOutputGone);
+        assert!(seen.lock().expect("seen lock").is_empty());
+
+        service
+            .reveal_job_output(ready_id)
+            .expect("existing output reveals");
+        assert_eq!(*seen.lock().expect("seen lock"), vec![existing]);
+    }
 }

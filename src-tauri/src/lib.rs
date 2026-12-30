@@ -422,6 +422,60 @@ mod tests {
     }
 
     #[test]
+    fn mock_reveal_job_output_uses_the_stored_path() {
+        let root = temp_root("reveal");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        let seen: Arc<std::sync::Mutex<Vec<PathBuf>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        service.set_reveal_opener(Arc::new(move |path: &std::path::Path| {
+            seen_in.lock().expect("seen lock").push(path.to_path_buf());
+            Ok(())
+        }));
+        let output_path = root.join("song.flac");
+        std::fs::write(&output_path, b"fake").expect("output writes");
+        let output_text = output_path.to_string_lossy().into_owned();
+        {
+            let store = melomae_core::store::Store::open(root.join("melomae.db"))
+                .expect("second store opens");
+            store
+                .insert_jobs(&[("in.wav".to_string(), false, Some(output_text), None)])
+                .expect("job inserts");
+        }
+        let app = tauri::test::mock_builder()
+            .manage(AppBridge(service))
+            .invoke_handler(specta_builder::<tauri::test::MockRuntime>().invoke_handler())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke_request("reveal_job_output", serde_json::json!({ "jobId": 1 })),
+            Ok(()),
+        );
+        assert_eq!(*seen.lock().expect("seen lock"), vec![output_path]);
+
+        let expected =
+            CommandError::new(bridge::ErrorCode::JobNotFound, "no job with id 9999");
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke_request("reveal_job_output", serde_json::json!({ "jobId": 9999 })),
+            Err(expected),
+        );
+        drop(webview);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mock_channel_receives_the_scan_finished_event() {
         use tauri::Manager;
         let (app, root) = mock_app_with_service("channel");
