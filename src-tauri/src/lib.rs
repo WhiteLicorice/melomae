@@ -449,4 +449,73 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn mock_settings_command_answers_while_recovery_is_held() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp_root("held-recovery-ipc");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let blocked_once = Arc::new(AtomicBool::new(false));
+        service.set_recovery_seam_for_test(Arc::new(move || {
+            if blocked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = entered_tx.send(());
+            if let Ok(rx) = release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }));
+        let app = tauri::test::mock_builder()
+            .manage(AppBridge(service.clone()))
+            .invoke_handler(specta_builder::<tauri::test::MockRuntime>().invoke_handler())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let recovery_service = service.clone();
+        let recovery_thread = std::thread::spawn(move || recovery_service.ensure_recovery());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery seam is held");
+
+        let (done_tx, done_rx) = mpsc::channel::<serde_json::Value>();
+        let ipc_thread = std::thread::spawn(move || {
+            let response = tauri::test::get_ipc_response(
+                &webview,
+                invoke_request("get_settings", serde_json::Value::Null),
+            );
+            let value = match response {
+                Ok(tauri::ipc::InvokeResponse::Ok(body)) => match body {
+                    tauri::ipc::InvokeResponseBody::Json(text) => {
+                        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+                    }
+                    tauri::ipc::InvokeResponseBody::Raw(_) => serde_json::Value::Null,
+                },
+                _ => serde_json::Value::Null,
+            };
+            let _ = done_tx.send(value);
+        });
+        let value = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get_settings answers while recovery is held");
+        assert_eq!(value["outputFormat"], "flac");
+        let _ = release_tx.send(());
+        recovery_thread
+            .join()
+            .expect("recovery thread")
+            .expect("recovery finishes");
+        ipc_thread.join().expect("ipc thread");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

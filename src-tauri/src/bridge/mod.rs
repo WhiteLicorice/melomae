@@ -1379,4 +1379,92 @@ mod tests {
                 >= 2
         });
     }
+
+    #[test]
+    fn recovery_does_not_run_while_a_batch_runs() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("recovery-during-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counter = runs.clone();
+        service.set_recovery_seam_for_test(Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }));
+        service.ensure_recovery().expect("first recovery runs");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(900),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        // A panic would mark recovery stale here. Force that state while
+        // the batch runs, then read the app state. Recovery must not run
+        // beside the live batch.
+        service.recovery_gate.mark_stale();
+        let started = Instant::now();
+        let during = service.ensure_recovery();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "state read must not wait for a second recovery"
+        );
+        assert_eq!(
+            during.expect_err("recovery waits for the batch").code,
+            ErrorCode::Internal
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "no second recovery during the batch");
+        let state = service.get_app_state().expect("state reads during batch");
+        assert!(state.recovery_pending);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        wait_for("batch slot cleared", || {
+            service
+                .batch_slot
+                .lock()
+                .map(|slot| slot.is_none())
+                .unwrap_or(false)
+        });
+        service.ensure_recovery().expect("recovery runs after the batch");
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn settings_answer_while_recovery_is_held() {
+        let work = TempWorkspace::new("recovery-held");
+        let service = service_in(&work);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let blocked_once = Arc::new(AtomicBool::new(false));
+        service.set_recovery_seam_for_test(Arc::new(move || {
+            if blocked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = entered_tx.send(());
+            if let Ok(rx) = release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }));
+        let recovery_service = service.clone();
+        let recovery_thread = std::thread::spawn(move || recovery_service.ensure_recovery());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery seam is held");
+
+        let started = Instant::now();
+        let view = service.get_settings().expect("settings read during recovery");
+        assert_eq!(view.output_format, "flac");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "settings must not wait for recovery"
+        );
+        let _ = release_tx.send(());
+        recovery_thread.join().expect("recovery thread").expect("recovery finishes");
+    }
 }
