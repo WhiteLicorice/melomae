@@ -1214,6 +1214,55 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_migration_from_version_1_changes_nothing() {
+        let db = earlier_version_db("migrate1fail", 1);
+        {
+            // The column already stands, so migration 4 fails at the end of the chain.
+            let connection = Connection::open(db.path()).unwrap();
+            connection
+                .execute(
+                    "ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .unwrap();
+        }
+
+        assert!(
+            Store::open(db.path()).is_err(),
+            "the duplicate column fails the migration chain"
+        );
+
+        let connection = Connection::open(db.path()).unwrap();
+        assert_eq!(
+            read_user_version(&connection).unwrap(),
+            1,
+            "a failed chain keeps the stored version, so user_version takes part in the transaction"
+        );
+        let verdict: String = connection
+            .query_row(
+                "SELECT verdict FROM triage_items WHERE path = '/music/a.wav'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            verdict, "restore",
+            "a failed chain keeps the triage row that migration 2 deletes"
+        );
+        let setting: String = connection
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'output_dir'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            setting, "/music/out",
+            "a failed chain keeps the setting row"
+        );
+    }
+
+    #[test]
     fn a_failed_history_row_without_a_hash_round_trips() {
         let db = TempDb::new("hashless-failed");
         let store = Store::open(db.path()).unwrap();
