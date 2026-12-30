@@ -187,12 +187,15 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 /// differs from the stored row. On Windows a root takes its long path form before the walk. A
 /// stored row goes only when the scan has proof that its file is gone, except a duplicate spelling
 /// of a file that keeps one row. Rows under a root that gives `NotFound` stay, except the row at
-/// the root path itself. Right before the deletion step, the scan asks each root again whether it
-/// still answers. A root that no longer answers keeps every row under it and adds a skip.
+/// the root path itself. The scan visits the files and collects the rows that can go. It then asks
+/// each root once, writes each held unreadable row whose root still answers, and deletes the rest
+/// in one transaction. A root that no longer answers keeps its rows and adds a skip.
 ///
 /// One file that cannot be read gets an `unreadable` row, and one folder that cannot be opened is
 /// a recorded skip. Either way the scan continues (SRS §4.3). The scan returns an error only when
-/// no root can be opened.
+/// no root can be opened. Known limit: a mount or share below a root that goes away during the
+/// visits can leave unreadable rows over good rows, and the next scan after it comes back repairs
+/// them.
 pub fn scan_roots(store: &Store, roots: &[PathBuf]) -> Result<ScanReport, TriageError> {
     scan_roots_with(store, roots, visit)
 }
@@ -300,6 +303,7 @@ fn scan_roots_with_hooks(
     // Collect every row that goes first. No row goes in this pass. The deletion runs after the
     // root check below, in one transaction.
     let mut to_remove: Vec<String> = Vec::new();
+    let mut duplicates: Vec<String> = Vec::new();
     for item in &stored {
         let path = Path::new(&item.path);
         let key = path_key(path);
@@ -308,8 +312,9 @@ fn scan_roots_with_hooks(
                 continue;
             }
             // Another spelling of this file won the row. Exactly one row stays for the file, so
-            // this duplicate goes even though the file itself still exists.
-            to_remove.push(item.path.clone());
+            // this duplicate goes even though the file itself still exists. The duplicate list
+            // keeps its own dead root rule below, because this branch asks for no proof.
+            duplicates.push(item.path.clone());
             continue;
         }
         if protected.iter().any(|prefix| key_starts_with(&key, prefix)) {
@@ -374,9 +379,15 @@ fn scan_roots_with_hooks(
         report.unreadable += 1;
     }
 
-    // A dead root keeps every collected candidate strictly under it. The row at the root path
-    // itself still goes only with proof, as the candidate pass decided.
+    // A dead root keeps every duplicate candidate at or under it, equal keys included. The
+    // duplicate asked for no proof, so a lost file root must not take the only row with it.
+    // Proof candidates keep the stricter rule. A dead root keeps them only strictly under it.
+    // The row at the root path itself still goes only with proof, as the candidate pass decided.
     if !dead_roots.is_empty() {
+        duplicates.retain(|path| {
+            let key = path_key(Path::new(path));
+            !dead_roots.iter().any(|root| key_starts_with(&key, root))
+        });
         to_remove.retain(|path| {
             let key = path_key(Path::new(path));
             !dead_roots
@@ -384,6 +395,7 @@ fn scan_roots_with_hooks(
                 .any(|root| key != *root && key_starts_with(&key, root))
         });
     }
+    to_remove.extend(duplicates);
 
     store.delete_triage_items(&to_remove)?;
     report.removed = to_remove.len();
@@ -420,7 +432,9 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
-            if source.kind() == std::io::ErrorKind::NotFound || path_is_absent(path) {
+            let kind = source.kind();
+            let absent = kind != std::io::ErrorKind::NotFound && path_is_absent(path);
+            if is_gone(Some(kind), absent) {
                 return Visit::Gone;
             }
             let error = TriageError::Io {
@@ -448,7 +462,7 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
         Ok(item) => {
             // A decode failure after the drive went away must not overwrite the good row. The
             // file holds no entry at this point, so it is gone, not unreadable.
-            if item.verdict == Verdict::Unreadable && path_is_absent(path) {
+            if item.verdict == Verdict::Unreadable && is_gone(None, path_is_absent(path)) {
                 return Visit::Gone;
             }
             Visit::Row(Box::new(item))
@@ -457,7 +471,11 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
             Visit::Gone
         }
         Err(error) => {
-            if path_is_absent(path) {
+            let kind = match &error {
+                TriageError::Io { source, .. } => Some(source.kind()),
+                TriageError::Store(_) => None,
+            };
+            if is_gone(kind, path_is_absent(path)) {
                 Visit::Gone
             } else {
                 Visit::Row(Box::new(unreadable_row(
@@ -714,6 +732,17 @@ fn key_starts_with(key: &[String], prefix: &[String]) -> bool {
 /// only when no entry stands at the path. A dangling link still stands there, so it is not absent.
 fn path_is_absent(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether one failed read counts as gone, not unreadable.
+///
+/// Gone needs one of two answers. The error kind is `NotFound`, or no entry stands at the path,
+/// which the caller passes as `absent` from [`path_is_absent`]. A decode failure carries no
+/// metadata kind, so its caller passes `None` and only `absent` decides. Callers keep the
+/// `path_is_absent` call lazy where the kind alone already decides, so no call asks the file
+/// system more often than the branches asked before.
+fn is_gone(kind: Option<std::io::ErrorKind>, absent: bool) -> bool {
+    kind == Some(std::io::ErrorKind::NotFound) || absent
 }
 
 /// Whether the path proves that its file is gone.
@@ -1769,6 +1798,79 @@ mod tests {
         assert!(second.skipped_paths[0].not_found);
         assert!(moved.join("one.wav").exists(), "the rename really happened");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_root_with_one_row_under_a_second_spelling_keeps_it_when_the_root_goes_away() {
+        let dir = temp_dir("heldfilerootspelling");
+        let target = dir.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![target.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        let upper_path = target.to_string_lossy().to_uppercase();
+        let mut only = before;
+        only.path = upper_path.clone();
+        store
+            .delete_triage_items(&[target.to_string_lossy().into_owned()])
+            .expect("remove the first spelling");
+        store
+            .upsert_triage_item(&only)
+            .expect("store the second spelling as the only row");
+        let moved = dir.join("target-moved.wav");
+
+        let second = scan_roots_with(&store, &roots, |path, _stored| {
+            fs::rename(&target, &moved).expect("take the file root away");
+            device_not_ready_visit(path)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store.triage_item(&upper_path).expect("read the row"),
+            Some(only),
+            "the only row stays under its spelling"
+        );
+        assert_eq!(store.triage_items().expect("read the rows").len(), 1);
+        assert_eq!(
+            second.removed, 0,
+            "no duplicate candidate goes under a dead root"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert!(moved.exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_gone_decides_by_kind_or_absence() {
+        use std::io::ErrorKind;
+
+        assert!(is_gone(Some(ErrorKind::NotFound), false));
+        assert!(is_gone(Some(ErrorKind::NotFound), true));
+        assert!(is_gone(Some(ErrorKind::PermissionDenied), true));
+        assert!(!is_gone(Some(ErrorKind::PermissionDenied), false));
+        assert!(!is_gone(Some(ErrorKind::Other), false));
+        assert!(is_gone(None, true));
+        assert!(!is_gone(None, false));
     }
 
     #[test]
