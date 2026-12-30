@@ -173,6 +173,7 @@ function makeScanBridge(done: number, total: number): BridgeState {
         lastSeq: 2,
         latest: envelope,
         latestByStage: { scanning: envelope },
+        fallbackMessage: null,
       },
     },
   };
@@ -203,6 +204,7 @@ function makeBatchFinishedBridge(
         lastSeq: 10,
         latest: envelope,
         latestByStage: { finished: envelope },
+        fallbackMessage: null,
       },
     },
   };
@@ -410,16 +412,15 @@ describe("RestoreScreen", () => {
     vi.restoreAllMocks();
   });
 
-  it("renders the empty state with drop zone, outlined meter rows, two add buttons, and one status line", () => {
+  it("renders the empty state with drop zone, line mark, two add buttons, and one status line", () => {
     renderScreen({ triageItems: [] });
 
     expect(screen.getByRole("heading", { name: "Restore" })).toBeInTheDocument();
     expect(screen.getByText("Drop music here")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add folder" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add files" })).toBeInTheDocument();
-    expect(
-      document.querySelectorAll(".restore-empty-meter-row").length,
-    ).toBeGreaterThanOrEqual(3);
+    expect(document.querySelector(".restore-empty-mark")).toBeInTheDocument();
+    expect(document.querySelectorAll(".restore-empty-meter-row")).toHaveLength(0);
     expect(screen.queryByText(/verdicts are estimates/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/nothing is uploaded/i)).not.toBeInTheDocument();
   });
@@ -692,8 +693,10 @@ describe("RestoreScreen", () => {
     const renderedRows = within(grid).getAllByRole("row");
     expect(renderedRows.length).toBeLessThan(100);
 
-    // Space toggles row 0.
+    // Space toggles row 0; rows position via `top` (never `transform`, which reduced-motion clears).
     const firstRow = renderedRows[1];
+    expect(renderedRows[2].style.top).toBe("36px");
+    expect(renderedRows[2].style.transform).toBe("");
     act(() => {
       firstRow.focus();
     });

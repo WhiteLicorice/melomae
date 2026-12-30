@@ -17,6 +17,7 @@ export function EstimateLegendTip() {
   const [pinned, setPinned] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLDivElement | null>(null);
+  const dismissedOnFocusRef = useRef(false);
 
   const open = hovered || focused || pinned;
   const id = "tip-estimate-legend";
@@ -50,6 +51,7 @@ export function EstimateLegendTip() {
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        dismissedOnFocusRef.current = true;
         setHovered(false);
         setFocused(false);
         setPinned(false);
@@ -94,12 +96,20 @@ export function EstimateLegendTip() {
         aria-controls={id}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        onFocus={() => setFocused(true)}
+        onFocus={() => {
+          if (!dismissedOnFocusRef.current) {
+            setFocused(true);
+          }
+        }}
         onBlur={() => {
+          dismissedOnFocusRef.current = false;
           setFocused(false);
           setPinned(false);
         }}
-        onClick={() => setPinned((prev) => !prev)}
+        onClick={() => {
+          dismissedOnFocusRef.current = false;
+          setPinned((prev) => !prev);
+        }}
       >
         <span aria-hidden="true">?</span>
       </button>

@@ -53,12 +53,6 @@ import { BatchResultShape, VerdictShape } from "./restore/VerdictShape";
 import "./RestoreScreen.css";
 
 const ROW_HEIGHT = 36;
-const EMPTY_METER_ROWS = [
-  { key: "e1", widthClass: "restore-empty-bar-mid", markerLeft: "58%" },
-  { key: "e2", widthClass: "restore-empty-bar-short", markerLeft: "76%" },
-  { key: "e3", widthClass: "restore-empty-bar-mid", markerLeft: "91%" },
-  { key: "e4", widthClass: "restore-empty-bar-short", markerLeft: "48%" },
-] as const;
 
 function isCommandError(value: unknown): value is CommandError {
   return (
@@ -898,22 +892,30 @@ export function RestoreScreenView({
               : "restore-drop-zone"
           }
         >
-          <div className="restore-empty-outline" aria-hidden="true">
-            {EMPTY_METER_ROWS.map((item) => (
-              <div key={item.key} className="restore-empty-meter-row">
-                <span className="restore-empty-box" />
-                <span className={`restore-empty-bar ${item.widthClass}`} />
-                <span className="restore-empty-bar" />
-                <span className="restore-empty-meter">
-                  <span
-                    className="restore-empty-tick"
-                    style={{ left: item.markerLeft }}
-                  />
-                </span>
-                <span className="restore-empty-bar" />
-              </div>
-            ))}
-          </div>
+          <svg
+            className="restore-empty-mark"
+            width="56"
+            height="56"
+            viewBox="0 0 56 56"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M6 16C6 13.8 7.8 12 10 12H22L26 17H46C48.2 17 50 18.8 50 21V41C50 43.2 48.2 45 46 45H10C7.8 45 6 43.2 6 41V16Z"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M27 36V25L36 23V33.5"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <circle cx="24.2" cy="36" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+            <circle cx="33.2" cy="33.5" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+          </svg>
           <p className="restore-empty-status">Drop music here</p>
           <div className="restore-empty-actions">
             <button
@@ -1158,7 +1160,7 @@ export function RestoreScreenView({
                             .filter(Boolean)
                             .join(" ")}
                           style={{
-                            transform: `translateY(${virtualRow.start}px)`,
+                            top: `${virtualRow.start}px`,
                           }}
                           onFocus={() => setFocusedIndex(index)}
                           onClick={(event: ReactMouseEvent<HTMLDivElement>) => {
