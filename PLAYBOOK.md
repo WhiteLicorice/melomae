@@ -46,6 +46,19 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - A guard test proves its worth only when it fails with the defect in place. Record that red run.
 - A change to the database schema can break tests in other files. Run `store_recovery`, `store_regressions`, and `store_e2e` beside the unit tests of the store. A test for a newer schema takes its number from `Store::schema_version`, and never from a fixed number.
 
+## Screens
+
+No blurbs. The owner set this rule on 2026-12-31: people prefer visual language and an intuitive design over text that explains. It binds every screen, every UI task, and every UI review. It wins over the copy in `tasks/ux/interface-proposal.md`.
+
+- No sentence that explains stays visible. That excludes a subtitle under a page title, a paragraph under a setting, and a hint that repeats its label.
+- Show it first. Try these in order: a better label, the layout, the value itself, an icon with its label, a state with a color and a shape, a bar or a small picture of the data. A picture carries data or a state. Decoration is out.
+- A tooltip is the last step. Put a circled `?` beside the label, with one or two short sentences. It opens on hover, on focus, and on click. Esc closes it. If most rows of a screen need a `?`, change the design.
+- This text may stay visible: labels, values, units, status words, results, errors with their next step, one line in an empty screen, the consequence in a confirm dialog, and safety or legal text.
+- A status does not repeat its label. Beside `Model`, write `Missing`, not `Model missing`.
+- Never hide what a user needs to decide. A failure, a fallback to the CPU, and a cost stay visible in a few words. The technical detail goes behind `Details`.
+- Text that the SRS requires stays. The label `Generated detail` is visible on every restored version. Its explanation goes behind the `?`.
+- A reviewer lists every visible sentence and names the line above that allows it. A sentence with no line is a finding.
+
 ## Records
 
 - When one person or agent does one task, steps 10 and 15 of the executor protocol in `tasks/README.md` hold. When several lanes run at the same time, a lane leaves `**Status:** TODO` and `tasks/README.md` alone, and the person who integrates changes both after the full gate. Parallel lanes then do not conflict on the board.
