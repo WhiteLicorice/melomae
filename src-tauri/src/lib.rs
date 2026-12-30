@@ -332,9 +332,10 @@ pub fn run() {
                 use tauri_plugin_opener::OpenerExt;
                 let handle = app.handle().clone();
                 service.set_reveal_opener(Arc::new(move |path: &std::path::Path| {
-                    handle.opener().reveal_item_in_dir(path).map_err(|error| {
-                        CommandError::new(ErrorCode::Internal, error.to_string())
-                    })
+                    handle
+                        .opener()
+                        .reveal_item_in_dir(path)
+                        .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))
                 }));
             }
             std::thread::spawn(move || {
@@ -448,8 +449,7 @@ mod tests {
             BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
                 .expect("service opens"),
         );
-        let seen: Arc<std::sync::Mutex<Vec<PathBuf>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_in = seen.clone();
         service.set_reveal_opener(Arc::new(move |path: &std::path::Path| {
             seen_in.lock().expect("seen lock").push(path.to_path_buf());
@@ -481,8 +481,7 @@ mod tests {
         );
         assert_eq!(*seen.lock().expect("seen lock"), vec![output_path]);
 
-        let expected =
-            CommandError::new(bridge::ErrorCode::JobNotFound, "no job with id 9999");
+        let expected = CommandError::new(bridge::ErrorCode::JobNotFound, "no job with id 9999");
         tauri::test::assert_ipc_response(
             &webview,
             invoke_request("reveal_job_output", serde_json::json!({ "jobId": 9999 })),

@@ -444,10 +444,7 @@ impl BridgeService {
     /// Install the file manager opener. Tests use this seam in place of
     /// the real file manager.
     pub fn set_reveal_opener(&self, opener: Arc<RevealOpener>) {
-        *self
-            .reveal_opener
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = opener;
+        *self.reveal_opener.lock().unwrap_or_else(|p| p.into_inner()) = opener;
     }
 
     fn mint_attempt(&self) -> i64 {
@@ -1511,9 +1508,7 @@ mod tests {
         }
     }
 
-    fn finished_cuda_outcome(
-        sink: &CollectSink,
-    ) -> Option<crate::bridge::EnsureOutcomeView> {
+    fn finished_cuda_outcome(sink: &CollectSink) -> Option<crate::bridge::EnsureOutcomeView> {
         sink.events().iter().find_map(|event| match &event.payload {
             BridgeEventPayload::CudaFinished { outcome } => Some(outcome.clone()),
             _ => None,
@@ -1563,8 +1558,7 @@ mod tests {
             }
             other => panic!("expected the declined finish, got {other:?}"),
         }
-        let (stage, payload) =
-            cuda_final_outcome(true, Err(CudaDownloadError::Cancelled));
+        let (stage, payload) = cuda_final_outcome(true, Err(CudaDownloadError::Cancelled));
         assert_eq!(stage, EventStage::Finished);
         match payload {
             BridgeEventPayload::CudaFinished { outcome } => {
@@ -2146,10 +2140,7 @@ mod tests {
             self.available.load(Ordering::SeqCst)
         }
 
-        fn open(
-            &self,
-            _device: Device,
-        ) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
             Err(InferenceError::ProviderStart("fake opener".to_string()))
         }
     }
@@ -2482,12 +2473,7 @@ mod tests {
             let store = service.store.lock().expect("store lock");
             let ids = store
                 .insert_jobs(&[
-                    (
-                        song.to_string_lossy().into_owned(),
-                        false,
-                        None,
-                        None,
-                    ),
+                    (song.to_string_lossy().into_owned(), false, None, None),
                     (
                         song.to_string_lossy().into_owned(),
                         false,
@@ -2555,7 +2541,9 @@ mod tests {
             .cancel_job(job_id)
             .expect_err("queued job cannot cancel");
         assert_eq!(error.code, ErrorCode::JobNotRunning);
-        let error = service.cancel_job(9999).expect_err("unknown job cannot cancel");
+        let error = service
+            .cancel_job(9999)
+            .expect_err("unknown job cannot cancel");
         assert_eq!(error.code, ErrorCode::JobNotFound);
     }
 
@@ -2593,9 +2581,7 @@ mod tests {
             .find(|job| job.state == JobStateView::Queued)
             .expect("second job waits")
             .id;
-        service
-            .cancel_job(waiting_id)
-            .expect("waiting job cancels");
+        service.cancel_job(waiting_id).expect("waiting job cancels");
         release.store(true, Ordering::SeqCst);
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
@@ -2692,7 +2678,9 @@ mod tests {
                 .strip_suffix(" (cudart)")
                 .unwrap_or(agreement.component);
             assert!(
-                plan.archives.iter().any(|archive| archive.component == named),
+                plan.archives
+                    .iter()
+                    .any(|archive| archive.component == named),
                 "agreement names a component outside the plan: {}",
                 agreement.component
             );
