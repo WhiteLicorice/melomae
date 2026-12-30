@@ -87,12 +87,12 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC and Opus.
 6. The provenance value is one line of space-separated `key=value` pairs: `melomae` (the app version), `model` (`apollo`, or `none` when restore is off), `sha256` (the model checkpoint hash), `device`, `chunk` (chunk, overlap, and pad seconds, as `20/1/1`), and `date` (UTC, ISO 8601).
 7. Provenance never replaces or edits another field. When the source already has `MELOMAE_PROVENANCE` values from earlier restores, Melomae keeps them and adds the new value.
-8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, the temporary output path, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
+8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
 
 ## §9 — Batch jobs
 
 1. A batch is the set of files that the user selects on the triage screen.
-2. A failed file does not stop the batch. A refused history write stops the batch instead. No outcome then claims an ending that the store does not hold.
+2. A failed file does not stop the batch. A refused history write stops the batch instead. No outcome then claims an ending that the store does not hold. Each job row records the temporary output path of its encode. Recovery removes only that recorded temporary file.
 3. The user can cancel one job or the whole batch.
 4. The queue shows each job's stage, progress, ETA, and verdict.
 5. At the end, a batch report lists the restored, skipped, and failed files, and the fields from §5.5.
@@ -113,7 +113,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 1. **Melomae code is licensed GPL-3.0-only.** The owner decided this on 2026-10-11. It replaces GPL-3.0-or-later.
    - The repository contains adapted code from CC BY-SA 4.0 sources in `tools/export/real_dsp.py` (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
    - One license for all Melomae code keeps the project simple.
-   - Git history now shows a second contributor next to the owner. `git shortlog -sn` on 2026-12-31 counts 427 commits for the owner and 14 commits for the second contributor. This item draws no legal conclusion from that count.
+   - Git history shows a second contributor next to the owner. This item draws no legal conclusion from that fact.
    - Accepted cost: the code has no automatic path to a later GPL version. A later relicense needs the consent of every copyright holder at that time.
    - Rejected: GPL-3.0-or-later with a §14 proxy, because it adds a decision-maker. Rejected: a mix of GPL-3.0-only and GPL-3.0-or-later files, because it is harder to keep correct.
 2. The Apollo code and weights are licensed CC BY-SA 4.0. The local `LICENSE` in the Apollo clone and the Hugging Face model card both confirm this. There is no NonCommercial term.
