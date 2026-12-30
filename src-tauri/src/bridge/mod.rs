@@ -2625,4 +2625,67 @@ mod tests {
             .expect("waiting job outcome");
         assert_eq!(waiting.result, JobResultView::Cancelled);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn agreement_versions_match_the_download_plan() {
+        fn version_of(text: &str) -> Option<String> {
+            text.split_whitespace()
+                .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+        }
+        let plan = melomae_core::cuda_download::default_plan();
+        let agreements = melomae_core::cuda_download::agreements();
+
+        let mut agreement_versions: Vec<String> = agreements
+            .iter()
+            .map(|agreement| {
+                version_of(agreement.component)
+                    .unwrap_or_else(|| panic!("no version in {}", agreement.component))
+            })
+            .collect();
+        let mut plan_versions: Vec<String> = plan
+            .archives
+            .iter()
+            .filter(|archive| !archive.component.starts_with("ONNX"))
+            .map(|archive| {
+                version_of(&archive.component)
+                    .unwrap_or_else(|| panic!("no version in {}", archive.component))
+            })
+            .collect();
+        agreement_versions.sort();
+        plan_versions.sort();
+        assert_eq!(
+            agreement_versions, plan_versions,
+            "every pinned NVIDIA archive needs the agreement of its own version"
+        );
+
+        for agreement in agreements {
+            let named = agreement
+                .component
+                .strip_suffix(" (cudart)")
+                .unwrap_or(agreement.component);
+            assert!(
+                plan.archives.iter().any(|archive| archive.component == named),
+                "agreement names a component outside the plan: {}",
+                agreement.component
+            );
+        }
+        for archive in &plan.archives {
+            if archive.component.starts_with("ONNX") {
+                continue;
+            }
+            assert!(
+                agreements.iter().any(|agreement| {
+                    let named = agreement
+                        .component
+                        .strip_suffix(" (cudart)")
+                        .unwrap_or(agreement.component);
+                    named == archive.component
+                }),
+                "plan archive has no agreement: {}",
+                archive.component
+            );
+        }
+    }
 }
