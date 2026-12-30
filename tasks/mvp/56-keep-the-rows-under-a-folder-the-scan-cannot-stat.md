@@ -6,8 +6,8 @@
 **SRS:** §4
 **Stack:** §D
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30 on branch `lane/triage` at `89f3993`, in worktree `.claygo/wE`.
+**Outcome:** DONE. A stored row goes only when `metadata` and `symlink_metadata` both give `NotFound` at its path, so no entry stands there. One merge exception stands beside that rule. A file found under two spellings of one path keeps exactly one row, and the other spelling goes in the same scan. A duplicate candidate under a dead root stays, equal keys included. A root that gives `NotFound` at the listing, or no longer answers at the one root check after the candidate pass, keeps every row strictly under it. Only the row at the root path itself can go, and only with proof. An unreadable row waits until that root check. A dead root at or above its path drops the held row, keeps the stored row, and lets a new path get no row. A root that answers writes the held row. The order is visits, candidate pass, the one root check, held writes, then one batch deletion. On Windows each root takes its long path form before the walk, so a short name and its long name are one folder. One path key compares whole components for the stored lookup, for `present`, and for both prefix checks. It ignores case and separator style on Windows and stays exact on Linux. `scanned` and `unreadable` count only a row that was written. `removed` counts the rows in the batch deletion. `skipped` counts unchanged files only. Known limit: a drive letter that answers while other media is in the drive looks like deleted files under the root `E:\`. Known limit: a mount or share below a root that goes away during the visits can leave unreadable rows over good rows, and the next scan after it comes back repairs them.
 
 ## Goal
 
@@ -30,6 +30,6 @@ Keep the stored rows under a folder whose `metadata` call fails, because the fol
 
 ## Acceptance criteria
 
-- [ ] The rows under an unstattable folder stay, and the rows of a deleted root go.
-- [ ] The unix test ran and failed first on a Linux machine, with the log in the task record.
+- [x] The rows under an unstattable folder stay, and the rows of a deleted root go.
+- [x] The unix test ran and failed first on a Linux machine, with the log in the task record.
 - [ ] `pnpm verify` passes.

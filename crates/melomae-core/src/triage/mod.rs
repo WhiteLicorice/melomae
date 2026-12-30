@@ -2,7 +2,13 @@
 //!
 //! [`triage_file`] reads one file, measures its spectral cutoff, and assigns one [`Verdict`].
 //! [`scan_roots`] walks files and folders and writes the results to the store. A rescan reads only
-//! the files whose size or modification time changed, and removes the rows of files that are gone.
+//! the files whose size or modification time changed. On Windows each root takes its long path
+//! form before the walk, so a short name and its long name are one folder. A scan removes a row
+//! only when it has proof that the file is gone, with one merge exception. A file found under two
+//! spellings of one path keeps exactly one row, and the other spelling goes in the same scan. A
+//! root that gives `NotFound`, or stops answering during the scan, keeps every row strictly under
+//! it, because an unplugged drive looks the same as a deleted folder. Only the row at the missing
+//! root path itself can go, and only with proof.
 //!
 //! Triage opens every input read-only. It never writes an input file.
 //!
@@ -94,6 +100,12 @@ pub struct ScanSkip {
     pub path: PathBuf,
     /// The reason from the operating system.
     pub reason: String,
+    /// Whether the path was absent when the scan tried to open it.
+    ///
+    /// An absent root keeps every row strictly under it. Only the row at the path itself may go,
+    /// and only with proof that the file is gone. The merge of a duplicate spelling is the one
+    /// removal with no proof step.
+    pub not_found: bool,
 }
 
 /// What one scan did.
@@ -172,11 +184,18 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 ///
 /// A root that is a file is triaged whatever its extension. A root that is a folder is searched
 /// recursively for [`AUDIO_EXTENSIONS`]. A file is read only when its size or modification time
-/// differs from the stored row. A stored row whose file is absent from `roots` is removed.
+/// differs from the stored row. On Windows a root takes its long path form before the walk. A
+/// stored row goes only when the scan has proof that its file is gone, except a duplicate spelling
+/// of a file that keeps one row. Rows under a root that gives `NotFound` stay, except the row at
+/// the root path itself. The scan visits the files and collects the rows that can go. It then asks
+/// each root once, writes each held unreadable row whose root still answers, and deletes the rest
+/// in one transaction. A root that no longer answers keeps its rows and adds a skip.
 ///
 /// One file that cannot be read gets an `unreadable` row, and one folder that cannot be opened is
 /// a recorded skip. Either way the scan continues (SRS §4.3). The scan returns an error only when
-/// no root can be opened.
+/// no root can be opened. Known limit: a mount or share below a root that goes away during the
+/// visits can leave unreadable rows over good rows, and the next scan after it comes back repairs
+/// them.
 pub fn scan_roots(store: &Store, roots: &[PathBuf]) -> Result<ScanReport, TriageError> {
     scan_roots_with(store, roots, visit)
 }
@@ -190,68 +209,204 @@ fn scan_roots_with(
     roots: &[PathBuf],
     visit: impl Fn(&Path, Option<&TriageItem>) -> Visit,
 ) -> Result<ScanReport, TriageError> {
-    let collected = collect_files(roots)?;
+    scan_roots_with_hooks(store, roots, visit, has_proof_gone)
+}
+
+/// The scan, with the proof question supplied by the caller.
+///
+/// The proof seam exists so a test can take a root away during the candidate pass. Nothing but
+/// [`scan_roots_with`] and the tests calls it.
+fn scan_roots_with_hooks(
+    store: &Store,
+    roots: &[PathBuf],
+    visit: impl Fn(&Path, Option<&TriageItem>) -> Visit,
+    proof: impl Fn(&Path) -> bool,
+) -> Result<ScanReport, TriageError> {
+    // Each root takes its long path form before the walk. A short name and its long name then
+    // collect the same file paths and share one row. A root that does not answer keeps its
+    // spelling, so the walk reports it as a skip with the path the caller wrote.
+    let roots: Vec<PathBuf> = roots.iter().map(|root| long_path_form(root)).collect();
+    let collected = collect_files(&roots)?;
     let stored = store.triage_items()?;
-    let stored_by_path: HashMap<&str, &TriageItem> = stored
+    // One path key serves the stored lookup, `present`, and both prefix checks. On Windows the
+    // key ignores case and separator style. On every platform it compares by component, so a key
+    // for `C:\Music` never covers `C:\Music2`. The stored path string stays as it is for storage
+    // and for opening.
+    let stored_by_path: HashMap<Vec<String>, &TriageItem> = stored
         .iter()
-        .map(|item| (item.path.as_str(), item))
+        .map(|item| (path_key(Path::new(&item.path)), item))
         .collect();
+    let root_keys: Vec<Vec<String>> = roots.iter().map(|root| path_key(root)).collect();
 
     let mut report = ScanReport {
         skipped_paths: collected.skipped,
         ..ScanReport::default()
     };
-    // Only a path the scan read, or found unchanged, is still there. A path that returned
-    // `Gone` is absent, so the removal pass below drops its row in this scan (N2).
-    let mut present: HashSet<String> = HashSet::new();
+    // `present` maps a path key to the one stored spelling that stays for it. A path the scan
+    // read, found unchanged, or holds as unreadable has a winner. A path that returned `Gone`
+    // has none, so the candidate pass below applies the proof rule to its row.
+    let mut present: HashMap<Vec<String>, String> = HashMap::new();
+    let mut visited: HashSet<Vec<String>> = HashSet::new();
+    let mut held: Vec<TriageItem> = Vec::new();
     for path in &collected.files {
-        let key = path.to_string_lossy().into_owned();
-        match visit(path, stored_by_path.get(key.as_str()).copied()) {
+        let key = path_key(path);
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        match visit(path, stored_by_path.get(&key).copied()) {
             Visit::Gone => {}
             Visit::Unchanged => {
-                present.insert(key);
+                let winner = stored_by_path
+                    .get(&key)
+                    .map(|item| item.path.clone())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                present.insert(key, winner);
                 report.skipped += 1;
             }
             Visit::Row(item) => {
                 if item.verdict == Verdict::Unreadable {
-                    report.unreadable += 1;
+                    // Hold the row until the one root check after the candidate pass. A drive
+                    // that went away can fail every call without `NotFound`, so the row alone
+                    // proves nothing about the file. The root check decides whether the row is
+                    // written. The key and the spelling go into `present` at once, so the
+                    // candidate pass sees the file as present.
+                    present.insert(key, item.path.clone());
+                    held.push(*item);
+                    continue;
                 }
+                let winner = item.path.clone();
                 store.upsert_triage_item(&item)?;
-                present.insert(key);
+                present.insert(key, winner);
                 report.scanned += 1;
             }
         }
     }
 
-    let unopened: Vec<&Path> = report
+    // A skip that is not `NotFound` holds back the rows at and under its path. The scan does not
+    // ask again whether the path is a folder, because the same failure that made the skip also
+    // fails that question (N1, task 56). A skip that is `NotFound` holds back only the rows
+    // strictly under its path. An unplugged drive and a deleted folder look the same, so a stale
+    // row stays and costs less than a lost library. Only the row at the missing path itself can
+    // go, and the proof rule below decides for it.
+    let protected: Vec<Vec<String>> = report
         .skipped_paths
         .iter()
-        .map(|skip| skip.path.as_path())
-        // A skip holds its rows back only when the path is still a folder the process can see.
-        // A missing root, or a deleted file root, is a deletion, not an unopened folder (N1).
-        .filter(|path| path.is_dir())
+        .filter(|skip| !skip.not_found)
+        .map(|skip| path_key(&skip.path))
         .collect();
+    let missing: Vec<Vec<String>> = report
+        .skipped_paths
+        .iter()
+        .filter(|skip| skip.not_found)
+        .map(|skip| path_key(&skip.path))
+        .collect();
+    // Collect every row that goes first. No row goes in this pass. The deletion runs after the
+    // root check below, in one transaction.
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut duplicates: Vec<String> = Vec::new();
     for item in &stored {
-        if present.contains(&item.path) {
-            continue;
-        }
         let path = Path::new(&item.path);
-        // A file under a folder that could not be opened is not absent, so its row stays.
-        if unopened.iter().any(|folder| path.starts_with(folder)) {
+        let key = path_key(path);
+        if let Some(winner) = present.get(&key) {
+            if winner == &item.path {
+                continue;
+            }
+            // Another spelling of this file won the row. Exactly one row stays for the file, so
+            // this duplicate goes even though the file itself still exists. The duplicate list
+            // keeps its own dead root rule below, because this branch asks for no proof.
+            duplicates.push(item.path.clone());
             continue;
         }
-        if roots.iter().any(|root| path.starts_with(root)) {
-            store.delete_triage_item(&item.path)?;
-            report.removed += 1;
+        if protected.iter().any(|prefix| key_starts_with(&key, prefix)) {
+            continue;
+        }
+        if missing
+            .iter()
+            .any(|prefix| key != *prefix && key_starts_with(&key, prefix))
+        {
+            continue;
+        }
+        if !root_keys.iter().any(|root| key_starts_with(&key, root)) {
+            continue;
+        }
+        // One rule for every row that is about to go. The row goes only when the path gives
+        // `NotFound` and no entry stands at the path. Any other answer keeps the row.
+        if proof(path) {
+            to_remove.push(item.path.clone());
         }
     }
+
+    // Ask each root once, after the candidate pass. This check is the last question before the
+    // store changes. A root that went away during the candidate pass (or at any earlier point)
+    // answers here with an error, and its candidates drop below. A root that no longer answers
+    // gains a skip. This check also covers a root whose walk returned an error, because it does
+    // not rely on what the walk recorded. A skip the walk already recorded for the root stays
+    // the only skip for that root.
+    let mut dead_roots: Vec<Vec<String>> = Vec::new();
+    for root in &roots {
+        if let Err(source) = fs::metadata(root) {
+            let root_key = path_key(root);
+            dead_roots.push(root_key.clone());
+            let already_skipped = report
+                .skipped_paths
+                .iter()
+                .any(|skip| path_key(&skip.path) == root_key);
+            if !already_skipped {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
+                let error = TriageError::Io {
+                    path: root.clone(),
+                    source,
+                };
+                report.skipped_paths.push(ScanSkip {
+                    path: root.clone(),
+                    reason: error.to_string(),
+                    not_found,
+                });
+            }
+        }
+    }
+
+    // Write each held row only when no dead root stands at or above its path. A stored row under
+    // a dead root survives, and a new path there gets no row. The skip for that root already
+    // stands in the report. The counts move only for a row that was written.
+    for item in held {
+        let key = path_key(Path::new(&item.path));
+        if dead_roots.iter().any(|root| key_starts_with(&key, root)) {
+            continue;
+        }
+        store.upsert_triage_item(&item)?;
+        report.scanned += 1;
+        report.unreadable += 1;
+    }
+
+    // A dead root keeps every duplicate candidate at or under it, equal keys included. The
+    // duplicate asked for no proof, so a lost file root must not take the only row with it.
+    // Proof candidates keep the stricter rule. A dead root keeps them only strictly under it.
+    // The row at the root path itself still goes only with proof, as the candidate pass decided.
+    if !dead_roots.is_empty() {
+        duplicates.retain(|path| {
+            let key = path_key(Path::new(path));
+            !dead_roots.iter().any(|root| key_starts_with(&key, root))
+        });
+        to_remove.retain(|path| {
+            let key = path_key(Path::new(path));
+            !dead_roots
+                .iter()
+                .any(|root| key != *root && key_starts_with(&key, root))
+        });
+    }
+    to_remove.extend(duplicates);
+
+    store.delete_triage_items(&to_remove)?;
+    report.removed = to_remove.len();
 
     Ok(report)
 }
 
 /// What a scan does with one collected path.
 enum Visit {
-    /// The path is gone, so the scan skips it. The removal pass drops the stored row in this scan.
+    /// The path gave `NotFound` at the read. The removal pass still asks for proof before it
+    /// drops the stored row, because a dangling link at the path is not proof either.
     Gone,
     /// The size and modification time match the stored row, so the scan did not read the file.
     Unchanged,
@@ -261,14 +416,25 @@ enum Visit {
 
 /// Check one collected path against its stored row, then triage it.
 ///
-/// A path that is gone between the walk and the read yields [`Visit::Gone`]. A path whose metadata
-/// or read fails yields [`Visit::Row`] with `unreadable` and the error text (SRS §4.3), so one bad
-/// file cannot stop the scan.
+/// One rule decides gone against unreadable inside this function. A `metadata` failure with kind
+/// `NotFound` is gone. Any other `metadata` or read failure is also gone when
+/// `symlink_metadata` gives `NotFound`, so no entry stands at the path. A file that was really
+/// deleted has that shape. Its row goes in the removal pass, and no unreadable row stands behind
+/// it. A dangling link also gives `NotFound` at `metadata`, so it is gone here, and the proof
+/// rule in the removal pass keeps its row. Any other failure yields [`Visit::Row`] with
+/// `unreadable` and the error text (SRS §4.3), so one bad file cannot stop the scan. That row
+/// proves nothing on its own. A drive or a network share that goes away can fail both calls with
+/// an error other than `NotFound`, for example a device that is not ready. The scan therefore
+/// holds every unreadable row until the one root check after the candidate pass. That check is
+/// the last question before the store changes. A root at or above the path that no longer
+/// answers drops the held row, and the stored row under it survives.
 fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
-            if source.kind() == std::io::ErrorKind::NotFound {
+            let kind = source.kind();
+            let absent = kind != std::io::ErrorKind::NotFound && path_is_absent(path);
+            if is_gone(Some(kind), absent) {
                 return Visit::Gone;
             }
             let error = TriageError::Io {
@@ -281,23 +447,45 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
     let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
     let modified_at = modified_at_nanos(&metadata);
 
+    // An `unreadable` row never takes the shortcut. The file may be readable again with the same
+    // size and time, so each scan reads it until a real verdict replaces the `unreadable` row.
     if let Some(existing) = stored {
-        if existing.size_bytes == size_bytes && existing.modified_at == modified_at {
+        if existing.verdict != Verdict::Unreadable
+            && existing.size_bytes == size_bytes
+            && existing.modified_at == modified_at
+        {
             return Visit::Unchanged;
         }
     }
 
     match triage_file(path) {
-        Ok(item) => Visit::Row(Box::new(item)),
+        Ok(item) => {
+            // A decode failure after the drive went away must not overwrite the good row. The
+            // file holds no entry at this point, so it is gone, not unreadable.
+            if item.verdict == Verdict::Unreadable && is_gone(None, path_is_absent(path)) {
+                return Visit::Gone;
+            }
+            Visit::Row(Box::new(item))
+        }
         Err(TriageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Visit::Gone
         }
-        Err(error) => Visit::Row(Box::new(unreadable_row(
-            path,
-            size_bytes,
-            modified_at,
-            error,
-        ))),
+        Err(error) => {
+            let kind = match &error {
+                TriageError::Io { source, .. } => Some(source.kind()),
+                TriageError::Store(_) => None,
+            };
+            if is_gone(kind, path_is_absent(path)) {
+                Visit::Gone
+            } else {
+                Visit::Row(Box::new(unreadable_row(
+                    path,
+                    size_bytes,
+                    modified_at,
+                    error,
+                )))
+            }
+        }
     }
 }
 
@@ -507,6 +695,116 @@ fn alac_bit_depth(extra_data: Option<&[u8]>) -> Option<i64> {
     (1..=32).contains(&bits).then(|| i64::from(bits))
 }
 
+/// The comparison key for a path, one entry per component.
+///
+/// On Windows each component is lowercased, so case and separator style do not matter. The
+/// `components` iterator already treats both separators the same and drops a trailing separator.
+/// On Linux each component stays exact. The key serves comparison only. Storage and opening keep
+/// the path as the caller wrote it.
+fn path_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|component| component_key(component.as_os_str()))
+        .collect()
+}
+
+/// One path component under the platform rule for [`path_key`].
+#[cfg(windows)]
+fn component_key(part: &std::ffi::OsStr) -> String {
+    part.to_string_lossy().to_lowercase()
+}
+
+/// One path component under the platform rule for [`path_key`].
+#[cfg(not(windows))]
+fn component_key(part: &std::ffi::OsStr) -> String {
+    part.to_string_lossy().into_owned()
+}
+
+/// Whether `key` starts with every component of `prefix`.
+///
+/// The test compares whole components, so a key for `Music` never covers a key for `Music2`.
+fn key_starts_with(key: &[String], prefix: &[String]) -> bool {
+    key.len() >= prefix.len() && key[..prefix.len()] == prefix[..]
+}
+
+/// Whether no entry stands at the path.
+///
+/// `symlink_metadata` looks at the entry itself and does not follow a link. It gives `NotFound`
+/// only when no entry stands at the path. A dangling link still stands there, so it is not absent.
+fn path_is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether one failed read counts as gone, not unreadable.
+///
+/// Gone needs one of two answers. The error kind is `NotFound`, or no entry stands at the path,
+/// which the caller passes as `absent` from [`path_is_absent`]. A decode failure carries no
+/// metadata kind, so its caller passes `None` and only `absent` decides. Callers keep the
+/// `path_is_absent` call lazy where the kind alone already decides, so no call asks the file
+/// system more often than the branches asked before.
+fn is_gone(kind: Option<std::io::ErrorKind>, absent: bool) -> bool {
+    kind == Some(std::io::ErrorKind::NotFound) || absent
+}
+
+/// Whether the path proves that its file is gone.
+///
+/// The proof needs two answers. `metadata` must give `NotFound`, and `symlink_metadata` must give
+/// `NotFound` as well. A dangling link fails the first call and passes the second one, so a link
+/// is never proof. Any other answer also keeps the row.
+fn has_proof_gone(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(path) {
+                Err(link_error) => link_error.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The long path form of a root, on Windows.
+///
+/// `GetLongPathNameW` expands an 8.3 short name in each component to its long name and touches no
+/// other part of the path. It does not resolve links or mapped drives, so the path the user sees
+/// stays the path the scan walks. The workspace holds no Windows API crate, and this call needs
+/// none. It links from `kernel32` through one extern block. A path the call cannot expand keeps
+/// its spelling. A root that does not answer has that shape, so the walk reports the skip with
+/// the spelling the caller wrote.
+#[cfg(windows)]
+fn long_path_form(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetLongPathNameW(path: *const u16, buffer: *mut u16, buffer_len: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return path.to_path_buf();
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return path.to_path_buf();
+    }
+    buffer.truncate(written as usize);
+    match String::from_utf16(&buffer) {
+        Ok(text) => PathBuf::from(text),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The long path form of a root, off Windows: the path as written.
+#[cfg(not(windows))]
+fn long_path_form(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// Whether a path has one of the extensions a folder walk searches for.
 fn has_audio_extension(path: &Path) -> bool {
     path.extension()
@@ -553,6 +851,7 @@ fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
             // A reachable path that is neither a file nor a folder holds no audio.
             Ok(_) => opened += 1,
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: root.clone(),
                     source,
@@ -560,6 +859,7 @@ fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
                 skipped.push(ScanSkip {
                     path: root.clone(),
                     reason: error.to_string(),
+                    not_found,
                 });
                 first_failure.get_or_insert(error);
             }
@@ -586,6 +886,7 @@ fn walk(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(source) => {
+            let not_found = source.kind() == std::io::ErrorKind::NotFound;
             let error = TriageError::Io {
                 path: dir.to_path_buf(),
                 source,
@@ -593,6 +894,7 @@ fn walk(
             skipped.push(ScanSkip {
                 path: dir.to_path_buf(),
                 reason: error.to_string(),
+                not_found,
             });
             return Err(error);
         }
@@ -601,6 +903,7 @@ fn walk(
         let entry = match entry {
             Ok(entry) => entry,
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: dir.to_path_buf(),
                     source,
@@ -608,14 +911,19 @@ fn walk(
                 skipped.push(ScanSkip {
                     path: dir.to_path_buf(),
                     reason: error.to_string(),
+                    not_found,
                 });
                 continue;
             }
         };
         let path = entry.path();
-        // One `metadata` call decides what the entry is. `Path::is_dir` and `Path::is_file`
-        // answer `false` to every error, which drops a file the process may not `stat` without a
-        // row and without a skip, and lets the removal pass delete its stored row (B1).
+        // `file_type` answers from the directory entry on the file systems that report a type
+        // there. It needs no `stat` call, so it still tells a folder from a file when a parent
+        // folder refuses every `stat`. One `metadata` call then decides the rest. `Path::is_dir`
+        // and `Path::is_file` answer `false` to every error, which drops a file the process may
+        // not `stat` without a row and without a skip, and lets the removal pass delete its stored
+        // row (B1).
+        let entry_is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
@@ -628,16 +936,47 @@ fn walk(
             }
             // A reachable path that is neither a file nor a folder holds no audio.
             Ok(_) => {}
-            // A path that is gone between the listing and the `metadata` is not a failure.
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            // A path that is gone between the listing and the `metadata` is not a failure. A
+            // dangling link is still an entry, so it gets a skip that keeps its row and shows the
+            // link in the report. Only an entry that no call can see is gone.
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    let error = TriageError::Io {
+                        path: path.clone(),
+                        source,
+                    };
+                    skipped.push(ScanSkip {
+                        path,
+                        reason: error.to_string(),
+                        not_found: false,
+                    });
+                }
+            }
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: path.clone(),
                     source,
                 };
-                if has_audio_extension(&path) {
+                if entry_is_dir {
+                    // The entry is a folder. It gets the skip and no row of its own. The skip
+                    // holds back the rows under it until a scan can stat it again.
+                    skipped.push(ScanSkip {
+                        path,
+                        reason: error.to_string(),
+                        not_found,
+                    });
+                } else if has_audio_extension(&path) {
                     // `visit` cannot `stat` it either, so it writes the `unreadable` row with
                     // size 0 and time 0. Collecting the path also keeps the row it already has.
+                    // The skip holds back the rows under the path until a scan can stat it.
+                    skipped.push(ScanSkip {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                        not_found,
+                    });
                     if seen.insert(path.clone()) {
                         files.push(path);
                     }
@@ -645,6 +984,7 @@ fn walk(
                     skipped.push(ScanSkip {
                         path,
                         reason: error.to_string(),
+                        not_found,
                     });
                 }
             }
@@ -785,6 +1125,754 @@ mod tests {
         path
     }
 
+    /// Write a short tone WAV that triage decodes to a real verdict.
+    fn write_tone_wav(path: &Path) {
+        let rate = 44_100u32;
+        let frames = 17_640usize;
+        let data_len = (frames * 2) as u32;
+        let mut out = Vec::with_capacity(44 + frames * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let t = f64::from(n as u32) / f64::from(rate);
+            let sample = (0.2 * (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 32767.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create the folder");
+        }
+        fs::write(path, out).expect("write the tone WAV");
+    }
+
+    #[test]
+    fn a_root_renamed_at_the_first_visit_keeps_its_rows() {
+        let dir = temp_dir("rootvanishfirst");
+        let drive = dir.join("a-drive");
+        let other = dir.join("b-drive");
+        write_tone_wav(&drive.join("one.wav"));
+        write_tone_wav(&drive.join("sub").join("two.wav"));
+        write_tone_wav(&other.join("ok.wav"));
+        write_tone_wav(&other.join("deleted.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone(), other.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 4);
+        let one = drive.join("one.wav");
+        let two = drive.join("sub").join("two.wav");
+        let one_before = store
+            .triage_item(&one.to_string_lossy())
+            .expect("read the row")
+            .expect("the first file has a row");
+        assert_ne!(one_before.verdict, Verdict::Unreadable);
+        assert!(one_before.spectral_cutoff_hz.is_some());
+        let two_before = store
+            .triage_item(&two.to_string_lossy())
+            .expect("read the row")
+            .expect("the second file has a row");
+        let deleted = other.join("deleted.wav");
+        let moved = dir.join("a-drive-moved");
+
+        use std::cell::Cell;
+        let renamed = Cell::new(false);
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if !renamed.get() {
+                renamed.set(true);
+                assert!(
+                    path.starts_with(&drive),
+                    "the first visit is under the first root: {}",
+                    path.display()
+                );
+                fs::rename(&drive, &moved).expect("rename the root at the first visit");
+                fs::remove_file(&deleted).expect("delete the other file");
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            second.removed, 1,
+            "only the really deleted file under the answering root loses its row"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "an absent path is not an unreadable file"
+        );
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the vanished root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(second.skipped_paths[0].not_found);
+        assert_eq!(
+            store
+                .triage_item(&one.to_string_lossy())
+                .expect("read the row"),
+            Some(one_before),
+            "the good row survives the root that went away"
+        );
+        assert_eq!(
+            store
+                .triage_item(&two.to_string_lossy())
+                .expect("read the row"),
+            Some(two_before),
+            "the good row under the subfolder survives too"
+        );
+        assert!(
+            store
+                .triage_item(&deleted.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the really deleted file loses its row"
+        );
+        assert!(moved.join("one.wav").exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_renamed_after_the_last_visit_is_reported_once() {
+        let dir = temp_dir("rootvanishlast");
+        let drive = dir.join("a-drive");
+        let other = dir.join("b-drive");
+        write_tone_wav(&drive.join("one.wav"));
+        write_tone_wav(&other.join("ok.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone(), other.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let one = drive.join("one.wav");
+        let one_before = store
+            .triage_item(&one.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        let moved = dir.join("a-drive-moved");
+
+        use std::cell::Cell;
+        let visits = Cell::new(0usize);
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            let result = visit(path, stored);
+            let count = visits.get() + 1;
+            visits.set(count);
+            if count == 2 {
+                fs::rename(&drive, &moved).expect("rename the root after the last visit");
+            }
+            result
+        })
+        .expect("the second scan");
+
+        assert_eq!(second.removed, 0, "no file is gone, so no row goes");
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root that stopped answering: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(second.skipped_paths[0].not_found);
+        assert_eq!(
+            store
+                .triage_item(&one.to_string_lossy())
+                .expect("read the row"),
+            Some(one_before),
+            "the row under the vanished root stays"
+        );
+        assert!(moved.join("one.wav").exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_deleted_between_the_listing_and_the_visit_leaves_no_unreadable_row() {
+        let dir = temp_dir("deletedatvisit");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let keep_before = store
+            .triage_item(&keep.to_string_lossy())
+            .expect("read the row")
+            .expect("the kept file has a row");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == gone {
+                fs::remove_file(path).expect("delete the file before its visit reads it");
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            second.removed, 1,
+            "the deleted file loses its row in this scan"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a deleted file gets no unreadable row"
+        );
+        assert!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "no row stands behind for the deleted file"
+        );
+        assert_eq!(
+            store
+                .triage_item(&keep.to_string_lossy())
+                .expect("read the row"),
+            Some(keep_before),
+            "the kept file keeps its good row"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable visit for a path, as a drive that stops answering can produce it.
+    fn device_not_ready_visit(path: &Path) -> Visit {
+        let source = std::io::Error::other("device not ready");
+        let error = TriageError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        Visit::Row(Box::new(unreadable_row(path, 0, 0, error)))
+    }
+
+    #[test]
+    fn an_unreadable_row_waits_for_the_root_check_and_the_good_row_survives() {
+        let dir = temp_dir("heldgood");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        write_tone_wav(&drive.join("keep.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        assert_ne!(before.verdict, Verdict::Unreadable);
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                fs::rename(&drive, &moved).expect("take the root away");
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(before),
+            "the good row survives a root that stopped answering"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_unreadable_path_under_a_gone_root_gets_no_row() {
+        let dir = temp_dir("heldnew");
+        let drive = dir.join("a-drive");
+        let keep = drive.join("keep.wav");
+        write_tone_wav(&keep);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let fresh = drive.join("new.wav");
+        write_tone_wav(&fresh);
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == fresh {
+                fs::rename(&drive, &moved).expect("take the root away");
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert!(
+            store
+                .triage_item(&fresh.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "a new path under a gone root gets no row"
+        );
+        assert!(store
+            .triage_item(&keep.to_string_lossy())
+            .expect("read the row")
+            .is_some());
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(moved.join("new.wav").exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_row_is_written_when_the_root_still_answers() {
+        let dir = temp_dir("heldwritten");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        let row = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the unreadable row was written");
+        assert_eq!(row.verdict, Verdict::Unreadable);
+        assert_eq!(second.scanned, 1, "a written row counts as scanned");
+        assert_eq!(second.unreadable, 1, "a written row counts as unreadable");
+        assert_eq!(second.removed, 0);
+        assert!(
+            second.skipped_paths.is_empty(),
+            "{:?}",
+            second.skipped_paths
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_rows_follow_their_own_root_when_one_root_goes_away() {
+        let dir = temp_dir("heldtwo");
+        let first_root = dir.join("a-drive");
+        let second_root = dir.join("b-drive");
+        let first_target = first_root.join("target.wav");
+        let second_target = second_root.join("target.wav");
+        write_tone_wav(&first_target);
+        write_tone_wav(&second_target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![first_root.clone(), second_root.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let first_before = store
+            .triage_item(&first_target.to_string_lossy())
+            .expect("read the row")
+            .expect("the first target has a row");
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == first_target {
+                fs::rename(&first_root, &moved).expect("take the first root away");
+                return device_not_ready_visit(path);
+            }
+            if path == second_target {
+                return device_not_ready_visit(path);
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&first_target.to_string_lossy())
+                .expect("read the row"),
+            Some(first_before),
+            "the good row under the gone root survives"
+        );
+        let second_row = store
+            .triage_item(&second_target.to_string_lossy())
+            .expect("read the row")
+            .expect("the second target has a row");
+        assert_eq!(
+            second_row.verdict,
+            Verdict::Unreadable,
+            "the row under the answering root was written"
+        );
+        assert_eq!(second.scanned, 1, "only the written row counts as scanned");
+        assert_eq!(
+            second.unreadable, 1,
+            "only the written row counts as unreadable"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the gone root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, first_root);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_root_held_row_keeps_the_stored_row_when_the_root_goes_away() {
+        let dir = temp_dir("heldfileroot");
+        let target = dir.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![target.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        assert_ne!(before.verdict, Verdict::Unreadable);
+        let moved = dir.join("target-moved.wav");
+
+        let second = scan_roots_with(&store, &roots, |path, _stored| {
+            fs::rename(&target, &moved).expect("take the file root away");
+            device_not_ready_visit(path)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(before),
+            "the stored row at the file root stays"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, target);
+        assert!(second.skipped_paths[0].not_found);
+        assert!(moved.exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_row_with_two_spellings_keeps_both_rows_when_the_root_goes_away() {
+        let dir = temp_dir("heldspellingdead");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        let upper_path = target.to_string_lossy().to_uppercase();
+        let mut duplicate = before.clone();
+        duplicate.path = upper_path.clone();
+        store
+            .upsert_triage_item(&duplicate)
+            .expect("store the second spelling");
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, _stored| {
+            fs::rename(&drive, &moved).expect("take the root away");
+            device_not_ready_visit(path)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(before),
+            "the good row survives"
+        );
+        assert!(
+            store
+                .triage_item(&upper_path)
+                .expect("read the row")
+                .is_some(),
+            "the second spelling stays too"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.skipped_paths.len(), 1, "{:?}", second.skipped_paths);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_row_with_two_spellings_leaves_one_row_when_the_root_answers() {
+        let dir = temp_dir("heldspellingalive");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        let upper_path = target.to_string_lossy().to_uppercase();
+        let mut duplicate = before;
+        duplicate.path = upper_path.clone();
+        store
+            .upsert_triage_item(&duplicate)
+            .expect("store the second spelling");
+
+        let second = scan_roots_with(&store, &roots, |path, _stored| device_not_ready_visit(path))
+            .expect("the second scan");
+
+        let rows = store.triage_items().expect("read the rows");
+        assert_eq!(rows.len(), 1, "one file holds exactly one row: {rows:?}");
+        assert_eq!(rows[0].path, target.to_string_lossy().into_owned());
+        assert_eq!(
+            rows[0].verdict,
+            Verdict::Unreadable,
+            "the held row was written"
+        );
+        assert_eq!(second.scanned, 1, "the written row counts as scanned");
+        assert_eq!(second.unreadable, 1, "the written row counts as unreadable");
+        assert_eq!(
+            second.removed, 1,
+            "the second spelling goes in the same scan"
+        );
+        assert!(
+            second.skipped_paths.is_empty(),
+            "{:?}",
+            second.skipped_paths
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_lost_during_the_candidate_pass_keeps_every_row() {
+        let dir = temp_dir("rootlostcandidates");
+        let drive = dir.join("a-drive");
+        let one = drive.join("one.wav");
+        let two = drive.join("sub").join("two.wav");
+        write_tone_wav(&one);
+        write_tone_wav(&two);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        assert_eq!(first.scanned, 2);
+        let one_before = store
+            .triage_item(&one.to_string_lossy())
+            .expect("read the row")
+            .expect("the first file has a row");
+        let two_before = store
+            .triage_item(&two.to_string_lossy())
+            .expect("read the row")
+            .expect("the second file has a row");
+        let moved = dir.join("a-drive-moved");
+
+        use std::cell::Cell;
+        let taken = Cell::new(false);
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            |_path, _stored| Visit::Gone,
+            |path| {
+                if !taken.get() {
+                    taken.set(true);
+                    fs::rename(&drive, &moved)
+                        .expect("take the root away during the candidate pass");
+                }
+                has_proof_gone(path)
+            },
+        )
+        .expect("the second scan");
+
+        assert_eq!(
+            second.removed, 0,
+            "no row goes under a root lost during the candidate pass"
+        );
+        assert_eq!(
+            store
+                .triage_item(&one.to_string_lossy())
+                .expect("read the row"),
+            Some(one_before),
+            "the first good row survives"
+        );
+        assert_eq!(
+            store
+                .triage_item(&two.to_string_lossy())
+                .expect("read the row"),
+            Some(two_before),
+            "the second good row survives"
+        );
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(second.skipped_paths[0].not_found);
+        assert!(moved.join("one.wav").exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_root_with_one_row_under_a_second_spelling_keeps_it_when_the_root_goes_away() {
+        let dir = temp_dir("heldfilerootspelling");
+        let target = dir.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![target.clone()];
+
+        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        assert_eq!(first.scanned, 1);
+        let before = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the target has a row");
+        let upper_path = target.to_string_lossy().to_uppercase();
+        let mut only = before;
+        only.path = upper_path.clone();
+        store
+            .delete_triage_items(&[target.to_string_lossy().into_owned()])
+            .expect("remove the first spelling");
+        store
+            .upsert_triage_item(&only)
+            .expect("store the second spelling as the only row");
+        let moved = dir.join("target-moved.wav");
+
+        let second = scan_roots_with(&store, &roots, |path, _stored| {
+            fs::rename(&target, &moved).expect("take the file root away");
+            device_not_ready_visit(path)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store.triage_item(&upper_path).expect("read the row"),
+            Some(only),
+            "the only row stays under its spelling"
+        );
+        assert_eq!(store.triage_items().expect("read the rows").len(), 1);
+        assert_eq!(
+            second.removed, 0,
+            "no duplicate candidate goes under a dead root"
+        );
+        assert_eq!(
+            second.scanned, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.unreadable, 0,
+            "a held row that was not written is not counted"
+        );
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert!(moved.exists(), "the rename really happened");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_gone_decides_by_kind_or_absence() {
+        use std::io::ErrorKind;
+
+        assert!(is_gone(Some(ErrorKind::NotFound), false));
+        assert!(is_gone(Some(ErrorKind::NotFound), true));
+        assert!(is_gone(Some(ErrorKind::PermissionDenied), true));
+        assert!(!is_gone(Some(ErrorKind::PermissionDenied), false));
+        assert!(!is_gone(Some(ErrorKind::Other), false));
+        assert!(is_gone(None, true));
+        assert!(!is_gone(None, false));
+    }
+
     #[test]
     fn a_path_that_vanishes_mid_scan_loses_its_row_in_the_same_scan() {
         let dir = temp_dir("vanished");
@@ -796,8 +1884,14 @@ mod tests {
         let first = scan_roots(&store, &roots).expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
 
-        // The walk still collects the file, but the read finds it gone.
-        let second = scan_roots_with(&store, &roots, |_, _| Visit::Gone).expect("the second scan");
+        // The walk still collects the file, but the read finds it gone. The seam removes the file
+        // before it answers `Gone`, so the removal pass sees the same proof a real vanished file
+        // gives. A file that still exists keeps its row under the proof rule.
+        let second = scan_roots_with(&store, &roots, |path, _| {
+            let _ = fs::remove_file(path);
+            Visit::Gone
+        })
+        .expect("the second scan");
 
         assert_eq!(
             second.removed, 1,
@@ -808,6 +1902,49 @@ mod tests {
             .expect("read the row")
             .is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn path_keys_compare_by_component_on_every_platform() {
+        let music = path_key(Path::new("Music"));
+        assert!(key_starts_with(
+            &path_key(Path::new("Music/song.wav")),
+            &music
+        ));
+        assert!(!key_starts_with(
+            &path_key(Path::new("Music2/song.wav")),
+            &music
+        ));
+        assert!(!key_starts_with(
+            &music,
+            &path_key(Path::new("Music/song.wav"))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_keys_ignore_case_and_separators_on_windows() {
+        assert_eq!(
+            path_key(Path::new("C:\\Music\\Song.WAV")),
+            path_key(Path::new("c:/music/song.wav"))
+        );
+        assert_eq!(
+            path_key(Path::new("C:\\Music")),
+            path_key(Path::new("C:\\Music\\"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_keys_stay_exact_on_unix() {
+        assert_ne!(
+            path_key(Path::new("/Music/song.wav")),
+            path_key(Path::new("/music/song.wav"))
+        );
+        assert_eq!(
+            path_key(Path::new("/Music/song.wav")),
+            path_key(Path::new("/Music/song.wav"))
+        );
     }
 
     #[test]
