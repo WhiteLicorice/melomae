@@ -2390,7 +2390,7 @@ mod tests {
         let error = service
             .retry_job(failed_no_output_id, Arc::new(CollectSink::default()))
             .expect_err("failed without output refused");
-        assert_eq!(error.code, ErrorCode::PlanInvalid);
+        assert_eq!(error.code, ErrorCode::JobNoOutput);
 
         let ack = service
             .retry_job_with_opener(
@@ -2415,6 +2415,13 @@ mod tests {
         let batch = worker_failed_error(Box::new("boom"), RunKind::Batch);
         assert_eq!(batch.code, ErrorCode::WorkerFailed);
         assert!(batch.message.contains("batch"), "{}", batch.message);
+    }
+
+    #[test]
+    fn worker_failure_code_matches_the_run_kind() {
+        assert_eq!(worker_failure_code(RunKind::Batch), ErrorCode::WorkerFailed);
+        assert_eq!(worker_failure_code(RunKind::Scan), ErrorCode::ScanFailed);
+        assert_eq!(worker_failure_code(RunKind::Cuda), ErrorCode::CudaFailed);
     }
 
     #[test]
