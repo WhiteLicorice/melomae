@@ -1106,6 +1106,9 @@ mod tests {
     }
 
     /// A temporary folder that the test removes when it ends.
+    ///
+    /// The folder has the long path form. The scan stores paths in that form, so a helper that
+    /// returns a short temp path makes a lookup miss the stored row on a short temp root.
     fn temp_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1117,7 +1120,7 @@ mod tests {
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or_default();
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = long_path_form(&std::env::temp_dir()).join(format!(
             "melomae-triage-{tag}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
