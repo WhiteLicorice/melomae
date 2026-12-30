@@ -9,7 +9,7 @@ use melomae_core::pipeline::{
     plan_batch, retry_failed_job, run_batch, run_pending_jobs, validate_roots, BatchHandle,
     BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
 };
-use melomae_core::store::Store;
+use melomae_core::store::{JobState, Store};
 
 use super::hub::EventHub;
 use super::types::{
@@ -86,17 +86,21 @@ pub fn batch_report_view(report: BatchReport) -> BatchReportView {
 impl BridgeService {
     /// Prepare batch items. The page sends paths and the restore choice.
     /// The verdict comes from the stored triage row for that exact path
-    /// text. A text path with no existing file fails here, before any row.
+    /// text. A missing file still becomes a pipeline item with one
+    /// per-file error in the second return value, so the pipeline fails
+    /// that job at decode and the batch continues. Malformed path text
+    /// (empty or NUL) fails the whole call.
     pub fn prepare_batch_items(
         &self,
         items: &[BatchItemInput],
-    ) -> Result<Vec<PipelineItem>, CommandError> {
+    ) -> Result<(Vec<PipelineItem>, Vec<CommandError>), CommandError> {
         let mut prepared = Vec::with_capacity(items.len());
+        let mut errors = Vec::new();
         for item in items {
             let input_root = parse_bridge_path(&item.input_root)?;
             let input_path = parse_bridge_path(&item.input_path)?;
             if !input_path.is_file() {
-                return Err(CommandError::new(
+                errors.push(CommandError::new(
                     ErrorCode::InvalidPath,
                     format!("input file does not exist: {}", item.input_path),
                 ));
@@ -115,7 +119,7 @@ impl BridgeService {
                 restore_enabled: item.restore_enabled,
             });
         }
-        Ok(prepared)
+        Ok((prepared, errors))
     }
 
     fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
@@ -157,13 +161,18 @@ impl BridgeService {
         items: &[BatchItemInput],
     ) -> Result<BatchPreviewView, CommandError> {
         let mut errors: Vec<CommandError> = Vec::new();
-        let prepared = match self.prepare_batch_items(items) {
-            Ok(prepared) => prepared,
+        let (prepared_all, missing_errors) = match self.prepare_batch_items(items) {
+            Ok(pair) => pair,
             Err(error) => {
                 errors.push(error);
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
+        errors.extend(missing_errors);
+        let prepared: Vec<PipelineItem> = prepared_all
+            .into_iter()
+            .filter(|item| item.input_path.is_file())
+            .collect();
         let settings = self.get_settings()?;
         let Some(output_text) = settings.output_folder.clone() else {
             errors.push(CommandError::new(
@@ -188,12 +197,14 @@ impl BridgeService {
                 roots.push(item.input_root.clone());
             }
         }
+        let mut root_errors: Vec<CommandError> = Vec::new();
         for root in &roots {
             if let Err(error) = validate_roots(root, &output_root) {
-                errors.push(CommandError::from_pipeline(error));
+                root_errors.push(CommandError::from_pipeline(error));
             }
         }
-        if !errors.is_empty() {
+        if !root_errors.is_empty() {
+            errors.extend(root_errors);
             return Ok(BatchPreviewView {
                 planned: Vec::new(),
                 errors,
@@ -285,7 +296,7 @@ impl BridgeService {
         } else if let Some(old_id) = retry {
             BatchKind::Retry(old_id)
         } else {
-            BatchKind::Start(self.prepare_batch_items(&items)?)
+            BatchKind::Start(self.prepare_batch_items(&items)?.0)
         };
         let attempt_id = self.mint_attempt();
         let hub = Arc::new(EventHub::new(attempt_id));
@@ -322,14 +333,29 @@ impl BridgeService {
         Ok(attempt_id)
     }
 
+    fn pending_needs_restore(&self) -> Result<bool, CommandError> {
+        let jobs = self.store_retry(|store| store.jobs())?;
+        Ok(jobs
+            .iter()
+            .any(|job| job.state == JobState::Queued && job.restore_enabled))
+    }
+
+    fn retried_job_needs_restore(&self, job_id: i64) -> Result<bool, CommandError> {
+        let job = self.store_retry(|store| store.job(job_id))?;
+        Ok(job.restore_enabled)
+    }
+
     /// Start a batch with the production opener. The model and runtime
-    /// files must exist before any worker starts.
+    /// files must exist before any restoring worker starts. A batch in
+    /// which every job only re-encodes needs neither file.
     pub fn start_batch(
         self: &Arc<Self>,
         items: Vec<BatchItemInput>,
         sink: Arc<dyn EventSink>,
     ) -> Result<BatchAck, CommandError> {
-        self.check_batch_files()?;
+        if items.iter().any(|item| item.restore_enabled) {
+            self.check_batch_files()?;
+        }
         let opener = self.production_opener();
         let attempt_id = self.start_batch_inner(items, opener, sink, false, None)?;
         Ok(BatchAck { attempt_id })
@@ -351,7 +377,9 @@ impl BridgeService {
         self: &Arc<Self>,
         sink: Arc<dyn EventSink>,
     ) -> Result<BatchAck, CommandError> {
-        self.check_batch_files()?;
+        if self.pending_needs_restore()? {
+            self.check_batch_files()?;
+        }
         let opener = self.production_opener();
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, true, None)?;
         Ok(BatchAck { attempt_id })
@@ -373,7 +401,9 @@ impl BridgeService {
         job_id: i64,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
-        self.check_batch_files()?;
+        if self.retried_job_needs_restore(job_id)? {
+            self.check_batch_files()?;
+        }
         let opener = self.production_opener();
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
         Ok(RetryAck {

@@ -988,16 +988,18 @@ mod tests {
                 })
                 .expect("triage row inserts");
         }
-        let prepared = service
+        let (prepared, errors) = service
             .prepare_batch_items(&[batch_item(&input_dir, &input_path)])
             .expect("items prepare");
+        assert!(errors.is_empty());
         assert_eq!(prepared[0].verdict, Some(Verdict::SuspectLossless));
 
         let missing_row_path = input_dir.join("other.wav");
         fs::write(&missing_row_path, b"fake").expect("write placeholder");
-        let prepared = service
+        let (prepared, errors) = service
             .prepare_batch_items(&[batch_item(&input_dir, &missing_row_path)])
             .expect("items prepare without a row");
+        assert!(errors.is_empty());
         assert_eq!(prepared[0].verdict, None);
     }
 
@@ -1041,8 +1043,26 @@ mod tests {
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
         assert_eq!(report.outcomes.len(), 2);
-        assert_eq!(report.outcomes[0].result, "restored");
-        assert_eq!(report.outcomes[1].result, "failed");
+        let present_outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.input_path.ends_with("song.wav"))
+            .expect("present file outcome");
+        assert_eq!(
+            present_outcome.result, "restored",
+            "present outcome error: {:?}",
+            present_outcome.error
+        );
+        let missing_outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.input_path.ends_with("ghost1.wav"))
+            .expect("missing file outcome");
+        assert_eq!(
+            missing_outcome.result, "failed",
+            "missing outcome error: {:?}",
+            missing_outcome.error
+        );
     }
 
     fn set_output_folder(service: &BridgeService, folder: &Path) {

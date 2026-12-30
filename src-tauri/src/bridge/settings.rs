@@ -9,6 +9,23 @@ const SETTING_RESTORE_DEFAULT: &str = "restore_default";
 const SETTING_DEVICE: &str = "device";
 const SETTING_VOLUME_MATCHING: &str = "volume_matching";
 
+fn parse_stored_flag(
+    stored: &Option<String>,
+    key: &str,
+    default: bool,
+    invalid_keys: &mut Vec<String>,
+) -> bool {
+    match stored.as_deref() {
+        None => default,
+        Some("true") => true,
+        Some("false") => false,
+        Some(_) => {
+            invalid_keys.push(key.to_string());
+            default
+        }
+    }
+}
+
 impl BridgeService {
     fn read_settings_raw(&self) -> Result<Vec<Option<String>>, CommandError> {
         let keys = [
@@ -27,56 +44,49 @@ impl BridgeService {
         })
     }
 
-    /// Read the saved settings with task 19 defaults filled in.
+    /// Read the saved settings with task 19 defaults filled in. A stored
+    /// word outside its set falls back to the default for that key and
+    /// names the key in `invalid_keys`. One bad key never blocks the app.
     pub fn get_settings(&self) -> Result<SettingsView, CommandError> {
         let values = self.read_settings_raw()?;
-        let stored =
-            |index: usize| -> Result<Option<String>, CommandError> { Ok(values[index].clone()) };
-        let output_folder = stored(0)?.filter(|text| !text.is_empty());
-        let output_format = match stored(1)?.as_deref() {
+        let mut invalid_keys: Vec<String> = Vec::new();
+        let output_folder = values[0].clone().filter(|text| !text.is_empty());
+        let output_format = match values[1].as_deref() {
             None => "flac".to_string(),
             Some(word @ ("flac" | "wav" | "opus")) => word.to_string(),
-            Some(other) => {
-                return Err(CommandError::new(
-                    ErrorCode::InvalidSettings,
-                    format!("stored output_format is `{other}`, not flac, wav, or opus"),
-                ));
+            Some(_) => {
+                invalid_keys.push(SETTING_OUTPUT_FORMAT.to_string());
+                "flac".to_string()
             }
         };
-        let flag = |index: usize, key: &str, default: bool| -> Result<bool, CommandError> {
-            match stored(index)?.as_deref() {
-                None => Ok(default),
-                Some("true") => Ok(true),
-                Some("false") => Ok(false),
-                Some(other) => Err(CommandError::new(
-                    ErrorCode::InvalidSettings,
-                    format!("stored {key} is `{other}`, not true or false"),
-                )),
-            }
-        };
-        let device = match stored(3)?.as_deref() {
+        let restore_default =
+            parse_stored_flag(&values[2], SETTING_RESTORE_DEFAULT, true, &mut invalid_keys);
+        let device = match values[3].as_deref() {
             None => "auto".to_string(),
             Some(word @ ("auto" | "cpu" | "gpu")) => word.to_string(),
-            Some(other) => {
-                return Err(CommandError::new(
-                    ErrorCode::InvalidSettings,
-                    format!("stored device is `{other}`, not auto, cpu, or gpu"),
-                ));
+            Some(_) => {
+                invalid_keys.push(SETTING_DEVICE.to_string());
+                "auto".to_string()
             }
         };
+        let volume_matching =
+            parse_stored_flag(&values[4], SETTING_VOLUME_MATCHING, true, &mut invalid_keys);
         Ok(SettingsView {
             output_folder,
             output_format,
-            restore_default: flag(2, SETTING_RESTORE_DEFAULT, true)?,
+            restore_default,
             device,
-            volume_matching: flag(4, SETTING_VOLUME_MATCHING, true)?,
-            invalid_keys: Vec::new(),
+            volume_matching,
+            invalid_keys,
         })
     }
 
     /// Write settings. Every key and value is validated before any write.
     /// An unknown key or a bad value fails with `invalid_settings` and
-    /// writes nothing.
+    /// writes nothing. Valid writes commit per key through the store.
+    /// A crash between two keys leaves the earlier keys applied and the
+    /// rest at their old values. Keys are independent and defaults fill
+    /// gaps, so the settings stay consistent.
     pub fn set_settings(
         &self,
         patch: &serde_json::Map<String, serde_json::Value>,
