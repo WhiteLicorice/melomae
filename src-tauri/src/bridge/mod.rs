@@ -1993,6 +1993,59 @@ mod tests {
         );
     }
 
+    struct FlipOpener {
+        available: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for FlipOpener {
+        fn gpu_available(&self) -> bool {
+            self.available.load(Ordering::SeqCst)
+        }
+
+        fn open(
+            &self,
+            _device: Device,
+        ) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Err(InferenceError::ProviderStart("fake opener".to_string()))
+        }
+    }
+
+    #[test]
+    fn gpu_cache_reprobes_when_the_model_or_runtime_file_changes() {
+        let work = TempWorkspace::new("gpu-cache-fingerprint");
+        let service = service_in(&work);
+        let available = Arc::new(AtomicBool::new(false));
+        let fake = FlipOpener {
+            available: available.clone(),
+        };
+
+        assert!(!service.gpu_available_with(&fake));
+        available.store(true, Ordering::SeqCst);
+        assert!(
+            !service.gpu_available_with(&fake),
+            "unchanged files keep the cached answer"
+        );
+
+        fs::write(service.resolve_model_path(), b"fake model").expect("model writes");
+        fs::write(service.resolve_runtime_path(), b"fake runtime").expect("runtime writes");
+        assert!(
+            service.gpu_available_with(&fake),
+            "changed files re-probe false to true"
+        );
+
+        available.store(false, Ordering::SeqCst);
+        assert!(
+            service.gpu_available_with(&fake),
+            "unchanged files keep the cached answer"
+        );
+        fs::write(service.resolve_runtime_path(), b"fake runtime, longer")
+            .expect("runtime rewrites");
+        assert!(
+            !service.gpu_available_with(&fake),
+            "a changed runtime file re-probes true to false"
+        );
+    }
+
     #[test]
     fn restore_off_start_needs_no_model() {
         let (work, input_dir, output_dir) = setup_batch_workspace("restore-off-start");
