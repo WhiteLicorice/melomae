@@ -81,6 +81,17 @@ pub fn file_reserve_bytes(shape: FileShape) -> u64 {
     (2 * shape.channels + 2) * shape.frames * BYTES_PER_SAMPLE
 }
 
+/// Which memory the `budget_bytes` and `available_bytes` fields name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkBudgetKind {
+    /// Both fields name host memory. The CPU chooser uses this kind.
+    HostMemory,
+    /// Both fields name video memory. The host fields name host memory.
+    VideoMemory,
+    /// The video memory could not be read. Both fields carry zero.
+    VideoMemoryUnknown,
+}
+
 /// The chunk the chooser picks, with the memory numbers behind it.
 ///
 /// A caller logs this with its [`Display`](fmt::Display) implementation
@@ -93,16 +104,26 @@ pub struct ChunkBudget {
     pub reserve_bytes: u64,
     /// The predicted peak memory of one padded chunk, in bytes.
     pub predicted_peak_bytes: u64,
-    /// The share of the available memory the restore may use, in bytes.
+    /// The budget the `kind` field names, in bytes.
     pub budget_bytes: u64,
-    /// The memory available when the chooser ran, in bytes.
+    /// The available memory the `kind` field names, in bytes.
     pub available_bytes: u64,
+    /// The host budget, in bytes. The CPU chooser sets this to `budget_bytes`.
+    pub host_budget_bytes: u64,
+    /// The free host memory at job start, in bytes.
+    pub host_available_bytes: u64,
+    /// Which memory the budget and available fields name.
+    pub kind: ChunkBudgetKind,
 }
 
 impl ChunkBudget {
-    /// The whole-file reserve plus the predicted inference peak, in bytes.
+    /// The whole-file reserve plus the predicted peak, in bytes.
     ///
-    /// This is the total the restore may hold against the budget.
+    /// On the CPU both parts sit in host memory. The sum faces
+    /// `budget_bytes` there. On the GPU the reserve sits in host memory and
+    /// the peak sits in video memory. The sum is the host check total from
+    /// task 51. It faces `host_budget_bytes` there. It is not a footprint on
+    /// one device.
     pub fn total_bytes(&self) -> u64 {
         self.reserve_bytes + self.predicted_peak_bytes
     }
@@ -110,17 +131,53 @@ impl ChunkBudget {
 
 impl fmt::Display for ChunkBudget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "chunk {}s: reserve {} bytes, predicted inference peak {} bytes, total {} bytes, \
-             budget {} bytes, available {} bytes",
-            self.chunk_seconds,
-            self.reserve_bytes,
-            self.predicted_peak_bytes,
-            self.total_bytes(),
-            self.budget_bytes,
-            self.available_bytes
-        )
+        match self.kind {
+            ChunkBudgetKind::HostMemory => write!(
+                f,
+                "chunk {}s: reserve {} bytes, predicted inference peak {} bytes, total {} bytes, \
+                 budget {} bytes, available {} bytes",
+                self.chunk_seconds,
+                self.reserve_bytes,
+                self.predicted_peak_bytes,
+                self.total_bytes(),
+                self.budget_bytes,
+                self.available_bytes
+            ),
+            ChunkBudgetKind::VideoMemory => {
+                write!(
+                    f,
+                    "chunk {}s: reserve {} bytes, predicted video memory peak {} bytes, \
+                     video memory budget {} bytes, free video memory {} bytes, \
+                     host total {} bytes, host budget {} bytes, free host memory {} bytes",
+                    self.chunk_seconds,
+                    self.reserve_bytes,
+                    self.predicted_peak_bytes,
+                    self.budget_bytes,
+                    self.available_bytes,
+                    self.total_bytes(),
+                    self.host_budget_bytes,
+                    self.host_available_bytes
+                )?;
+                if self.chunk_seconds == MIN_CHUNK_SECONDS
+                    && self.predicted_peak_bytes > self.budget_bytes
+                {
+                    write!(f, ", minimum chunk")?;
+                }
+                Ok(())
+            }
+            ChunkBudgetKind::VideoMemoryUnknown => write!(
+                f,
+                "chunk {}s: reserve {} bytes, predicted video memory peak {} bytes, \
+                 video memory unknown, host total {} bytes, host budget {} bytes, \
+                 free host memory {} bytes",
+                self.chunk_seconds,
+                self.reserve_bytes,
+                self.predicted_peak_bytes,
+                self.total_bytes(),
+                self.host_budget_bytes,
+                self.host_available_bytes
+            ),
+        }
     }
 }
 
@@ -201,8 +258,9 @@ pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
 /// When `vram_bytes` is `None`, the chooser returns the fixed
 /// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk only when its reserve plus predicted
 /// GPU peak fits the host budget. Otherwise it returns the same host error.
-/// A fixed chunk result carries a zero `available_bytes` and `budget_bytes`
-/// to mark the unknown VRAM.
+/// A fixed chunk result carries the `VideoMemoryUnknown` kind and zero
+/// `available_bytes` and `budget_bytes` fields. Its display line names the
+/// unknown video memory and prints no zero budget.
 pub fn choose_gpu_chunk(
     vram_bytes: Option<u64>,
     host_available_bytes: u64,
@@ -226,6 +284,9 @@ pub fn choose_gpu_chunk(
             predicted_peak_bytes: predicted_gpu_peak_bytes(chunk_seconds),
             budget_bytes: 0,
             available_bytes: 0,
+            host_budget_bytes,
+            host_available_bytes,
+            kind: ChunkBudgetKind::VideoMemoryUnknown,
         });
     };
     let budget_bytes = vram / BUDGET_DIVISOR;
@@ -248,6 +309,9 @@ pub fn choose_gpu_chunk(
         predicted_peak_bytes: predicted_gpu_peak_bytes(chunk_seconds),
         budget_bytes,
         available_bytes: vram,
+        host_budget_bytes,
+        host_available_bytes,
+        kind: ChunkBudgetKind::VideoMemory,
     })
 }
 
@@ -275,6 +339,9 @@ pub fn choose_chunk(available_bytes: u64, shape: FileShape) -> Result<ChunkBudge
         predicted_peak_bytes: predicted_peak_bytes(chunk_seconds),
         budget_bytes,
         available_bytes,
+        host_budget_bytes: budget_bytes,
+        host_available_bytes: available_bytes,
+        kind: ChunkBudgetKind::HostMemory,
     })
 }
 
@@ -687,5 +754,88 @@ mod tests {
             budget.total_bytes(),
             host / BUDGET_DIVISOR
         );
+    }
+
+    #[test]
+    fn gpu_display_names_the_video_memory_and_host_budgets() {
+        let short = shape(60, 2);
+        let vram = 6 * GIB;
+        let host = 16 * GIB;
+        let budget = choose_gpu_chunk(Some(vram), host, short).expect("the VRAM must fit a chunk");
+        assert_eq!(budget.kind, ChunkBudgetKind::VideoMemory);
+        assert_eq!(budget.host_budget_bytes, host / BUDGET_DIVISOR);
+        assert_eq!(budget.host_available_bytes, host);
+        let line = budget.to_string();
+        assert!(line.starts_with("chunk 5s:"), "{line}");
+        for fragment in [
+            format!(
+                "predicted video memory peak {} bytes",
+                budget.predicted_peak_bytes
+            ),
+            format!("video memory budget {} bytes", vram / BUDGET_DIVISOR),
+            format!("free video memory {} bytes", vram),
+            format!("host total {} bytes", budget.total_bytes()),
+            format!("host budget {} bytes", host / BUDGET_DIVISOR),
+            format!("free host memory {} bytes", host),
+        ] {
+            assert!(line.contains(&fragment), "{fragment} missing: {line}");
+        }
+        assert!(!line.contains("minimum chunk"), "{line}");
+    }
+
+    #[test]
+    fn gpu_display_says_video_memory_unknown_without_a_zero_budget() {
+        let host = 16 * GIB;
+        let budget =
+            choose_gpu_chunk(None, host, shape(600, 2)).expect("the fixed fallback must be picked");
+        assert_eq!(budget.kind, ChunkBudgetKind::VideoMemoryUnknown);
+        assert_eq!(budget.host_budget_bytes, host / BUDGET_DIVISOR);
+        assert_eq!(budget.host_available_bytes, host);
+        let line = budget.to_string();
+        assert!(line.starts_with("chunk 6s:"), "{line}");
+        assert!(line.contains("video memory unknown"), "{line}");
+        for fragment in [
+            format!("host total {} bytes", budget.total_bytes()),
+            format!("host budget {} bytes", host / BUDGET_DIVISOR),
+            format!("free host memory {} bytes", host),
+        ] {
+            assert!(line.contains(&fragment), "{fragment} missing: {line}");
+        }
+        assert!(!line.contains("budget 0 bytes"), "{line}");
+        assert!(!line.contains("available 0 bytes"), "{line}");
+    }
+
+    #[test]
+    fn gpu_display_names_the_minimum_chunk_above_the_half_budget() {
+        let short = shape(60, 2);
+        let host = 16 * GIB;
+        let below = choose_gpu_chunk(Some(2 * GIB), host, short)
+            .expect("the minimum chunk must be picked below the floor");
+        let line = below.to_string();
+        assert!(line.starts_with("chunk 4s:"), "{line}");
+        assert!(line.contains("minimum chunk"), "{line}");
+
+        // At exactly twice the minimum peak the budget fits the peak, so the
+        // line must not claim the above half case.
+        let exactly = 2 * predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS);
+        let fits = choose_gpu_chunk(Some(exactly), host, short)
+            .expect("the minimum chunk must fit at the exact budget");
+        let line = fits.to_string();
+        assert!(!line.contains("minimum chunk"), "{line}");
+    }
+
+    #[test]
+    fn cpu_display_stays_byte_for_byte() {
+        let budget = choose_chunk(16 * GIB, shape(13, 2)).expect("the memory must fit a chunk");
+        let expected = format!(
+            "chunk {}s: reserve {} bytes, predicted inference peak {} bytes, total {} bytes, budget {} bytes, available {} bytes",
+            budget.chunk_seconds,
+            budget.reserve_bytes,
+            budget.predicted_peak_bytes,
+            budget.total_bytes(),
+            budget.budget_bytes,
+            budget.available_bytes
+        );
+        assert_eq!(budget.to_string(), expected);
     }
 }
