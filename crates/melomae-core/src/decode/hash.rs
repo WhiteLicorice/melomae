@@ -174,7 +174,12 @@ mod tests {
         let scratch = Scratch::new("decode", &bytes);
 
         let (source, hash) = hashing(File::open(&scratch.0).unwrap()).unwrap();
-        let audio = super::super::decode_source(&scratch.0, Box::new(source)).unwrap();
+        let audio = super::super::decode_source(
+            &scratch.0,
+            Box::new(source),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(audio.frames(), samples as usize);
         let hashed = hash.progress.lock().unwrap().hashed;
         assert!(

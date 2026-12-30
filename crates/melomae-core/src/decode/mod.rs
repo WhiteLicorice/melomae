@@ -14,6 +14,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use opusic_c::multistream::{Config as OpusMsConfig, Decoder as OpusMsDecoder};
 use opusic_c::{Channels as OpusChannels, Decoder as OpusDecoder, SampleRate as OpusSampleRate};
@@ -53,6 +54,8 @@ pub enum DecodeErrorKind {
     Decode,
     /// The container holds no decodable audio track.
     NoAudioTrack,
+    /// The caller cancelled the decode.
+    Cancelled,
 }
 
 /// An error from decoding an input file.
@@ -209,6 +212,35 @@ impl AudioBuffer {
         self.channels
     }
 
+    /// Resample to `target_sample_rate`, unless `cancel` is set.
+    ///
+    /// A set flag returns `None` at the next chunk boundary. The resample holds the same
+    /// samples as [`AudioBuffer::resample_to`] when the flag stays clear.
+    pub fn resample_to_with_cancel(
+        &self,
+        target_sample_rate: u32,
+        cancel: &AtomicBool,
+    ) -> Option<AudioBuffer> {
+        if self.sample_rate == target_sample_rate || self.frames() == 0 {
+            return Some(AudioBuffer {
+                sample_rate: target_sample_rate,
+                channels: self.channels.clone(),
+            });
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(AudioBuffer::new(
+            target_sample_rate,
+            resample::planar_with_cancel(
+                &self.channels,
+                self.sample_rate,
+                target_sample_rate,
+                cancel,
+            )?,
+        ))
+    }
+
     /// Resample to `target_sample_rate`.
     ///
     /// A buffer that is already at the target rate, or that holds no frames, is copied unchanged.
@@ -226,10 +258,29 @@ impl AudioBuffer {
     }
 }
 
+/// The error for a decode that the caller cancelled.
+fn cancelled_error(path: &Path) -> DecodeError {
+    DecodeError::new(DecodeErrorKind::Cancelled, path, "cancelled by the caller")
+}
+
 /// Decode a file and resample it to [`TARGET_SAMPLE_RATE`].
 pub fn decode_file(path: impl AsRef<Path>) -> Result<AudioBuffer, DecodeError> {
-    let native = decode_file_native(path.as_ref())?;
-    Ok(native.resample_to(TARGET_SAMPLE_RATE))
+    decode_file_with_cancel(path, &AtomicBool::new(false))
+}
+
+/// Decode a file and resample it, unless `cancel` is set.
+///
+/// The flag is checked between packets and between resample chunks. A set flag returns a
+/// [`DecodeErrorKind::Cancelled`] error and no audio.
+pub fn decode_file_with_cancel(
+    path: impl AsRef<Path>,
+    cancel: &AtomicBool,
+) -> Result<AudioBuffer, DecodeError> {
+    let path = path.as_ref();
+    let native = decode_native_with_cancel(path, cancel)?;
+    native
+        .resample_to_with_cancel(TARGET_SAMPLE_RATE, cancel)
+        .ok_or_else(|| cancelled_error(path))
 }
 
 /// Decode a file, resample it to [`TARGET_SAMPLE_RATE`], and return the SHA-256 of the whole file
@@ -248,7 +299,7 @@ pub fn decode_file_with_sha256(
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
     let (source, hash) = hash::hashing(file)
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
-    let native = match decode_source(path, Box::new(source)) {
+    let native = match decode_source(path, Box::new(source), &AtomicBool::new(false)) {
         Ok(native) => native,
         Err(error) => {
             // The decode failed, but the file bytes may still read to the end. Finish the hash,
@@ -272,16 +323,25 @@ pub fn decode_file_with_sha256(
 ///
 /// Opus always decodes at 48 kHz. Every other codec keeps the rate the container signals.
 pub fn decode_file_native(path: &Path) -> Result<AudioBuffer, DecodeError> {
+    decode_native_with_cancel(path, &AtomicBool::new(false))
+}
+
+/// Decode a file at its native rate, unless `cancel` is set between packets.
+fn decode_native_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<AudioBuffer, DecodeError> {
     let file =
         File::open(path).map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
-    decode_source(path, Box::new(file))
+    decode_source(path, Box::new(file), cancel)
 }
 
 /// Decode the open `source` of the file at `path`, keeping its native sample rate.
 ///
 /// `path` names the file in errors and gives the format hint. Some formats also read their side
 /// data, such as an edit list, from `path` directly.
-fn decode_source(path: &Path, source: Box<dyn MediaSource>) -> Result<AudioBuffer, DecodeError> {
+fn decode_source(
+    path: &Path,
+    source: Box<dyn MediaSource>,
+    cancel: &AtomicBool,
+) -> Result<AudioBuffer, DecodeError> {
     let stream = MediaSourceStream::new(source, Default::default());
 
     let mut hint = Hint::new();
@@ -299,7 +359,7 @@ fn decode_source(path: &Path, source: Box<dyn MediaSource>) -> Result<AudioBuffe
         Err(error) => return Err(probe_failure(path, error)),
     };
 
-    decode_format(path, format)
+    decode_format(path, format, cancel)
 }
 
 /// The error for a failed probe. An Ogg Opus stream whose header the container probe rejects still
@@ -352,6 +412,7 @@ fn read_ogg_opus_head(path: &Path) -> Option<Vec<u8>> {
 fn decode_format(
     path: &Path,
     mut format: Box<dyn FormatReader>,
+    cancel: &AtomicBool,
 ) -> Result<AudioBuffer, DecodeError> {
     let (track_id, codec_params, track_time_base, track_duration, track_frames) = {
         let track = format.default_track(TrackType::Audio).ok_or_else(|| {
@@ -399,6 +460,7 @@ fn decode_format(
             track_id,
             channel_count,
             audio.extra_data.as_deref(),
+            cancel,
         );
     }
 
@@ -449,6 +511,7 @@ fn decode_format(
             declared_frames,
             gapless,
         },
+        cancel,
     )
 }
 
@@ -596,6 +659,7 @@ fn decode_with_symphonia(
     sample_rate: u32,
     params: &AudioCodecParameters,
     length: Length,
+    cancel: &AtomicBool,
 ) -> Result<AudioBuffer, DecodeError> {
     let options = AudioDecoderOptions::default().gapless(length.gapless);
     let mut decoder = symphonia::default::get_codecs()
@@ -618,6 +682,9 @@ fn decode_with_symphonia(
     };
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_error(path));
+        }
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -721,6 +788,7 @@ fn decode_opus(
     track_id: u32,
     channel_count: usize,
     extra_data: Option<&[u8]>,
+    cancel: &AtomicBool,
 ) -> Result<AudioBuffer, DecodeError> {
     let head = parse_opus_head(path, extra_data)?;
     if head.channels != channel_count {
@@ -765,6 +833,9 @@ fn decode_opus(
     let mut in_block = !blocks.is_empty();
 
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled_error(path));
+        }
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -1152,8 +1223,7 @@ mod tests {
     #[test]
     fn a_cancelled_decode_returns_the_cancelled_kind() {
         let path = std::env::temp_dir().join(format!(
-            "melomae-decode-cancel-{}-{}.wav",
-            std::process::id(),
+            "melomae-decode-cancel-{}.wav",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
