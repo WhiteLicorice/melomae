@@ -78,8 +78,9 @@ pub struct DeviceReport {
 ///
 /// The function tries the GPU first for [`Device::Gpu`], and for
 /// [`Device::Auto`] only when [`BackendOpener::gpu_available`] is true. When the
-/// GPU path fails to start, fails during inference, runs out of memory, or
-/// returns a non-finite output, the function runs the job again on the CPU,
+/// GPU path fails to start, fails during inference, runs out of memory,
+/// returns a non-finite output, or refuses at the settings stage for host
+/// memory, the function runs the job again on the CPU,
 /// reports the fallback to `on_fallback`, and returns a [`DeviceReport`]
 /// whose `device` is [`Device::Cpu`]. The GPU backend drops before the CPU
 /// settings are chosen, so the CPU chooser reads the memory the GPU session
@@ -415,6 +416,88 @@ mod tests {
         assert!(matches!(fallback.reason, InferenceError::OutOfMemory(_)));
         assert_eq!(opener.opened(), vec![Device::Gpu, Device::Cpu]);
         assert_eq!(*seen.lock().unwrap(), vec![Device::Gpu, Device::Cpu]);
+    }
+
+    #[test]
+    fn a_gpu_host_memory_refusal_falls_back_to_the_cpu_and_reports_it() {
+        // The GPU settings stage can refuse for host memory (task 51). The CPU
+        // chooser has its own budget, so the CPU run must still happen.
+        let opener = FakeOpener::new(true);
+        let seen = Mutex::new(Vec::new());
+        let settings = |device: Device| match device {
+            Device::Gpu => {
+                seen.lock().expect("the seen list").push(device);
+                Err(InferenceError::InsufficientMemory {
+                    needed: 4_812_566_784,
+                    budget: 4_294_967_296,
+                    available: 8_589_934_592,
+                })
+            }
+            _ => {
+                seen.lock().expect("the seen list").push(device);
+                Ok(RestoreSettings {
+                    chunk_seconds: Some(20.0),
+                    overlap_seconds: 1.0,
+                    chunk_pad_seconds: 1.0,
+                })
+            }
+        };
+        let report = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &settings,
+            &mut |_| {},
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the CPU run must happen after the GPU host refusal");
+        assert_eq!(report.device, Device::Cpu);
+        assert_eq!(marker(&report), 0.0, "the CPU backend must have run");
+        let fallback = report.fallback.expect("the fallback must be reported");
+        assert!(matches!(
+            fallback.reason,
+            InferenceError::InsufficientMemory {
+                needed: 4_812_566_784,
+                ..
+            }
+        ));
+        assert_eq!(opener.opened(), vec![Device::Gpu, Device::Cpu]);
+        assert_eq!(*seen.lock().unwrap(), vec![Device::Gpu, Device::Cpu]);
+    }
+
+    #[test]
+    fn a_gpu_and_cpu_host_memory_refusal_names_both_reasons() {
+        let opener = FakeOpener::new(true);
+        let settings = |device: Device| match device {
+            Device::Gpu => Err(InferenceError::InsufficientMemory {
+                needed: 4_812_566_784,
+                budget: 4_294_967_296,
+                available: 8_589_934_592,
+            }),
+            _ => Err(InferenceError::InsufficientMemory {
+                needed: 8_191_000_000,
+                budget: 4_294_967_296,
+                available: 8_589_934_592,
+            }),
+        };
+        let error = restore_on_device(
+            &opener,
+            Device::Gpu,
+            &audio(),
+            &settings,
+            &mut |_| {},
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect_err("both refusals must surface");
+        assert!(
+            matches!(error, InferenceError::BothFailed { .. }),
+            "both reasons must be named, got: {error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("4812566784"), "{message}");
+        assert!(message.contains("8191000000"), "{message}");
     }
 
     #[test]

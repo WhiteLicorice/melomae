@@ -221,18 +221,26 @@ impl InferenceError {
     /// Whether a repeated run can recover on the CPU (SRS §6.3).
     ///
     /// A provider that fails to start, a run that fails during inference, a
-    /// run that runs out of memory, and a run that returns a non-finite output
-    /// are the failures that [`restore_on_device`] retries on the CPU (SRS
-    /// 6.3). A non-finite output describes a run result only, so the retry
-    /// can avoid it. A short output stays out, because it names a model
-    /// mismatch and the CPU run hits the same mismatch. Every other error is
-    /// returned unchanged. The retry runs once, so a CPU failure of the same
-    /// kinds stays a job error. [`BothFailed`](Self::BothFailed) never falls
-    /// back, because both attempts already ran.
+    /// run that runs out of memory, a run that returns a non-finite output,
+    /// and a settings refusal for host memory are the failures that
+    /// [`restore_on_device`] retries on the CPU (SRS 6.3). A non-finite output
+    /// describes a run result only, so the retry can avoid it. The GPU host
+    /// refusal comes from the GPU chooser at the settings stage. The CPU
+    /// chooser has its own budget, so the retry can still fit there. A short
+    /// output stays out, because it names a model mismatch and the CPU run
+    /// hits the same mismatch. Every other error is returned unchanged. The
+    /// retry runs once, so a CPU failure of the same kinds stays a job error
+    /// inside [`BothFailed`](Self::BothFailed), which names both reasons.
+    /// [`BothFailed`](Self::BothFailed) never falls back, because both
+    /// attempts already ran.
     pub fn falls_back_to_cpu(&self) -> bool {
         matches!(
             self,
-            Self::ProviderStart(_) | Self::OutOfMemory(_) | Self::Run(_) | Self::NonFinite { .. }
+            Self::ProviderStart(_)
+                | Self::OutOfMemory(_)
+                | Self::Run(_)
+                | Self::NonFinite { .. }
+                | Self::InsufficientMemory { .. }
         )
     }
 }
@@ -933,13 +941,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_provider_run_memory_and_non_finite_errors_fall_back_to_the_cpu() {
+    fn only_the_provider_run_memory_non_finite_and_host_refusal_errors_fall_back_to_the_cpu() {
         assert!(InferenceError::ProviderStart("x".to_string()).falls_back_to_cpu());
         assert!(InferenceError::Run("x".to_string()).falls_back_to_cpu());
         assert!(InferenceError::OutOfMemory("x".to_string()).falls_back_to_cpu());
         assert!(InferenceError::NonFinite {
             channel: 0,
             index: 0
+        }
+        .falls_back_to_cpu());
+        assert!(InferenceError::InsufficientMemory {
+            needed: 4812566784,
+            budget: 4294967296,
+            available: 8589934592,
         }
         .falls_back_to_cpu());
         assert!(!InferenceError::Model("x".to_string()).falls_back_to_cpu());
