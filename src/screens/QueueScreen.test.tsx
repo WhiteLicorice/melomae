@@ -392,7 +392,7 @@ describe("QueueScreen", () => {
       ch.onmessage?.(progressEvent(2, 2, 2, "encoding"));
     });
 
-    await waitFor(() => expect(screen.getByText("Audio only")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Encode only")).toBeInTheDocument());
     expect(screen.queryByText("Restoring")).not.toBeInTheDocument();
   });
 
@@ -426,9 +426,12 @@ describe("QueueScreen", () => {
 
     expect(await screen.findByText("CPU instead of GPU")).toBeInTheDocument();
     expect(await screen.findByText("12 min")).toBeInTheDocument();
-    const details = screen.getByText("Details").closest("details");
-    expect(details).not.toHaveAttribute("open");
-    expect(details?.textContent).toContain("CUDA out of memory");
+    const detailsBtn = screen.getByRole("button", { name: "Details" });
+    expect(detailsBtn).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/CUDA out of memory/)).not.toBeInTheDocument();
+    fireEvent.click(detailsBtn);
+    expect(detailsBtn).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/CUDA out of memory/)).toBeInTheDocument();
   });
 
   it("shows clamped count and unsupported tag fields chips only when non-zero", async () => {

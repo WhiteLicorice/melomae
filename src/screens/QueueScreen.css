@@ -199,13 +199,18 @@
   width: 100%;
 }
 
+.queue-meta-details-btn {
+  min-height: 26px;
+  padding: 2px var(--space-xs);
+  font-size: var(--text-label-size);
+  line-height: var(--text-label-line);
+}
+
 .queue-row {
   display: grid;
   grid-template-columns: minmax(140px, 1fr) 104px 148px 140px 144px;
-  grid-template-areas:
-    "name status device verdict actions"
-    "message message message message actions"
-    "details details details details details";
+  grid-template-areas: "name status device verdict actions";
+  grid-template-rows: auto;
   align-items: center;
   column-gap: var(--space-xs);
   row-gap: var(--space-2xs);
@@ -214,6 +219,14 @@
   background-color: var(--color-surface);
   border-bottom: 1px solid var(--color-border);
   min-width: 0;
+}
+
+.queue-row-multiline {
+  grid-template-areas:
+    "name status device verdict actions"
+    "message message message message message"
+    "details details details details details";
+  grid-template-rows: auto auto auto;
 }
 
 .queue-row[data-last-row="true"] {
@@ -296,12 +309,7 @@
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-xs);
-  align-self: center;
   white-space: nowrap;
-}
-
-.queue-row-failed .queue-row-actions {
-  align-self: start;
 }
 
 .queue-error-msg {
@@ -347,10 +355,18 @@
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
       "name actions"
+      "meta meta";
+    grid-template-rows: auto auto;
+    min-height: 0;
+  }
+
+  .queue-row-multiline {
+    grid-template-areas:
+      "name actions"
       "meta meta"
       "message message"
       "details details";
-    min-height: 0;
+    grid-template-rows: auto auto auto auto;
   }
 
   .queue-row-meta-group {

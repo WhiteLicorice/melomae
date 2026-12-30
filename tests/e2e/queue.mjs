@@ -681,6 +681,12 @@ async function run() {
           },
           { timeout: 10000, timeoutMsg: `Recorded stream did not render for ${scene}` },
         );
+        const sceneSizes = isFallback
+          ? [
+              { name: "1100x720", width: 1100, height: 720 },
+              { name: "800x600", width: 800, height: 600 },
+            ]
+          : [{ name: "1100x720", width: 1100, height: 720 }];
         for (const theme of ["light", "dark"]) {
           let themeOk = false;
           for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
@@ -701,18 +707,21 @@ async function run() {
             }
           }
           if (!themeOk) throw new Error(`Failed to set Edge color scheme ${theme}`);
-          await sleep(200);
-          const layout = await edgeBrowser.execute(() => ({
-            scrollWidth: document.documentElement.scrollWidth,
-            clientWidth: document.documentElement.clientWidth,
-            activeCardText: document.querySelector(".queue-active-card")?.textContent ?? "",
-          }));
-          if (layout.scrollWidth > layout.clientWidth) {
-            throw new Error(`Horizontal overflow in queue-${scene}-${theme}-1100x720`);
+          for (const size of sceneSizes) {
+            await edgeBrowser.setWindowSize(size.width, size.height);
+            await sleep(200);
+            const layout = await edgeBrowser.execute(() => ({
+              scrollWidth: document.documentElement.scrollWidth,
+              clientWidth: document.documentElement.clientWidth,
+              activeCardText: document.querySelector(".queue-active-card")?.textContent ?? "",
+            }));
+            if (layout.scrollWidth > layout.clientWidth) {
+              throw new Error(`Horizontal overflow in queue-${scene}-${theme}-${size.name}`);
+            }
+            const file = join(SHOT_DIR, `queue-${scene}-${theme}-${size.name}.png`);
+            await edgeBrowser.saveScreenshot(file);
+            measurements.screenshots.push({ label: scene, theme, size: size.name, layout, file });
           }
-          const file = join(SHOT_DIR, `queue-${scene}-${theme}-1100x720.png`);
-          await edgeBrowser.saveScreenshot(file);
-          measurements.screenshots.push({ label: scene, theme, size: "1100x720", layout, file });
         }
       } finally {
         server.close();
@@ -791,6 +800,11 @@ async function run() {
     await browser.setWindowSize(1100, 720);
     await sleep(200);
     await browser.saveScreenshot(join(SHOT_DIR, "queue-continue-light-1100x720.png"));
+    await browser.setWindowSize(800, 600);
+    await sleep(200);
+    await browser.saveScreenshot(join(SHOT_DIR, "queue-continue-light-800x600.png"));
+    await browser.setWindowSize(1100, 720);
+    await sleep(100);
     await continueBtn.click();
     await browser.waitUntil(
       async () => {

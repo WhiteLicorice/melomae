@@ -258,7 +258,7 @@ function resolveDeviceChip(params: {
 }): QueueJobItem["deviceChip"] {
   if (!params.restoreEnabled) {
     return {
-      label: "Audio only",
+      label: "Encode only",
       tone: "muted",
       shape: "ring",
       fallbackDetail: null,

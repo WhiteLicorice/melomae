@@ -47,15 +47,15 @@ export function QueueJobRow({
     item.unsupportedFields.length > 0 ||
     Boolean(locationError);
 
+  const isMultiline = hasSecondary || detailsOpen;
+  const rowClasses = ["queue-row"];
+  if (isFailed) rowClasses.push("queue-row-failed");
+  if (isWaiting) rowClasses.push("queue-row-waiting");
+  if (isMultiline) rowClasses.push("queue-row-multiline");
+
   return (
     <article
-      className={
-        isFailed
-          ? "queue-row queue-row-failed"
-          : isWaiting
-            ? "queue-row queue-row-waiting"
-            : "queue-row"
-      }
+      className={rowClasses.join(" ")}
       data-job-id={item.id}
       data-virtual-job=""
       data-last-row={isLast ? "true" : undefined}

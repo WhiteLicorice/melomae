@@ -22,9 +22,11 @@ export function ActiveJobCard({
   onOpenLocation,
   locationError,
 }: ActiveJobCardProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
+  const detailsId = `queue-active-details-${item.id}`;
 
   const copyFallback = () => {
     if (!fallbackDetail || !navigator.clipboard?.writeText) {
@@ -56,6 +58,17 @@ export function ActiveJobCard({
                 shape={item.deviceChip.shape}
                 label={item.deviceChip.label}
               />
+            ) : null}
+            {fallbackDetail ? (
+              <button
+                type="button"
+                className="btn queue-meta-details-btn"
+                aria-expanded={detailsOpen}
+                aria-controls={detailsId}
+                onClick={() => setDetailsOpen((open) => !open)}
+              >
+                Details
+              </button>
             ) : null}
             {item.formatLabel ? (
               <span className="queue-meta-text tabular">{item.formatLabel}</span>
@@ -115,16 +128,15 @@ export function ActiveJobCard({
         </div>
       ) : null}
 
-      {fallbackDetail ? (
-        <details className="disclosure">
-          <summary className="disclosure-summary">Details</summary>
+      {detailsOpen && fallbackDetail ? (
+        <div id={detailsId} className="queue-row-details" role="region" aria-label="Technical details">
           <pre className="detail-pre mono">{fallbackDetail}</pre>
           <div>
             <button type="button" className="btn" onClick={copyFallback}>
               {copied ? "Copied" : "Copy"}
             </button>
           </div>
-        </details>
+        </div>
       ) : null}
 
       {item.clamped > 0 || item.unsupportedFields.length > 0 ? (
