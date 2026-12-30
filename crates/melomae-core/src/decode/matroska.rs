@@ -821,6 +821,24 @@ mod tests {
         assert!(matches!(error, Fail::Cancelled));
     }
 
+    #[test]
+    fn a_cancelled_block_group_loop_returns_the_cancelled_failure() {
+        let body = block_group(0x81, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_block_group(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the block group loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
     /// Read a trim with an explicit block-table budget, so a test can reach the limit cheaply.
     fn read_with_budget(
         data: &[u8],
