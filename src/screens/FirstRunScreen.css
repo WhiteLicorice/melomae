@@ -1,0 +1,321 @@
+/* First-run setup flow styles (full window without sidebar) */
+
+.setup-frame {
+  min-height: 100%;
+  height: 100%;
+  overflow-y: auto;
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--space-lg) var(--space-md);
+}
+
+.setup-container {
+  width: 100%;
+  max-width: 680px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  margin: auto 0;
+}
+
+.setup-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding-bottom: var(--space-sm);
+  border-bottom: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.setup-brand {
+  font-size: var(--text-title-size);
+  font-weight: var(--text-title-weight);
+  line-height: var(--text-title-line);
+  color: var(--color-ink);
+}
+
+.setup-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.setup-step-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: var(--text-label-line);
+  letter-spacing: var(--text-label-tracking);
+  color: var(--color-ink-muted);
+}
+
+.setup-step-item[data-state="current"] {
+  color: var(--color-ink);
+}
+
+.setup-step-item[data-state="done"] {
+  color: var(--color-ok);
+}
+
+.setup-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-control-edge);
+  background-color: var(--color-surface);
+  font-variant-numeric: tabular-nums;
+}
+
+.setup-step-item[data-state="current"] .setup-step-num {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent);
+  color: var(--color-accent-ink);
+}
+
+.setup-step-item[data-state="done"] .setup-step-num {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+.setup-card {
+  gap: var(--space-md);
+  padding: var(--space-lg);
+}
+
+/* Step 1: Spectrum picture */
+
+.setup-spectrum-box {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-canvas);
+  padding: var(--space-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.setup-spectrum-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.setup-spectrum-legend {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
+.setup-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: var(--text-label-line);
+  letter-spacing: var(--text-label-tracking);
+  color: var(--color-ink);
+}
+
+.setup-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.setup-swatch-original {
+  background-color: var(--color-cutoff);
+}
+
+.setup-swatch-generated {
+  border: 1px dashed var(--color-warn);
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--color-warn) 0,
+    var(--color-warn) 2px,
+    transparent 2px,
+    transparent 5px
+  );
+}
+
+.setup-caveat-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+/* Step 2: Output folder & tree preview */
+
+.setup-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.setup-input-wrap {
+  display: flex;
+  align-items: center;
+  min-height: var(--hit-min);
+  width: 100%;
+  cursor: text;
+}
+
+.setup-folder-input {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+}
+
+.setup-tree {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-canvas);
+  padding: var(--space-sm) var(--space-md);
+}
+
+.setup-tree-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+  min-width: 0;
+}
+
+.setup-tree-path {
+  overflow-wrap: anywhere;
+  color: var(--color-ink);
+}
+
+.setup-tree-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--color-ink-muted);
+}
+
+.setup-tree-arrow-down {
+  display: none;
+}
+
+/* Step 3: Benchmark */
+
+.setup-bench-running {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.setup-elapsed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.setup-elapsed {
+  color: var(--color-ink-muted);
+}
+
+.setup-bench-results {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.setup-metric-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: var(--space-sm);
+}
+
+.setup-metric-tile {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-canvas);
+  padding: var(--space-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2xs);
+}
+
+.setup-metric-value {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 34px;
+  color: var(--color-ink);
+}
+
+.setup-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding-top: var(--space-xs);
+  border-top: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.setup-actions-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 639px) {
+  .setup-frame {
+    padding: var(--space-sm);
+  }
+
+  .setup-container {
+    margin: 0;
+    gap: var(--space-sm);
+  }
+
+  .setup-card {
+    padding: var(--space-md);
+    gap: var(--space-sm);
+  }
+
+  .setup-steps {
+    gap: var(--space-xs);
+  }
+
+  .setup-tree {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-xs);
+    padding: var(--space-sm);
+  }
+
+  .setup-tree-arrow-right {
+    display: none;
+  }
+
+  .setup-tree-arrow-down {
+    display: inline-flex;
+  }
+
+  .setup-metric-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

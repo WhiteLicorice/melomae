@@ -16,8 +16,10 @@ import type {
   BatchItemInput,
   CommandError,
   CudaAck,
+  CudaView,
   Envelope,
   JobView,
+  ModelState,
   RetryAck,
   RunKind,
   RunningView,
@@ -33,6 +35,15 @@ import {
   createBridgeState,
   type BridgeState,
 } from "./reducer";
+import {
+  createMockSetupClient,
+  type BenchmarkStage,
+  type BenchmarkView,
+  type LinkId,
+  type SetupClient,
+  type SetupStep,
+  type SetupView,
+} from "./setupClient";
 import type { RouteId } from "../components/AppShell";
 
 const ROUTE_LABELS: Record<RouteId, string> = {
@@ -40,6 +51,8 @@ const ROUTE_LABELS: Record<RouteId, string> = {
   queue: "Queue",
   history: "History",
   settings: "Settings",
+  "nvidia-setup": "NVIDIA GPU setup",
+  about: "About",
 };
 
 function isCommandError(value: unknown): value is CommandError {
@@ -81,7 +94,9 @@ function parseRoute(hash: string): RouteId | null {
     raw === "restore" ||
     raw === "queue" ||
     raw === "history" ||
-    raw === "settings"
+    raw === "settings" ||
+    raw === "nvidia-setup" ||
+    raw === "about"
   ) {
     return raw;
   }
@@ -120,16 +135,34 @@ export interface AppContextValue {
   retryJob: (jobId: number) => Promise<RetryAck>;
   attachBatch: () => Promise<number | null>;
   startCudaDownload: () => Promise<CudaAck>;
+  cancelCudaDownload: () => Promise<void>;
   attachCudaDownload: () => Promise<number | null>;
+  setCudaConsent: (accepted: boolean) => Promise<CudaView>;
+  setup: SetupView | null;
+  setupLoaded: boolean;
+  completeSetupStep: (step: SetupStep) => Promise<SetupView>;
+  runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
+  cancelBenchmark: () => Promise<void>;
+  openLink: (link: LinkId) => Promise<void>;
+  openCudaAgreement: (index: number) => Promise<void>;
+  openCudaLicenses: () => Promise<void>;
 }
 
 const AppStateContext = createContext<AppContextValue | null>(null);
 
-export function AppStateProvider({ children }: { children: ReactNode }) {
+export function AppStateProvider({
+  children,
+  setupClient: setupClientProp,
+}: {
+  children: ReactNode;
+  setupClient?: SetupClient;
+}) {
   const [route, setRoute] = useState<RouteId>(
     () => parseRoute(window.location.hash) ?? "restore",
   );
   const [appState, setAppState] = useState<AppStateView | null>(null);
+  const [setup, setSetup] = useState<SetupView | null>(null);
+  const [setupLoaded, setSetupLoaded] = useState(false);
   const [error, setError] = useState<CommandError | null>(null);
   const [appStateError, setAppStateError] = useState<CommandError | null>(null);
   const [bridge, setBridge] = useState<BridgeState>(createBridgeState);
@@ -142,6 +175,19 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
+  const modelStateRef = useRef<ModelState | null>(null);
+  const defaultSetupClientRef = useRef<SetupClient | null>(null);
+  const getSetupClient = useCallback((): SetupClient => {
+    if (setupClientProp) {
+      return setupClientProp;
+    }
+    if (defaultSetupClientRef.current === null) {
+      defaultSetupClientRef.current = createMockSetupClient({
+        getModelState: () => modelStateRef.current,
+      });
+    }
+    return defaultSetupClientRef.current;
+  }, [setupClientProp]);
   const shouldFocusHeading = useRef(false);
   const activeRunsRef = useRef<Partial<Record<RunKind, ActiveRun>>>({});
   const pendingEnvelopesRef = useRef<Envelope[]>([]);
@@ -149,6 +195,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   const jobsSeqRef = useRef(0);
   const triageSeqRef = useRef(0);
   const appStateSeqRef = useRef(0);
+  const hasAutoRoutedQueueRef = useRef(false);
 
   const cancelScheduledFlush = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -269,6 +316,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     const seq = ++appStateSeqRef.current;
     try {
       const state = await loadAppState();
+      modelStateRef.current = state.model.state;
       if (aliveRef.current && seq === appStateSeqRef.current) {
         setError(null);
         setAppStateError(null);
@@ -500,10 +548,36 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         if (!active || seq !== appStateSeqRef.current) {
           return;
         }
+        modelStateRef.current = state.model.state;
         setError(null);
         setAppStateError(null);
         setAppState(state);
         setBridge((prev) => applySnapshot(prev, state.processStartId));
+        if (
+          !hasAutoRoutedQueueRef.current &&
+          parseRoute(window.location.hash) === null &&
+          state.pendingJobs.length > 0 &&
+          !state.running.some((item) => item.kind === "batch")
+        ) {
+          hasAutoRoutedQueueRef.current = true;
+          shouldFocusHeading.current = true;
+          setRoute("queue");
+          window.location.hash = "#/queue";
+        }
+        void getSetupClient()
+          .getSetup()
+          .then((loaded) => {
+            if (active) {
+              setSetup(loaded);
+              setSetupLoaded(true);
+            }
+          })
+          .catch(() => {
+            if (active) {
+              setSetup({ completedSteps: [], benchmark: null });
+              setSetupLoaded(true);
+            }
+          });
         void refreshJobs().catch(() => {});
         void refreshTriage().catch(() => {});
         if (state.running.length > 0) {
@@ -520,7 +594,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [attachRunning, refreshJobs, refreshTriage]);
+  }, [attachRunning, getSetupClient, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
     (roots: string[]): Promise<ScanAck> =>
@@ -550,6 +624,61 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     (): Promise<CudaAck> =>
       startRun("cuda", (channel) => commands.startCudaDownload(channel)),
     [startRun],
+  );
+
+  const cancelCudaDownload = useCallback(async (): Promise<void> => {
+    await commands.cancelCudaDownload();
+  }, []);
+
+  const setCudaConsent = useCallback(
+    async (accepted: boolean): Promise<CudaView> => {
+      const updated = await commands.setCudaConsent(accepted);
+      if (aliveRef.current) {
+        setAppState((prev) =>
+          prev === null ? prev : { ...prev, cuda: updated },
+        );
+      }
+      return updated;
+    },
+    [],
+  );
+
+  const completeSetupStep = useCallback(
+    async (step: SetupStep): Promise<SetupView> => {
+      const updated = await getSetupClient().completeSetupStep(step);
+      if (aliveRef.current) {
+        setSetup(updated);
+        setSetupLoaded(true);
+      }
+      return updated;
+    },
+    [getSetupClient],
+  );
+
+  const runBenchmark = useCallback(
+    (onStage: (stage: BenchmarkStage) => void): Promise<BenchmarkView> =>
+      getSetupClient().runBenchmark(onStage),
+    [getSetupClient],
+  );
+
+  const cancelBenchmark = useCallback(
+    (): Promise<void> => getSetupClient().cancelBenchmark(),
+    [getSetupClient],
+  );
+
+  const openLink = useCallback(
+    (link: LinkId): Promise<void> => getSetupClient().openLink(link),
+    [getSetupClient],
+  );
+
+  const openCudaAgreement = useCallback(
+    (index: number): Promise<void> => getSetupClient().openCudaAgreement(index),
+    [getSetupClient],
+  );
+
+  const openCudaLicenses = useCallback(
+    (): Promise<void> => getSetupClient().openCudaLicenses(),
+    [getSetupClient],
   );
 
   const attachScan = useCallback(() => attachRun("scan"), [attachRun]);
@@ -607,7 +736,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       retryJob,
       attachBatch,
       startCudaDownload,
+      cancelCudaDownload,
       attachCudaDownload,
+      setCudaConsent,
+      setup,
+      setupLoaded,
+      completeSetupStep,
+      runBenchmark,
+      cancelBenchmark,
+      openLink,
+      openCudaAgreement,
+      openCudaLicenses,
     }),
     [
       route,
@@ -634,7 +773,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       retryJob,
       attachBatch,
       startCudaDownload,
+      cancelCudaDownload,
       attachCudaDownload,
+      setCudaConsent,
+      setup,
+      setupLoaded,
+      completeSetupStep,
+      runBenchmark,
+      cancelBenchmark,
+      openLink,
+      openCudaAgreement,
+      openCudaLicenses,
     ],
   );
 

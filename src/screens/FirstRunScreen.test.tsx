@@ -1,0 +1,296 @@
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  BenchmarkStage,
+  BenchmarkView,
+  SetupCommandError,
+  SetupStep,
+  SetupView,
+} from "../bridge/setupClient";
+import { FirstRunScreen } from "./FirstRunScreen";
+
+function makeProps(overrides: Partial<Parameters<typeof FirstRunScreen>[0]> = {}) {
+  let completed: SetupStep[] = [];
+  const completeStep = vi.fn(async (step: SetupStep): Promise<SetupView> => {
+    if (!completed.includes(step)) {
+      completed = [...completed, step];
+    }
+    return { completedSteps: completed, benchmark: null };
+  });
+  const validateOutputFolder = vi.fn(async (path: string) => ({
+    path,
+    ok: true,
+  }));
+  const saveOutputFolder = vi.fn(async () => {});
+  const runBenchmark = vi.fn(
+    async (onStage: (stage: BenchmarkStage) => void): Promise<BenchmarkView> => {
+      onStage("opening");
+      return {
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      };
+    },
+  );
+  const cancelBenchmark = vi.fn(async () => {});
+  const onFinished = vi.fn();
+
+  return {
+    initialStep: "caveat" as SetupStep,
+    initialOutputFolder: "",
+    initialBenchmark: null,
+    completeStep,
+    validateOutputFolder,
+    saveOutputFolder,
+    runBenchmark,
+    cancelBenchmark,
+    onFinished,
+    ...overrides,
+  };
+}
+
+describe("FirstRunScreen", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("renders step 1 caveat with spectrum picture, Original and Generated labels, and no Skip button", async () => {
+    const props = makeProps();
+    render(<FirstRunScreen {...props} />);
+
+    const heading = screen.getByRole("heading", { level: 1, name: "What it does" });
+    expect(heading).toBeInTheDocument();
+    expect(heading).toHaveAttribute("tabindex", "-1");
+
+    const img = screen.getByRole("img", { name: /spectrum/i });
+    expect(img).toBeInTheDocument();
+    expect(screen.getAllByText("Original").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Generated")).toBeInTheDocument();
+
+    expect(screen.getByText(/plausible high frequencies/i)).toBeInTheDocument();
+    expect(screen.getByText(/does not restore lost original data/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /skip/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(props.completeStep).toHaveBeenCalledWith("caveat");
+      expect(screen.getByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+    });
+  });
+
+  it("validates output folder on step 2, updates the folder tree preview, and blocks invalid paths", async () => {
+    const validateOutputFolder = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: "Melomae cannot write to this folder. Choose another folder.",
+        detail: "Permission denied (os error 5)",
+      } satisfies SetupCommandError)
+      .mockResolvedValueOnce({ path: "D:\\Restored", ok: true });
+
+    const props = makeProps({
+      initialStep: "outputFolder",
+      validateOutputFolder,
+    });
+    render(<FirstRunScreen {...props} />);
+
+    expect(screen.getByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+    expect(screen.getByText("Music\\Artist\\Song.mp3")).toBeInTheDocument();
+    expect(screen.getByText("Output\\Artist\\Song.flac")).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Output folder");
+    fireEvent.change(input, { target: { value: "C:\\ReadOnly" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae cannot write to this folder. Choose another folder.",
+    );
+    expect(screen.getByText("Permission denied (os error 5)")).toBeInTheDocument();
+    expect(props.completeStep).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "D:\\Restored" } });
+    expect(screen.getByText("Restored\\Artist\\Song.flac")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(props.validateOutputFolder).toHaveBeenCalledWith("D:\\Restored");
+      expect(props.saveOutputFolder).toHaveBeenCalledWith("D:\\Restored");
+      expect(props.completeStep).toHaveBeenCalledWith("outputFolder");
+      expect(screen.getByRole("heading", { level: 1, name: "How fast" })).toBeInTheDocument();
+    });
+  });
+
+  it("shows an empty-folder error when Continue is pressed with blank path", async () => {
+    const props = makeProps({ initialStep: "outputFolder", initialOutputFolder: "" });
+    render(<FirstRunScreen {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/choose an output folder/i);
+    expect(props.validateOutputFolder).not.toHaveBeenCalled();
+  });
+
+  it("shows stage-only progress bar without false percent, elapsed time, and large CPU/GPU values", async () => {
+    vi.useFakeTimers();
+    let resolveBench!: (value: BenchmarkView) => void;
+    const runBenchmark = vi.fn(
+      (onStage: (stage: BenchmarkStage) => void) =>
+        new Promise<BenchmarkView>((resolve) => {
+          onStage("opening");
+          resolveBench = (val) => resolve(val);
+        }),
+    );
+
+    const props = makeProps({ initialStep: "benchmark", runBenchmark });
+    render(<FirstRunScreen {...props} />);
+
+    expect(screen.getByRole("heading", { level: 1, name: "How fast" })).toBeInTheDocument();
+    const bar = screen.getByRole("progressbar", { name: "Speed test" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    expect(bar).toHaveAttribute("aria-valuetext", "Opening model");
+    expect(screen.getByText("0 s")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /skip/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.getByText("3 s")).toBeInTheDocument();
+
+    act(() => {
+      resolveBench({
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+    });
+
+    vi.useRealTimers();
+    expect(await screen.findByText("12.0 min")).toBeInTheDocument();
+    expect(screen.getByText("1.0 min")).toBeInTheDocument();
+    expect(screen.getByText("4-minute track")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(props.completeStep).toHaveBeenCalledWith("benchmark");
+      expect(props.onFinished).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("handles benchmark failures with Retry and Continue and no Skip", async () => {
+    const errors: SetupCommandError[] = [
+      {
+        code: "model_missing",
+        message: "The Apollo model file is missing. Put apollo.onnx in the models folder, then retry.",
+        detail: "apollo.onnx not found",
+      },
+      {
+        code: "runtime_missing",
+        message: "The ONNX Runtime library is missing. Reinstall Melomae, then retry.",
+        detail: "onnxruntime.dll not found",
+      },
+      {
+        code: "benchmark_failed",
+        message: "The speed test failed. Retry or continue.",
+        detail: "runtime error",
+      },
+      {
+        code: "benchmark_running",
+        message: "A speed test is already running.",
+        detail: "busy",
+      },
+    ];
+
+    for (const err of errors) {
+      cleanup();
+      const runBenchmark = vi.fn().mockRejectedValueOnce(err).mockResolvedValueOnce({
+        cpuMinutes: 9.5,
+        gpuMinutes: null,
+        gpuFailed: "GPU could not start. Using CPU.",
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+      const props = makeProps({ initialStep: "benchmark", runBenchmark });
+      render(<FirstRunScreen {...props} />);
+
+      const alert = await screen.findByRole("alert");
+      expect(alert).toHaveTextContent(err.message);
+      expect(screen.getByText(err.detail)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /skip/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+
+      if (err.code === "model_missing") {
+        // Verify Continue finishes setup even after a failed benchmark.
+        fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+        await waitFor(() => {
+          expect(props.completeStep).toHaveBeenCalledWith("benchmark");
+          expect(props.onFinished).toHaveBeenCalledTimes(1);
+        });
+      } else if (err.code === "runtime_missing") {
+        // Verify Retry succeeds and hides GPU tile while showing gpuFailed status.
+        fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+        expect(await screen.findByText("9.5 min")).toBeInTheDocument();
+        expect(screen.queryByText("GPU")).not.toBeInTheDocument();
+        expect(screen.getByText("GPU could not start. Using CPU.")).toBeInTheDocument();
+      }
+    }
+  });
+
+  it("moves focus to each step heading and announces the step change once during keyboard flow", async () => {
+    const props = makeProps({ initialOutputFolder: "D:\\Music\\Out" });
+    render(<FirstRunScreen {...props} />);
+
+    // Step 1 -> Step 2
+    const continue1 = screen.getByRole("button", { name: "Continue" });
+    continue1.focus();
+    fireEvent.click(continue1);
+
+    const h2 = await screen.findByRole("heading", { level: 1, name: "Where to save" });
+    expect(document.activeElement).toBe(h2);
+    expect(screen.getByRole("status")).toHaveTextContent("Step 2 of 3: Where to save");
+
+    // Back -> Step 1
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    const h1 = await screen.findByRole("heading", { level: 1, name: "What it does" });
+    expect(document.activeElement).toBe(h1);
+    expect(screen.getByRole("status")).toHaveTextContent("Step 1 of 3: What it does");
+
+    // Step 1 -> Step 2 -> Step 3
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await screen.findByRole("heading", { level: 1, name: "Where to save" });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    const h3 = await screen.findByRole("heading", { level: 1, name: "How fast" });
+    expect(document.activeElement).toBe(h3);
+    expect(screen.getByRole("status")).toHaveTextContent("Step 3 of 3: How fast");
+
+    await screen.findByText("12.0 min");
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => {
+      expect(props.onFinished).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("resumes on the first incomplete step after restart", () => {
+    const props = makeProps({ initialStep: "outputFolder" });
+    render(<FirstRunScreen {...props} />);
+
+    expect(screen.getByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+    const steps = screen.getAllByRole("listitem");
+    expect(steps[0]).toHaveAttribute("data-state", "done");
+    expect(steps[1]).toHaveAttribute("aria-current", "step");
+    expect(steps[2]).toHaveAttribute("data-state", "pending");
+  });
+});

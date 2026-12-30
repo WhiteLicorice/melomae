@@ -9,6 +9,47 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
+import type { SetupClient, SetupView } from "./bridge/setupClient";
+
+function makeSetupClient(initial: SetupView): SetupClient {
+  let state: SetupView = {
+    completedSteps: [...initial.completedSteps],
+    benchmark: initial.benchmark,
+  };
+  return {
+    getSetup: vi.fn(async () => ({
+      completedSteps: [...state.completedSteps],
+      benchmark: state.benchmark,
+    })),
+    completeSetupStep: vi.fn(async (step) => {
+      if (!state.completedSteps.includes(step)) {
+        state = {
+          ...state,
+          completedSteps: [...state.completedSteps, step],
+        };
+      }
+      return {
+        completedSteps: [...state.completedSteps],
+        benchmark: state.benchmark,
+      };
+    }),
+    runBenchmark: vi.fn(async () => ({
+      cpuMinutes: 12.0,
+      gpuMinutes: 1.0,
+      gpuFailed: null,
+      measuredAt: "2026-12-31T00:00:00Z",
+    })),
+    cancelBenchmark: vi.fn(async () => {}),
+    openLink: vi.fn(async () => {}),
+    openCudaAgreement: vi.fn(async () => {}),
+    openCudaLicenses: vi.fn(async () => {}),
+  };
+}
+
+const doneSetup: SetupView = {
+  completedSteps: ["caveat", "outputFolder", "benchmark"],
+  benchmark: null,
+};
 
 const invokeMock = vi.hoisted(() => vi.fn());
 
@@ -60,7 +101,7 @@ describe("App", () => {
 
   it("loads the app state from get_app_state and opens Restore by default", async () => {
     invokeMock.mockResolvedValue(readyState);
-    render(<App />);
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
@@ -72,6 +113,115 @@ describe("App", () => {
     );
   });
 
+  it("opens FirstRun without the sidebar on a fresh profile and resumes on step 2 after restart", async () => {
+    invokeMock.mockResolvedValue(readyState);
+    const setupClient = makeSetupClient({ completedSteps: [], benchmark: null });
+
+    const { unmount } = render(<App setupClient={setupClient} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "What it does" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+
+    // Simulate closing and relaunching the app with the same setup store.
+    unmount();
+    render(<App setupClient={setupClient} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Primary" })).not.toBeInTheDocument();
+  });
+
+  it("opens NVIDIA setup and About from Settings while keeping Settings active in the rail", async () => {
+    invokeMock.mockResolvedValue(readyState);
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Set up GPU" }));
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "NVIDIA GPU setup" }),
+    ).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Settings" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "About" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "About" }),
+    ).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Settings" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("opens Queue first when jobs are waiting and no batch is running", async () => {
+    invokeMock.mockResolvedValue({
+      ...readyState,
+      pendingJobs: [
+        {
+          id: 1,
+          inputPath: "D:\\Music\\a.mp3",
+          restoreEnabled: true,
+          state: "queued",
+          createdAt: 1,
+        },
+      ],
+      running: [],
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Queue" }),
+    ).toBeInTheDocument();
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    expect(within(nav).getByRole("button", { name: "Queue" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
+
+  it("keeps Restore as the first screen when jobs are waiting but a batch is already running", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          pendingJobs: [
+            {
+              id: 1,
+              inputPath: "D:\\Music\\a.mp3",
+              restoreEnabled: true,
+              state: "queued",
+              createdAt: 1,
+            },
+          ],
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        });
+      }
+      if (command === "attach_batch") {
+        return Promise.resolve(1);
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+  });
+
   it("replaces the screen with an error state and Try again action on failed first load", async () => {
     invokeMock
       .mockRejectedValueOnce({
@@ -80,7 +230,7 @@ describe("App", () => {
         detail: "database is locked (raw detail)",
       })
       .mockResolvedValueOnce(readyState);
-    render(<App />);
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
       await screen.findByText(
@@ -105,7 +255,7 @@ describe("App", () => {
     invokeMock.mockRejectedValueOnce(
       "invalid args `x` for command `get_app_state`: missing field",
     );
-    render(<App />);
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Melomae could not load. Try again.");
@@ -144,7 +294,7 @@ describe("App", () => {
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
-    render(<App />);
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
 

@@ -316,4 +316,58 @@ describe("SettingsForm", () => {
     expect(screen.getByText("Wrong file")).toBeInTheDocument();
     expect(screen.getByText(/def456/)).toBeInTheDocument();
   });
+
+  it("renders GPU setup and About entry buttons with CUDA status chips", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const onOpenAbout = vi.fn();
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "not_asked", agreements: [], installed: false, libDir: null }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+
+    expect(screen.getByText("Not set up")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up GPU" }));
+    expect(onOpenNvidiaSetup).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "About" }));
+    expect(onOpenAbout).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "declined", agreements: [], installed: false, libDir: null }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+    expect(screen.getByText("Declined")).toBeInTheDocument();
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "accepted", agreements: [], installed: true, libDir: "C:\\cuda" }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+    expect(screen.getByText("Installed")).toBeInTheDocument();
+  });
 });

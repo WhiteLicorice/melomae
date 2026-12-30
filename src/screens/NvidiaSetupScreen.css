@@ -1,0 +1,65 @@
+/* NVIDIA GPU setup screen styles */
+
+.nvidia-agreement-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.nvidia-agreement-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-md);
+  padding: var(--space-xs) 0;
+  border-top: 1px solid var(--color-border);
+  flex-wrap: wrap;
+}
+
+.nvidia-agreement-row:first-child {
+  border-top: 0;
+}
+
+.nvidia-agreement-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.nvidia-download-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.nvidia-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.nvidia-actions .btn {
+  flex: 0 0 auto;
+}
+
+.nvidia-end-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 639px) {
+  .nvidia-actions {
+    width: 100%;
+  }
+
+  .nvidia-actions .btn {
+    flex: 1 1 140px;
+  }
+}

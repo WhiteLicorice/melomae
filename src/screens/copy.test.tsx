@@ -1,0 +1,124 @@
+import { cleanup, render } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { CudaView } from "../bindings";
+import { AboutView } from "./AboutScreen";
+import { FirstRunScreen } from "./FirstRunScreen";
+import { NvidiaSetupView } from "./NvidiaSetupScreen";
+
+const BANNED_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
+  { label: "lossless", pattern: /\blossless\b/i },
+  { label: "original quality", pattern: /\boriginal quality\b/i },
+  { label: "recovered", pattern: /\brecovered\b/i },
+  { label: "download tool yt-dlp", pattern: /\byt-?dlp\b/i },
+  { label: "download tool youtube-dl", pattern: /\byoutube-?dl\b/i },
+  { label: "download tool spotdl", pattern: /\bspotdl\b/i },
+  { label: "download tool deemix", pattern: /\bdeemix\b/i },
+  { label: "streaming service Spotify", pattern: /\bspotify\b/i },
+  { label: "streaming service Apple Music", pattern: /\bapple music\b/i },
+  { label: "streaming service Tidal", pattern: /\btidal\b/i },
+  { label: "streaming service Deezer", pattern: /\bdeezer\b/i },
+  { label: "streaming service Qobuz", pattern: /\bqobuz\b/i },
+  { label: "streaming service SoundCloud", pattern: /\bsoundcloud\b/i },
+  { label: "streaming service YouTube", pattern: /\byoutube\b/i },
+  { label: "streaming service Bandcamp", pattern: /\bbandcamp\b/i },
+  { label: "streaming service Amazon Music", pattern: /\bamazon music\b/i },
+  { label: "em-dash", pattern: /—/ },
+  { label: "double hyphen dash", pattern: /--/ },
+  { label: "semicolon", pattern: /;/ },
+];
+
+function checkText(screenName: string, text: string) {
+  for (const rule of BANNED_PATTERNS) {
+    expect(text, `${screenName} contains banned ${rule.label}: ${text}`).not.toMatch(
+      rule.pattern,
+    );
+  }
+  const withoutLabName = text.replace(/Tencent AI Lab/g, "");
+  expect(
+    withoutLabName,
+    `${screenName} must not use standalone word AI in visible copy`,
+  ).not.toMatch(/\bAI\b/);
+}
+
+const sampleCuda: CudaView = {
+  consent: "accepted",
+  agreements: [
+    {
+      component: "CUDA Runtime 12.9.79 (cudart)",
+      agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+      url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+    },
+  ],
+  installed: true,
+  libDir: "C:\\cuda\\lib",
+};
+
+describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("keeps FirstRun steps free of banned claims, tool names, and punctuation", () => {
+    for (const step of ["caveat", "outputFolder", "benchmark"] as const) {
+      const { container } = render(
+        <FirstRunScreen
+          initialStep={step}
+          initialOutputFolder="D:\\Music\\Out"
+          initialBenchmark={
+            step === "benchmark"
+              ? {
+                  cpuMinutes: 12.0,
+                  gpuMinutes: 1.0,
+                  gpuFailed: null,
+                  measuredAt: "2026-12-31T00:00:00Z",
+                }
+              : null
+          }
+          completeStep={vi.fn(async () => ({ completedSteps: [step], benchmark: null }))}
+          validateOutputFolder={vi.fn(async (path) => ({ path, ok: true }))}
+          saveOutputFolder={vi.fn(async () => {})}
+          runBenchmark={vi.fn(async () => ({
+            cpuMinutes: 12.0,
+            gpuMinutes: 1.0,
+            gpuFailed: null,
+            measuredAt: "2026-12-31T00:00:00Z",
+          }))}
+          cancelBenchmark={vi.fn(async () => {})}
+          onFinished={vi.fn()}
+        />,
+      );
+      checkText(`FirstRun:${step}`, container.textContent ?? "");
+      cleanup();
+    }
+  });
+
+  it("keeps NvidiaSetup and About free of banned claims, tool names, and punctuation", () => {
+    const nvidia = render(
+      <NvidiaSetupView
+        cuda={sampleCuda}
+        latestEvent={null}
+        onSetConsent={vi.fn(async () => sampleCuda)}
+        onStartDownload={vi.fn(async () => ({ attemptId: 1 }))}
+        onCancelDownload={vi.fn(async () => {})}
+        onOpenAgreement={vi.fn(async () => {})}
+        onOpenLicenses={vi.fn(async () => {})}
+        onBack={vi.fn()}
+      />,
+    );
+    checkText("NvidiaSetup", nvidia.container.textContent ?? "");
+    cleanup();
+
+    const about = render(
+      <AboutView
+        version="0.1.0"
+        cuda={sampleCuda}
+        onOpenLink={vi.fn(async () => {})}
+        onOpenCudaAgreement={vi.fn(async () => {})}
+        onOpenCudaLicenses={vi.fn(async () => {})}
+        onBack={vi.fn()}
+      />,
+    );
+    checkText("About", about.container.textContent ?? "");
+  });
+});

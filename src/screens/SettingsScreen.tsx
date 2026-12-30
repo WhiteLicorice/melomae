@@ -1,7 +1,9 @@
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
+import pkg from "../../package.json";
 import type {
   CommandError,
+  CudaView,
   DeviceSetting,
   DeviceView,
   ModelState,
@@ -23,7 +25,10 @@ interface SettingsFormProps {
   settings: SettingsView;
   device: DeviceView;
   model: ModelView;
+  cuda?: CudaView;
   onSave: (patch: SettingsPatch) => Promise<SettingsView>;
+  onOpenNvidiaSetup?: () => void;
+  onOpenAbout?: () => void;
 }
 
 type SaveStatus =
@@ -82,11 +87,30 @@ function formatInvalidKeys(keys: string[]): string {
   return keys.map((key) => INVALID_KEY_LABELS[key] ?? key).join(", ");
 }
 
+function gpuSetupStatusInfo(cuda: CudaView): {
+  label: string;
+  tone: StatusTone;
+} {
+  if (cuda.installed) {
+    return { label: "Installed", tone: "ok" };
+  }
+  if (cuda.consent === "declined") {
+    return { label: "Declined", tone: "muted" };
+  }
+  if (cuda.consent === "accepted") {
+    return { label: "Accepted", tone: "ok" };
+  }
+  return { label: "Not set up", tone: "muted" };
+}
+
 export function SettingsForm({
   settings,
   device,
   model,
+  cuda,
   onSave,
+  onOpenNvidiaSetup,
+  onOpenAbout,
 }: SettingsFormProps) {
   const [current, setCurrent] = useState<SettingsView>(settings);
   const [folderDraft, setFolderDraft] = useState(settings.outputFolder ?? "");
@@ -325,6 +349,27 @@ export function SettingsForm({
               </pre>
             ) : null}
           </div>
+
+          {onOpenNvidiaSetup ? (
+            <div className="setting-row">
+              <span className="setting-label field-label">GPU setup</span>
+              <div className="setting-control">
+                {cuda ? (
+                  <StatusChip
+                    tone={gpuSetupStatusInfo(cuda).tone}
+                    label={gpuSetupStatusInfo(cuda).label}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onOpenNvidiaSetup}
+                >
+                  Set up GPU
+                </button>
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -353,12 +398,37 @@ export function SettingsForm({
           </div>
         </div>
       </section>
+
+      {onOpenAbout ? (
+        <section className="panel settings-panel" aria-labelledby="sec-about">
+          <h2 id="sec-about" className="section-title settings-panel-title">
+            About
+          </h2>
+          <div className="settings-rows">
+            <div className="setting-row">
+              <span className="setting-label field-label">Melomae</span>
+              <div className="setting-control">
+                <span className="muted-text mono tabular setting-meta">
+                  {pkg.version}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onOpenAbout}
+                >
+                  About
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : null}
     </section>
   );
 }
 
 export function SettingsScreen() {
-  const { appState, saveSettings } = useApp();
+  const { appState, saveSettings, navigate } = useApp();
   if (appState === null) {
     return (
       <section className="screen" aria-labelledby="heading-settings">
@@ -376,7 +446,10 @@ export function SettingsScreen() {
       settings={appState.settings}
       device={appState.device}
       model={appState.model}
+      cuda={appState.cuda}
       onSave={saveSettings}
+      onOpenNvidiaSetup={() => navigate("nvidia-setup")}
+      onOpenAbout={() => navigate("about")}
     />
   );
 }

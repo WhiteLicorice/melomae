@@ -1,0 +1,382 @@
+import { useState } from "react";
+
+import type {
+  CudaAck,
+  CudaView,
+  DownloadStageView,
+  Envelope,
+  UseCpuReasonView,
+} from "../bindings";
+import { useApp } from "../bridge/AppStateProvider";
+import {
+  toSetupError,
+  type SetupCommandError,
+} from "../bridge/setupClient";
+import { ProgressBar } from "../components/ProgressBar";
+import { StatusChip, type StatusTone } from "../components/StatusChip";
+import "./NvidiaSetupScreen.css";
+
+interface NvidiaSetupViewProps {
+  cuda: CudaView;
+  latestEvent: Envelope | null;
+  onSetConsent: (accepted: boolean) => Promise<CudaView>;
+  onStartDownload: () => Promise<CudaAck>;
+  onCancelDownload: () => Promise<void>;
+  onOpenAgreement: (index: number) => Promise<void>;
+  onOpenLicenses: () => Promise<void>;
+  onBack: () => void;
+}
+
+const STAGE_LABELS: Record<DownloadStageView, string> = {
+  downloading: "Downloading",
+  verifying: "Verifying",
+  extracting: "Extracting",
+};
+
+const CPU_REASON_LABELS: Record<UseCpuReasonView, string> = {
+  declined: "Terms declined",
+  no_cuda_device: "No CUDA GPU found",
+  driver_too_old: "GPU driver too old",
+  unsupported_compute_capability: "GPU not supported",
+};
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex++;
+  }
+  return unitIndex === 0
+    ? `${Math.round(value)} ${units[unitIndex]}`
+    : `${value.toFixed(1)} ${units[unitIndex]}`;
+}
+
+function cudaHeaderChip(
+  cuda: CudaView,
+  latestEvent: Envelope | null,
+): { label: string; tone: StatusTone } {
+  if (latestEvent?.payload.kind === "cudaProgress") {
+    return { label: STAGE_LABELS[latestEvent.payload.progress.stage], tone: "muted" };
+  }
+  if (latestEvent?.payload.kind === "cudaFinished") {
+    if (latestEvent.payload.outcome.kind === "ready") {
+      return { label: "Ready", tone: "ok" };
+    }
+    return { label: "Using CPU", tone: "warn" };
+  }
+  if (cuda.installed) {
+    return { label: "Installed", tone: "ok" };
+  }
+  if (cuda.consent === "declined") {
+    return { label: "Declined", tone: "muted" };
+  }
+  if (cuda.consent === "accepted") {
+    return { label: "Accepted", tone: "ok" };
+  }
+  return { label: "Not set up", tone: "muted" };
+}
+
+export function NvidiaSetupView({
+  cuda,
+  latestEvent,
+  onSetConsent,
+  onStartDownload,
+  onCancelDownload,
+  onOpenAgreement,
+  onOpenLicenses,
+  onBack,
+}: NvidiaSetupViewProps) {
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<SetupCommandError | null>(null);
+
+  const progress =
+    latestEvent?.payload.kind === "cudaProgress"
+      ? latestEvent.payload.progress
+      : null;
+  const finished =
+    latestEvent?.payload.kind === "cudaFinished"
+      ? latestEvent.payload.outcome
+      : null;
+  const streamError =
+    latestEvent?.payload.kind === "failed" ? latestEvent.payload.error : null;
+
+  const chip = cudaHeaderChip(cuda, latestEvent);
+  const progressPercent =
+    progress && progress.bytesTotal > 0
+      ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
+      : null;
+
+  const handleAccept = async () => {
+    if (busy || cuda.agreements.length === 0) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await onSetConsent(true);
+      await onStartDownload();
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(caught, "Melomae could not start the GPU download. Try again."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDecline = async () => {
+    if (busy) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      await onSetConsent(false);
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(caught, "Melomae could not save your choice. Try again."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancel = async () => {
+    setActionError(null);
+    try {
+      await onCancelDownload();
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(caught, "Melomae could not cancel the download. Try again."),
+      );
+    }
+  };
+
+  const handleOpenAgreement = async (index: number) => {
+    setActionError(null);
+    try {
+      await onOpenAgreement(index);
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(caught, "This agreement link is not available yet."),
+      );
+    }
+  };
+
+  const handleOpenLicenses = async () => {
+    setActionError(null);
+    try {
+      await onOpenLicenses();
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(caught, "The licenses folder is not available yet."),
+      );
+    }
+  };
+
+  const activeError = actionError ?? streamError;
+
+  return (
+    <section className="screen" aria-labelledby="heading-nvidia-setup">
+      <div className="back-row">
+        <button type="button" className="link-btn" onClick={onBack}>
+          Back to Settings
+        </button>
+      </div>
+
+      <header className="screen-header">
+        <h1 id="heading-nvidia-setup" className="screen-title" tabIndex={-1}>
+          NVIDIA GPU setup
+        </h1>
+        <div className="screen-header-status">
+          <StatusChip tone={chip.tone} label={chip.label} />
+        </div>
+      </header>
+
+      {activeError !== null ? (
+        <div className="panel error-banner" role="alert">
+          <p className="body-text">{activeError.message}</p>
+          <details className="disclosure">
+            <summary className="disclosure-summary">Details</summary>
+            <pre className="detail-pre mono">{activeError.detail}</pre>
+          </details>
+        </div>
+      ) : null}
+
+      <section className="panel" aria-labelledby="sec-nvidia-agreements">
+        <h2 id="sec-nvidia-agreements" className="section-title">
+          Agreements
+        </h2>
+        <p className="body-text">
+          Melomae downloads these files from NVIDIA and Microsoft. Accepting agrees to each linked license.
+        </p>
+        {cuda.agreements.length === 0 ? (
+          <p className="muted-text">
+            No GPU components available for this platform.
+          </p>
+        ) : (
+          <div className="nvidia-agreement-list">
+            {cuda.agreements.map((item, index) => (
+              <div key={item.component} className="nvidia-agreement-row">
+                <div className="nvidia-agreement-meta">
+                  <span className="field-label">{item.component}</span>
+                  <span className="muted-text">{item.agreement}</span>
+                </div>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={() => void handleOpenAgreement(index)}
+                >
+                  View agreement
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {progress !== null ? (
+        <section className="panel" aria-labelledby="sec-nvidia-progress">
+          <h2 id="sec-nvidia-progress" className="section-title">
+            {STAGE_LABELS[progress.stage]}
+          </h2>
+          <ProgressBar
+            value={progressPercent}
+            label="GPU library download"
+            stage={STAGE_LABELS[progress.stage]}
+          />
+          <div className="nvidia-download-meta">
+            <span className="muted-text tabular">
+              {`Archive ${progress.archiveIndex} of ${progress.archiveCount}`}
+            </span>
+            <span className="muted-text mono tabular">
+              {`${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`}
+            </span>
+          </div>
+          <div className="nvidia-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleCancel()}
+            >
+              Cancel
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {progress === null && finished !== null ? (
+        <section className="panel" aria-labelledby="sec-nvidia-result">
+          <h2 id="sec-nvidia-result" className="section-title">
+            Result
+          </h2>
+          <div className="nvidia-end-row">
+            {finished.kind === "ready" ? (
+              <>
+                <StatusChip tone="ok" label="Ready" />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleOpenLicenses()}
+                >
+                  Open licenses folder
+                </button>
+              </>
+            ) : (
+              <>
+                <StatusChip tone="warn" label="Using CPU" />
+                {finished.reason ? (
+                  <span className="body-text">
+                    {CPU_REASON_LABELS[finished.reason]}
+                  </span>
+                ) : null}
+              </>
+            )}
+          </div>
+        </section>
+      ) : null}
+
+      {progress === null && finished === null && cuda.installed ? (
+        <section className="panel" aria-labelledby="sec-nvidia-installed">
+          <div className="nvidia-end-row">
+            <h2 id="sec-nvidia-installed" className="section-title">
+              Installed licenses
+            </h2>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleOpenLicenses()}
+            >
+              Open licenses folder
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      {progress === null ? (
+        <div className="nvidia-actions">
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || cuda.agreements.length === 0}
+            onClick={() => void handleAccept()}
+          >
+            Accept and download
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => void handleDecline()}
+          >
+            Use CPU
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+export function NvidiaSetupScreen() {
+  const {
+    appState,
+    bridge,
+    setCudaConsent,
+    startCudaDownload,
+    cancelCudaDownload,
+    openCudaAgreement,
+    openCudaLicenses,
+    navigate,
+  } = useApp();
+
+  if (appState === null) {
+    return (
+      <section className="screen" aria-labelledby="heading-nvidia-setup">
+        <header className="screen-header">
+          <h1 id="heading-nvidia-setup" className="screen-title" tabIndex={-1}>
+            NVIDIA GPU setup
+          </h1>
+        </header>
+        <p className="body-text">Loading</p>
+      </section>
+    );
+  }
+
+  return (
+    <NvidiaSetupView
+      cuda={appState.cuda}
+      latestEvent={bridge.streams["cuda"]?.latest ?? null}
+      onSetConsent={setCudaConsent}
+      onStartDownload={startCudaDownload}
+      onCancelDownload={cancelCudaDownload}
+      onOpenAgreement={openCudaAgreement}
+      onOpenLicenses={openCudaLicenses}
+      onBack={() => navigate("settings")}
+    />
+  );
+}
