@@ -687,8 +687,8 @@ mod tests {
 
     #[test]
     fn a_nonexistent_preload_folder_names_the_missing_file() {
-        let dir = std::env::temp_dir()
-            .join(format!("melomae-preload-nofolder-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("melomae-preload-nofolder-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let error = preload_cuda_dylibs(&dir).expect_err("a missing folder must fail");
         let missing = dir.join(preload_library_names()[0]);
