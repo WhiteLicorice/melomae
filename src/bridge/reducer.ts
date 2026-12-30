@@ -17,6 +17,7 @@ export interface TrackedStream {
   lastSeq: number;
   latest: Envelope | null;
   latestByStage: Record<string, Envelope>;
+  fallbackMessage: string | null;
 }
 
 export interface BridgeState {
@@ -39,6 +40,13 @@ function streamKey(event: Envelope): string {
   }
 }
 
+function eventMessage(event: Envelope): string | null {
+  if (event.payload.kind === "batchProgress" && event.payload.event.message) {
+    return event.payload.event.message;
+  }
+  return null;
+}
+
 /**
  * Apply one envelope. Drops an event from an older attempt and an event
  * with an old sequence number. Returns the same state when it drops.
@@ -58,6 +66,7 @@ export function applyEnvelope(
     }
   }
   const freshAttempt = !tracked || event.attemptId > tracked.attemptId;
+  const message = eventMessage(event);
   const next: TrackedStream = {
     key,
     jobId: event.jobId ?? null,
@@ -68,6 +77,9 @@ export function applyEnvelope(
       ...(freshAttempt ? {} : tracked.latestByStage),
       [event.stage]: event,
     },
+    fallbackMessage: freshAttempt
+      ? message
+      : (message ?? tracked.fallbackMessage),
   };
   return {
     processStartId: state.processStartId,

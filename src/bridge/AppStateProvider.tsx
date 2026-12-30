@@ -48,7 +48,9 @@ function isCommandError(value: unknown): value is CommandError {
     value !== null &&
     "code" in value &&
     "message" in value &&
-    "detail" in value
+    typeof (value as { message: unknown }).message === "string" &&
+    "detail" in value &&
+    typeof (value as { detail: unknown }).detail === "string"
   );
 }
 
@@ -425,6 +427,12 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
             if (attemptId === null) {
               clearRun(kind, token);
               buffered.length = 0;
+              if (kind === "batch") {
+                setHistoryVersion((v) => v + 1);
+              }
+              void refreshJobs().catch(() => {});
+              void refreshTriage().catch(() => {});
+              void reloadAppStateSnapshot().catch(() => {});
             } else {
               accepted = true;
               entry.attemptId = attemptId;
@@ -450,7 +458,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       };
       return tracked;
     },
-    [clearRun, handleEnvelope],
+    [clearRun, handleEnvelope, refreshJobs, refreshTriage, reloadAppStateSnapshot],
   );
 
   const attachRunning = useCallback(
@@ -467,15 +475,22 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setError(null);
     try {
       const state = await reloadAppStateSnapshot();
-      if (aliveRef.current && state.running.length > 0) {
+      if (!aliveRef.current) {
+        return;
+      }
+      void refreshJobs().catch(() => {});
+      void refreshTriage().catch(() => {});
+      if (state.running.length > 0) {
         await attachRunning(state.running);
       }
     } catch (caught: unknown) {
-      if (aliveRef.current && isCommandError(caught)) {
-        setError(caught);
+      if (aliveRef.current) {
+        const err = toCommandError(caught, "Melomae could not load. Try again.");
+        setError(err);
+        setAppStateError(err);
       }
     }
-  }, [attachRunning, reloadAppStateSnapshot]);
+  }, [attachRunning, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
 
   useEffect(() => {
     let active = true;
@@ -489,20 +504,23 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         setAppStateError(null);
         setAppState(state);
         setBridge((prev) => applySnapshot(prev, state.processStartId));
+        void refreshJobs().catch(() => {});
+        void refreshTriage().catch(() => {});
         if (state.running.length > 0) {
           await attachRunning(state.running);
         }
       })
       .catch((caught: unknown) => {
-        if (active && seq === appStateSeqRef.current && isCommandError(caught)) {
-          setError(caught);
-          setAppStateError(caught);
+        if (active && seq === appStateSeqRef.current) {
+          const err = toCommandError(caught, "Melomae could not load. Try again.");
+          setError(err);
+          setAppStateError(err);
         }
       });
     return () => {
       active = false;
     };
-  }, [attachRunning]);
+  }, [attachRunning, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
     (roots: string[]): Promise<ScanAck> =>

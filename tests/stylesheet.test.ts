@@ -324,6 +324,7 @@ describe("stylesheet contract", () => {
 
   it("gives every control a 44 px hit area", () => {
     expect(cleaned).toMatch(/\.btn::after\s*\{[^}]*top\s*:\s*-6px\s*;/);
+    expect(cleaned).toMatch(/\.segmented-option::after\s*\{[^}]*top\s*:\s*-6px\s*;/);
     expect(cleaned).toMatch(/\.field-input,\s*\.field-select\s*\{[^}]*min-height\s*:\s*var\(--hit-min\)\s*;/);
     expect(cleaned).toMatch(/\.switch-input::after\s*\{[^}]*top\s*:\s*-12px\s*;/);
     expect(cleaned).toMatch(/\.disclosure-summary\s*\{[^}]*min-height\s*:\s*var\(--hit-min\)\s*;/);

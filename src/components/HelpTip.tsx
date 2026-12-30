@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 interface HelpTipProps {
   id: string;
@@ -8,15 +14,39 @@ interface HelpTipProps {
 
 const VIEWPORT_MARGIN = 8;
 const TRIGGER_GAP = 6;
+const HOVER_CLOSE_DELAY_MS = 150;
 
 export function HelpTip({ id, label, text }: HelpTipProps) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [pinned, setPinned] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popupRef = useRef<HTMLSpanElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const focusedRef = useRef(false);
 
-  const open = hovered || focused || pinned;
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      setHovered(false);
+      if (!focusedRef.current) {
+        setDismissed(false);
+      }
+    }, HOVER_CLOSE_DELAY_MS);
+  }, [clearCloseTimer]);
+
+  useEffect(() => clearCloseTimer, [clearCloseTimer]);
+
+  const open = !dismissed && (hovered || focused || pinned);
 
   useLayoutEffect(() => {
     if (!open || !triggerRef.current || !popupRef.current) {
@@ -49,9 +79,10 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        clearCloseTimer();
         setHovered(false);
-        setFocused(false);
         setPinned(false);
+        setDismissed(true);
       }
     };
     const onMouseDown = (event: MouseEvent) => {
@@ -62,10 +93,13 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
         !triggerRef.current?.contains(target) &&
         !popupRef.current?.contains(target)
       ) {
+        clearCloseTimer();
+        setHovered(false);
         setPinned(false);
       }
     };
     const onViewportChange = () => {
+      clearCloseTimer();
       setHovered(false);
       setPinned(false);
     };
@@ -80,7 +114,27 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
       window.removeEventListener("resize", onViewportChange);
       window.removeEventListener("scroll", onViewportChange, true);
     };
-  }, [open, pinned]);
+  }, [open, pinned, clearCloseTimer]);
+
+  const handlePointerEnter = () => {
+    clearCloseTimer();
+    setHovered(true);
+  };
+
+  const handlePointerLeave = () => {
+    scheduleHoverClose();
+  };
+
+  const handleClick = () => {
+    clearCloseTimer();
+    if (pinned) {
+      setPinned(false);
+      setDismissed(true);
+    } else {
+      setDismissed(false);
+      setPinned(true);
+    }
+  };
 
   return (
     <span className="help-tip">
@@ -91,14 +145,20 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
         aria-label={`Help: ${label}`}
         aria-expanded={open}
         aria-controls={id}
-        onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
-        onFocus={() => setFocused(true)}
+        onMouseEnter={handlePointerEnter}
+        onMouseLeave={handlePointerLeave}
+        onFocus={() => {
+          focusedRef.current = true;
+          setDismissed(false);
+          setFocused(true);
+        }}
         onBlur={() => {
+          focusedRef.current = false;
           setFocused(false);
           setPinned(false);
+          setDismissed(false);
         }}
-        onClick={() => setPinned((prev) => !prev)}
+        onClick={handleClick}
       >
         <span aria-hidden="true">?</span>
       </button>
@@ -108,6 +168,8 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
         role="tooltip"
         className="help-tip-popup"
         hidden={!open}
+        onMouseEnter={handlePointerEnter}
+        onMouseLeave={handlePointerLeave}
       >
         {text}
       </span>

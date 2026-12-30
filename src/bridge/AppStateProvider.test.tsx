@@ -60,6 +60,8 @@ function Probe({ onRender }: { onRender?: () => void }) {
   return (
     <div>
       <span data-testid="route">{app.route}</span>
+      <span data-testid="load-error-msg">{app.error?.message ?? ""}</span>
+      <span data-testid="load-error-detail">{app.error?.detail ?? ""}</span>
       <span data-testid="jobs">{app.jobs.length}</span>
       <span data-testid="jobs-loaded">{String(app.jobsLoaded)}</span>
       <span data-testid="jobs-error">{app.jobsError?.message ?? ""}</span>
@@ -89,6 +91,9 @@ function Probe({ onRender }: { onRender?: () => void }) {
         }
       >
         Start Batch
+      </button>
+      <button type="button" onClick={() => void app.refresh().catch(() => {})}>
+        Refresh App
       </button>
       <button type="button" onClick={() => void app.refreshJobs().catch(() => {})}>
         Refresh Jobs
@@ -122,6 +127,7 @@ describe("AppStateProvider", () => {
   });
 
   it("starts a scan once, drops a duplicate attach channel, and refreshes triage on finish", async () => {
+    let triageCalls = 0;
     const triageRows = [
       {
         path: "D:\\Music\\a.mp3",
@@ -135,7 +141,11 @@ describe("AppStateProvider", () => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "start_scan") return Promise.resolve({ attemptId: 7 });
       if (command === "attach_scan") return Promise.resolve(7);
-      if (command === "list_triage_items") return Promise.resolve(triageRows);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        triageCalls++;
+        return Promise.resolve(triageCalls === 1 ? [] : triageRows);
+      }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
@@ -147,8 +157,8 @@ describe("AppStateProvider", () => {
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+      expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
     });
-    expect(screen.getByTestId("triage-loaded")).toHaveTextContent("false");
 
     fireEvent.click(screen.getByRole("button", { name: "Start Scan" }));
     await waitFor(() => {
@@ -202,6 +212,7 @@ describe("AppStateProvider", () => {
         });
       }
       if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
@@ -266,6 +277,7 @@ describe("AppStateProvider", () => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "start_batch") return Promise.resolve({ attemptId: 3 });
       if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
@@ -382,10 +394,16 @@ describe("AppStateProvider", () => {
   });
 
   it("ignores older out-of-order list responses", async () => {
+    let jobCalls = 0;
     const resolvers: Array<(rows: unknown) => void> = [];
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_triage_items") return Promise.resolve([]);
       if (command === "list_jobs") {
+        jobCalls++;
+        if (jobCalls === 1) {
+          return Promise.resolve([]);
+        }
         return new Promise((resolve) => {
           resolvers.push(resolve);
         });
@@ -401,6 +419,7 @@ describe("AppStateProvider", () => {
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+      expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Refresh Jobs" }));
@@ -427,6 +446,7 @@ describe("AppStateProvider", () => {
   });
 
   it("refreshes jobs and bumps history version when a batch finishes", async () => {
+    let jobCalls = 0;
     const jobRows = [
       {
         id: 1,
@@ -439,7 +459,11 @@ describe("AppStateProvider", () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "start_batch") return Promise.resolve({ attemptId: 3 });
-      if (command === "list_jobs") return Promise.resolve(jobRows);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "list_jobs") {
+        jobCalls++;
+        return Promise.resolve(jobCalls === 1 ? [] : jobRows);
+      }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
@@ -451,8 +475,8 @@ describe("AppStateProvider", () => {
 
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined);
+      expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
     });
-    expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("false");
 
     fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
     await waitFor(() => {
@@ -489,6 +513,8 @@ describe("AppStateProvider", () => {
         return Promise.resolve(readyState);
       }
       if (command === "start_cuda_download") return Promise.resolve({ attemptId: 5 });
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
@@ -541,5 +567,83 @@ describe("AppStateProvider", () => {
     fireEvent.click(screen.getByRole("button", { name: "Go Queue" }));
     expect(screen.getByTestId("route")).toHaveTextContent("queue");
     expect(window.location.hash).toBe("#/queue");
+  });
+
+  it("wraps a raw string rejection on first load and refresh with a fixed user message", async () => {
+    invokeMock
+      .mockRejectedValueOnce("invalid args `state` for command `get_app_state`")
+      .mockRejectedValueOnce("raw refresh failure");
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("load-error-msg")).toHaveTextContent(
+        "Melomae could not load. Try again.",
+      );
+    });
+    expect(screen.getByTestId("load-error-msg")).not.toHaveTextContent("invalid args");
+    expect(screen.getByTestId("load-error-detail")).toHaveTextContent(
+      "invalid args `state` for command `get_app_state`",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("load-error-detail")).toHaveTextContent(
+        "raw refresh failure",
+      );
+    });
+    expect(screen.getByTestId("load-error-msg")).toHaveTextContent(
+      "Melomae could not load. Try again.",
+    );
+  });
+
+  it("reads jobs and triage after first load and re-reads all when attach returns null", async () => {
+    let stateCalls = 0;
+    let jobCalls = 0;
+    let triageCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            running: [{ kind: "batch", attemptId: 9, lastSeq: 3 }],
+          });
+        }
+        return Promise.resolve(readyState);
+      }
+      if (command === "attach_batch") {
+        // Run ended between get_app_state and attach_batch.
+        return Promise.resolve(null);
+      }
+      if (command === "list_jobs") {
+        jobCalls++;
+        return Promise.resolve([]);
+      }
+      if (command === "list_triage_items") {
+        triageCalls++;
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(stateCalls).toBe(2);
+      expect(jobCalls).toBe(2);
+      expect(triageCalls).toBe(2);
+    });
+    expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
+    expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
+    expect(screen.getByTestId("history-version")).toHaveTextContent("1");
   });
 });

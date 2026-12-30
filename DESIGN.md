@@ -318,6 +318,42 @@ marker.
 - **Alignment:** beside a primary button, the 8 px track centers on the
   button height.
 
+### Screen headers
+
+- **Layout:** screen title at the left, optional transient status chip (such
+  as `Saving` or `Saved`) at the right end of the same row.
+- **Stability:** the header keeps a fixed minimum height (`36 px`), so a status
+  chip appears and leaves without moving the content below. Never reserve an
+  empty status strip under the title.
+
+### Setting rows
+
+- **Layout:** one horizontal line per setting with the label (and optional `?`
+  trigger) at the left and the control at the right.
+- **Size:** `36 px` to `44 px` minimum height (`44 px` for rows holding a
+  control), separated by a 1 px `border` rule inside a panel.
+- **Narrow reflow:** below `640 px` effective width, the control wraps cleanly
+  below the label with no clipping and no horizontal scroll.
+- **Spacing:** at least `16 px` (`md`) separates the label group from the
+  control so a `44 px` `?` hit area never overlaps the control beside it.
+
+### Segmented controls
+
+- **Use:** two or three mutually exclusive choices that belong visible at once
+  (such as output format or device), never hidden inside a wide drop-down.
+- **Shape:** a single `4 px` radius (`sm`) container with a 1 px `control-edge`
+  outline and 1 px `control-edge` dividers between segments.
+- **Selection:** `accent` fill and `accent-ink` label for the selected segment.
+  Unselected segments use `surface` fill and `ink` label, shifting to `canvas`
+  on hover.
+- **Disabled option:** muted ink at `0.6` opacity, not selectable, skipped by
+  arrow-key navigation. Place a concise status chip beside the control when a
+  choice is unavailable (such as `No GPU`).
+- **Behavior:** `role="radiogroup"` with `role="radio"` buttons, roving
+  `tabIndex`, and `ArrowLeft`/`ArrowRight`/`ArrowUp`/`ArrowDown`/`Home`/`End`
+  navigation. Each segment keeps a `44 px` vertical hit area without overlapping
+  its neighbors.
+
 ### Tooltips
 
 - **Trigger:** a circled `?` button (`20 px` drawn diameter, `44 px` hit area)
@@ -327,8 +363,11 @@ marker.
   `body` type, `ink` text, `max-width: 260 px` (or viewport minus 16 px).
 - **Position:** fixed, 6 px below the trigger (flipped above near the bottom
   edge), clamped 8 px inside the window on every side.
-- **States:** opens on hover, keyboard focus, or click/tap. `Esc`, blur, or
-  an outside click closes it. Linked to its control with `aria-describedby`.
+- **States:** opens on hover, keyboard focus, or click/tap. A short close delay
+  (`150 ms`) lets the pointer move from the trigger onto the popup without
+  closing it (WCAG 1.4.13). Clicking an open pinned trigger closes it even if
+  focus stays on the trigger. `Esc`, blur, or an outside click closes it.
+  Linked to its control with `aria-describedby`.
 - **Focus:** a 2 px `focus` ring with a 2 px offset on the trigger button.
 
 ### Motion

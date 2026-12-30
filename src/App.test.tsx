@@ -101,6 +101,20 @@ describe("App", () => {
     expect(screen.getByText(/not ready yet/i)).toBeInTheDocument();
   });
 
+  it("shows a fixed user message and raw detail disclosure when first load rejects with a string", async () => {
+    invokeMock.mockRejectedValueOnce(
+      "invalid args `x` for command `get_app_state`: missing field",
+    );
+    render(<App />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Melomae could not load. Try again.");
+    expect(alert).not.toHaveTextContent("invalid args");
+    expect(
+      screen.getByText("invalid args `x` for command `get_app_state`: missing field"),
+    ).toBeInTheDocument();
+  });
+
   it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {
     const stateWithInvalidKey = {
       ...readyState,
@@ -112,6 +126,9 @@ describe("App", () => {
     invokeMock.mockImplementation((command: string, args?: unknown) => {
       if (command === "get_app_state") {
         return Promise.resolve(stateWithInvalidKey);
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
       }
       if (command === "validate_output_folder") {
         return Promise.resolve({ path: "D:\\Music\\Out", ok: true });
@@ -135,9 +152,10 @@ describe("App", () => {
     expect(warning).toBeInTheDocument();
     expect(warning).toHaveTextContent(/Output format/);
 
-    fireEvent.change(screen.getByLabelText("Output format"), {
-      target: { value: "opus" },
+    const formatGroup = screen.getByRole("radiogroup", {
+      name: "Output format",
     });
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith(
         "set_settings",
