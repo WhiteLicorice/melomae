@@ -770,6 +770,48 @@ mod tests {
         assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
     }
 
+    fn scanner_state() -> State {
+        State {
+            track: 1,
+            rate: 48_000,
+            max_blocks: MAX_BLOCK_TRIMS,
+            found_track: false,
+            codec_delay_ns: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_tracks_loop_returns_the_cancelled_failure() {
+        let mut tracks_body = Vec::new();
+        tracks_body.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        let end = tracks_body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(tracks_body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_tracks(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the tracks loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_track_entry_loop_returns_the_cancelled_failure() {
+        let body = track_entry(1, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_track_entry(&mut scanner, end, &mut state, &AtomicBool::new(true))
+            .expect_err("a set flag cancels the track entry loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
     /// Read a trim with an explicit block-table budget, so a test can reach the limit cheaply.
     fn read_with_budget(
         data: &[u8],
