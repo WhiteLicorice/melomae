@@ -2043,6 +2043,7 @@ mod tests {
             },
             &mut |_| {},
             &AtomicBool::new(false),
+            production_write(&store),
         )
         .expect("the second scan");
 
@@ -2431,23 +2432,27 @@ mod tests {
     #[test]
     fn a_scan_of_slow_files_reports_between_the_first_and_the_last() {
         let dir = temp_dir("progressslow");
-        let block: Vec<f32> = (0..48_000usize)
-            .map(|n| 0.2 * (n as f32 * 0.01).sin())
-            .collect();
-        let samples: Vec<f32> = block.repeat(12);
         for name in ["a.wav", "b.wav", "c.wav"] {
-            write_guard_wav(&dir.join(name), &samples);
+            write_tone_wav(&dir.join(name));
         }
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
         use std::cell::RefCell;
         let events = RefCell::new(Vec::new());
-        let report = scan_roots(
+        // Each visit sleeps past the 250 ms interval. The sleep length does not depend on
+        // decode speed, so the middle report cannot lose a race on a fast machine.
+        let report = scan_roots_with_hooks(
             &store,
             &roots,
+            |path, stored| {
+                std::thread::sleep(Duration::from_millis(300));
+                visit(path, stored)
+            },
+            has_proof_gone,
             &mut |event| events.borrow_mut().push(event),
             &AtomicBool::new(false),
+            production_write(&store),
         )
         .expect("the scan");
         assert_eq!(report.scanned, 3);
@@ -2718,6 +2723,7 @@ mod tests {
             has_proof_gone,
             &mut |_| {},
             &cancel,
+            production_write(&store),
         )
         .expect("a cancelled scan returns a report");
 
@@ -2798,12 +2804,15 @@ mod tests {
         fs::remove_file(&gone1).expect("delete the first file");
         fs::remove_file(&gone2).expect("delete the second file");
 
+        use std::cell::Cell;
+        let proof_calls = Cell::new(0usize);
         let cancel = AtomicBool::new(false);
         let second = scan_roots_with_hooks(
             &store,
             &roots,
             visit,
             |path| {
+                proof_calls.set(proof_calls.get() + 1);
                 if path == gone1 {
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -2811,10 +2820,16 @@ mod tests {
             },
             &mut |_| {},
             &cancel,
+            production_write(&store),
         )
         .expect("a cancelled scan returns a report");
 
         assert!(second.cancelled, "the cancel landed in the candidate pass");
+        assert_eq!(
+            proof_calls.get(),
+            1,
+            "the candidate check stops before the second proof call"
+        );
         assert_eq!(second.removed, 0, "a cancelled scan deletes no row");
         assert_eq!(second.unreadable, 0);
         for gone in [&gone1, &gone2] {
@@ -2832,19 +2847,21 @@ mod tests {
     #[test]
     fn a_cancel_before_the_held_writes_writes_no_held_row() {
         let dir = temp_dir("cancelbeforeheld");
-        let keep = dir.join("keep.wav");
-        let gone = dir.join("gone.wav");
+        let drive = dir.join("a-drive");
+        let keep = drive.join("keep.wav");
+        let gone = drive.join("gone.wav");
         write_tone_wav(&keep);
         write_tone_wav(&gone);
         let store = Store::open(dir.join("rows.db")).expect("open the store");
-        let roots = vec![dir.clone()];
+        let roots = vec![drive.clone()];
 
         let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
             .expect("the first scan");
         assert_eq!(first.scanned, 2);
         fs::remove_file(&gone).expect("delete one file");
-        let corrupt = dir.join("corrupt.wav");
+        let corrupt = drive.join("corrupt.wav");
         fs::write(&corrupt, b"not an audio stream").expect("write a corrupt file");
+        let moved = dir.join("a-drive-moved");
 
         let cancel = AtomicBool::new(false);
         let second = scan_roots_with_hooks(
@@ -2853,12 +2870,14 @@ mod tests {
             visit,
             |path| {
                 if path == gone {
+                    fs::rename(&drive, &moved).expect("take the root away in the proof");
                     cancel.store(true, Ordering::Relaxed);
                 }
                 has_proof_gone(path)
             },
             &mut |_| {},
             &cancel,
+            production_write(&store),
         )
         .expect("a cancelled scan returns a report");
 
@@ -2879,79 +2898,83 @@ mod tests {
                 .is_none(),
             "the held row was not written"
         );
+        assert!(
+            !second
+                .skipped_paths
+                .iter()
+                .any(|skip| skip.path == drive),
+            "the before-held check stops before the root check adds its skip"
+        );
+        assert!(
+            moved.join("corrupt.wav").exists(),
+            "the rename really happened"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Poll the store file until the unreadable row count reaches `at_least`, then set the flag.
-    fn spawn_flag_at_unreadable_count(
-        db_path: PathBuf,
-        at_least: i64,
-        cancel: std::sync::Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            let connection = rusqlite::Connection::open(&db_path).expect("open the poll store");
-            connection
-                .pragma_update(None, "busy_timeout", 50)
-                .expect("set the busy timeout");
-            loop {
-                // A fresh query each time. A reused statement holds its read snapshot and
-                // never sees the new rows.
-                let count: Result<i64, _> = connection.query_row(
-                    "SELECT COUNT(*) FROM triage_items WHERE verdict = 'unreadable'",
-                    [],
-                    |row| row.get(0),
-                );
-                match count {
-                    Ok(count) if count >= at_least => break,
-                    _ => {}
-                }
-            }
-            cancel.store(true, Ordering::Relaxed);
-        })
+    /// The production held-row write, for the seam in tests that do not drive it.
+    fn production_write<'a>(
+        store: &'a Store,
+    ) -> impl Fn(&TriageItem) -> Result<(), crate::store::StoreError> + 'a {
+        move |item| store.upsert_triage_item(item)
     }
 
     #[test]
     fn a_cancel_in_the_held_writes_stops_with_true_counts() {
         let dir = temp_dir("cancelheldloop");
-        let total = 250usize;
-        for index in 0..total {
-            fs::write(dir.join(format!("c{index:03}.wav")), b"not audio")
-                .expect("write a corrupt file");
+        for name in ["c1.wav", "c2.wav", "c3.wav"] {
+            fs::write(dir.join(name), b"not audio").expect("write a corrupt file");
         }
-        let db_path = dir.join("rows.db");
-        let store = Store::open(&db_path).expect("open the store");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let poller = spawn_flag_at_unreadable_count(db_path.clone(), 1, cancel.clone());
-        let report = scan_roots(&store, &roots, &mut |_| {}, &cancel)
-            .expect("a cancelled scan returns a report");
-        poller.join().expect("the poller thread");
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+            |item| {
+                let result = store.upsert_triage_item(item);
+                if result.is_ok() {
+                    let count = writes.get() + 1;
+                    writes.set(count);
+                    if count == 2 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                result
+            },
+        )
+        .expect("a cancelled scan returns a report");
 
         assert!(report.cancelled, "the cancel landed in the held writes");
         assert_eq!(report.removed, 0);
+        assert_eq!(report.unreadable, 2, "the count holds only written rows");
+        assert_eq!(writes.get(), 2);
+        for name in ["c1.wav", "c2.wav"] {
+            let row = store
+                .triage_item(&dir.join(name).to_string_lossy())
+                .expect("read the row")
+                .expect("a written held row stands");
+            assert_eq!(row.verdict, Verdict::Unreadable);
+        }
         assert!(
-            report.unreadable >= 1 && report.unreadable < total,
-            "some held rows stand written and the rest do not: {}",
-            report.unreadable
-        );
-        let written = store
-            .triage_items()
-            .expect("read the rows")
-            .into_iter()
-            .filter(|row| row.verdict == Verdict::Unreadable)
-            .count();
-        assert_eq!(
-            written, report.unreadable,
-            "the count holds only written rows"
+            store
+                .triage_item(&dir.join("c3.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the third held row was not written"
         );
 
         let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
             .expect("the repair scan");
-        assert_eq!(
-            repair.unreadable, total,
-            "the repair scan writes each held row"
-        );
+        assert!(!repair.cancelled);
+        assert_eq!(repair.unreadable, 3, "the repair scan writes each held row");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2962,54 +2985,42 @@ mod tests {
         let gone = dir.join("gone.wav");
         write_tone_wav(&keep);
         write_tone_wav(&gone);
-        let db_path = dir.join("rows.db");
-        let store = Store::open(&db_path).expect("open the store");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
         let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
             .expect("the first scan");
         assert_eq!(first.scanned, 2);
         fs::remove_file(&gone).expect("delete one file");
-        let total = 250usize;
-        for index in 0..total {
-            fs::write(dir.join(format!("c{index:03}.wav")), b"not audio")
-                .expect("write a corrupt file");
-        }
+        let corrupt_a = dir.join("a-corrupt.wav");
+        let corrupt_b = dir.join("b-corrupt.wav");
+        fs::write(&corrupt_a, b"not audio").expect("write a corrupt file");
+        fs::write(&corrupt_b, b"not audio").expect("write a corrupt file");
 
-        // A trigger makes the last held write take long enough for the poller to set the
-        // flag inside it. The flag then lands after the last held iteration check and
-        // before the delete check.
-        {
-            let connection = rusqlite::Connection::open(&db_path).expect("open the trigger store");
-            connection
-                .execute_batch(
-                    "CREATE TRIGGER slow_last_held BEFORE INSERT ON triage_items \
-                     WHEN NEW.path LIKE '%c249.wav' \
-                     BEGIN \
-                     WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt LIMIT 8000000) \
-                     SELECT count(*) FROM cnt; \
-                     END",
-                )
-                .expect("create the slow trigger");
-        }
-
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let poller =
-            spawn_flag_at_unreadable_count(db_path.clone(), (total - 1) as i64, cancel.clone());
-        let report = scan_roots(&store, &roots, &mut |_| {}, &cancel)
-            .expect("a cancelled scan returns a report");
-        poller.join().expect("the poller thread");
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+            |item| {
+                let result = store.upsert_triage_item(item);
+                if result.is_ok() && item.path.contains("b-corrupt") {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                result
+            },
+        )
+        .expect("a cancelled scan returns a report");
 
         assert!(
             report.cancelled,
-            "the cancel landed at the last held writes"
+            "the cancel landed at the last held write"
         );
         assert_eq!(report.removed, 0, "the delete never ran");
-        assert!(
-            report.unreadable >= total - 1,
-            "each held row but at most one stands written: {}",
-            report.unreadable
-        );
+        assert_eq!(report.unreadable, 2, "each held row stands written");
         assert!(
             store
                 .triage_item(&gone.to_string_lossy())
