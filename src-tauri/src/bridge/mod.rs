@@ -2303,6 +2303,15 @@ mod tests {
             .expect("known keys apply");
         assert_eq!(view.output_format, OutputFormatView::Wav);
         assert!(!view.restore_default);
+
+        // A wrong word fails the typed parse itself. The page provider
+        // maps that framework error to a user message (R33 F3 ruling).
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "outputFormat": "mp3" }));
+        assert!(bad.is_err(), "wrong format word must not parse");
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "device": "tpu" }));
+        assert!(bad.is_err(), "wrong device word must not parse");
     }
 
     #[test]
