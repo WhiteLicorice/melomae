@@ -76,7 +76,9 @@ impl Default for RestoreSettings {
 }
 
 impl RestoreSettings {
-    /// Resolve the settings to samples and validate them.
+    /// Resolve these settings to sample counts.
+    ///
+    /// Returns `None` when chunking is off, which callers treat as one whole-file model call per channel.
     pub fn chunk_sizes(&self) -> Result<Option<ChunkSizes>, InferenceError> {
         chunk_sizes(
             self.chunk_seconds,
@@ -260,9 +262,9 @@ pub trait RestoreBackend {
     ) -> Result<RestoreOutcome, InferenceError>;
 }
 
-/// Convert optional chunk seconds to samples, and validate the settings.
+/// Convert chunk durations in seconds to sample counts at the sample rate.
 ///
-/// `None` means chunking is disabled and the whole file runs in one model call.
+/// A missing chunk duration disables chunking and skips validation of the other durations, so a caller can preset overlap and pad without effect. Counts round to the nearest sample with ties to even, which makes counts built as samples divided by the sample rate round-trip exactly. A chunk that rounds to zero samples is rejected because windows could never advance, and overlap above half the chunk is rejected because one sample would then join more than two windows.
 pub fn chunk_sizes(
     chunk_seconds: Option<f64>,
     overlap_seconds: f64,
@@ -273,32 +275,32 @@ pub fn chunk_sizes(
     };
     if !chunk_seconds.is_finite() || chunk_seconds <= 0.0 {
         return Err(InferenceError::Settings(
-            "Chunk duration must be a positive finite number.".to_string(),
+            "Chunk size must be a positive finite number of seconds.".to_string(),
         ));
     }
     if !overlap_seconds.is_finite() || overlap_seconds < 0.0 {
         return Err(InferenceError::Settings(
-            "Overlap duration must be a non-negative finite number.".to_string(),
+            "Overlap must be a non-negative finite number of seconds.".to_string(),
         ));
     }
     if !chunk_pad_seconds.is_finite() || chunk_pad_seconds < 0.0 {
         return Err(InferenceError::Settings(
-            "Chunk pad duration must be a non-negative finite number.".to_string(),
+            "Pad must be a non-negative finite number of seconds.".to_string(),
         ));
     }
-
-    // Round half to even so that half sample durations take the even count.
-    let chunk = (chunk_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
-    let overlap = (overlap_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
-    let pad = (chunk_pad_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
-    if chunk < 1 {
+    let chunk = samples_from_seconds(chunk_seconds);
+    let overlap = samples_from_seconds(overlap_seconds);
+    let pad = samples_from_seconds(chunk_pad_seconds);
+    if chunk == 0 {
         return Err(InferenceError::Settings(
-            "Chunk duration is shorter than one sample.".to_string(),
+            "Chunk size is shorter than one sample and rounds to zero samples.".to_string(),
         ));
     }
-    if overlap * 2 > chunk {
+    // The rule `2 * overlap > chunk` equals `overlap > chunk / 2`.
+    // The second form cannot overflow.
+    if overlap > chunk / 2 {
         return Err(InferenceError::Settings(
-            "Overlap duration must not exceed half the chunk duration.".to_string(),
+            "Overlap must not exceed half the chunk length in samples.".to_string(),
         ));
     }
     Ok(Some(ChunkSizes {
@@ -308,176 +310,64 @@ pub fn chunk_sizes(
     }))
 }
 
-/// The chunk starts that cover the signal with no redundant final chunk.
+/// Convert seconds to samples, rounding ties to even.
+///
+/// The cast to `usize` saturates, so a huge finite duration yields the largest count instead of wrapping.
+fn samples_from_seconds(seconds: f64) -> usize {
+    (seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize
+}
+
+/// Return the start sample of every chunk in a channel of `total` samples.
+///
+/// Starts step by `chunk - overlap` and stop at the first start whose chunk reaches the channel end, so the final chunk covers the tail with no redundant window after it. A channel that fits in one chunk returns `[0]`. If the channel is longer than a chunk and overlap reaches the chunk length, the step cannot advance and the call panics.
 pub fn chunk_offsets(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
-    let hop = chunk.saturating_sub(overlap);
-    let mut starts = vec![0usize];
-    while starts[starts.len() - 1] + chunk < total {
-        starts.push(starts[starts.len() - 1] + hop);
+    if total <= chunk {
+        return vec![0];
+    }
+    if overlap >= chunk {
+        panic!("step must be positive: chunk {chunk}, overlap {overlap}");
+    }
+    let step = chunk - overlap;
+    let mut starts = vec![0];
+    let mut current: usize = 0;
+    while current < total - chunk {
+        current += step;
+        starts.push(current);
     }
     starts
 }
 
-/// The linear edge weights of one chunk, for normalized overlap-add.
+/// Return blend weights for `length` kept samples.
 ///
-/// A fade is a linear ramp from 0 to 1 over the overlap.
+/// In an overlap the tail of one chunk and the head of the next use complementary ramps that sum to one, so the crossfade holds the level steady across the join. When the kept length is shorter than both fades together, the fade out values win in the shared region. Length zero returns no weights.
 pub fn blend_weights(length: usize, overlap: usize, fade_in: bool, fade_out: bool) -> Vec<f32> {
-    let mut weights = vec![1.0f32; length];
+    if length == 0 {
+        return Vec::new();
+    }
     let fade = overlap.min(length);
-    if fade > 0 {
-        let ramp = linspace(fade);
-        if fade_in {
-            weights[..fade].copy_from_slice(&ramp);
+    let mut weights = vec![1.0f32; length];
+    if fade == 0 {
+        return weights;
+    }
+    // A fade of length one has the single ramp value zero.
+    let ramp_at = |position: usize| -> f32 {
+        if fade <= 1 {
+            0.0
+        } else {
+            position as f32 / (fade - 1) as f32
         }
-        if fade_out {
-            for (index, value) in ramp.iter().rev().enumerate() {
-                weights[length - fade + index] = *value;
-            }
+    };
+    if fade_in {
+        for (position, weight) in weights.iter_mut().enumerate().take(fade) {
+            *weight = ramp_at(position);
+        }
+    }
+    if fade_out {
+        for (index, weight) in weights[length - fade..].iter_mut().enumerate() {
+            *weight = ramp_at(fade - 1 - index);
         }
     }
     weights
-}
-
-/// A linear ramp from 0 to 1 with `length` samples, matching
-/// `torch.linspace(0, 1, length)`. A length of one gives `[0.0]`.
-fn linspace(length: usize) -> Vec<f32> {
-    if length <= 1 {
-        return vec![0.0];
-    }
-    let divisor = (length - 1) as f32;
-    (0..length).map(|index| index as f32 / divisor).collect()
-}
-
-/// Run the chunked restore for one channel.
-///
-/// It returns `None` when the caller cancelled.
-fn run_channel<M: Model>(
-    model: &mut M,
-    samples: &[f32],
-    chunk: Option<ChunkSizes>,
-    channel: usize,
-    progress: &mut dyn FnMut(usize, usize),
-    cancel: &AtomicBool,
-) -> Result<Option<Vec<f32>>, InferenceError> {
-    let total = samples.len();
-    match chunk {
-        None => run_full_file(model, samples, channel, progress, cancel),
-        Some(sizes) if total <= sizes.chunk => {
-            run_full_file(model, samples, channel, progress, cancel)
-        }
-        Some(sizes) => run_chunked(model, samples, sizes, channel, progress, cancel),
-    }
-}
-
-/// Return an error for the first non-finite sample in the retained output.
-///
-/// `start` is the sample index of `samples[0]` in the channel.
-fn check_finite(samples: &[f32], start: usize, channel: usize) -> Result<(), InferenceError> {
-    for (offset, sample) in samples.iter().enumerate() {
-        if !sample.is_finite() {
-            return Err(InferenceError::NonFinite {
-                channel,
-                index: start + offset,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// The whole-file path: one model call with no padding.
-fn run_full_file<M: Model>(
-    model: &mut M,
-    samples: &[f32],
-    channel: usize,
-    progress: &mut dyn FnMut(usize, usize),
-    cancel: &AtomicBool,
-) -> Result<Option<Vec<f32>>, InferenceError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    progress(0, 1);
-    let output = model.infer(samples)?;
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    if output.len() < samples.len() {
-        return Err(InferenceError::ShortOutput {
-            expected: samples.len(),
-            got: output.len(),
-        });
-    }
-    check_finite(&output, 0, channel)?;
-    Ok(Some(output))
-}
-
-/// The chunked path: padded chunks with normalized overlap-add.
-fn run_chunked<M: Model>(
-    model: &mut M,
-    samples: &[f32],
-    sizes: ChunkSizes,
-    channel: usize,
-    progress: &mut dyn FnMut(usize, usize),
-    cancel: &AtomicBool,
-) -> Result<Option<Vec<f32>>, InferenceError> {
-    let total = samples.len();
-    let starts = chunk_offsets(total, sizes.chunk, sizes.overlap);
-    let chunks = starts.len();
-    let padded_chunk = sizes.chunk + 2 * sizes.pad;
-
-    let mut output_sum = vec![0.0f32; total];
-    let mut weight_sum = vec![0.0f32; total];
-
-    for (index, start) in starts.iter().copied().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        progress(index, chunks);
-
-        let end = (start + sizes.chunk).min(total);
-        let valid = end - start;
-        // Real audio pads each side. The file's own edges take none: the first
-        // padded chunk begins at the file start, and the last ends at the file
-        // end, extending further left instead. When the padded chunk is longer
-        // than the file, the last segment is shorter than the padded chunk. The
-        // engine never pads with silence past the file end, because silence
-        // there measurably degrades the last second of the output (task 36).
-        let mut padded_start = start.saturating_sub(sizes.pad);
-        if sizes.pad > 0 && end == total {
-            padded_start = total.saturating_sub(padded_chunk);
-        }
-        let segment_end = (padded_start + padded_chunk).min(total);
-        let segment = &samples[padded_start..segment_end];
-
-        let output = model.infer(segment)?;
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
-        if output.len() < segment.len() {
-            return Err(InferenceError::ShortOutput {
-                expected: segment.len(),
-                got: output.len(),
-            });
-        }
-
-        let valid_start = start - padded_start;
-        let chunk_output = &output[valid_start..valid_start + valid];
-        check_finite(chunk_output, start, channel)?;
-        let weights = blend_weights(valid, sizes.overlap, index > 0, index < chunks - 1);
-        for offset in 0..valid {
-            output_sum[start + offset] += chunk_output[offset] * weights[offset];
-            weight_sum[start + offset] += weights[offset];
-        }
-    }
-
-    if weight_sum.iter().any(|weight| *weight <= 0.0) {
-        return Err(InferenceError::UncoveredOutput);
-    }
-    let restored = output_sum
-        .iter()
-        .zip(&weight_sum)
-        .map(|(sum, weight)| sum / weight)
-        .collect();
-    Ok(Some(restored))
 }
 
 /// A [`RestoreBackend`] over any [`Model`].
@@ -498,6 +388,9 @@ impl<M: Model> ChunkedInference<M> {
 }
 
 impl<M: Model> RestoreBackend for ChunkedInference<M> {
+    /// Restore all channels in the input order.
+    ///
+    /// Settings resolve before the cancel flag is read, so invalid settings fail even when the caller preset a cancel.
     fn restore(
         &self,
         channels: &[Vec<f32>],
@@ -505,38 +398,174 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
         progress: &mut dyn FnMut(RestoreProgress),
         cancel: &AtomicBool,
     ) -> Result<RestoreOutcome, InferenceError> {
-        let chunk = settings.chunk_sizes()?;
-        let mut model = self
-            .model
-            .lock()
-            .map_err(|_| InferenceError::Model("the model lock was poisoned".to_string()))?;
-
-        let mut restored = Vec::with_capacity(channels.len());
-        for (channel_index, channel) in channels.iter().enumerate() {
-            let mut on_chunk = |chunk_index: usize, chunks: usize| {
-                progress(RestoreProgress {
-                    chunk: chunk_index,
-                    chunks,
-                    channel: channel_index,
-                });
-            };
-            match run_channel(
-                &mut *model,
-                channel,
-                chunk,
-                channel_index,
-                &mut on_chunk,
-                cancel,
-            )? {
-                Some(output) => restored.push(output),
-                None => return Ok(RestoreOutcome::Cancelled),
-            }
-        }
+        let sizes = settings.chunk_sizes()?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(RestoreOutcome::Cancelled);
         }
+        let mut model = self.model.lock().expect("the model lock was poisoned");
+        let mut restored: Vec<Vec<f32>> = Vec::with_capacity(channels.len());
+        for (channel, input) in channels.iter().enumerate() {
+            match restore_channel(&mut *model, input, channel, sizes, progress, cancel)? {
+                Some(done) => restored.push(done),
+                None => return Ok(RestoreOutcome::Cancelled),
+            }
+        }
         Ok(RestoreOutcome::Complete(restored))
     }
+}
+
+/// One chunk together with the segment sent to the model for it.
+///
+/// The segment extends the chunk by the pad on each side the file can supply, and only the keep range enters the output. The discarded pad pushes the model output errors near a segment edge away from the kept audio.
+struct Window {
+    segment_start: usize,
+    segment_end: usize,
+    keep_start: usize,
+    keep_end: usize,
+    fade_in: bool,
+    fade_out: bool,
+}
+
+/// Plan every window of one channel.
+///
+/// Segments extend the chunk by the pad where the file has audio. With a pad, the last window moves its segment start left so the segment ends at the file end at full padded length with real channel audio. Inventing silence past the last sample would recreate a degraded segment edge at the file tail, the very artifact the pad keeps away from kept audio.
+fn windows_for(length: usize, sizes: ChunkSizes) -> Vec<Window> {
+    let starts = chunk_offsets(length, sizes.chunk, sizes.overlap);
+    let padded = sizes.chunk.saturating_add(sizes.pad.saturating_mul(2));
+    let count = starts.len();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, &start)| {
+            let keep_end = start.saturating_add(sizes.chunk).min(length);
+            let segment_start = if sizes.pad > 0 && keep_end == length {
+                length.saturating_sub(padded)
+            } else {
+                start.saturating_sub(sizes.pad)
+            };
+            let segment_end = segment_start.saturating_add(padded).min(length);
+            Window {
+                segment_start,
+                segment_end,
+                keep_start: start,
+                keep_end,
+                fade_in: index > 0,
+                fade_out: index + 1 < count,
+            }
+        })
+        .collect()
+}
+
+/// Restore one channel on the path that chunk sizes select for its length.
+///
+/// Only a channel longer than one chunk needs windows. Everything else takes the whole file path, including an empty channel. `None` signals a cancel to the caller.
+fn restore_channel<M: Model>(
+    model: &mut M,
+    input: &[f32],
+    channel: usize,
+    sizes: Option<ChunkSizes>,
+    progress: &mut dyn FnMut(RestoreProgress),
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<f32>>, InferenceError> {
+    match sizes {
+        Some(sizes) if input.len() > sizes.chunk => {
+            restore_chunked(model, input, channel, sizes, progress, cancel)
+        }
+        _ => restore_whole_file(model, input, channel, progress, cancel),
+    }
+}
+
+/// Restore one channel with one model call on the full channel.
+///
+/// The model may return extra samples past the channel end, and this path keeps them. Finiteness therefore covers the whole returned buffer, extra tail included.
+fn restore_whole_file<M: Model>(
+    model: &mut M,
+    input: &[f32],
+    channel: usize,
+    progress: &mut dyn FnMut(RestoreProgress),
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<f32>>, InferenceError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    progress(RestoreProgress {
+        chunk: 0,
+        chunks: 1,
+        channel,
+    });
+    let output = model.infer(input)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    if output.len() < input.len() {
+        return Err(InferenceError::ShortOutput {
+            expected: input.len(),
+            got: output.len(),
+        });
+    }
+    for (index, sample) in output.iter().enumerate() {
+        if !sample.is_finite() {
+            return Err(InferenceError::NonFinite { channel, index });
+        }
+    }
+    Ok(Some(output))
+}
+
+/// Restore one channel window by window, keeping only each chunk part.
+///
+/// Windows add weight times sample into shared accumulators, and dividing each output sample by its weight sum makes the level continuous at the joins. Without that division a sample whose fades sum below one would come out quieter than its neighbors. A sample no window covers has weight sum zero and fails instead of passing out as silence.
+fn restore_chunked<M: Model>(
+    model: &mut M,
+    input: &[f32],
+    channel: usize,
+    sizes: ChunkSizes,
+    progress: &mut dyn FnMut(RestoreProgress),
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<f32>>, InferenceError> {
+    let windows = windows_for(input.len(), sizes);
+    let count = windows.len();
+    let mut output = vec![0.0f32; input.len()];
+    let mut weight_sum = vec![0.0f32; input.len()];
+    for (index, window) in windows.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        progress(RestoreProgress {
+            chunk: index,
+            chunks: count,
+            channel,
+        });
+        let segment = &input[window.segment_start..window.segment_end];
+        let rendered = model.infer(segment)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if rendered.len() < segment.len() {
+            return Err(InferenceError::ShortOutput {
+                expected: segment.len(),
+                got: rendered.len(),
+            });
+        }
+        let kept = window.keep_end - window.keep_start;
+        let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
+        let crop = window.keep_start - window.segment_start;
+        for (offset, &weight) in weights.iter().enumerate() {
+            let index = window.keep_start + offset;
+            let sample = rendered[crop + offset];
+            if !sample.is_finite() {
+                return Err(InferenceError::NonFinite { channel, index });
+            }
+            output[index] += weight * sample;
+            weight_sum[index] += weight;
+        }
+    }
+    for (sample, sum) in output.iter_mut().zip(weight_sum.iter()) {
+        if *sum <= 0.0 {
+            return Err(InferenceError::UncoveredOutput);
+        }
+        *sample /= *sum;
+    }
+    Ok(Some(output))
 }
 
 /// The one-time ONNX Runtime state of this process.

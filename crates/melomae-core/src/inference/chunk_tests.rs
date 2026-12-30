@@ -781,3 +781,9 @@ fn settings_error_does_not_fall_back_to_cpu() {
     let error = InferenceError::Settings("invalid".to_string());
     assert!(!error.falls_back_to_cpu());
 }
+
+#[test]
+#[should_panic(expected = "step must be positive")]
+fn chunk_offsets_zero_step_panics() {
+    chunk_offsets(10_000, 1_000, 1_000);
+}

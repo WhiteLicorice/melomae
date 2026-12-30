@@ -61,11 +61,11 @@ pub struct FileShape {
 
 /// The whole-file buffers a restore holds for a file of this shape, in bytes.
 ///
-/// The chunked engine (`run_chunked`) allocates two buffers the length
-/// of the file, `output_sum` (`inference/mod.rs:362`) and `weight_sum` (`:363`),
-/// and one more for the normalized channel (`:411`). It also keeps every
-/// finished channel in the restore accumulator (`:467`). While the last channel
-/// is normalized, the engine holds `(channels + 2) x frames` samples of `f32`.
+/// The chunked engine allocates two buffers the length of the file, one for
+/// the blended output and one for the weight sums. It also keeps every
+/// finished channel. During the last channel it holds
+/// `(channels + 1) x frames` samples of `f32`. The reserve counts one more
+/// buffer of this length as a margin, so it uses `(channels + 2) x frames`.
 /// The caller holds the decoded input as well, `channels x frames` samples of
 /// `f32`. The reserve is the sum:
 ///
@@ -73,9 +73,7 @@ pub struct FileShape {
 /// reserve = (2 x channels + 2) x frames x 4 bytes
 /// ```
 ///
-/// This confirms the reviewer's engine estimate of `(channels + 2) x frames x 4`
-/// bytes and adds the decoded input, which is resident by the time a chunk runs.
-/// The reserve does not depend on the chunk. It does not count the ONNX
+/// The decoded input is resident by the time a chunk runs. The reserve does not depend on the chunk. It does not count the ONNX
 /// allocations or the per-chunk tensors, which the inference peak covers.
 pub fn file_reserve_bytes(shape: FileShape) -> u64 {
     (2 * shape.channels + 2) * shape.frames * BYTES_PER_SAMPLE
@@ -546,8 +544,9 @@ mod tests {
 
     #[test]
     fn chunk_budget_reserves_the_whole_file_buffers() {
-        // The engine holds output_sum, weight_sum, the normalized channel, and
-        // every finished channel; the caller holds the decoded input.
+        // The engine part counts two accumulation buffers and every channel,
+        // which is one buffer more than the engine holds at its peak. The
+        // caller holds the decoded input.
         for (seconds, channels) in [(1u64, 1u64), (60, 2), (600, 2), (3_600, 6)] {
             let file = shape(seconds, channels);
             let engine = (channels + 2) * file.frames * 4;
