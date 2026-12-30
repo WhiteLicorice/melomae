@@ -29,6 +29,8 @@ full, below.
 | aho-corasick | 1.1.5 | Unlicense OR MIT |
 | alloc-no-stdlib | 2.0.4 | BSD-3-Clause |
 | alloc-stdlib | 0.2.4 | BSD-3-Clause |
+| alsa | 0.11.0 | Apache-2.0/MIT |
+| alsa-sys | 0.4.0 | MIT |
 | android_system_properties | 0.1.6 | MIT OR Apache-2.0 |
 | anstream | 1.0.0 | MIT OR Apache-2.0 |
 | anstyle | 1.0.14 | MIT OR Apache-2.0 |
@@ -100,6 +102,8 @@ full, below.
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics | 0.25.0 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 |
+| coreaudio-rs | 0.14.2 | MIT/Apache-2.0 |
+| cpal | 0.18.2 | Apache-2.0 |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | crc | 3.4.0 | MIT OR Apache-2.0 |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 |
@@ -115,6 +119,8 @@ full, below.
 | darling | 0.24.1 | MIT |
 | darling_core | 0.24.1 | MIT |
 | darling_macro | 0.24.1 | MIT |
+| dasp_frame | 0.11.0 | MIT OR Apache-2.0 |
+| dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
 | data-encoding | 2.11.1 | MIT |
 | dbus | 0.9.12 | Apache-2.0/MIT |
 | defmt | 1.1.1 | MIT OR Apache-2.0 |
@@ -140,6 +146,7 @@ full, below.
 | dtor-proc-macro | 0.0.6 | Apache-2.0 OR MIT |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | dyn-clone | 1.0.20 | MIT OR Apache-2.0 |
+| ebur128 | 0.1.11 | MIT |
 | embed-resource | 3.0.11 | MIT |
 | embed_plist | 1.2.2 | MIT OR Apache-2.0 |
 | endi | 1.1.1 | MIT |
@@ -241,6 +248,8 @@ full, below.
 | jiff-tzdb | 0.1.8 | Unlicense OR MIT |
 | jiff-tzdb-platform | 0.1.3 | Unlicense OR MIT |
 | jni | 0.21.1 | MIT/Apache-2.0 |
+| jni | 0.22.5 | MIT OR Apache-2.0 |
+| jni-macros | 0.22.5 | MIT OR Apache-2.0 |
 | jni-sys | 0.3.1 | MIT OR Apache-2.0 |
 | jni-sys | 0.4.1 | MIT OR Apache-2.0 |
 | jni-sys-macros | 0.4.1 | MIT OR Apache-2.0 |
@@ -263,6 +272,7 @@ full, below.
 | lofty | 0.25.4 | MIT OR Apache-2.0 |
 | lofty_attr | 0.13.0 | MIT OR Apache-2.0 |
 | log | 0.4.34 | MIT OR Apache-2.0 |
+| mach2 | 0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 |
 | markup5ever | 0.38.0 | MIT OR Apache-2.0 |
 | matrixmultiply | 0.3.11 | MIT/Apache-2.0 |
 | md-5 | 0.10.6 | MIT OR Apache-2.0 |
@@ -276,19 +286,25 @@ full, below.
 | native-tls | 0.2.18 | MIT OR Apache-2.0 |
 | ndarray | 0.17.2 | MIT OR Apache-2.0 |
 | ndk | 0.9.0 | MIT OR Apache-2.0 |
+| ndk-context | 0.1.1 | MIT OR Apache-2.0 |
 | ndk-sys | 0.6.0+11769913 | MIT OR Apache-2.0 |
 | new_debug_unreachable | 1.0.6 | MIT |
 | nix | 0.31.3 | MIT |
 | ntapi | 0.4.3 | Apache-2.0 OR MIT |
 | num-complex | 0.4.6 | MIT OR Apache-2.0 |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 |
+| num-derive | 0.4.2 | MIT OR Apache-2.0 |
 | num-integer | 0.1.47 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | num_enum | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | num_enum_derive | 0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 |
 | objc2 | 0.6.4 | MIT |
 | objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-audio-toolbox | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-avf-audio | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-cloud-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-core-audio | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-core-audio-types | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-data | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-graphics | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
@@ -404,6 +420,8 @@ full, below.
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 |
 | simd-adler32 | 0.3.10 | MIT |
+| simd_cesu8 | 1.2.1 | Apache-2.0 OR MIT |
+| simdutf8 | 0.1.5 | MIT OR Apache-2.0 |
 | siphasher | 1.0.3 | MIT/Apache-2.0 |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.1 | MIT OR Apache-2.0 |
@@ -545,6 +563,7 @@ full, below.
 | windows-implement | 0.60.2 | MIT OR Apache-2.0 |
 | windows-interface | 0.59.3 | MIT OR Apache-2.0 |
 | windows-link | 0.1.3 | MIT OR Apache-2.0 |
+| windows-link | 0.100.0 | MIT OR Apache-2.0 |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 |
 | windows-numerics | 0.2.0 | MIT OR Apache-2.0 |
 | windows-numerics | 0.3.1 | MIT OR Apache-2.0 |
@@ -1339,6 +1358,38 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Components covered by this text:
 
+- mach2 0.6.0 (`LICENSE-BSD`)
+
+```
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### License text
+
+Components covered by this text:
+
 - siphasher 1.0.3 (`COPYING`)
 
 ```
@@ -1592,34 +1643,6 @@ Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 Copyright (c) 2017 Frommi
 Copyright (c) 2017-2024 oyvindln
 
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### License text
-
-Components covered by this text:
-
-- ident_case 1.0.1 (`LICENSE`)
-
-```
-MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9454,6 +9477,7 @@ limitations under the License.
 Components covered by this text:
 
 - @tauri-apps/api 2.11.1 (`LICENSE_APACHE-2.0`)
+- alsa 0.11.0 (`LICENSE-APACHE`)
 - fdeflate 0.3.7 (`LICENSE-APACHE`)
 - field-offset 0.3.6 (`LICENSE-APACHE`)
 - miniz_oxide 0.8.9 (`LICENSE-APACHE.md`)
@@ -9463,6 +9487,7 @@ Components covered by this text:
 - portable-atomic 1.15.0 (`LICENSE-APACHE`)
 - portable-atomic-util 0.2.8 (`LICENSE-APACHE`)
 - raw-window-handle 0.6.2 (`LICENSE-APACHE.md`)
+- simdutf8 0.1.5 (`LICENSE-Apache`)
 - sync_wrapper 1.0.2 (`LICENSE`)
 - tauri 2.11.6 (`LICENSE_APACHE-2.0`)
 - tauri-build 2.6.3 (`LICENSE_APACHE-2.0`)
@@ -9670,6 +9695,7 @@ Components covered by this text:
 - windows-implement 0.60.2 (`license-apache-2.0`)
 - windows-interface 0.59.3 (`license-apache-2.0`)
 - windows-link 0.1.3 (`license-apache-2.0`)
+- windows-link 0.100.0 (`license-apache-2.0`)
 - windows-link 0.2.1 (`license-apache-2.0`)
 - windows-numerics 0.2.0 (`license-apache-2.0`)
 - windows-numerics 0.3.1 (`license-apache-2.0`)
@@ -10752,6 +10778,7 @@ Components covered by this text:
 - audioadapter 5.0.0 (`LICENSE-APACHE`)
 - audioadapter-buffers 5.2.0 (`LICENSE-APACHE`)
 - audioadapter-sample 5.2.0 (`LICENSE-APACHE`)
+- cpal 0.18.2 (`LICENSE`)
 - embed_plist 1.2.2 (`LICENSE-APACHE`)
 - flacenc 0.5.1 (`LICENSE`)
 - ntapi 0.4.3 (`LICENSE-APACHE`)
@@ -13301,6 +13328,7 @@ Components covered by this text:
 - erased-serde 0.4.10 (`LICENSE-APACHE`)
 - itoa 1.0.18 (`LICENSE-APACHE`)
 - libc 0.2.189 (`LICENSE-APACHE`)
+- mach2 0.6.0 (`LICENSE-APACHE`)
 - num_enum 0.7.6 (`LICENSE-APACHE`)
 - num_enum_derive 0.7.6 (`LICENSE-APACHE`)
 - paste 1.0.15 (`LICENSE-APACHE`)
@@ -15653,6 +15681,7 @@ Components covered by this text:
 - core-foundation-sys 0.8.7 (`LICENSE-APACHE`)
 - core-graphics 0.25.0 (`LICENSE-APACHE`)
 - core-graphics-types 0.2.0 (`LICENSE-APACHE`)
+- coreaudio-rs 0.14.2 (`LICENSE-APACHE`)
 - crossbeam-channel 0.5.17 (`LICENSE-APACHE`)
 - crossbeam-utils 0.8.23 (`LICENSE-APACHE`)
 - derive_arbitrary 1.5.0 (`LICENSE-APACHE`)
@@ -15696,6 +15725,7 @@ Components covered by this text:
 - muda 0.19.3 (`LICENSE-APACHE`)
 - ndarray 0.17.2 (`LICENSE-APACHE`)
 - num-complex 0.4.6 (`LICENSE-APACHE`)
+- num-derive 0.4.2 (`LICENSE-APACHE`)
 - num-integer 0.1.47 (`LICENSE-APACHE`)
 - num-traits 0.2.19 (`LICENSE-APACHE`)
 - once_cell 1.21.4 (`LICENSE-APACHE`)
@@ -15725,6 +15755,7 @@ Components covered by this text:
 - serde_with_macros 3.23.0 (`LICENSE-APACHE`)
 - servo_arc 0.4.3 (`LICENSE-APACHE`)
 - signal-hook-registry 1.4.8 (`LICENSE-APACHE`)
+- simd_cesu8 1.2.1 (`LICENSE-APACHE`)
 - smallvec 1.16.1 (`LICENSE-APACHE`)
 - socket2 0.6.5 (`LICENSE-APACHE`)
 - stable_deref_trait 1.2.1 (`LICENSE-APACHE`)
@@ -17473,6 +17504,35 @@ THE SOFTWARE.
 
 Components covered by this text:
 
+- ebur128 0.1.11 (`LICENSE`)
+
+```
+Copyright (c) 2011 Jan Kokemüller
+Copyright (c) 2020 Sebastian Dröge <sebastian@centricular.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - core-foundation 0.10.1 (`LICENSE-MIT`)
 - core-foundation-sys 0.8.7 (`LICENSE-MIT`)
 - core-graphics 0.25.0 (`LICENSE-MIT`)
@@ -17824,6 +17884,7 @@ Components covered by this text:
 - glob 0.3.4 (`LICENSE-MIT`)
 - log 0.4.34 (`LICENSE-MIT`)
 - num-complex 0.4.6 (`LICENSE-MIT`)
+- num-derive 0.4.2 (`LICENSE-MIT`)
 - num-integer 0.1.47 (`LICENSE-MIT`)
 - num-traits 0.2.19 (`LICENSE-MIT`)
 - regex 1.13.1 (`LICENSE-MIT`)
@@ -18054,6 +18115,7 @@ THE SOFTWARE.
 
 Components covered by this text:
 
+- coreaudio-rs 0.14.2 (`LICENSE-MIT`)
 - rawpointer 0.2.1 (`LICENSE-MIT`)
 - serde_with 3.23.0 (`LICENSE-MIT`)
 - serde_with_macros 3.23.0 (`LICENSE-MIT`)
@@ -19892,6 +19954,40 @@ DEALINGS IN THE SOFTWARE.
 
 Components covered by this text:
 
+- mach2 0.6.0 (`LICENSE-MIT`)
+
+```
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - tracing 0.1.44 (`LICENSE`)
 - tracing-attributes 0.1.31 (`LICENSE`)
 - tracing-core 0.1.36 (`LICENSE`)
@@ -20966,6 +21062,7 @@ Components covered by this text:
 - windows-implement 0.60.2 (`license-mit`)
 - windows-interface 0.59.3 (`license-mit`)
 - windows-link 0.1.3 (`license-mit`)
+- windows-link 0.100.0 (`license-mit`)
 - windows-link 0.2.1 (`license-mit`)
 - windows-numerics 0.2.0 (`license-mit`)
 - windows-numerics 0.3.1 (`license-mit`)
@@ -21049,6 +21146,36 @@ MIT License
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
+```
+
+### MIT
+
+Components covered by this text:
+
+- alsa 0.11.0 (`LICENSE-MIT`)
+
+```
+MIT License
+
+Copyright (c) 2015-2021 David Henningsson, and other contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ### MIT
@@ -21372,6 +21499,36 @@ Components covered by this text:
 MIT License
 
 Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
+- alsa-sys 0.4.0 (`LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2018 diwic
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -22026,19 +22183,28 @@ Components that ship no license file, covered by the standard text:
 
 - block2 0.6.2
 - crc-catalog 2.5.0
+- dasp_frame 0.11.0
+- dasp_sample 0.11.0
 - defmt-parser 1.0.0
 - dispatch2 0.3.1
 - dlopen2 0.8.2
 - dlopen2_derive 0.4.3
+- jni 0.22.5
+- jni-macros 0.22.5
 - jni-sys-macros 0.4.1
 - libappindicator-sys 0.9.0
 - lofty 0.25.4
 - lofty_attr 0.13.0
 - ndk 0.9.0
+- ndk-context 0.1.1
 - ndk-sys 0.6.0+11769913
 - objc2 0.6.4
 - objc2-app-kit 0.3.2
+- objc2-audio-toolbox 0.3.2
+- objc2-avf-audio 0.3.2
 - objc2-cloud-kit 0.3.2
+- objc2-core-audio 0.3.2
+- objc2-core-audio-types 0.3.2
 - objc2-core-data 0.3.2
 - objc2-core-foundation 0.3.2
 - objc2-core-graphics 0.3.2
@@ -22286,6 +22452,35 @@ DEALINGS IN THE SOFTWARE.
 
 Components covered by this text:
 
+- ident_case 1.0.1 (`LICENSE`)
+- simdutf8 0.1.5 (`LICENSE-MIT`)
+
+```
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - bs58 0.5.1 (`LICENSE-MIT`)
 
 ```
@@ -22377,6 +22572,7 @@ Components covered by this text:
 - serde_json 1.0.151 (`LICENSE-MIT`)
 - serde_repr 0.1.21 (`LICENSE-MIT`)
 - servo_arc 0.4.3 (`LICENSE-MIT`)
+- simd_cesu8 1.2.1 (`LICENSE-MIT`)
 - syn 1.0.109 (`LICENSE-MIT`)
 - syn 2.0.119 (`LICENSE-MIT`)
 - syn 3.0.6 (`LICENSE-MIT`)
@@ -25096,6 +25292,7 @@ freely, subject to the following restrictions:
 
 The license text for each identifier below is at the given URL.
 
+- BSD-2-Clause: (no canonical URL recorded)
 - CC-BY-SA-4.0: https://creativecommons.org/licenses/by-sa/4.0/legalcode.en
 - CC0-1.0: https://creativecommons.org/publicdomain/zero/1.0/legalcode.en
 - LGPL-2.1-or-later: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
