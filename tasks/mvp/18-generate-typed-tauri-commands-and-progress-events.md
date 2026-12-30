@@ -6,7 +6,7 @@
 **SRS:** §6
 **Stack:** §A, §B
 **Assigned to:** Agent
-**Started:** —
+**Started:** 2026-12-31
 **Outcome:** —
 
 ## Goal
@@ -16,7 +16,7 @@ Connect the React UI to `melomae-core` through typed commands and events, with T
 ## Scope
 
 1. Generate the TypeScript bindings from the Rust types. The candidates are tauri-specta and ts-rs. Confirm Tauri 2 support for each at execution time. Record the pick and the reason.
-2. Expose commands for adding inputs, triage, queue, cancel, retry, job list, settings, history, and playback control. The triage scan command calls `scan_roots` in `crates/melomae-core/src/triage/mod.rs` with a progress callback and a cancel flag.
+2. Expose commands for adding inputs, triage, queue, cancel, retry, job list, settings, and history. Playback stays out of this task. Ticket 23 builds the compare player and adds its commands there. The triage scan command calls `scan_roots` in `crates/melomae-core/src/triage/mod.rs` with a progress callback and a cancel flag.
 3. Stream progress over Tauri Channels.
 4. Keep heavy work off the main thread.
 5. Add `pnpm bindings:check` to the gate. It fails when the committed bindings differ from the generated ones.
@@ -26,6 +26,7 @@ Connect the React UI to `melomae-core` through typed commands and events, with T
 ## Out of scope
 
 - Screens (tasks 19 to 25)
+- Playback control (ticket 23 adds the player and its commands)
 
 ## Test-first plan
 
