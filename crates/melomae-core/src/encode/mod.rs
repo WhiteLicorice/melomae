@@ -193,8 +193,26 @@ pub fn encode(
     tags: Option<&TagSet>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
+    encode_with_temporary(source, target, format, tags, cancel, None)
+}
+
+/// Encode like [`encode`], with a caller-chosen temporary path (fix round 3, F3).
+///
+/// The pipeline records the temporary path in the job row before the encode
+/// starts, so startup recovery after a crash removes exactly that file and
+/// no other. `temporary_path_for` names the path the encoder itself would
+/// choose. With `None` the temporary path stays encoder-chosen, as in
+/// [`encode`].
+pub fn encode_with_temporary(
+    source: &AudioBuffer,
+    target: &Path,
+    format: OutputFormat,
+    tags: Option<&TagSet>,
+    cancel: Option<&AtomicBool>,
+    temporary_override: Option<&Path>,
+) -> Result<(EncodeResult, Vec<String>), EncodeError> {
     let cancel = cancel.unwrap_or(&NEVER_CANCELLED);
-    encode_transaction(source, target, format, tags, cancel)
+    encode_transaction(source, target, format, tags, cancel, temporary_override)
 }
 
 /// Encode one stream and, when given, its tags, in the one order that keeps the completion
@@ -208,6 +226,7 @@ fn encode_transaction(
     format: OutputFormat,
     tags: Option<&TagSet>,
     cancel: &AtomicBool,
+    temporary_override: Option<&Path>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
     validate(source).map_err(|reason| EncodeError::new(target, reason))?;
 
@@ -223,7 +242,10 @@ fn encode_transaction(
         return Ok((EncodeResult::Cancelled, Vec::new()));
     }
 
-    let temporary = temporary_path(target);
+    let temporary = match temporary_override {
+        Some(path) => path.to_path_buf(),
+        None => temporary_path_for(target),
+    };
     let outcome = match write_stream(&temporary, source, format, cancel) {
         Ok(outcome) => outcome,
         Err(EncodeFailure::Cancelled) => {
@@ -419,7 +441,10 @@ fn publish(temporary: &Path, target: &Path) -> Result<(), PublishFailure> {
 }
 
 /// A hidden temporary path in the target's directory, so the publish stays on one file system.
-fn temporary_path(target: &Path) -> PathBuf {
+///
+/// The pipeline records this path in the job row before the encode starts,
+/// so startup recovery removes exactly this file after a crash.
+pub fn temporary_path_for(target: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -450,7 +475,7 @@ mod tests {
 
     #[test]
     fn the_temporary_path_is_a_hidden_sibling_of_the_target() {
-        let temporary = temporary_path(Path::new("/music/out/restored.flac"));
+        let temporary = temporary_path_for(Path::new("/music/out/restored.flac"));
         assert_eq!(temporary.parent(), Some(Path::new("/music/out")));
         let name = temporary.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with(".restored.flac"), "{name}");

@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -113,6 +113,21 @@ ALTER TABLE history_new RENAME TO history;
 /// a newer analysis version also differs from the current version, so it reads again too.
 const MIGRATION_4: &str = r#"
 ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Migration 5: `jobs` gains `verdict`, `settings`, `provenance`, and `temp_path`.
+///
+/// The pipeline records what it knows while a job runs. The verdict belongs
+/// to the job from its insert. The settings text lands when the chunk choice
+/// is made. The provenance value and the encode temporary path land before
+/// the encode starts, so startup recovery after a crash can pair the output
+/// file with its job by the exact recorded value (fix round 3, F3 and F8).
+/// Every column is nullable. An older job row reads back with none of them.
+const MIGRATION_5: &str = r#"
+ALTER TABLE jobs ADD COLUMN verdict TEXT;
+ALTER TABLE jobs ADD COLUMN settings TEXT;
+ALTER TABLE jobs ADD COLUMN provenance TEXT;
+ALTER TABLE jobs ADD COLUMN temp_path TEXT;
 "#;
 
 /// The row identifier of a job.
@@ -289,6 +304,14 @@ pub struct Job {
     pub state: JobState,
     pub error: Option<String>,
     pub created_at: i64,
+    /// The triage verdict the job carries, recorded at insert (fix round 3, F8).
+    pub verdict: Option<Verdict>,
+    /// The chunk budget text, recorded when the settings choice is made.
+    pub settings: Option<String>,
+    /// The provenance value stamped into the output, recorded before the encode.
+    pub provenance: Option<String>,
+    /// The encode temporary path, recorded before the encode starts.
+    pub temp_path: Option<String>,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -474,7 +497,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -615,7 +638,7 @@ impl Store {
     /// Reads every job in insertion order.
     pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
              FROM jobs ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -628,25 +651,70 @@ impl Store {
 
     /// Inserts a whole batch of queued jobs with their output paths in one transaction.
     ///
-    /// Each item is `(input path, restore enabled, output path)`. The commit
-    /// is all or nothing, so a crash cannot leave a batch half inserted or a
-    /// job without its output path. The returned IDs follow the item order.
+    /// Each item is `(input path, restore enabled, output path, verdict)`.
+    /// The commit is all or nothing, so a crash cannot leave a batch half
+    /// inserted or a job without its output path. The returned IDs follow
+    /// the item order.
     pub fn insert_jobs(
         &self,
-        items: &[(String, bool, Option<String>)],
+        items: &[(String, bool, Option<String>, Option<Verdict>)],
     ) -> Result<Vec<JobId>, StoreError> {
         let transaction = self.connection.unchecked_transaction()?;
         let mut ids = Vec::with_capacity(items.len());
-        for (input_path, restore_enabled, output_path) in items {
+        for (input_path, restore_enabled, output_path, verdict) in items {
             transaction.execute(
-                "INSERT INTO jobs (input_path, output_path, restore_enabled, state, created_at)
-                 VALUES (?1, ?2, ?3, 'queued', ?4)",
-                params![input_path, output_path, restore_enabled, now_unix()],
+                "INSERT INTO jobs (
+                     input_path, output_path, restore_enabled, state, created_at, verdict)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+                params![
+                    input_path,
+                    output_path,
+                    restore_enabled,
+                    now_unix(),
+                    verdict.map(Verdict::as_str)
+                ],
             )?;
             ids.push(transaction.last_insert_rowid());
         }
         transaction.commit()?;
         Ok(ids)
+    }
+
+    /// Records the settings text of a job when the chunk choice is made.
+    ///
+    /// Startup recovery reads it back for the repaired history row. An
+    /// unknown job id returns [`StoreError::JobNotFound`].
+    pub fn set_job_settings(&self, id: JobId, settings: Option<&str>) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET settings = ?1 WHERE id = ?2",
+            params![settings, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Records the provenance value and the encode temporary path before the encode.
+    ///
+    /// Both land in one update. Startup recovery pairs a finished output with
+    /// its job by the exact recorded provenance value, and removes only the
+    /// recorded temporary file of a requeued job. An unknown job id returns
+    /// [`StoreError::JobNotFound`].
+    pub fn set_job_provenance_temp(
+        &self,
+        id: JobId,
+        provenance: &str,
+        temp_path: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET provenance = ?1, temp_path = ?2 WHERE id = ?3",
+            params![provenance, temp_path, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
     }
 
     /// Records the planned output path of a job.
@@ -689,7 +757,7 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let job = {
             let mut statement = transaction.prepare(
-                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
                  FROM jobs WHERE id = ?1",
             )?;
             let mut rows = statement.query([id])?;
@@ -807,6 +875,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 4 {
         transaction.execute_batch(MIGRATION_4)?;
     }
+    if from < 5 {
+        transaction.execute_batch(MIGRATION_5)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -826,6 +897,13 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
         state: row.get::<_, String>(4)?.parse()?,
         error: row.get(5)?,
         created_at: row.get(6)?,
+        verdict: row
+            .get::<_, Option<String>>(7)?
+            .map(|value| value.parse())
+            .transpose()?,
+        settings: row.get(8)?,
+        provenance: row.get(9)?,
+        temp_path: row.get(10)?,
     })
 }
 
@@ -995,7 +1073,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1072,7 +1150,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1147,7 +1225,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1208,6 +1286,9 @@ mod tests {
         if version >= 3 {
             connection.execute_batch(MIGRATION_3).unwrap();
         }
+        if version >= 4 {
+            connection.execute_batch(MIGRATION_4).unwrap();
+        }
         connection
             .execute_batch(&format!("PRAGMA user_version = {version};"))
             .unwrap();
@@ -1256,8 +1337,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                4,
-                "a version {version} store opens at version 4"
+                5,
+                "a version {version} store opens at version 5"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -1294,6 +1375,61 @@ mod tests {
                     "version {version} gets the migration 4 default"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn migration_5_opens_a_store_of_each_earlier_version_with_its_rows_intact() {
+        for version in [3, 4] {
+            let db = earlier_version_db("migrate5", version);
+            let store = Store::open(db.path()).unwrap();
+            assert_eq!(
+                store.schema_version().unwrap(),
+                5,
+                "a version {version} store opens at version 5"
+            );
+            let job = store.job(1).unwrap();
+            assert_eq!(
+                job.input_path, "/music/a.wav",
+                "version {version} keeps its job"
+            );
+            assert_eq!(
+                job.verdict, None,
+                "version {version} job verdict starts empty"
+            );
+            assert_eq!(
+                job.settings, None,
+                "version {version} job settings start empty"
+            );
+            assert_eq!(
+                job.provenance, None,
+                "version {version} provenance starts empty"
+            );
+            assert_eq!(
+                job.temp_path, None,
+                "version {version} temp path starts empty"
+            );
+            assert_eq!(
+                store.setting("output_dir").unwrap().as_deref(),
+                Some("/music/out"),
+                "version {version} keeps its setting row"
+            );
+        }
+
+        let fresh = TempDb::new("migrate5-fresh");
+        let store = Store::open(fresh.path()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 5);
+        let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
+        let mut names = Vec::new();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            names.push(row.get::<_, String>(1).unwrap());
+        }
+        for column in ["verdict", "settings", "provenance", "temp_path"] {
+            assert!(
+                names.iter().any(|name| name == column),
+                "jobs gains {column}"
+            );
         }
     }
 

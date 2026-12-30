@@ -5,8 +5,10 @@
 //! [`PipelineEvent`] values. The core knows no Tauri type.
 //!
 //! Durable order per job: insert the row at batch start, decode, read the tags,
-//! restore, encode through the one [`encode`] entry, stamp provenance into the
-//! tags before that encode, then end the job in one store transaction. The
+//! restore, record the settings, record the provenance value and the encode
+//! temporary path, stamp provenance into the tags, encode through the one
+//! encode entry to that temporary path, then end the job in one store
+//! transaction. The
 //! history row, the error text, and the final state commit together through
 //! [`Store::finish_job`]. A crash before that commit leaves an active job. The
 //! startup recovery in [`recover_and_clean`] repairs a finished output, removes
@@ -24,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::decode::{decode_file_with_sha256_cancel, hash_file, DecodeErrorKind};
-use crate::encode::{encode, EncodeResult, OutputFormat};
+use crate::encode::{encode_with_temporary, EncodeResult, OutputFormat};
 use crate::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
@@ -32,7 +34,7 @@ use crate::inference::{
     chunk_settings, restore_on_device, BackendOpener, Device, Fallback, InferenceError,
     RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
 };
-use crate::provenance::{parse as parse_provenance, stamp, Provenance, Restore as ProvRestore};
+use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
 use crate::store::{HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict};
 use crate::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -1131,6 +1133,9 @@ fn run_restored(
         };
         let chosen_settings = std::cell::Cell::new(None::<RestoreSettings>);
         let chosen_line = std::cell::Cell::new(None::<String>);
+        // The settings text lands in the job row when the choice is made. A
+        // refusal is stashed and stops the job after the restore call.
+        let settings_write_error = std::cell::Cell::new(None::<String>);
         let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
             let (settings, line) =
                 chunk_settings(config.chunk_seconds, shape, device, || match device {
@@ -1139,6 +1144,9 @@ fn run_restored(
                     }
                     _ => choose_chunk_for_machine(shape),
                 })?;
+            if let Err(error) = store.set_job_settings(spec.job_id, Some(&line)) {
+                settings_write_error.set(Some(format!("record the job settings: {error}")));
+            }
             chosen_line.set(Some(line));
             chosen_settings.set(Some(settings.clone()));
             Ok(settings)
@@ -1201,6 +1209,19 @@ fn run_restored(
         budget_line = chosen_line.take();
         if fallback_reason.is_none() {
             fallback_reason = fallback_cell.borrow_mut().take();
+        }
+        if let Some(reason) = settings_write_error.take() {
+            let mut failed_base = base.clone();
+            failed_base.fallback_reason = fallback_reason.clone();
+            return finish_failed(
+                store,
+                spec,
+                Some(hash),
+                budget_line,
+                reason,
+                events,
+                &failed_base,
+            );
         }
         let report = match report {
             Ok(report) => report,
@@ -1276,12 +1297,31 @@ fn run_restored(
     let value = provenance.value();
     stamp(&mut tags, &value, format);
 
-    let (result, unsupported) = match encode(
+    // The provenance value and the temporary path land in the job row before
+    // the encode starts. Recovery after a crash pairs the output with this
+    // job by that exact value and removes only that temporary file.
+    let temporary = crate::encode::temporary_path_for(&output);
+    if let Err(error) =
+        store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy())
+    {
+        return finish_failed(
+            store,
+            spec,
+            Some(hash),
+            budget_line,
+            format!("record the provenance and temporary path: {error}"),
+            events,
+            &encode_base,
+        );
+    }
+
+    let (result, unsupported) = match encode_with_temporary(
         &restored_audio,
         &output,
         format,
         Some(&tags),
         Some(&job_token),
+        Some(&temporary),
     ) {
         Ok(encoded) => encoded,
         Err(error) => {
@@ -1399,7 +1439,7 @@ pub fn run_batch(
 
     // One transaction inserts the whole batch with its output paths. A crash
     // leaves no half batch and no job without a path.
-    let rows: Vec<(String, bool, Option<String>)> = sorted
+    let rows: Vec<(String, bool, Option<String>, Option<Verdict>)> = sorted
         .iter()
         .zip(planned.iter())
         .map(|(item, output)| {
@@ -1407,6 +1447,7 @@ pub fn run_batch(
                 item.input_path.to_string_lossy().into_owned(),
                 item.restore_enabled,
                 Some(output.to_string_lossy().into_owned()),
+                item.verdict,
             )
         })
         .collect();
@@ -1428,9 +1469,9 @@ pub fn run_batch(
 
 /// Runs the jobs a previous batch left queued, on their existing rows.
 ///
-/// This is the resume path after [`recover_and_clean`]. A resumed job has no
-/// verdict, because the jobs table holds none. Its history row verdict is
-/// empty. The output path comes from the job row. A changed output folder in
+/// This is the resume path after [`recover_and_clean`]. A resumed job keeps
+/// its recorded verdict from the job row. The output path comes from the job
+/// row too. A changed output folder in
 /// `config` does not move a resumed job. It keeps its recorded path, and the
 /// format comes from that path extension.
 pub fn run_pending_jobs(
@@ -1448,7 +1489,7 @@ pub fn run_pending_jobs(
             job_id: job.id,
             input_path: PathBuf::from(&job.input_path),
             output_path: job.output_path.as_deref().map(PathBuf::from),
-            verdict: None,
+            verdict: job.verdict,
             restore_enabled: job.restore_enabled,
         })
         .collect();
@@ -1488,14 +1529,19 @@ pub fn retry_failed_job(
              Start the batch again."
         )));
     };
-    let new_id = store.insert_job(&job.input_path, job.restore_enabled)?;
-    store.set_job_output_path(new_id, &output)?;
+    let new_ids = store.insert_jobs(&[(
+        job.input_path.clone(),
+        job.restore_enabled,
+        Some(output.clone()),
+        job.verdict,
+    )])?;
+    let new_id = new_ids[0];
     handle.register_job(new_id);
     let spec = JobSpec {
         job_id: new_id,
         input_path: PathBuf::from(&job.input_path),
         output_path: Some(PathBuf::from(&output)),
-        verdict: None,
+        verdict: job.verdict,
         restore_enabled: job.restore_enabled,
     };
     let mut report = run_specs(store, config, vec![spec], opener, handle, events);
@@ -1513,83 +1559,26 @@ pub struct RecoveryReport {
     pub removed_temporaries: Vec<PathBuf>,
 }
 
-/// The last provenance value of `output` when it fits `job`, else `None`.
+/// The last provenance value stamped into `output`, else `None`.
 ///
-/// Fit means the app version matches this build, the model matches the job
-/// restore flag, and the provenance date is not before the job creation time.
-/// The caller only asks for jobs in `encoding` or `tagging`, which passed the
-/// check that no output existed. An output that fits is therefore its own.
-fn fitting_provenance(job: &crate::store::Job, output: &Path) -> Option<String> {
+/// Recovery compares it byte for byte with the value the job row recorded
+/// before the encode. Only the last value counts.
+fn last_provenance_value(output: &Path) -> Option<String> {
     let tags = read_tags(output).ok()?;
     let field = tags
         .custom()
         .iter()
         .find(|field| field.name().eq_ignore_ascii_case("MELOMAE_PROVENANCE"))?;
-    let value = field.values().last()?;
-    let pairs = parse_provenance(value).ok()?;
-    let get = |key: &str| {
-        pairs
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, found)| found.as_str())
-    };
-    if get("melomae") != Some(crate::VERSION) {
-        return None;
-    }
-    let model = get("model")?;
-    if job.restore_enabled && model != "apollo" {
-        return None;
-    }
-    if !job.restore_enabled && model != "none" {
-        return None;
-    }
-    let began = crate::provenance::utc_iso8601(
-        UNIX_EPOCH + Duration::from_secs(job.created_at.max(0) as u64),
-    );
-    if get("date")? < began.as_str() {
-        return None;
-    }
-    Some(value.clone())
+    field.values().last().cloned()
 }
-
-/// Removes the encode temporary files of one output target in its own folder.
-///
-/// A temporary file is named `.{target}.melomae-{pid}-{stamp}.tmp` by the
-/// encoder. Only that name pattern for that target is removed.
-fn remove_temporaries_for(target: &Path) -> Vec<PathBuf> {
-    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return Vec::new();
-    };
-    let Some(name) = name.to_str() else {
-        return Vec::new();
-    };
-    let prefix = format!(".{name}.melomae-");
-    let mut removed = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return removed;
-    };
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(text) = file_name.to_str() else {
-            continue;
-        };
-        if text.starts_with(&prefix) && text.ends_with(".tmp") {
-            let path = entry.path();
-            if fs::remove_file(&path).is_ok() {
-                removed.push(path);
-            }
-        }
-    }
-    removed
-}
-
 /// Startup recovery: repair finished outputs, requeue the rest, clean dead temps.
 ///
 /// Call once at startup, before any worker runs. A job left in `encoding` or
-/// `tagging` whose output fits it (see [`fitting_provenance`]) ends as restored
-/// in the same transaction shape as a live ending. Every other active job
-/// returns to `queued` through [`Store::recover_interrupted_jobs`]. The
-/// temporary files of requeued jobs are removed, and only those.
+/// `tagging` whose output carries the exact provenance value its row recorded
+/// before the encode ends as restored, with the verdict and settings from
+/// its row. Every other active job returns to `queued` through
+/// [`Store::recover_interrupted_jobs`]. Only the file at the recorded
+/// `temp_path` of each requeued job is removed.
 pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
     let active: Vec<crate::store::Job> = store
         .jobs()?
@@ -1614,9 +1603,12 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         if !output.is_file() {
             continue;
         }
-        let Some(value) = fitting_provenance(job, &output) else {
+        let Some(recorded) = job.provenance.as_deref() else {
             continue;
         };
+        if last_provenance_value(&output).as_deref() != Some(recorded) {
+            continue;
+        }
         let Ok(hash) = hash_file(&job.input_path, &AtomicBool::new(false)) else {
             continue;
         };
@@ -1624,9 +1616,9 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             input_path: job.input_path.clone(),
             input_sha256: Some(hash),
             output_path: Some(output_text.to_string()),
-            verdict: None,
-            settings: None,
-            provenance: Some(value),
+            verdict: job.verdict,
+            settings: job.settings.clone(),
+            provenance: Some(recorded.to_string()),
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
         };
@@ -1646,8 +1638,11 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         if repaired_ids.contains(&job.id) {
             continue;
         }
-        if let Some(output_text) = job.output_path.as_deref() {
-            removed_temporaries.extend(remove_temporaries_for(Path::new(output_text)));
+        if let Some(temp_path) = job.temp_path.as_deref() {
+            let path = PathBuf::from(temp_path);
+            if path.is_file() && fs::remove_file(&path).is_ok() {
+                removed_temporaries.push(path);
+            }
         }
     }
     removed_temporaries.sort();

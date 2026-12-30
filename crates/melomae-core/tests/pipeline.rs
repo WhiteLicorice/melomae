@@ -1168,16 +1168,23 @@ fn pipeline_recovers_a_crashed_job_and_removes_only_its_temporary_files() {
     store
         .transition_job(job_id, JobState::Restoring)
         .expect("move to restoring");
-    // The dead run temp for this output, plus files that must stay.
-    fs::write(output_root.join(".song.flac.melomae-999-1.tmp"), b"x").expect("write temp");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("move to encoding");
+    // The dead run temp recorded in the job row, plus files that must stay.
+    let recorded_temp = output_root.join(".song.flac.melomae-999-1.tmp");
+    store
+        .set_job_provenance_temp(job_id, "recorded value", &recorded_temp.to_string_lossy())
+        .expect("record provenance and temp path");
+    fs::write(&recorded_temp, b"x").expect("write temp");
     fs::write(output_root.join("keep.tmp"), b"x").expect("write unrelated");
     fs::write(output_root.join(".other.flac.melomae-999-1.tmp"), b"x").expect("write other");
 
     let recovery = recover_and_clean(&store).expect("recover");
     assert_eq!(recovery.requeued, 1, "{recovery:?}");
     assert_eq!(recovery.repaired, 0, "{recovery:?}");
-    assert_eq!(recovery.removed_temporaries.len(), 1);
-    assert!(!output_root.join(".song.flac.melomae-999-1.tmp").exists());
+    assert_eq!(recovery.removed_temporaries, vec![recorded_temp.clone()]);
+    assert!(!recorded_temp.exists());
     assert!(
         output_root.join("keep.tmp").exists(),
         "unrelated files stay"
@@ -1224,23 +1231,33 @@ fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
     let output = output_root.join("song.flac");
     let expected_hash = hash_file(&input).expect("hash the input");
 
-    // The job row comes first, as in a live batch. The stamp of the finished
-    // encode is then never dated before the job began.
+    // The job row comes first, as in a live batch. It carries the verdict
+    // from its insert, the settings from the chunk choice, and the exact
+    // provenance value and temp path recorded before the encode.
     let db = TempDb::new("repair");
     let store = db.open();
     let job_id = store
-        .insert_job(&input.to_string_lossy(), true)
-        .expect("insert the crashed job");
-    store
-        .set_job_output_path(job_id, &output.to_string_lossy())
-        .expect("record the output path");
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the crashed job")[0];
     store
         .transition_job(job_id, JobState::Restoring)
         .expect("move to restoring");
     store
         .transition_job(job_id, JobState::Encoding)
         .expect("move to encoding");
+    store
+        .set_job_settings(job_id, Some("chunk 6s: reserve 1 bytes, predicted inference peak 2 bytes for the 6 s chunk, total 3 bytes, fixed by --chunk-seconds (6s)"))
+        .expect("record the settings");
     let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    store
+        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .expect("record provenance and temp path");
     write_stamped_flac(&output, &value);
 
     let recovery = recover_and_clean(&store).expect("recover");
@@ -1254,6 +1271,11 @@ fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
     let history = store.history().expect("read the history");
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].result, HistoryResult::Restored);
+    assert_eq!(history[0].verdict, Some(Verdict::Restore));
+    assert!(
+        history[0].settings.is_some(),
+        "the repaired row carries the settings from the job row"
+    );
     assert_eq!(history[0].provenance.as_deref(), Some(value.as_str()));
     assert_eq!(
         history[0].input_sha256.as_deref(),
@@ -1269,9 +1291,11 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
     let input = input_root.join("song.wav");
     write_tone_wav(&input);
     let output = output_root.join("song.flac");
-    // The stamp says restore was off, but the job has restore on. It cannot be its own.
+    // The output stamp says restore was off. The job row recorded a restore
+    // value. The exact values differ, so the file cannot be its own.
     let value = stamped_value(false, SystemTime::now());
     write_stamped_flac(&output, &value);
+    let recorded = stamped_value(true, SystemTime::now());
     let foreign_bytes = fs::read(&output).expect("read the foreign output");
 
     let db = TempDb::new("foreign");
@@ -1288,6 +1312,10 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
     store
         .transition_job(job_id, JobState::Encoding)
         .expect("encoding");
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    store
+        .set_job_provenance_temp(job_id, &recorded, &temp_path.to_string_lossy())
+        .expect("record provenance and temp path");
 
     let recovery = recover_and_clean(&store).expect("recover");
     assert_eq!(recovery.repaired, 0, "{recovery:?}");
@@ -1754,10 +1782,14 @@ fn pipeline_recovery_counts_only_the_last_provenance_value() {
     store
         .transition_job(job_id, JobState::Encoding)
         .expect("encoding");
-    // The earlier value fits the job. The last value says restore was off.
-    // Only the last value counts, so the file is foreign to this job.
+    // The job row recorded the earlier value. The last value in the file
+    // differs. Only the last value counts, so the file is foreign to this job.
     let fitting = stamped_value(true, SystemTime::now());
     let last = stamped_value(false, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    store
+        .set_job_provenance_temp(job_id, &fitting, &temp_path.to_string_lossy())
+        .expect("record provenance and temp path");
     write_stamped_flac_values(&output, &[&fitting, &last]);
     let foreign_bytes = fs::read(&output).expect("read the output");
 
@@ -1794,7 +1826,7 @@ fn pipeline_plans_and_inserts_two_thousand_items_in_one_pass() {
     let started = std::time::Instant::now();
     let planned = melomae_core::pipeline::plan_batch(&items, &output_root, OutputFormat::Flac)
         .expect("plan two thousand items");
-    let rows: Vec<(String, bool, Option<String>)> = items
+    let rows: Vec<(String, bool, Option<String>, Option<Verdict>)> = items
         .iter()
         .zip(planned.iter())
         .map(|(item, output)| {
@@ -1802,6 +1834,7 @@ fn pipeline_plans_and_inserts_two_thousand_items_in_one_pass() {
                 item.input_path.to_string_lossy().into_owned(),
                 item.restore_enabled,
                 Some(output.to_string_lossy().into_owned()),
+                item.verdict,
             )
         })
         .collect();
