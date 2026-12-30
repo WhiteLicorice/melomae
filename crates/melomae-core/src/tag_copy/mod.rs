@@ -86,6 +86,24 @@ impl TagSet {
         &self.pictures
     }
 
+    /// Add `value` as the last value of the custom field `name`, and change nothing else.
+    ///
+    /// The first field whose name matches, ignoring ASCII case, gets the value, because Vorbis
+    /// comment keys ignore case. With no match, a new field `name` holds the value.
+    pub(crate) fn push_custom_value(&mut self, name: &str, value: &str) {
+        match self
+            .custom
+            .iter_mut()
+            .find(|field| field.name.eq_ignore_ascii_case(name))
+        {
+            Some(field) => field.values.push(value.to_string()),
+            None => self.custom.push(CustomField {
+                name: name.to_string(),
+                values: vec![value.to_string()],
+            }),
+        }
+    }
+
     /// The fields that the target format cannot hold. The job report lists these, so no field is
     /// dropped in silence. A carried ID3v2 frame is preserved in a WAV output, and named for a
     /// Vorbis target that has no plain equivalent. A field the source reader already lost is named

@@ -5,6 +5,7 @@
 //! libopus, the reference decoder; every other codec is decoded with Symphonia. The channel
 //! count of the input is preserved.
 
+mod hash;
 mod matroska;
 mod mp4;
 mod resample;
@@ -21,7 +22,7 @@ use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::TimeBase;
 
@@ -180,13 +181,40 @@ pub fn decode_file(path: impl AsRef<Path>) -> Result<AudioBuffer, DecodeError> {
     Ok(native.resample_to(TARGET_SAMPLE_RATE))
 }
 
+/// Decode a file, resample it to [`TARGET_SAMPLE_RATE`], and return the SHA-256 of the whole file
+/// as lowercase hex.
+///
+/// The hash follows the bytes the decoder reads, so the audio is not read twice (task 31 scope 4).
+/// Only the bytes the decoder never reads, such as a tag after the audio, are read at the end.
+pub fn decode_file_with_sha256(
+    path: impl AsRef<Path>,
+) -> Result<(AudioBuffer, String), DecodeError> {
+    let path = path.as_ref();
+    let io_error = |e: std::io::Error| DecodeError::new(DecodeErrorKind::Io, path, e.to_string());
+    let file = File::open(path).map_err(io_error)?;
+    let (source, hash) = hash::hashing(file).map_err(io_error)?;
+    let native = decode_source(path, Box::new(source))?;
+    let sha256 = hash
+        .finish()
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, format!("hash the input: {e}")))?;
+    Ok((native.resample_to(TARGET_SAMPLE_RATE), sha256))
+}
+
 /// Decode a file, keeping its native sample rate.
 ///
 /// Opus always decodes at 48 kHz. Every other codec keeps the rate the container signals.
 pub fn decode_file_native(path: &Path) -> Result<AudioBuffer, DecodeError> {
     let file =
         File::open(path).map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    decode_source(path, Box::new(file))
+}
+
+/// Decode the open `source` of the file at `path`, keeping its native sample rate.
+///
+/// `path` names the file in errors and gives the format hint. Some formats also read their side
+/// data, such as an edit list, from `path` directly.
+fn decode_source(path: &Path, source: Box<dyn MediaSource>) -> Result<AudioBuffer, DecodeError> {
+    let stream = MediaSourceStream::new(source, Default::default());
 
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|e| e.to_str()) {

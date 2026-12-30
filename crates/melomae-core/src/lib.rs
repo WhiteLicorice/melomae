@@ -7,6 +7,7 @@
 pub mod decode;
 pub mod encode;
 pub mod inference;
+pub mod provenance;
 pub mod store;
 pub mod tag_copy;
 pub mod triage;

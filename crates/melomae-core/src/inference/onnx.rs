@@ -80,9 +80,15 @@ impl OnnxModel {
                     )
                 })?;
                 preload_cuda_dylibs(folder)?;
+                // TF32 stays off (task 64). ONNX Runtime turns `use_tf32` on by default, although
+                // the `ort` rc.15 doc comment says it is off. With TF32 on, an RTX 5050 restore
+                // missed SRS §12.1 against the CPU by a max abs of 0.263.
                 builder = builder
                     .with_execution_providers([
-                        ort::ep::CUDA::default().build().error_on_failure(),
+                        ort::ep::CUDA::default()
+                            .with_tf32(false)
+                            .build()
+                            .error_on_failure(),
                         cpu_dispatch(options),
                     ])
                     .map_err(|error| InferenceError::ProviderStart(error.to_string()))?;
