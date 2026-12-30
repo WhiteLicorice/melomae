@@ -31,6 +31,9 @@ src-tauri/gen/
 # Test and coverage output
 coverage/
 *.lcov
+.vitest/
+target-e2e/
+test-results/
 
 # Editors and operating systems
 .vscode/*

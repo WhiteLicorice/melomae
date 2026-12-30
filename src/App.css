@@ -83,8 +83,6 @@ textarea {
 
 .rail-brand {
   padding: var(--space-2xs) var(--space-sm);
-  border: 1px solid transparent;
-  border-left: 2px solid transparent;
 }
 
 .rail-title {
@@ -104,11 +102,11 @@ textarea {
 }
 
 .rail-item {
+  position: relative;
   width: 100%;
   min-height: var(--hit-min);
   padding: var(--space-xs) var(--space-sm);
-  border: 1px solid transparent;
-  border-left: 2px solid transparent;
+  border: 0;
   border-radius: 0;
   background-color: transparent;
   color: var(--color-ink);
@@ -118,8 +116,7 @@ textarea {
   text-align: left;
   cursor: pointer;
   transition: background-color var(--motion-fast) var(--ease-out),
-    color var(--motion-fast) var(--ease-out),
-    border-color var(--motion-fast) var(--ease-out);
+    color var(--motion-fast) var(--ease-out);
 }
 
 .rail-item:hover {
@@ -128,9 +125,18 @@ textarea {
 
 .rail-item-active {
   background-color: var(--color-canvas);
-  border-left-color: var(--color-accent);
   color: var(--color-accent);
   font-weight: 600;
+}
+
+.rail-item-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background-color: var(--color-accent);
 }
 
 /* Main work area */
@@ -493,4 +499,52 @@ textarea {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-xs);
+}
+
+/* Narrow / 200% zoom reflow: below 640 px effective width the rail becomes one row. */
+@media (max-width: 639px) {
+  .app-frame {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .app-rail {
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-border);
+    padding: var(--space-xs) var(--space-sm);
+    gap: var(--space-2xs);
+  }
+
+  .rail-brand {
+    padding: var(--space-2xs) var(--space-xs);
+  }
+
+  .rail-list {
+    flex-direction: row;
+    gap: var(--space-2xs);
+  }
+
+  .rail-list > li {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .rail-item {
+    padding: var(--space-xs) var(--space-xs);
+    text-align: center;
+  }
+
+  .rail-item-active::before {
+    top: auto;
+    right: 0;
+    width: auto;
+    height: 2px;
+  }
+
+  .app-main {
+    padding: var(--space-md) var(--space-sm);
+  }
 }

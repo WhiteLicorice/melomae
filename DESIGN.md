@@ -227,8 +227,10 @@ tabular figures. A number that shifts its width while it counts is a defect.
 ## Layout
 
 The window opens at 1100 x 720 and never goes below 800 x 600. The rail is
-216 px wide at every size and does not collapse. The work area is fluid and
-stops at 1280 px, so a long table stays readable on a wide display.
+216 px wide at 640 px and above and does not collapse. Below an effective
+width of 640 px (such as 800 x 600 at 200% zoom), the rail becomes one row
+above the work area with the same four items in the same order. The work area
+is fluid and stops at 1280 px, so a long table stays readable on a wide display.
 
 Two widths govern the layout. 800 px is the floor, and every screen must work
 there without horizontal scrolling. 1280 px is the ceiling, where the work

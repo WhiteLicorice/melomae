@@ -1,8 +1,15 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remote } from "webdriverio";
+
+import {
+  assertContrastSample,
+  assertE2eBinary,
+  assertFocusOrder,
+  assertWebView2MatchesDriver,
+} from "./preflight.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
@@ -12,7 +19,7 @@ const NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4445");
 const HOST = "127.0.0.1";
 
 const APP_ID = "io.github.whitelicorice.melomae";
-const DEFAULT_TARGET_DIR = resolve(repoRoot, "..", "tU-e2e");
+const DEFAULT_TARGET_DIR = join(repoRoot, "target-e2e");
 const PROFILE = process.env.E2E_PROFILE ?? "debug";
 const APP_BINARY = process.env.E2E_APP_BINARY
   ? resolve(process.env.E2E_APP_BINARY)
@@ -22,6 +29,7 @@ const APP_BINARY = process.env.E2E_APP_BINARY
       process.platform === "win32" ? "melomae.exe" : "melomae",
     );
 
+const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
 const TAURI_DRIVER =
   process.env.E2E_TAURI_DRIVER ??
   join(
@@ -36,14 +44,22 @@ const TAURI_DRIVER =
 const NATIVE_DRIVER =
   process.env.E2E_NATIVE_DRIVER ??
   (process.platform === "win32"
-    ? join(repoRoot, ".cache", "msedgedriver", "159.0.4402.78", "msedgedriver.exe")
+    ? join(repoRoot, ".cache", "msedgedriver", PINNED_EDGE_DRIVER_VERSION, "msedgedriver.exe")
     : "WebKitWebDriver");
 
 const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
 const SHOT_DIR = process.env.E2E_SHOT_DIR
   ? resolve(process.env.E2E_SHOT_DIR)
-  : resolve(repoRoot, "..", "rep", "U");
+  : join(repoRoot, "test-results", "e2e");
 const REPORT_FILE = join(SHOT_DIR, "e2e-measurements.json");
+
+const ROUTES = ["Restore", "Queue", "History", "Settings"];
+// 800x600 at 200% OS/browser zoom gives an effective CSS viewport of 400x300.
+const SIZES = [
+  { name: "1100x720", width: 1100, height: 720, expectNavDir: "column" },
+  { name: "800x600", width: 800, height: 600, expectNavDir: "column" },
+  { name: "800x600-200pct", width: 400, height: 300, expectNavDir: "row" },
+];
 
 function snapshotDirectory(dir) {
   if (!existsSync(dir)) {
@@ -111,6 +127,26 @@ function realAppDataDirs() {
     join(process.env.XDG_CACHE_HOME ?? join(home, ".cache"), APP_ID),
     join(process.env.XDG_CONFIG_HOME ?? join(home, ".config"), APP_ID),
   ];
+}
+
+function readInstalledWebView2Version() {
+  if (process.platform !== "win32") {
+    return null;
+  }
+  const result = spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -Name pv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty pv",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (result.status !== 0) {
+    return null;
+  }
+  const trimmed = result.stdout.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function sleep(ms) {
@@ -185,53 +221,176 @@ function contrastRatio(fg, bg) {
   return (hi + 0.05) / (lo + 0.05);
 }
 
-async function readFocusStyle(browser, selector) {
-  return browser.execute((sel) => {
-    const el = document.querySelector(sel);
-    if (!el) {
-      return null;
-    }
-    el.focus();
-    const style = window.getComputedStyle(el);
-    return {
-      selector: sel,
-      outlineStyle: style.outlineStyle,
-      outlineWidth: style.outlineWidth,
-      outlineColor: style.outlineColor,
-      outlineOffset: style.outlineOffset,
-      color: style.color,
-      backgroundColor: style.backgroundColor,
-    };
-  }, selector);
-}
-
 async function navButton(browser, label) {
   return browser.$(`//nav[@aria-label='Primary']//button[normalize-space(.)='${label}']`);
 }
 
-async function run() {
-  if (!existsSync(APP_BINARY)) {
-    throw new Error(`Built E2E binary not found: ${APP_BINARY}`);
+/** Read WM_GETMINMAXINFO (0x0024) from the running app HWND with zero OS input. */
+function readMinTrackSizeWindows(binaryPath) {
+  if (process.platform !== "win32") {
+    return null;
   }
-  if (!existsSync(TAURI_DRIVER)) {
-    throw new Error(`tauri-driver not found: ${TAURI_DRIVER}`);
+  const script = `
+$target = '${binaryPath.replace(/'/g, "''")}'
+$proc = Get-Process -Name melomae -ErrorAction SilentlyContinue |
+  Where-Object { $_.Path -eq $target -and $_.MainWindowHandle -ne 0 } |
+  Select-Object -First 1
+if (-not $proc) { Write-Output '{"error":"no_hwnd"}'; exit 0 }
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinMinMax {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MINMAXINFO {
+    public POINT ptReserved;
+    public POINT ptMaxSize;
+    public POINT ptMaxPosition;
+    public POINT ptMinTrackSize;
+    public POINT ptMaxTrackSize;
   }
-  if (process.platform === "win32" && !existsSync(NATIVE_DRIVER)) {
-    throw new Error(`msedgedriver not found: ${NATIVE_DRIVER}`);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, ref MINMAXINFO lParam);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hWnd);
+}
+"@
+$mmi = New-Object WinMinMax+MINMAXINFO
+[void][WinMinMax]::SendMessage($proc.MainWindowHandle, 0x0024, [IntPtr]::Zero, [ref]$mmi)
+$wr = New-Object WinMinMax+RECT
+$cr = New-Object WinMinMax+RECT
+[void][WinMinMax]::GetWindowRect($proc.MainWindowHandle, [ref]$wr)
+[void][WinMinMax]::GetClientRect($proc.MainWindowHandle, [ref]$cr)
+$dpi = [WinMinMax]::GetDpiForWindow($proc.MainWindowHandle)
+$frameW = ($wr.Right - $wr.Left) - ($cr.Right - $cr.Left)
+$frameH = ($wr.Bottom - $wr.Top) - ($cr.Bottom - $cr.Top)
+@{
+  dpi = $dpi
+  scale = [math]::Round($dpi / 96.0, 2)
+  minTrackWidth = $mmi.ptMinTrackSize.X
+  minTrackHeight = $mmi.ptMinTrackSize.Y
+  frameWidth = $frameW
+  frameHeight = $frameH
+  minClientWidth = $mmi.ptMinTrackSize.X - $frameW
+  minClientHeight = $mmi.ptMinTrackSize.Y - $frameH
+} | ConvertTo-Json -Compress
+`;
+  const result = spawnSync("pwsh", ["-NoProfile", "-Command", script], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.status !== 0) {
+    return { error: result.stderr.trim() || `exit ${result.status}` };
   }
-
-  mkdirSync(SHOT_DIR, { recursive: true });
-
-  // Snapshot real app data folders before touching anything (names and times only).
-  const realDirs = realAppDataDirs();
-  const beforeSnapshots = realDirs.map((dir) => ({ dir, snap: snapshotDirectory(dir) }));
-
-  // Reset the isolated E2E data directory next to the E2E binary.
-  if (existsSync(E2E_DATA_DIR)) {
-    rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  try {
+    return JSON.parse(result.stdout.trim());
+  } catch {
+    return { error: result.stdout.trim() };
   }
-  mkdirSync(E2E_DATA_DIR, { recursive: true });
+}
 
+async function readFocusRing(browser) {
+  return browser.execute(() => {
+    const el = document.activeElement;
+    if (!el) return null;
+    const style = window.getComputedStyle(el);
+    return {
+      tag: el.tagName.toLowerCase(),
+      id: el.id || null,
+      text: (el.textContent ?? "").trim().slice(0, 40),
+      outlineStyle: style.outlineStyle,
+      outlineWidth: style.outlineWidth,
+      outlineColor: style.outlineColor,
+      outlineOffset: style.outlineOffset,
+      matchesFocusVisible: el.matches(":focus-visible"),
+    };
+  });
+}
+
+function assertFocusRing(name, info) {
+  if (!info) {
+    throw new Error(`Missing focused element for ${name}`);
+  }
+  if (!info.matchesFocusVisible) {
+    throw new Error(`${name} did not match :focus-visible (${JSON.stringify(info)})`);
+  }
+  if (info.outlineStyle === "none" || info.outlineWidth !== "2px" || info.outlineOffset !== "2px") {
+    throw new Error(`${name} focus ring mismatch: ${JSON.stringify(info)}`);
+  }
+}
+
+async function captureSuite(browser, themeLabel, measurements) {
+  for (const size of SIZES) {
+    await browser.setWindowSize(size.width, size.height);
+    await sleep(200);
+
+    for (const route of ROUTES) {
+      await (await navButton(browser, route)).click();
+      await sleep(150);
+      const layout = await browser.execute(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
+      }));
+      if (layout.scrollWidth > layout.clientWidth) {
+        throw new Error(
+          `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      if (layout.navDirection !== size.expectNavDir) {
+        throw new Error(
+          `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection}`,
+        );
+      }
+      const suffix = themeLabel === "light" ? size.name : `${themeLabel}-${size.name}`;
+      const file = join(SHOT_DIR, `${route.toLowerCase()}-${suffix}.png`);
+      await browser.saveScreenshot(file);
+      measurements.screenshots.push({ theme: themeLabel, route, size: size.name, file, layout });
+    }
+  }
+}
+
+async function readContrastSample(browser) {
+  const sample = await browser.execute(() => {
+    const body = window.getComputedStyle(document.body);
+    const rail = document.querySelector(".app-rail");
+    const active = document.querySelector(".rail-item-active");
+    return {
+      prefersDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+      bodyFg: body.color,
+      bodyBg: body.backgroundColor,
+      railBg: rail ? window.getComputedStyle(rail).backgroundColor : null,
+      activeFg: active ? window.getComputedStyle(active).color : null,
+    };
+  });
+  const fgRgb = parseRgb(sample.bodyFg);
+  const bgRgb = parseRgb(sample.bodyBg);
+  const activeRgb = parseRgb(sample.activeFg);
+  const railRgb = parseRgb(sample.railBg);
+  return {
+    ...sample,
+    bodyRatio: fgRgb && bgRgb ? Number(contrastRatio(fgRgb, bgRgb).toFixed(2)) : null,
+    activeRatio: activeRgb && bgRgb ? Number(contrastRatio(activeRgb, bgRgb).toFixed(2)) : null,
+    railBodyRatio: fgRgb && railRgb ? Number(contrastRatio(fgRgb, railRgb).toFixed(2)) : null,
+  };
+}
+
+async function tabUntil(browser, predicateFn, maxTabs = 30) {
+  for (let i = 0; i < maxTabs; i++) {
+    await browser.keys(["Tab"]);
+    await sleep(60);
+    const matched = await browser.execute(predicateFn);
+    if (matched) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function spawnDriver() {
   const driverArgs = [
     "--port",
     String(DRIVER_PORT),
@@ -243,115 +402,155 @@ async function run() {
   if (process.platform !== "win32") {
     driverArgs.push("--native-host", HOST);
   }
-
-  const driver = spawn(TAURI_DRIVER, driverArgs, {
+  return spawn(TAURI_DRIVER, driverArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+}
 
-  let driverStderr = "";
-  driver.stderr.on("data", (chunk) => {
-    driverStderr += chunk.toString();
+async function startSession() {
+  return remote({
+    hostname: HOST,
+    port: DRIVER_PORT,
+    path: "/",
+    logLevel: "error",
+    capabilities: {
+      "tauri:options": {
+        application: APP_BINARY,
+      },
+    },
   });
+}
 
-  let browser = null;
+async function run() {
+  assertE2eBinary(APP_BINARY);
+
+  if (!existsSync(TAURI_DRIVER)) {
+    throw new Error(`tauri-driver not found: ${TAURI_DRIVER}`);
+  }
+  if (process.platform === "win32") {
+    if (!existsSync(NATIVE_DRIVER)) {
+      throw new Error(`msedgedriver not found: ${NATIVE_DRIVER}`);
+    }
+    const webview2 = readInstalledWebView2Version();
+    assertWebView2MatchesDriver(webview2, PINNED_EDGE_DRIVER_VERSION);
+  }
+
+  mkdirSync(SHOT_DIR, { recursive: true });
+
+  const realDirs = realAppDataDirs();
+  const beforeSnapshots = realDirs.map((dir) => ({ dir, snap: snapshotDirectory(dir) }));
+
+  if (existsSync(E2E_DATA_DIR)) {
+    rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  }
+  mkdirSync(E2E_DATA_DIR, { recursive: true });
+
   const measurements = {
     appBinary: APP_BINARY,
     e2eDataDir: E2E_DATA_DIR,
     platform: process.platform,
     minWindowCheck: null,
+    railTextAlignment: null,
     focusOrder: [],
     focusStyles: {},
     contrastSamples: {},
     screenshots: [],
+    darkThemeProbe: null,
     settingsPersistence: null,
   };
 
+  let driver = spawnDriver();
+  let browser = null;
+  let driverStderr = "";
+  driver.stderr.on("data", (chunk) => {
+    driverStderr += chunk.toString();
+  });
+
   try {
     await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+    browser = await startSession();
 
-    browser = await remote({
-      hostname: HOST,
-      port: DRIVER_PORT,
-      path: "/",
-      logLevel: "error",
-      capabilities: {
-        "tauri:options": {
-          application: APP_BINARY,
-        },
-      },
-    });
-
-    // Prove the app wrote its database inside the isolated E2E folder.
     const e2eDbPath = join(E2E_DATA_DIR, "melomae.db");
     await waitForFile(e2eDbPath);
 
-    // Wait for the React shell to mount.
     await browser.waitUntil(
       async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
       { timeout: 15000, timeoutMsg: "Primary nav did not render four destinations" },
     );
 
-    // Check initial window size and minimum window size enforcement.
+    // 1. Measure text alignment of "Melomae" vs each rail item.
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    const alignment = await browser.execute(() => {
+      const textLeft = (el) => {
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        const node = walker.nextNode();
+        if (!node) return null;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return Number(range.getBoundingClientRect().left.toFixed(2));
+      };
+      const titleLeft = textLeft(document.querySelector(".rail-title"));
+      const items = [...document.querySelectorAll("nav[aria-label='Primary'] button")].map(
+        (btn) => ({ label: (btn.textContent ?? "").trim(), left: textLeft(btn) }),
+      );
+      return { titleLeft, items };
+    });
+    measurements.railTextAlignment = alignment;
+    for (const item of alignment.items) {
+      if (Math.abs(item.left - alignment.titleLeft) > 0.5) {
+        throw new Error(
+          `Rail text misaligned: Melomae=${alignment.titleLeft}, ${item.label}=${item.left}`,
+        );
+      }
+    }
+
+    // 2. Verify real minimum window track size via WM_GETMINMAXINFO (no OS input).
     const initialSize = await browser.getWindowSize();
     const initialViewport = await browser.execute(() => ({
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
-      outerWidth: window.outerWidth,
-      outerHeight: window.outerHeight,
       devicePixelRatio: window.devicePixelRatio,
     }));
-    await browser.setWindowSize(600, 400);
-    await sleep(300);
-    const minSize = await browser.getWindowSize();
-    const minViewport = await browser.execute(() => ({
-      innerWidth: window.innerWidth,
-      innerHeight: window.innerHeight,
-      outerWidth: window.outerWidth,
-      outerHeight: window.outerHeight,
-    }));
-    measurements.minWindowCheck = {
-      initialSize,
-      initialViewport,
-      afterResizeTo600x400: minSize,
-      minViewport,
-      enforced: minSize.width >= 800 && minSize.height >= 600,
-    };
+    const wmMinMax = readMinTrackSizeWindows(APP_BINARY);
+    measurements.minWindowCheck = { initialSize, initialViewport, wmMinMax };
+    if (process.platform === "win32") {
+      if (!wmMinMax || wmMinMax.error) {
+        throw new Error(`Could not read WM_GETMINMAXINFO: ${JSON.stringify(wmMinMax)}`);
+      }
+      const expectedW = Math.floor(800 * wmMinMax.scale);
+      const expectedH = Math.floor(600 * wmMinMax.scale);
+      if (wmMinMax.minClientWidth < expectedW || wmMinMax.minClientHeight < expectedH) {
+        throw new Error(
+          `Minimum client size below 800x600 at ${wmMinMax.scale}x: got ${wmMinMax.minClientWidth}x${wmMinMax.minClientHeight}`,
+        );
+      }
+    }
 
-    // Walk keyboard focus with WebDriver Tab keys only (no OS input).
-    await browser.execute(() => {
-      document.body.focus();
-      window.getSelection()?.removeAllRanges();
-    });
+    // 3. Walk keyboard focus order from fresh load and enforce it.
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000 },
+    );
     const order = [];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < 6; i++) {
       await browser.keys(["Tab"]);
-      const info = await browser.execute(() => {
-        const el = document.activeElement;
-        return el
-          ? {
-              tag: el.tagName.toLowerCase(),
-              text: (el.textContent ?? "").trim().slice(0, 40),
-              id: el.id || null,
-              role: el.getAttribute("role"),
-            }
-          : null;
-      });
-      order.push(info);
+      order.push(await readFocusRing(browser));
     }
     measurements.focusOrder = order;
+    assertFocusOrder(order);
 
-    // Test skip link from Settings keeps the user on Settings.
-    const settingsButton = await navButton(browser, "Settings");
-    await settingsButton.click();
-    await sleep(200);
+    // 4. Test skip link from Settings keeps user on Settings and focuses #main-content.
+    await (await navButton(browser, "Settings")).click();
+    await sleep(150);
     const headingBefore = await browser.$("h1").getText();
     if (headingBefore !== "Settings") {
       throw new Error(`Expected Settings heading, got ${headingBefore}`);
     }
     await browser.execute(() => {
-      const skip = document.querySelector("a.skip-link");
-      skip?.click();
+      document.querySelector("a.skip-link")?.click();
     });
     await sleep(150);
     const headingAfter = await browser.$("h1").getText();
@@ -362,131 +561,78 @@ async function run() {
       );
     }
 
-    // Capture real :focus-visible ring by tabbing with WebDriver keys.
-    await browser.execute(() => {
-      document.body.focus();
-    });
-    await browser.keys(["Tab"]); // Skip link
-    await browser.keys(["Tab"]); // First sidebar button (Restore)
-    await sleep(100);
-    measurements.focusStyles.sidebar = await browser.execute(() => {
-      const el = document.activeElement;
-      if (!el) return null;
-      const style = window.getComputedStyle(el);
-      return {
-        tag: el.tagName.toLowerCase(),
-        text: (el.textContent ?? "").trim(),
-        outlineStyle: style.outlineStyle,
-        outlineWidth: style.outlineWidth,
-        outlineColor: style.outlineColor,
-        outlineOffset: style.outlineOffset,
-        matchesFocusVisible: el.matches(":focus-visible"),
-      };
-    });
-    await browser.saveScreenshot(join(SHOT_DIR, "focus-sidebar.png"));
-
-    // Read focus rings on Settings controls when present (via keyboard Tab).
-    if ((await browser.$$("#setting-output-folder")).length > 0) {
-      measurements.focusStyles.button = await readFocusStyle(browser, "button.btn");
-      measurements.focusStyles.input = await readFocusStyle(browser, "input.field-input");
-      measurements.focusStyles.switch = await readFocusStyle(browser, "input.switch-input");
-    }
-
-    // Try WebdriverIO colorScheme emulation so both themes can be captured in one run.
-    let canEmulateDark = false;
-    try {
-      await browser.emulate("colorScheme", "dark");
-      canEmulateDark = await browser.execute(
-        () => window.matchMedia("(prefers-color-scheme: dark)").matches,
-      );
-      await browser.emulate("colorScheme", "light");
-    } catch {
-      canEmulateDark = false;
-    }
-    measurements.canEmulateDark = canEmulateDark;
-
-    // Capture screenshots across destinations and sizes (default theme as reported by WebView2).
-    const sizes = [
-      { name: "1100x720", width: 1100, height: 720, zoom: 1 },
-      { name: "800x600", width: 800, height: 600, zoom: 1 },
-      { name: "800x600-200pct", width: 800, height: 600, zoom: 2 },
-    ];
-    const routes = ["Restore", "Queue", "History", "Settings"];
-
-    for (const size of sizes) {
-      await browser.setWindowSize(size.width, size.height);
-      await browser.execute((z) => {
-        document.documentElement.style.zoom = String(z);
-      }, size.zoom);
-      await sleep(200);
-
-      for (const route of routes) {
-        const btn = await navButton(browser, route);
-        await btn.click();
-        await sleep(150);
-        const overflow = await browser.execute(() => ({
-          scrollWidth: document.documentElement.scrollWidth,
-          clientWidth: document.documentElement.clientWidth,
-        }));
-        const file = join(SHOT_DIR, `${route.toLowerCase()}-${size.name}.png`);
-        await browser.saveScreenshot(file);
-        measurements.screenshots.push({ route, size: size.name, file, overflow });
-      }
-    }
-
-    // Capture dark-theme screenshots if emulation is supported.
-    if (canEmulateDark) {
-      await browser.emulate("colorScheme", "dark");
-      await browser.setWindowSize(1100, 720);
-      await browser.execute(() => {
-        document.documentElement.style.zoom = "1";
-      });
-      await sleep(200);
-      for (const route of routes) {
-        await (await navButton(browser, route)).click();
-        await sleep(150);
-        const file = join(SHOT_DIR, `${route.toLowerCase()}-dark-1100x720.png`);
-        await browser.saveScreenshot(file);
-        measurements.screenshots.push({ route, size: "dark-1100x720", file });
-      }
-      await browser.emulate("colorScheme", "light");
-    }
-
-    // Reset zoom and capture computed contrast samples from rendered DOM.
-    await browser.execute(() => {
-      document.documentElement.style.zoom = "1";
-    });
+    // 5. Real :focus-visible ring checks and screenshots via WebDriver Tab.
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000 },
+    );
     await browser.setWindowSize(1100, 720);
     await sleep(150);
-    const bodyColors = await browser.execute(() => {
-      const root = window.getComputedStyle(document.body);
-      const rail = document.querySelector(".app-rail");
-      const active = document.querySelector(".rail-item-active");
-      return {
-        prefersDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
-        bodyFg: root.color,
-        bodyBg: root.backgroundColor,
-        railBg: rail ? window.getComputedStyle(rail).backgroundColor : null,
-        activeFg: active ? window.getComputedStyle(active).color : null,
-      };
-    });
-    const fgRgb = parseRgb(bodyColors.bodyFg);
-    const bgRgb = parseRgb(bodyColors.bodyBg);
-    const activeRgb = parseRgb(bodyColors.activeFg);
-    const railRgb = parseRgb(bodyColors.railBg);
-    measurements.contrastSamples = {
-      ...bodyColors,
-      bodyRatio: fgRgb && bgRgb ? Number(contrastRatio(fgRgb, bgRgb).toFixed(2)) : null,
-      activeRatio: activeRgb && bgRgb ? Number(contrastRatio(activeRgb, bgRgb).toFixed(2)) : null,
-      railBodyRatio: fgRgb && railRgb ? Number(contrastRatio(fgRgb, railRgb).toFixed(2)) : null,
-    };
+    if (
+      !(await tabUntil(
+        browser,
+        () =>
+          document.activeElement?.tagName === "BUTTON" &&
+          document.activeElement.closest("nav[aria-label='Primary']") !== null,
+      ))
+    ) {
+      throw new Error("Could not reach sidebar button with Tab");
+    }
+    measurements.focusStyles.sidebar = await readFocusRing(browser);
+    assertFocusRing("sidebar", measurements.focusStyles.sidebar);
+    await browser.saveScreenshot(join(SHOT_DIR, "focus-sidebar.png"));
 
-    // Settings persistence test when the Settings select is present.
-    const settingsBtn2 = await navButton(browser, "Settings");
-    await settingsBtn2.click();
+    await (await navButton(browser, "Settings")).click();
     await sleep(150);
-    const hasFormatSelect = (await browser.$$("#setting-output-format")).length > 0;
-    if (hasFormatSelect) {
+    if ((await browser.$$("#setting-output-folder")).length > 0) {
+      if (
+        !(await tabUntil(browser, () => document.activeElement?.id === "setting-output-folder"))
+      ) {
+        throw new Error("Could not reach output folder input with Tab");
+      }
+      measurements.focusStyles.input = await readFocusRing(browser);
+      assertFocusRing("input", measurements.focusStyles.input);
+      await browser.saveScreenshot(join(SHOT_DIR, "focus-input.png"));
+
+      if (
+        !(await tabUntil(
+          browser,
+          () =>
+            document.activeElement?.tagName === "BUTTON" &&
+            document.activeElement.classList.contains("btn"),
+        ))
+      ) {
+        throw new Error("Could not reach Settings button with Tab");
+      }
+      measurements.focusStyles.button = await readFocusRing(browser);
+      assertFocusRing("button", measurements.focusStyles.button);
+      await browser.saveScreenshot(join(SHOT_DIR, "focus-button.png"));
+
+      if (
+        !(await tabUntil(
+          browser,
+          () => document.activeElement?.getAttribute("role") === "switch",
+        ))
+      ) {
+        throw new Error("Could not reach Settings switch with Tab");
+      }
+      measurements.focusStyles.switch = await readFocusRing(browser);
+      assertFocusRing("switch", measurements.focusStyles.switch);
+      await browser.saveScreenshot(join(SHOT_DIR, "focus-switch.png"));
+    }
+
+    // 6. Light-theme screenshots and contrast verification.
+    await captureSuite(browser, "light", measurements);
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    measurements.contrastSamples.light = await readContrastSample(browser);
+    assertContrastSample("light", measurements.contrastSamples.light);
+
+    // 7. Settings persistence check when Settings controls are present.
+    await (await navButton(browser, "Settings")).click();
+    await sleep(150);
+    if ((await browser.$$("#setting-output-format")).length > 0) {
       const select = await browser.$("#setting-output-format");
       await select.selectByAttribute("value", "opus");
       await sleep(300);
@@ -504,6 +650,47 @@ async function run() {
       }
     }
 
+    // 8. Dark-theme screenshots via msedgedriver CDP Emulation.setEmulatedMedia.
+    const cdpAttempts = [];
+    let darkActive = false;
+    for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+      const response = await fetch(
+        `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            cmd: "Emulation.setEmulatedMedia",
+            params: {
+              features: [{ name: "prefers-color-scheme", value: "dark" }],
+            },
+          }),
+        },
+      );
+      const bodyText = await response.text();
+      await sleep(250);
+      const darkSample = await readContrastSample(browser);
+      cdpAttempts.push({
+        endpoint,
+        status: response.status,
+        body: bodyText.slice(0, 200),
+        prefersDark: darkSample.prefersDark,
+      });
+      if (darkSample.prefersDark) {
+        measurements.contrastSamples.dark = darkSample;
+        assertContrastSample("dark", darkSample);
+        await captureSuite(browser, "dark", measurements);
+        darkActive = true;
+        break;
+      }
+    }
+    measurements.darkThemeProbe = cdpAttempts;
+    if (!darkActive) {
+      throw new Error(
+        `Could not enable prefers-color-scheme: dark via CDP: ${JSON.stringify(cdpAttempts)}`,
+      );
+    }
+
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {
     if (browser) {
@@ -519,7 +706,6 @@ async function run() {
     }
   }
 
-  // Confirm the real app data folders did not change at all.
   for (const { dir, snap } of beforeSnapshots) {
     const after = snapshotDirectory(dir);
     if (!mapsEqual(snap, after)) {

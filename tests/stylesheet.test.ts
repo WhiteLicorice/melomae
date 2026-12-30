@@ -307,6 +307,17 @@ describe("stylesheet contract", () => {
 
   it("keeps square corners on rail items so the active marker stays straight", () => {
     expect(cleaned).not.toMatch(/\.rail-item\s*\{[^}]*border-radius\s*:\s*var\(--radius-/);
+    expect(cleaned).toMatch(/\.rail-item\s*\{[^}]*border\s*:\s*0\s*;/);
+    expect(cleaned).toMatch(/\.rail-item-active::before\s*\{[^}]*width\s*:\s*2px\s*;/);
+  });
+
+  it("reflows the rail into one row below 640 px effective width", () => {
+    const blocks = extractMediaBlocks(
+      cleaned,
+      /@media\s*\(\s*max-width\s*:\s*639px\s*\)\s*\{/,
+    );
+    expect(blocks.length).toBeGreaterThan(0);
+    expect(blocks.join("\n")).toMatch(/\.rail-list\s*\{[^}]*flex-direction\s*:\s*row\s*;/);
   });
 
   it("gives every control a 44 px hit area", () => {
