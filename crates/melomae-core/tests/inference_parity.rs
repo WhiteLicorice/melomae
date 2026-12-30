@@ -47,8 +47,10 @@ const OVERLAP_SECONDS: f64 = 1.0;
 const CHUNK_PAD_SECONDS: f64 = 1.0;
 
 /// The chunk lengths around the input length that the restore must agree on (task 36
-/// scope 4). The golden's own 6 s setting is the sibling test above.
-const CHUNK_LENGTH_MATRIX: [f64; 4] = [16.0, 17.0, 18.0, 19.0];
+/// scope 4). The golden's own 6 s setting is the sibling test above. The 16.5 s and
+/// 17 s lengths reach the changed segment end path (task 48). The 16 s padded chunk
+/// ends at the file end. The 19 s length takes the whole file path.
+const CHUNK_LENGTH_MATRIX: [f64; 4] = [16.0, 16.5, 17.0, 19.0];
 
 /// The Git LFS pointer header. A checked-out pointer starts with this line.
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
