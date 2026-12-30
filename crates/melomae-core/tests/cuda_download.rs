@@ -76,6 +76,14 @@ enum Reply {
     StallAfter(Vec<u8>, usize),
     /// Accept the connection and send nothing for a while.
     StallSilent,
+    /// Cut the connection after some bytes, a counted number of times.
+    CutNTimes(Vec<u8>, Arc<AtomicUsize>),
+    /// Answer with this status code and no body.
+    Status(u16),
+    /// Answer with this status code once, then serve the body in full.
+    StatusThenFull(u16, Vec<u8>, Arc<AtomicBool>),
+    /// Answer a range request with a wrong Content-Range start.
+    WrongRange(Vec<u8>),
 }
 
 /// A one-connection-at-a-time HTTP server on `127.0.0.1`.
@@ -142,6 +150,15 @@ impl Drop for LocalServer {
             let _ = handle.join();
         }
     }
+}
+
+/// The start byte of a `Range: bytes=N-` header, or 0.
+fn range_start(range: &Option<String>) -> usize {
+    range
+        .as_deref()
+        .and_then(|value| value.strip_prefix("bytes="))
+        .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// A complete 200 response for `body`.
@@ -276,6 +293,64 @@ fn serve_one(
         }
         Some(Reply::StallSilent) => {
             std::thread::sleep(std::time::Duration::from_secs(6));
+        }
+        Some(Reply::CutNTimes(body, remaining)) => {
+            let start = range_start(&range_header);
+            if remaining.load(Ordering::SeqCst) > 0 {
+                remaining.fetch_sub(1, Ordering::SeqCst);
+                let end = (start + 64).min(body.len());
+                let chunk = &body[start..end];
+                let head = if start > 0 {
+                    format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n", chunk.len(), body.len().saturating_sub(1), body.len())
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(chunk);
+                let _ = stream.flush();
+            } else if start > 0 && start < body.len() {
+                let rest = &body[start..];
+                let mut response = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n", rest.len(), body.len() - 1, body.len()).into_bytes();
+                response.extend_from_slice(rest);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            } else {
+                let _ = stream.write_all(&ok_response(body));
+                let _ = stream.flush();
+            }
+        }
+        Some(Reply::Status(code)) => {
+            let _ = stream.write_all(
+                format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let _ = stream.flush();
+        }
+        Some(Reply::StatusThenFull(code, body, responded)) => {
+            if responded.swap(true, Ordering::SeqCst) {
+                let _ = stream.write_all(&ok_response(body));
+            } else {
+                let _ = stream.write_all(
+                    format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                );
+            }
+            let _ = stream.flush();
+        }
+        Some(Reply::WrongRange(body)) => {
+            if range_header.is_some() {
+                let start = range_start(&range_header);
+                let rest = &body[start.min(body.len())..];
+                let mut response = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n", rest.len(), body.len().saturating_sub(1), body.len()).into_bytes();
+                response.extend_from_slice(rest);
+                let _ = stream.write_all(&response);
+            } else {
+                let _ = stream.write_all(&ok_response(body));
+            }
+            let _ = stream.flush();
         }
         None => {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -440,6 +515,7 @@ fn synthetic_archives() -> Vec<(String, Vec<u8>)> {
 fn plan_for(base_url: &str, archives: &[(String, Vec<u8>)]) -> DownloadPlan {
     DownloadPlan {
         tag: "test-v1".to_string(),
+        stall_limit: std::time::Duration::from_secs(60),
         archives: archives
             .iter()
             .map(|(name, body)| PinnedArchive {
@@ -595,7 +671,8 @@ fn cut_connection_leaves_no_library_set() {
         Reply::Truncated(body[..body.len() / 2].to_vec(), body.len() as u64),
     );
     let server = LocalServer::start(routes);
-    let plan = plan_for(&server.base_url, &archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.stall_limit = std::time::Duration::from_secs(2);
     let cache = TempCache::new("cut");
     let cancel = AtomicBool::new(false);
     let result = ensure_cuda_libraries_with_plan(
@@ -950,7 +1027,8 @@ fn insufficient_disk_space_refuses_before_any_request() {
     let mut plan = plan_for(&server.base_url, &archives);
     let cache = TempCache::new("disk-full");
     let free = free_space(cache.path()).expect("the temp volume free space");
-    plan.archives[0].size = free;
+    plan.archives[0].size = free + 1_000_000_000;
+    plan.stall_limit = std::time::Duration::from_millis(1500);
     let cancel = AtomicBool::new(false);
     let error = ensure_cuda_libraries_with_plan(
         cache.path(),
@@ -1112,6 +1190,245 @@ fn cancel_mid_extract_of_a_large_member_leaves_no_library_set() {
     let error = result.expect_err("a mid-extract cancel must fail");
     assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
     assert_no_partial_set(cache.path());
+}
+
+#[test]
+fn cuts_with_bytes_each_time_eventually_succeed() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = archives
+        .iter()
+        .map(|(name, body)| (name.clone(), Reply::Full(body.clone())))
+        .collect();
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::CutNTimes(archives[0].1.clone(), Arc::new(AtomicUsize::new(10))),
+    );
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("ten-cuts");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("progress on each attempt must reset the attempt count");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(
+        server.hits_for("ort.zip") >= 11,
+        "each cut must be retried by range"
+    );
+}
+
+#[test]
+fn never_answers_fails_after_the_stall_limit() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    routes.insert("ort.zip".to_string(), Reply::StallSilent);
+    let server = LocalServer::start(routes);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    plan.stall_limit = std::time::Duration::from_millis(1200);
+    let cache = TempCache::new("never-answers");
+    let started = std::time::Instant::now();
+    let cancel = AtomicBool::new(false);
+    let result = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    let elapsed = started.elapsed();
+    let error = result.expect_err("a silent server must fail at the stall limit");
+    assert!(matches!(error, CudaDownloadError::Download(_)), "{error}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(25),
+        "took {elapsed:?}"
+    );
+}
+
+#[test]
+fn fatal_status_fails_without_a_long_wait() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    routes.insert("ort.zip".to_string(), Reply::Status(404));
+    let server = LocalServer::start(routes);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    plan.stall_limit = std::time::Duration::from_millis(800);
+    let cache = TempCache::new("fatal-404");
+    let started = std::time::Instant::now();
+    let cancel = AtomicBool::new(false);
+    let result = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    let elapsed = started.elapsed();
+    let error = result.expect_err("a 404 must fail");
+    assert!(format!("{error}").contains("404"), "{error}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "took {elapsed:?}"
+    );
+    assert_eq!(
+        server.hits_for("ort.zip"),
+        1,
+        "a fatal status must not retry"
+    );
+}
+
+#[test]
+fn server_error_status_is_retried() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = archives
+        .iter()
+        .map(|(name, body)| (name.clone(), Reply::Full(body.clone())))
+        .collect();
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::StatusThenFull(503, archives[0].1.clone(), Arc::new(AtomicBool::new(false))),
+    );
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("retry-503");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a 503 must be retried");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(server.hits_for("ort.zip") >= 2);
+}
+
+#[test]
+fn kept_bytes_reduce_the_disk_need() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    plan.stall_limit = std::time::Duration::from_millis(1500);
+    let cache = TempCache::new("kept-bytes");
+    seed_partial(cache.path(), "ort.zip", &vec![0u8; 60 * 1024 * 1024]);
+    let free = free_space(cache.path()).expect("the temp volume free space");
+    plan.archives[0].size = free + 10 * 1024 * 1024;
+    let cancel = AtomicBool::new(false);
+    let result = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    assert!(
+        !matches!(result, Err(CudaDownloadError::OutOfDiskSpace { .. })),
+        "kept bytes must count toward the disk need, got {result:?}"
+    );
+}
+
+#[test]
+fn wrong_content_range_restarts_the_archive() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = archives
+        .iter()
+        .map(|(name, body)| (name.clone(), Reply::Full(body.clone())))
+        .collect();
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::WrongRange(archives[0].1.clone()),
+    );
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("wrong-range");
+    seed_partial(cache.path(), "ort.zip", &archives[0].1[..100]);
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a wrong content range must restart the archive");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert_eq!(server.hits_for("ort.zip"), 2);
+}
+
+#[test]
+fn stale_tag_downloads_are_cleaned_but_locked_ones_stay() {
+    use fs2::FileExt;
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("stale-tags");
+    let root = cache.path().join("downloads");
+    let old_dir = root.join("old-tag");
+    fs::create_dir_all(&old_dir).expect("create the old tag folder");
+    fs::write(old_dir.join("junk.bin"), b"junk").expect("write junk");
+    let locked_dir = root.join("old-locked");
+    fs::create_dir_all(&locked_dir).expect("create the locked tag folder");
+    fs::write(locked_dir.join("junk.bin"), b"junk").expect("write junk");
+    // Hold the old lock from another thread. A same-thread second lock
+    // can succeed on Windows. Another thread cannot.
+    let locked = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let holder = {
+        let locked = Arc::clone(&locked);
+        let release = Arc::clone(&release);
+        let lock_path = locked_dir.join(".lock");
+        std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .expect("open the old lock file");
+            file.try_lock_exclusive().expect("hold the old lock");
+            locked.store(true, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    while !locked.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    fs::write(cache.path().join("outside-keep.txt"), b"keep").expect("write outside");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the install must succeed");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(!old_dir.exists(), "the stale tag folder must be gone");
+    assert!(locked_dir.exists(), "a locked tag folder must stay");
+    assert!(
+        cache.path().join("outside-keep.txt").exists(),
+        "files outside downloads must stay"
+    );
+    release.store(true, Ordering::SeqCst);
+    holder.join().expect("the lock holder thread");
 }
 
 /// Write the first `prefix` bytes of an archive into the downloads folder.

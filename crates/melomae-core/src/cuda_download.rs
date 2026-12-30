@@ -112,8 +112,17 @@ pub struct CudaDevice {
 /// The probe runs before any download. It must not load a CUDA library.
 /// A query through the CUDA runtime cannot run here. The runtime is part
 /// of the download. The probe therefore reads driver state only.
+///
+/// A probe returns the first device that passes the driver and
+/// generation gate. When no device passes, it returns the first device.
+/// It returns `None` only when no device exists. The engine runs on
+/// CUDA device 0. It registers the provider with ONNX Runtime defaults
+/// (`crates/melomae-core/src/inference/onnx.rs`, `CUDA::default()`), and
+/// the default device id there is 0. The probe can therefore return a
+/// device that the engine does not use. The order of devices can differ
+/// between `nvidia-smi` and the CUDA runtime.
 pub trait CudaProbe {
-    /// The first CUDA-capable device, or `None` when none exists.
+    /// The device to gate on, per the selection rule above.
     fn probe(&self) -> Option<CudaDevice>;
 }
 
@@ -144,9 +153,35 @@ impl CudaProbe for NvidiaSmiProbe {
             return None;
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        let line = text.lines().find(|line| !line.trim().is_empty())?;
-        parse_nvidia_smi_line(line)
+        let devices: Vec<CudaDevice> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(parse_nvidia_smi_line)
+            .collect();
+        select_device(devices)
     }
+}
+
+/// Whether one device passes both gates of [`ensure_cuda_libraries`].
+fn passes_gate(device: &CudaDevice) -> bool {
+    driver_meets_minimum(&device.driver_version)
+        && device
+            .compute_capability
+            .is_some_and(|cc| SUPPORTED_COMPUTE_CAPABILITIES.contains(&cc))
+}
+
+/// Pick the probe result for several devices. The first device that
+/// passes the gate wins. When none passes, the first device wins, so
+/// the caller reports that device reason.
+fn select_device(devices: Vec<CudaDevice>) -> Option<CudaDevice> {
+    let mut iter = devices.into_iter();
+    let first = iter.next()?;
+    for device in iter.by_ref() {
+        if passes_gate(&device) {
+            return Some(device);
+        }
+    }
+    Some(first)
 }
 
 /// Parse one `nvidia-smi` CSV line into a device. Field order matches
@@ -277,6 +312,9 @@ pub struct DownloadPlan {
     pub tag: String,
     /// The pinned archives.
     pub archives: Vec<PinnedArchive>,
+    /// How long a download may go without a new byte before it fails.
+    /// An attempt that adds bytes restarts this span. Tests lower it.
+    pub stall_limit: std::time::Duration,
 }
 
 /// The production pin set for this platform.
@@ -342,6 +380,7 @@ pub fn default_plan() -> DownloadPlan {
     ];
     DownloadPlan {
         tag: "v1.31.1-cuda12".to_string(),
+        stall_limit: std::time::Duration::from_secs(60),
         archives: pinned
             .into_iter()
             .map(
@@ -373,6 +412,7 @@ pub fn default_plan() -> DownloadPlan {
 pub fn default_plan() -> DownloadPlan {
     DownloadPlan {
         tag: "v1.31.1-cuda12".to_string(),
+        stall_limit: std::time::Duration::from_secs(60),
         archives: Vec::new(),
     }
 }
@@ -595,13 +635,78 @@ fn check_disk_space(free: Option<u64>, needed: u64) -> Result<(), CudaDownloadEr
     }
 }
 
-/// The bytes a full download and extraction need together.
-fn needed_space(plan: &DownloadPlan) -> u64 {
+/// The bytes a download and extraction still need together.
+///
+/// Kept archive bytes in `downloads` count as already present. A user
+/// with most of an archive downloaded does not need the full archive
+/// size again.
+fn needed_space(plan: &DownloadPlan, downloads: &Path) -> u64 {
     plan.archives.iter().fold(0u64, |total, archive| {
+        let kept = file_len(&downloads.join(&archive.file_name)).min(archive.size);
         total
-            .saturating_add(archive.size)
+            .saturating_add(archive.size - kept)
             .saturating_add(archive.extracted_size)
     })
+}
+
+/// Delete the downloads folders of other tags.
+///
+/// A pin change renames the tag. The partial files of the old tag would
+/// otherwise stay forever, up to the full download size. This runs only
+/// while the lock of the current tag is held. It deletes only a direct
+/// child folder of `cache/downloads`, never a path outside that folder.
+/// It skips the current tag. It skips a folder whose lock another
+/// process holds.
+fn clean_stale_downloads(cache_dir: &Path, current_tag: &str) {
+    use fs2::FileExt;
+    let root = cache_dir.join("downloads");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return;
+    };
+    let Ok(root_canon) = fs::canonicalize(&root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_name() == current_tag || !path.is_dir() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon.parent() != Some(root_canon.as_path()) {
+            continue;
+        }
+        let lock_path = path.join(".lock");
+        let Ok(lock_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            continue;
+        };
+        if lock_file.try_lock_exclusive().is_err() {
+            continue;
+        }
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if sub.file_name() == ".lock" {
+                    continue;
+                }
+                if sub_path.is_dir() {
+                    let _ = fs::remove_dir_all(&sub_path);
+                } else {
+                    let _ = fs::remove_file(&sub_path);
+                }
+            }
+        }
+        drop(lock_file);
+        let _ = fs::remove_file(&lock_path);
+        let _ = fs::remove_dir(&path);
+    }
 }
 
 /// An exclusive lock on the downloads folder of one cache.
@@ -681,11 +786,12 @@ pub fn ensure_cuda_libraries_with_plan(
             lib_dir: tag_dir.join("lib"),
         });
     }
-    check_disk_space(free_space(cache_dir), needed_space(plan))?;
-    fs::create_dir_all(cache_dir)?;
     let downloads = download_dir(cache_dir, &plan.tag);
+    check_disk_space(free_space(cache_dir), needed_space(plan, &downloads))?;
+    fs::create_dir_all(cache_dir)?;
     fs::create_dir_all(&downloads)?;
     let _lock = DownloadLock::acquire(&downloads)?;
+    clean_stale_downloads(cache_dir, &plan.tag);
     let staging = StagingFolder::new(cache_dir, &plan.tag);
     let result = install_into_staging(&staging.path, &downloads, plan, cancel, progress);
     if result.is_ok() {
@@ -751,7 +857,7 @@ fn install_into_staging(
     let lib_dir = content.join("lib");
     fs::create_dir_all(&lib_dir)?;
     #[cfg(windows)]
-    let agent = download_agent();
+    let agent = download_agent(plan);
     for (index, archive) in plan.archives.iter().enumerate() {
         #[cfg(windows)]
         let digest = download_archive(&agent, archive, index, plan, downloads, cancel, progress)?;
@@ -803,12 +909,15 @@ fn install_into_staging(
     Ok(())
 }
 
-/// The download attempts per archive. A dropped connection retries.
-/// The count stays small and fixed.
-const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
-
-/// The pause between download attempts.
-const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+/// One failed download attempt.
+///
+/// `Retryable` carries the file length the attempt reached. A later
+/// attempt can resume from there. `Fatal` repeats will not fix. File
+/// errors and HTTP 4xx answers other than 429 and 416 are fatal.
+enum AttemptFail {
+    Retryable(CudaDownloadError, u64),
+    Fatal(CudaDownloadError),
+}
 
 /// Download one archive into `downloads`, with resume and retries.
 ///
@@ -816,6 +925,12 @@ const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 /// restarts the file. A 416 answer deletes the kept bytes and restarts.
 /// A body larger than the pin stops at once. The returned digest covers
 /// the whole file, kept prefix included.
+///
+/// Retries follow `plan.stall_limit`. An attempt that leaves more bytes
+/// than every attempt before it resets the span. Without a new byte,
+/// attempts keep trying with a growing pause until the span since the
+/// last new byte runs out. The pause sleeps in slices, so a cancel ends
+/// each wait within a few hundred milliseconds.
 #[cfg(windows)]
 fn download_archive(
     agent: &ureq::Agent,
@@ -827,26 +942,64 @@ fn download_archive(
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<String, CudaDownloadError> {
     let target = downloads.join(&archive.file_name);
-    let mut attempt = 0usize;
+    let mut high_water = file_len(&target);
+    let mut last_byte_at = std::time::Instant::now();
+    let mut failures_without_progress: u32 = 0;
     loop {
-        attempt += 1;
         match download_attempt(agent, archive, index, plan, &target, cancel, progress) {
-            Ok(digest) => return Ok(digest),
-            Err(CudaDownloadError::Cancelled) => return Err(CudaDownloadError::Cancelled),
-            Err(error @ CudaDownloadError::SizeMismatch { .. }) => return Err(error),
-            Err(error) => {
-                if attempt >= MAX_DOWNLOAD_ATTEMPTS {
+            Ok((digest, _written)) => return Ok(digest),
+            Err(AttemptFail::Fatal(error)) => return Err(error),
+            Err(AttemptFail::Retryable(error, _written)) => {
+                check_cancel(cancel)?;
+                let now_len = file_len(&target);
+                if now_len > high_water {
+                    high_water = now_len;
+                    last_byte_at = std::time::Instant::now();
+                    failures_without_progress = 0;
+                } else {
+                    failures_without_progress = failures_without_progress.saturating_add(1);
+                }
+                let deadline = last_byte_at + plan.stall_limit;
+                let now = std::time::Instant::now();
+                if now >= deadline {
                     return Err(error);
                 }
-                check_cancel(cancel)?;
-                std::thread::sleep(RETRY_PAUSE);
-                check_cancel(cancel)?;
+                let pause_ms = 250u64
+                    .checked_shl(failures_without_progress.min(4))
+                    .unwrap_or(4000)
+                    .min(4000);
+                let pause = std::time::Duration::from_millis(pause_ms).min(deadline - now);
+                sleep_sliced(pause, cancel)?;
             }
         }
     }
 }
 
+/// Sleep in short slices. A cancel ends the wait at once.
+fn sleep_sliced(pause: std::time::Duration, cancel: &AtomicBool) -> Result<(), CudaDownloadError> {
+    let deadline = std::time::Instant::now() + pause;
+    loop {
+        check_cancel(cancel)?;
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        let slice = (deadline - now).min(std::time::Duration::from_millis(100));
+        std::thread::sleep(slice);
+    }
+}
+
+/// Parse a `Content-Range` header of the form `bytes <start>-<end>/<total>`.
+/// The pair is (start, total). A `*` total or a malformed value gives `None`.
+fn parse_content_range(header: &str) -> Option<(u64, u64)> {
+    let range = header.trim().strip_prefix("bytes ")?.trim();
+    let (first_last, total) = range.split_once('/')?;
+    let (start, _end) = first_last.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()?))
+}
+
 /// One download attempt for one archive. See [`download_archive`].
+/// The returned count is the bytes this attempt wrote.
 #[cfg(windows)]
 fn download_attempt(
     agent: &ureq::Agent,
@@ -856,11 +1009,17 @@ fn download_attempt(
     target: &Path,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
-) -> Result<String, CudaDownloadError> {
-    check_cancel(cancel)?;
+) -> Result<(String, u64), AttemptFail> {
+    fn fatal(error: CudaDownloadError) -> AttemptFail {
+        AttemptFail::Fatal(error)
+    }
+    fn io_fatal(error: io::Error) -> AttemptFail {
+        AttemptFail::Fatal(CudaDownloadError::Io(error.to_string()))
+    }
+    check_cancel(cancel).map_err(fatal)?;
     let mut have = file_len(target);
     if have > archive.size {
-        fs::remove_file(target)?;
+        fs::remove_file(target).map_err(io_fatal)?;
         have = 0;
     }
     if have == archive.size && have > 0 {
@@ -872,12 +1031,13 @@ fn download_attempt(
             have,
             archive.size,
         );
-        check_cancel(cancel)?;
-        return hash_file(target, cancel);
+        check_cancel(cancel).map_err(fatal)?;
+        let digest = hash_file(target, cancel).map_err(fatal)?;
+        return Ok((digest, 0));
     }
     let mut hasher = Sha256::new();
     if have > 0 {
-        hash_prefix(target, &mut hasher, cancel)?;
+        hash_prefix(target, &mut hasher, cancel).map_err(fatal)?;
     }
     report(
         progress,
@@ -887,7 +1047,7 @@ fn download_attempt(
         have,
         archive.size,
     );
-    check_cancel(cancel)?;
+    check_cancel(cancel).map_err(fatal)?;
     loop {
         let mut request = agent.get(&archive.url);
         if have > 0 {
@@ -897,24 +1057,35 @@ fn download_attempt(
             Ok(response) => response,
             // ureq reports a 416 answer as an error, not a response.
             Err(ureq::Error::StatusCode(416)) if have > 0 => {
-                fs::remove_file(target)?;
+                fs::remove_file(target).map_err(io_fatal)?;
                 have = 0;
                 hasher = Sha256::new();
                 continue;
             }
-            Err(error) => {
-                check_cancel(cancel)?;
-                return Err(CudaDownloadError::Download(format!(
-                    "{}: {error}",
+            Err(ureq::Error::StatusCode(code)) => {
+                check_cancel(cancel).map_err(fatal)?;
+                let error = CudaDownloadError::Download(format!(
+                    "{}: http status {code}",
                     archive.file_name
-                )));
+                ));
+                if code == 429 || code >= 500 {
+                    return Err(AttemptFail::Retryable(error, 0));
+                }
+                return Err(AttemptFail::Fatal(error));
+            }
+            Err(error) => {
+                check_cancel(cancel).map_err(fatal)?;
+                return Err(AttemptFail::Retryable(
+                    CudaDownloadError::Download(format!("{}: {error}", archive.file_name)),
+                    0,
+                ));
             }
         };
         match response.status().as_u16() {
             200 => {
                 // The server ignored the range. The body starts at byte
                 // zero, so the kept prefix and its hash do not count.
-                let file = std::fs::File::create(target)?;
+                let file = std::fs::File::create(target).map_err(io_fatal)?;
                 return stream_body(
                     &mut response,
                     file,
@@ -929,10 +1100,27 @@ fn download_attempt(
                 );
             }
             206 => {
+                if have > 0 {
+                    let range_ok = response
+                        .headers()
+                        .get("Content-Range")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(parse_content_range)
+                        .is_some_and(|(start, total)| start == have && total == archive.size);
+                    if !range_ok {
+                        // A wrong offset would waste the whole archive
+                        // at the hash. Drop the kept bytes and restart.
+                        fs::remove_file(target).map_err(io_fatal)?;
+                        have = 0;
+                        hasher = Sha256::new();
+                        continue;
+                    }
+                }
                 let file = std::fs::OpenOptions::new()
                     .append(true)
                     .truncate(false)
-                    .open(target)?;
+                    .open(target)
+                    .map_err(io_fatal)?;
                 return stream_body(
                     &mut response,
                     file,
@@ -949,17 +1137,21 @@ fn download_attempt(
             416 => {
                 // Unreachable. ureq reports 416 as an error. The call
                 // error arm above restarts the archive instead.
-                return Err(CudaDownloadError::Download(format!(
+                return Err(AttemptFail::Fatal(CudaDownloadError::Download(format!(
                     "{}: http status 416",
                     archive.file_name
-                )));
+                ))));
             }
             status => {
-                check_cancel(cancel)?;
-                return Err(CudaDownloadError::Download(format!(
+                check_cancel(cancel).map_err(fatal)?;
+                let error = CudaDownloadError::Download(format!(
                     "{}: http status {status}",
                     archive.file_name
-                )));
+                ));
+                if status == 429 || status >= 500 {
+                    return Err(AttemptFail::Retryable(error, 0));
+                }
+                return Err(AttemptFail::Fatal(error));
             }
         }
     }
@@ -980,7 +1172,7 @@ fn stream_body(
     mut hasher: Sha256,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
-) -> Result<String, CudaDownloadError> {
+) -> Result<(String, u64), AttemptFail> {
     let mut reader = response.body_mut().as_reader();
     let mut buf = [0u8; 64 * 1024];
     let mut done = start;
@@ -988,17 +1180,18 @@ fn stream_body(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(read) => {
-                file.write_all(&buf[..read])?;
+                file.write_all(&buf[..read])
+                    .map_err(|e| AttemptFail::Fatal(CudaDownloadError::Io(e.to_string())))?;
                 hasher.update(&buf[..read]);
                 done += read as u64;
                 if done > archive.size {
                     drop(file);
                     let _ = fs::remove_file(target);
-                    return Err(CudaDownloadError::SizeMismatch {
+                    return Err(AttemptFail::Fatal(CudaDownloadError::SizeMismatch {
                         file_name: archive.file_name.clone(),
                         expected: archive.size,
                         got: done,
-                    });
+                    }));
                 }
                 report(
                     progress,
@@ -1008,27 +1201,31 @@ fn stream_body(
                     done,
                     archive.size,
                 );
-                check_cancel(cancel)?;
+                check_cancel(cancel).map_err(AttemptFail::Fatal)?;
             }
             Err(error) => {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(CudaDownloadError::Cancelled);
+                    return Err(AttemptFail::Fatal(CudaDownloadError::Cancelled));
                 }
-                return Err(CudaDownloadError::Download(format!(
-                    "{}: {error}",
-                    archive.file_name
-                )));
+                return Err(AttemptFail::Retryable(
+                    CudaDownloadError::Download(format!("{}: {error}", archive.file_name)),
+                    done - start,
+                ));
             }
         }
     }
-    file.flush()?;
+    file.flush()
+        .map_err(|e| AttemptFail::Fatal(CudaDownloadError::Io(e.to_string())))?;
     if done != archive.size {
-        return Err(CudaDownloadError::Download(format!(
-            "{}: connection ended at {done} of {} bytes",
-            archive.file_name, archive.size
-        )));
+        return Err(AttemptFail::Retryable(
+            CudaDownloadError::Download(format!(
+                "{}: connection ended at {done} of {} bytes",
+                archive.file_name, archive.size
+            )),
+            done - start,
+        ));
     }
-    Ok(hex_digest(&hasher.finalize()))
+    Ok((hex_digest(&hasher.finalize()), done - start))
 }
 
 /// The length of a file, or 0 when it does not exist.
@@ -1072,21 +1269,32 @@ fn hash_into(
 }
 
 /// Build the download client. Native TLS with the operating system root
-/// store. A read stalls out after 3 seconds without bytes. A response
-/// takes at most 10 seconds to start. The stall timeout only bounds
-/// silence. It does not bound the total download time.
+/// store. A response takes at most 10 seconds to start. A read stalls
+/// out after 3 seconds without bytes. A shorter `stall_limit` in the
+/// plan lowers both bounds. The stall timeout only bounds silence. It
+/// does not bound the total download time.
 #[cfg(windows)]
-fn download_agent() -> ureq::Agent {
+fn download_agent(plan: &DownloadPlan) -> ureq::Agent {
     let tls_config = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
+    let recv_response = if plan.stall_limit.is_zero() {
+        std::time::Duration::from_secs(10)
+    } else {
+        plan.stall_limit.min(std::time::Duration::from_secs(10))
+    };
+    let per_read = if plan.stall_limit.is_zero() {
+        std::time::Duration::from_secs(3)
+    } else {
+        plan.stall_limit.min(std::time::Duration::from_secs(3))
+    };
     ureq::Agent::config_builder()
         .tls_config(tls_config)
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_resolve(Some(std::time::Duration::from_secs(10)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(10)))
-        .timeout_per_read(Some(std::time::Duration::from_secs(3)))
+        .timeout_recv_response(Some(recv_response))
+        .timeout_per_read(Some(per_read))
         .build()
         .into()
 }
@@ -1303,6 +1511,7 @@ mod tests {
     fn marker_text_names_every_archive() {
         let plan = DownloadPlan {
             tag: "t".to_string(),
+            stall_limit: std::time::Duration::from_secs(60),
             archives: vec![PinnedArchive {
                 component: "c".to_string(),
                 file_name: "a.zip".to_string(),
@@ -1333,6 +1542,64 @@ mod tests {
         assert!(!driver_meets_minimum("520.00"));
         assert!(!driver_meets_minimum("528.32"));
         assert!(!driver_meets_minimum("unknown"));
+    }
+
+    #[test]
+    fn select_device_takes_the_first_passing_or_the_first() {
+        let device = |name: &str, driver: &str, cc: Option<(u32, u32)>| CudaDevice {
+            name: name.to_string(),
+            driver_version: driver.to_string(),
+            compute_capability: cc,
+            free_memory_bytes: None,
+        };
+        let old = device("Old", "520.00", Some((6, 1)));
+        let good = device("Good", "576.57", Some((8, 6)));
+        assert_eq!(
+            select_device(vec![old.clone(), good.clone()]),
+            Some(good.clone())
+        );
+        assert_eq!(select_device(vec![old.clone()]), Some(old));
+        assert_eq!(select_device(vec![]), None);
+    }
+
+    #[test]
+    fn content_range_parses_start_and_total() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/3521238"),
+            Some((100, 3521238))
+        );
+        assert_eq!(parse_content_range("bytes */3521238"), None);
+        assert_eq!(parse_content_range("bytes 100-199/*"), None);
+        assert_eq!(parse_content_range("nonsense"), None);
+    }
+
+    #[test]
+    fn needed_space_subtracts_kept_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "melomae-needed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("create the downloads folder");
+        fs::write(dir.join("a.zip"), vec![0u8; 400]).expect("write kept bytes");
+        let plan = DownloadPlan {
+            tag: "t".to_string(),
+            stall_limit: std::time::Duration::from_secs(60),
+            archives: vec![PinnedArchive {
+                component: "c".to_string(),
+                file_name: "a.zip".to_string(),
+                url: "https://example.invalid/a.zip".to_string(),
+                sha256: "ab".to_string(),
+                size: 1000,
+                extracted_size: 300,
+            }],
+        };
+        // 1000 - 400 kept + 300 extracted.
+        assert_eq!(needed_space(&plan, &dir), 900);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
