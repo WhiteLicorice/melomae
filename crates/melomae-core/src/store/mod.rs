@@ -646,36 +646,32 @@ impl Store {
     }
 }
 
-/// Runs every migration above the stored version, one time each.
+/// Runs every migration above the stored version, one time each, in one transaction.
 ///
 /// Each block is guarded by its own version, so a later migration 2 does not
 /// replay migration 1. A caller rejects a version above `SCHEMA_VERSION`
-/// before this runs.
+/// before this runs. One transaction holds the whole chain and commits once.
+/// A failure at any step rolls the whole chain back. The stored version takes
+/// part in the transaction, so a failed chain keeps the version it started at.
 fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
+    if from >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let transaction = connection.transaction()?;
     if from < 1 {
-        let transaction = connection.transaction()?;
         transaction.execute_batch(MIGRATION_1)?;
-        transaction.execute_batch("PRAGMA user_version = 1;")?;
-        transaction.commit()?;
     }
     if from < 2 {
-        let transaction = connection.transaction()?;
         transaction.execute_batch(MIGRATION_2)?;
-        transaction.execute_batch("PRAGMA user_version = 2;")?;
-        transaction.commit()?;
     }
     if from < 3 {
-        let transaction = connection.transaction()?;
         transaction.execute_batch(MIGRATION_3)?;
-        transaction.execute_batch("PRAGMA user_version = 3;")?;
-        transaction.commit()?;
     }
     if from < 4 {
-        let transaction = connection.transaction()?;
         transaction.execute_batch(MIGRATION_4)?;
-        transaction.execute_batch("PRAGMA user_version = 4;")?;
-        transaction.commit()?;
     }
+    transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    transaction.commit()?;
     Ok(())
 }
 
