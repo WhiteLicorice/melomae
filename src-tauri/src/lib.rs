@@ -1,14 +1,321 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+//! The Tauri app (ticket 18): commands, events, and packaging only.
+//!
+//! All logic lives in [`bridge`], a plain Rust module with no Tauri type.
+//! This file wires those functions to Tauri commands and Channels. Slow
+//! commands run on blocking threads so the main thread never waits for a
+//! scan, a batch, a download, recovery, or a model hash.
+
+pub mod bridge;
+
+use std::sync::Arc;
+
+use tauri::ipc::Channel;
+use tauri::State;
+
+use bridge::{
+    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError,
+    CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView,
+    RetryAck, ScanAck, SettingsView, TriageView,
+};
+
+/// The managed bridge service. One instance serves every window.
+pub struct AppBridge(pub Arc<BridgeService>);
+
+/// Forwards bridge envelopes to one Tauri Channel.
+struct ChannelSink {
+    channel: Channel<Envelope>,
+}
+
+impl EventSink for ChannelSink {
+    fn send(&self, event: Envelope) {
+        let _ = self.channel.send(event);
+    }
+}
+
+fn channel_sink(channel: Channel<Envelope>) -> Arc<dyn EventSink> {
+    Arc::new(ChannelSink { channel })
+}
+
+/// Read the full app state. Runs off the main thread because the first
+/// read runs recovery and hashes the model file.
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+async fn get_app_state(state: State<'_, AppBridge>) -> Result<AppStateView, CommandError> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.get_app_state())
+        .await
+        .map_err(|error| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("state task failed: {error}"),
+            )
+        })?
+}
+
+/// Every job row in insertion order.
+#[tauri::command]
+fn list_jobs(state: State<'_, AppBridge>) -> Result<Vec<JobView>, CommandError> {
+    state.0.list_jobs()
+}
+
+/// Every triage row in insertion order.
+#[tauri::command]
+fn list_triage_items(state: State<'_, AppBridge>) -> Result<Vec<TriageView>, CommandError> {
+    state.0.list_triage_items()
+}
+
+/// One newest-first history page.
+#[tauri::command]
+fn list_history(
+    state: State<'_, AppBridge>,
+    limit: i64,
+    offset: i64,
+) -> Result<HistoryPageView, CommandError> {
+    state.0.list_history(limit, offset)
+}
+
+/// Read the saved settings with defaults.
+#[tauri::command]
+fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, CommandError> {
+    state.0.get_settings()
+}
+
+/// Write settings from a JSON object. Unknown keys and bad values fail
+/// with a typed `invalid_settings` error in the bridge.
+#[tauri::command]
+fn set_settings(
+    state: State<'_, AppBridge>,
+    patch: serde_json::Map<String, serde_json::Value>,
+) -> Result<SettingsView, CommandError> {
+    state.0.set_settings(&patch)
+}
+
+/// Check one output folder without saving it.
+#[tauri::command]
+async fn validate_output_folder(
+    state: State<'_, AppBridge>,
+    path: String,
+) -> Result<OutputFolderView, CommandError> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.validate_output_folder(&path))
+        .await
+        .map_err(|error| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("folder check task failed: {error}"),
+            )
+        })?
+}
+
+/// Start a triage scan on a worker thread. Progress arrives on the Channel.
+#[tauri::command]
+fn start_scan(
+    state: State<'_, AppBridge>,
+    roots: Vec<String>,
+    on_event: Channel<Envelope>,
+) -> Result<ScanAck, CommandError> {
+    let service = state.0.clone();
+    service.start_scan(roots, channel_sink(on_event))
+}
+
+/// Cancel the running scan.
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    state.0.cancel_scan()
+}
+
+/// Attach a new Channel to the running scan after a page reload. Returns
+/// the running attempt ID, or null when no scan runs.
+#[tauri::command]
+fn attach_scan(
+    state: State<'_, AppBridge>,
+    on_event: Channel<Envelope>,
+) -> Result<Option<i64>, CommandError> {
+    state.0.attach_scan(channel_sink(on_event))
+}
+
+/// Plan a batch with no job row written. Runs off the main thread because
+/// planning resolves path spellings on disk.
+#[tauri::command]
+async fn preview_batch(
+    state: State<'_, AppBridge>,
+    items: Vec<BatchItemInput>,
+) -> Result<BatchPreviewView, CommandError> {
+    let service = state.0.clone();
+    tauri::async_runtime::spawn_blocking(move || service.preview_batch(&items))
+        .await
+        .map_err(|error| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("preview task failed: {error}"),
+            )
+        })?
+}
+
+/// Start a batch on a worker thread. One batch runs at a time. Progress
+/// arrives on the Channel.
+#[tauri::command]
+fn start_batch(
+    state: State<'_, AppBridge>,
+    items: Vec<BatchItemInput>,
+    on_event: Channel<Envelope>,
+) -> Result<BatchAck, CommandError> {
+    let service = state.0.clone();
+    service.start_batch(items, channel_sink(on_event))
+}
+
+/// Resume the pending (queued) jobs.
+#[tauri::command]
+fn resume_batch(
+    state: State<'_, AppBridge>,
+    on_event: Channel<Envelope>,
+) -> Result<BatchAck, CommandError> {
+    let service = state.0.clone();
+    service.resume_batch(channel_sink(on_event))
+}
+
+/// Retry one failed or cancelled job as a new job row.
+#[tauri::command]
+fn retry_job(
+    state: State<'_, AppBridge>,
+    job_id: i64,
+    on_event: Channel<Envelope>,
+) -> Result<RetryAck, CommandError> {
+    let service = state.0.clone();
+    service.retry_job(job_id, channel_sink(on_event))
+}
+
+/// Cancel one running job.
+#[tauri::command]
+fn cancel_job(state: State<'_, AppBridge>, job_id: i64) -> Result<(), CommandError> {
+    state.0.cancel_job(job_id)
+}
+
+/// Cancel the whole running batch.
+#[tauri::command]
+fn cancel_batch(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    state.0.cancel_batch()
+}
+
+/// Attach a new Channel to the running batch after a page reload.
+#[tauri::command]
+fn attach_batch(
+    state: State<'_, AppBridge>,
+    on_event: Channel<Envelope>,
+) -> Result<Option<i64>, CommandError> {
+    state.0.attach_batch(channel_sink(on_event))
+}
+
+/// Read the CUDA consent, agreements, and installed state.
+#[tauri::command]
+fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, CommandError> {
+    state.0.get_cuda_state()
+}
+
+/// Record the CUDA consent choice. Decline means the CPU.
+#[tauri::command]
+fn set_cuda_consent(
+    state: State<'_, AppBridge>,
+    accepted: bool,
+) -> Result<CudaView, CommandError> {
+    state.0.set_cuda_consent(accepted)
+}
+
+/// Start the CUDA download on a worker thread. No download starts before
+/// the stored acceptance.
+#[tauri::command]
+fn start_cuda_download(
+    state: State<'_, AppBridge>,
+    on_event: Channel<Envelope>,
+) -> Result<CudaAck, CommandError> {
+    let service = state.0.clone();
+    service.start_cuda_download(channel_sink(on_event))
+}
+
+/// Cancel the running CUDA download.
+#[tauri::command]
+fn cancel_cuda_download(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    state.0.cancel_cuda_download()
+}
+
+/// Attach a new Channel to the running download after a page reload.
+#[tauri::command]
+fn attach_cuda_download(
+    state: State<'_, AppBridge>,
+    on_event: Channel<Envelope>,
+) -> Result<Option<i64>, CommandError> {
+    state.0.attach_cuda_download(channel_sink(on_event))
+}
+
+/// The Specta builder with every command. The export binary and the app
+/// share this one list, so the generated bindings cannot drift from the
+/// registered handler.
+pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
+    tauri_specta::Builder::<R>::new().dangerously_cast_bigints_to_number().commands(tauri_specta::collect_commands![
+        get_app_state,
+        list_jobs,
+        list_triage_items,
+        list_history,
+        get_settings,
+        set_settings,
+        validate_output_folder,
+        start_scan,
+        cancel_scan,
+        attach_scan,
+        preview_batch,
+        start_batch,
+        resume_batch,
+        retry_job,
+        cancel_job,
+        cancel_batch,
+        attach_batch,
+        get_cuda_state,
+        set_cuda_consent,
+        start_cuda_download,
+        cancel_cuda_download,
+        attach_cuda_download
+    ])
+}
+
+/// The TypeScript export settings. Integers export as JavaScript numbers
+/// by `dangerously_cast_bigints_to_number` on the builder:
+/// every ID and byte count here stays exact under 2^53.
+pub fn typescript_config() -> specta_typescript::Typescript {
+    specta_typescript::Typescript::default()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let builder = specta_builder::<tauri::Wry>();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .setup(|app| {
+            use tauri::Manager;
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+            std::fs::create_dir_all(&data_dir)?;
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
+            std::fs::create_dir_all(&cache_dir)?;
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
+                .unwrap_or_default();
+            let service = Arc::new(
+                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir).map_err(
+                    |error| -> Box<dyn std::error::Error> { Box::new(error) },
+                )?,
+            );
+            app.manage(AppBridge(service.clone()));
+            std::thread::spawn(move || {
+                let _ = service.ensure_recovery();
+            });
+            Ok(())
+        })
+        .invoke_handler(builder.invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
