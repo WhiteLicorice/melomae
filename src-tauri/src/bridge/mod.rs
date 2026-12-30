@@ -2714,4 +2714,19 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn empty_batch_is_refused_in_start_and_preview() {
+        let (work, _input_dir, output_dir) = setup_batch_workspace("empty-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let error = service
+            .preview_batch(&[])
+            .expect_err("empty preview refused");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        let error = service
+            .start_batch(vec![], Arc::new(CollectSink::default()))
+            .expect_err("empty start refused");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
 }
