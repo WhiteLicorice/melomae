@@ -31,6 +31,7 @@ Give the user the main screen: add files or folders, review the triage verdicts,
 10. Settle the drop path before the screen is built. Tauri 2 may intercept an OS file drop, so an HTML5 `drop` handler may never fire. This is inferred and not confirmed. Read the current Tauri documentation, pick the Tauri drag-drop event or the HTML5 path, and record the pick. The picker stays reachable from the keyboard.
 11. The batch report has a cancelled count, next to the restored, skipped, and failed counts. Amend SRS §9.5 (`docs/melomae-srs.md:97`) in the same change so that it names the cancelled files.
 12. Build one table. Do not build the Sources pane, the drawer, or the sort (backlog B-052).
+13. Core part in lane K. `scan_roots` at `crates/melomae-core/src/triage/mod.rs` takes a `ScanProgress` callback and a cancel flag. It marks a cancelled scan in its report. This item covers the core only. The screen work stays in this task.
 
 `tasks/ux/interface-proposal.md` section 3.2 proposes the layout, the labels, and the cutoff meter. Read its MVP ruling first. The ruling wins over the section.
 
