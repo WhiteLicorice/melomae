@@ -84,6 +84,8 @@ enum Reply {
     StatusThenFull(u16, Vec<u8>, Arc<AtomicBool>),
     /// Answer a range request with a wrong Content-Range start.
     WrongRange(Vec<u8>),
+    /// Always answer 206, with or without a range request.
+    Always206(Vec<u8>),
 }
 
 /// A one-connection-at-a-time HTTP server on `127.0.0.1`.
@@ -338,6 +340,14 @@ fn serve_one(
                         .as_bytes(),
                 );
             }
+            let _ = stream.flush();
+        }
+        Some(Reply::Always206(body)) => {
+            let start = range_start(&range_header);
+            let rest = &body[start.min(body.len())..];
+            let mut response = format!("HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n", rest.len(), body.len().saturating_sub(1), body.len()).into_bytes();
+            response.extend_from_slice(rest);
+            let _ = stream.write_all(&response);
             let _ = stream.flush();
         }
         Some(Reply::WrongRange(body)) => {
@@ -910,14 +920,33 @@ fn agreements_name_each_nvidia_agreement_with_a_link() {
         );
     }
     assert!(
-        list.iter()
-            .any(|a| a.url.contains("docs.nvidia.com/cuda/eula")),
-        "the CUDA agreement link must be present"
+        list.iter().any(|a| a.component.contains("cuRAND")),
+        "the cuRAND agreement must be named"
+    );
+    assert!(
+        list.iter().any(|a| a.component.contains("cuBLAS")),
+        "the cuBLAS agreement must be named"
+    );
+    assert!(
+        list.iter().any(|a| a.component.contains("cuFFT")),
+        "the cuFFT agreement must be named"
     );
     assert!(
         list.iter().any(|a| a.agreement.contains("cuDNN")),
         "the cuDNN agreement must be named"
     );
+    for agreement in list {
+        assert!(
+            agreement.url.contains("developer.download.nvidia.com"),
+            "agreement links must name the manifest text: {}",
+            agreement.url
+        );
+        assert!(
+            agreement.agreement.contains("2024") || agreement.agreement.contains("2022"),
+            "the agreement name must show its date: {}",
+            agreement.agreement
+        );
+    }
 }
 
 /// Run `ensure` on a thread that sets the cancel flag after a delay.
@@ -1186,7 +1215,42 @@ fn cancel_mid_extract_of_a_large_member_leaves_no_library_set() {
     let server = full_server(&archives);
     let plan = plan_for(&server.base_url, &archives);
     let cache = TempCache::new("cancel-mid-extract");
-    let (result, _elapsed) = run_with_delayed_cancel(cache.path().to_path_buf(), plan, 100);
+    // Cancel from a thread that watches the staging library file. The
+    // flag lands while the copy runs, not during the download.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let watch_cancel = Arc::clone(&cancel);
+    let watch_dir = download_dir(cache.path(), "test-v1");
+    let watcher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Ok(tags) = fs::read_dir(&watch_dir) {
+                for tag in tags.flatten() {
+                    // Any child folder that holds a content folder.
+                    let candidate = tag.path().join("content/lib/cudart64_12.dll");
+                    if let Ok(meta) = fs::metadata(&candidate) {
+                        if meta.len() > 1024 * 1024 {
+                            watch_cancel.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    });
+    let probe = gpu_present();
+    let result = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &probe,
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    let _ = watcher.join();
     let error = result.expect_err("a mid-extract cancel must fail");
     assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
     assert_no_partial_set(cache.path());
@@ -1204,7 +1268,8 @@ fn cuts_with_bytes_each_time_eventually_succeed() {
         Reply::CutNTimes(archives[0].1.clone(), Arc::new(AtomicUsize::new(10))),
     );
     let server = LocalServer::start(routes);
-    let plan = plan_for(&server.base_url, &archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.stall_limit = std::time::Duration::from_secs(2);
     let cache = TempCache::new("ten-cuts");
     let cancel = AtomicBool::new(false);
     let outcome = ensure_cuda_libraries_with_plan(
@@ -1429,6 +1494,241 @@ fn stale_tag_downloads_are_cleaned_but_locked_ones_stay() {
     );
     release.store(true, Ordering::SeqCst);
     holder.join().expect("the lock holder thread");
+}
+
+#[test]
+fn blackwell_on_an_old_driver_reports_the_blackwell_minimum() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("blackwell-old");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_with("551.61", Some((12, 0))),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("an old Blackwell driver must report the CPU outcome");
+    assert!(
+        matches!(
+            outcome,
+            EnsureOutcome::UseCpu {
+                reason: UseCpuReason::DriverTooOld {
+                    minimum: "570.65",
+                    ..
+                }
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(server.hits(), 0, "no request may be made");
+}
+
+#[test]
+fn blackwell_on_the_new_driver_downloads() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("blackwell-new");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_with("570.65", Some((12, 0))),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a current Blackwell driver must download");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+}
+
+#[test]
+fn unsolicited_206_on_a_fresh_download_installs() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = archives
+        .iter()
+        .map(|(name, body)| (name.clone(), Reply::Always206(body.clone())))
+        .collect();
+    let _ = &mut routes;
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("always-206");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a 206 answer without a range request must install");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+}
+
+#[test]
+fn leftover_staging_is_swept_on_the_next_run() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives[1].sha256 = "0".repeat(64);
+    let cache = TempCache::new("staging-sweep");
+    let dir = download_dir(cache.path(), "test-v1");
+    let leftover = dir.join(".staging-old/junk.bin");
+    fs::create_dir_all(leftover.parent().expect("the parent")).expect("create leftover");
+    fs::write(&leftover, b"junk").expect("write leftover junk");
+    let cancel = AtomicBool::new(false);
+    let result = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    assert!(result.is_err(), "the wrong hash must fail the run");
+    assert!(
+        !leftover.parent().expect("the parent").exists(),
+        "the leftover staging folder must be swept at the start"
+    );
+}
+
+#[test]
+fn replace_installs_over_a_seeded_old_set() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("replace-old");
+    let old_lib = tag_dir(cache.path()).join("lib");
+    fs::create_dir_all(&old_lib).expect("create the old lib");
+    fs::write(tag_dir(cache.path()).join(".complete"), b"old\n").expect("old marker");
+    fs::write(old_lib.join("oldjunk.dll"), b"old").expect("old library");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the replace must install");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(
+        old_lib.join(RUNTIME_DLL).is_file(),
+        "the new runtime is in place"
+    );
+    assert!(
+        !old_lib.join("oldjunk.dll").exists(),
+        "the old junk is gone"
+    );
+    let trash_left: Vec<PathBuf> = fs::read_dir(cache.path())
+        .expect("read the cache")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".trash-"))
+        })
+        .collect();
+    assert!(trash_left.is_empty(), "trash leftovers: {trash_left:?}");
+}
+
+#[test]
+fn replace_with_a_loaded_library_in_the_old_set_installs() {
+    use melomae_core::inference::init_runtime;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository root");
+    let src_dir = root.join(".cache/onnxruntime/v1.31.1/onnxruntime-win-x64-1.31.1/lib");
+    if !src_dir.join("onnxruntime.dll").is_file() {
+        eprintln!("skip: the CPU runtime cache is absent");
+        return;
+    }
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("replace-loaded");
+    let old_lib = tag_dir(cache.path()).join("lib");
+    fs::create_dir_all(&old_lib).expect("create the old lib");
+    fs::write(tag_dir(cache.path()).join(".complete"), b"old\n").expect("old marker");
+    for name in ["onnxruntime.dll", "onnxruntime_providers_shared.dll"] {
+        fs::copy(src_dir.join(name), old_lib.join(name)).expect("copy the runtime");
+    }
+    init_runtime(&old_lib.join("onnxruntime.dll")).expect("load the old runtime");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the replace must install past a loaded library");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(
+        old_lib.join(RUNTIME_DLL).is_file(),
+        "the new runtime is in place"
+    );
+    let marker =
+        fs::read_to_string(tag_dir(cache.path()).join(".complete")).expect("read the new marker");
+    assert!(marker.contains("ort.zip"), "the new marker names the pins");
+}
+
+#[test]
+fn traversing_tag_and_file_names_are_rejected() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let base_plan = plan_for(&server.base_url, &archives);
+    for bad_tag in ["../x", "..", "", "a/b", "a\\b"] {
+        let mut plan = base_plan.clone();
+        plan.tag = bad_tag.to_string();
+        let cache = TempCache::new("bad-tag");
+        let cache_dir = cache.path().join("not-created");
+        let cancel = AtomicBool::new(false);
+        let error = ensure_cuda_libraries_with_plan(
+            &cache_dir,
+            CudaConsent::Accepted,
+            &gpu_present(),
+            &plan,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect_err("a traversing tag must be rejected");
+        assert!(
+            matches!(error, CudaDownloadError::Download(ref m) if m.contains("invalid CUDA plan name")),
+            "tag {bad_tag:?}: {error}"
+        );
+        assert!(!cache_dir.exists(), "no cache folder may be created");
+    }
+    for bad_name in ["../x.zip", "a/b.zip", "", "/abs.zip", "C:\\evil.zip"] {
+        let mut plan = base_plan.clone();
+        plan.archives[0].file_name = bad_name.to_string();
+        let cache = TempCache::new("bad-name");
+        let cache_dir = cache.path().join("not-created");
+        let cancel = AtomicBool::new(false);
+        let error = ensure_cuda_libraries_with_plan(
+            &cache_dir,
+            CudaConsent::Accepted,
+            &gpu_present(),
+            &plan,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect_err("a traversing file name must be rejected");
+        assert!(
+            matches!(error, CudaDownloadError::Download(_)),
+            "name {bad_name:?}: {error}"
+        );
+        assert!(!cache_dir.exists(), "no cache folder may be created");
+    }
+    assert_eq!(server.hits(), 0, "no request may be made");
 }
 
 /// Write the first `prefix` bytes of an archive into the downloads folder.
@@ -1701,6 +2001,67 @@ fn real_resume_from_partial() {
             "the downloads folder must be gone after the install"
         );
     }
+}
+
+/// Probe for fix round 3 point 7. Record whether Windows renames a
+/// folder that holds a loaded DLL. Always passes. The printed result
+/// goes into the lane report.
+#[test]
+#[ignore]
+fn probe_rename_folder_with_loaded_dll() {
+    use melomae_core::inference::init_runtime;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("the repository root");
+    let src_dir = root.join(".cache/onnxruntime/v1.31.1/onnxruntime-win-x64-1.31.1/lib");
+    let holder = TempCache::new("rename-probe");
+    let tag = holder.path().join("v1-tag");
+    let lib = tag.join("lib");
+    fs::create_dir_all(&lib).expect("create the probe lib folder");
+    for name in ["onnxruntime.dll", "onnxruntime_providers_shared.dll"] {
+        fs::copy(src_dir.join(name), lib.join(name)).expect("copy the runtime");
+    }
+    let dll = lib.join("onnxruntime.dll");
+    init_runtime(&dll).expect("load the copied runtime");
+    let sibling = holder.path().join("v1-tag-renamed");
+    let rename_result = fs::rename(&tag, &sibling);
+    eprintln!("PROBE rename loaded folder: {rename_result:?}");
+    let remove_result = fs::remove_dir_all(&sibling);
+    eprintln!("PROBE remove renamed folder: {remove_result:?}");
+    let remove_file_result = fs::remove_file(sibling.join("lib/onnxruntime.dll"));
+    eprintln!("PROBE remove loaded dll file: {remove_file_result:?}");
+}
+
+/// A finished install in the cache reads as ready. No download runs.
+/// Fix round 3: after the swap rewrite, the cache that the first real
+/// download filled must still be accepted as installed.
+#[test]
+#[ignore]
+fn real_installed_cache_is_accepted() {
+    let cache = real_cache();
+    let marker = cache.join("v1.31.1-cuda12/.complete");
+    let before = fs::read(&marker).expect("the finished marker");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries(
+        &cache,
+        CudaConsent::Accepted,
+        &NvidiaSmiProbe,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the finished cache must be accepted");
+    let lib_dir = match outcome {
+        EnsureOutcome::Ready { lib_dir } => lib_dir,
+        other => panic!("expected Ready, got {other:?}"),
+    };
+    assert_eq!(lib_dir, cache.join("v1.31.1-cuda12/lib"));
+    let after = fs::read(&marker).expect("the marker after");
+    assert_eq!(
+        before, after,
+        "the accepted run must not rewrite the install"
+    );
+    eprintln!("accepted installed cache: {}", lib_dir.display());
 }
 
 /// The cache folder for a real run, from `MELOMAE_CUDA_REAL_CACHE`.

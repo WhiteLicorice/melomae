@@ -164,7 +164,7 @@ impl CudaProbe for NvidiaSmiProbe {
 
 /// Whether one device passes both gates of [`ensure_cuda_libraries`].
 fn passes_gate(device: &CudaDevice) -> bool {
-    driver_meets_minimum(&device.driver_version)
+    driver_meets_minimum(&device.driver_version, device.compute_capability)
         && device
             .compute_capability
             .is_some_and(|cc| SUPPORTED_COMPUTE_CAPABILITIES.contains(&cc))
@@ -174,14 +174,16 @@ fn passes_gate(device: &CudaDevice) -> bool {
 /// passes the gate wins. When none passes, the first device wins, so
 /// the caller reports that device reason.
 fn select_device(devices: Vec<CudaDevice>) -> Option<CudaDevice> {
-    let mut iter = devices.into_iter();
-    let first = iter.next()?;
-    for device in iter.by_ref() {
+    let mut first: Option<CudaDevice> = None;
+    for device in devices {
+        if first.is_none() {
+            first = Some(device.clone());
+        }
         if passes_gate(&device) {
             return Some(device);
         }
     }
-    Some(first)
+    first
 }
 
 /// Parse one `nvidia-smi` CSV line into a device. Field order matches
@@ -224,9 +226,35 @@ fn parse_compute_capability(field: &str) -> Option<(u32, u32)> {
 /// downloaded runtime libraries.
 pub const MINIMUM_WINDOWS_DRIVER: &str = "528.33";
 
+/// The minimum Windows driver for the Blackwell generations in cuDNN
+/// 9.27 for CUDA 12.x.
+///
+/// The cuDNN v9.27.0 support matrix row for CUDA 12.x (checked
+/// 2026-12-30 at the URL in [`SUPPORTED_COMPUTE_CAPABILITIES`]) lists
+/// Windows driver `>=527.41` and compute capabilities 12.1, 12.0, 10.3,
+/// and 10.0 with footnote 3. Footnote 3 reads: "Requires CUDA >=12.8,
+/// Linux driver >=570.26, and Windows driver >=570.65."
+pub const MINIMUM_WINDOWS_DRIVER_BLACKWELL: &str = "570.65";
+
+/// The minimum Windows driver for one compute capability.
+///
+/// The Blackwell and Blackwell-Ultra capabilities of the cuDNN 9.27
+/// CUDA 12.x row carry footnote 3. They need the higher floor. Every
+/// other capability, and an unknown one, needs the base floor.
+fn minimum_driver(compute_capability: Option<(u32, u32)>) -> &'static str {
+    match compute_capability {
+        Some((12, 1)) | Some((12, 0)) | Some((10, 3)) | Some((10, 0)) => {
+            MINIMUM_WINDOWS_DRIVER_BLACKWELL
+        }
+        _ => MINIMUM_WINDOWS_DRIVER,
+    }
+}
+
 /// The compute capabilities that cuDNN 9.27.0 for CUDA 12.x supports.
 ///
-/// The cuDNN backend support matrix for v9.27.0 (checked 2026-12-30)
+/// The cuDNN backend support matrix for v9.27.0 at
+/// `https://docs.nvidia.com/deeplearning/cudnn/backend/v9.27.0/reference/support-matrix.html`
+/// (checked 2026-12-30)
 /// lists 12.1, 12.0, 10.3, 10.0, 9.0, 8.9, 8.6, 8.0, and 7.5 for the
 /// CUDA 12.x build. It names Blackwell, Blackwell-Ultra, Hopper, Ada,
 /// Ampere, and Turing. Volta (7.0) and older are absent.
@@ -244,14 +272,14 @@ pub const SUPPORTED_COMPUTE_CAPABILITIES: &[(u32, u32)] = &[
 
 /// Whether a dotted driver version meets the minimum. An unparsable
 /// version does not meet it.
-fn driver_meets_minimum(version: &str) -> bool {
+fn driver_meets_minimum(version: &str, compute_capability: Option<(u32, u32)>) -> bool {
     fn parse(version: &str) -> Option<(u64, u64)> {
         let mut parts = version.trim().split('.');
         let major: u64 = parts.next()?.parse().ok()?;
         let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
         Some((major, minor))
     }
-    match (parse(version), parse(MINIMUM_WINDOWS_DRIVER)) {
+    match (parse(version), parse(minimum_driver(compute_capability))) {
         (Some(found), Some(minimum)) => found >= minimum,
         _ => false,
     }
@@ -271,16 +299,38 @@ pub struct CudaAgreement {
 }
 
 /// The NVIDIA agreements that the consent screen names.
+///
+/// One entry per pinned NVIDIA archive. Each link is the `LICENSE.txt`
+/// that the redist manifest names for that archive. Each name shows the
+/// date of the linked text, read on 2026-12-30. The archive-internal
+/// license texts carry January 12, 2025 for cudart, cuBLAS, and cuFFT.
+/// The manifest texts linked here read January 12, 2024. Task 37 and
+/// task 38 record that difference. No license text is stored here.
 pub fn agreements() -> &'static [CudaAgreement] {
     &[
         CudaAgreement {
-            component: "CUDA Runtime, cuBLAS, cuFFT, and cuRAND 12.9",
-            agreement: "NVIDIA Software License Agreement and CUDA Supplement",
-            url: "https://docs.nvidia.com/cuda/eula/",
+            component: "CUDA Runtime 12.9.79 (cudart)",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
+            url: "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/LICENSE.txt",
         },
         CudaAgreement {
-            component: "cuDNN 9.27",
-            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement",
+            component: "CUDA cuBLAS 12.9.1.4",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
+            url: "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/LICENSE.txt",
+        },
+        CudaAgreement {
+            component: "CUDA cuFFT 11.4.1.4",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
+            url: "https://developer.download.nvidia.com/compute/cuda/redist/libcufft/LICENSE.txt",
+        },
+        CudaAgreement {
+            component: "CUDA cuRAND 10.3.10.19",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
+            url: "https://developer.download.nvidia.com/compute/cuda/redist/libcurand/LICENSE.txt",
+        },
+        CudaAgreement {
+            component: "cuDNN 9.27.0.42 (cuda12)",
+            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement (v. February 22, 2022)",
             url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
         },
     ]
@@ -709,6 +759,91 @@ fn clean_stale_downloads(cache_dir: &Path, current_tag: &str) {
     }
 }
 
+/// The trash sibling path for one replace of `tag`.
+fn trash_path(cache_dir: &Path, tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    cache_dir.join(format!(".trash-{tag}-{}-{nanos}-{n}", std::process::id()))
+}
+
+/// Remove leftover trash siblings of `tag` in the cache folder.
+///
+/// A loaded library in the old set blocks deletion of the trash folder.
+/// The next run removes it while it holds the lock, once no process
+/// holds the library loaded. Only direct children with a `.trash-`
+/// name for this tag go.
+fn sweep_trash(cache_dir: &Path, tag: &str) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let Ok(root_canon) = fs::canonicalize(cache_dir) else {
+        return;
+    };
+    let prefix = format!(".trash-{tag}-");
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon.parent() != Some(root_canon.as_path()) {
+            continue;
+        }
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Move a finished install into `tag_dir` over any old set.
+///
+/// The old folder renames to a trash sibling first. Windows renames a
+/// folder that holds a loaded DLL. It only refuses the delete. So the
+/// swap works with a loaded old set, and the trash delete is best
+/// effort. When the first rename fails, nothing changes. The old set
+/// and its marker stay whole. When the second rename fails, the old
+/// folder renames back.
+fn replace_installed(
+    tag_dir: &Path,
+    content: &Path,
+    cache_dir: &Path,
+    tag: &str,
+) -> Result<(), CudaDownloadError> {
+    let trash = trash_path(cache_dir, tag);
+    let mut trashed = false;
+    if tag_dir.exists() {
+        fs::rename(tag_dir, &trash).map_err(|error| {
+            CudaDownloadError::Io(format!(
+                "could not replace the old CUDA libraries at {}: {error}. \
+                 Close other Melomae windows and try again",
+                tag_dir.display()
+            ))
+        })?;
+        trashed = true;
+    }
+    if let Err(error) = fs::rename(content, tag_dir) {
+        if trashed {
+            let _ = fs::rename(&trash, tag_dir);
+        }
+        return Err(CudaDownloadError::Io(format!(
+            "could not install the CUDA libraries into {}: {error}",
+            tag_dir.display()
+        )));
+    }
+    if trashed {
+        let _ = fs::remove_dir_all(&trash);
+    }
+    Ok(())
+}
+
 /// An exclusive lock on the downloads folder of one cache.
 ///
 /// The lock lives in an open file handle. The operating system releases
@@ -733,6 +868,24 @@ impl DownloadLock {
     }
 }
 
+/// Reject a tag or archive file name that is not exactly one normal
+/// path component. Runs before any file or network access. The plan
+/// type is public. A caller could otherwise join a traversing name
+/// outside the cache downloads folder.
+fn validate_plan_names(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
+    for value in std::iter::once(&plan.tag).chain(plan.archives.iter().map(|a| &a.file_name)) {
+        let mut components = Path::new(value).components();
+        let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none();
+        if !valid {
+            return Err(CudaDownloadError::Download(format!(
+                "invalid CUDA plan name: {value:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`ensure_cuda_libraries`] over a caller-given plan. Tests use this
 /// plan to point the pins at a local server.
 pub fn ensure_cuda_libraries_with_plan(
@@ -743,6 +896,7 @@ pub fn ensure_cuda_libraries_with_plan(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<EnsureOutcome, CudaDownloadError> {
+    validate_plan_names(plan)?;
     match consent {
         CudaConsent::Accepted => {}
         CudaConsent::Declined => {
@@ -757,11 +911,11 @@ pub fn ensure_cuda_libraries_with_plan(
             reason: UseCpuReason::NoCudaDevice,
         });
     };
-    if !driver_meets_minimum(&device.driver_version) {
+    if !driver_meets_minimum(&device.driver_version, device.compute_capability) {
         return Ok(EnsureOutcome::UseCpu {
             reason: UseCpuReason::DriverTooOld {
                 found: device.driver_version.clone(),
-                minimum: MINIMUM_WINDOWS_DRIVER,
+                minimum: minimum_driver(device.compute_capability),
             },
         });
     }
@@ -792,19 +946,12 @@ pub fn ensure_cuda_libraries_with_plan(
     fs::create_dir_all(&downloads)?;
     let _lock = DownloadLock::acquire(&downloads)?;
     clean_stale_downloads(cache_dir, &plan.tag);
-    let staging = StagingFolder::new(cache_dir, &plan.tag);
+    sweep_trash(cache_dir, &plan.tag);
+    let staging = StagingFolder::new(&downloads, &plan.tag);
     let result = install_into_staging(&staging.path, &downloads, plan, cancel, progress);
     if result.is_ok() {
         let content = staging.path.join("content");
-        if tag_dir.exists() {
-            fs::remove_dir_all(&tag_dir)?;
-        }
-        fs::rename(&content, &tag_dir).map_err(|error| {
-            CudaDownloadError::Io(format!(
-                "could not install the CUDA libraries into {}: {error}",
-                tag_dir.display()
-            ))
-        })?;
+        replace_installed(&tag_dir, &content, cache_dir, &plan.tag)?;
         // Best effort. A kept folder only wastes space. The next run
         // verifies each kept archive and skips the download.
         let _ = fs::remove_dir_all(&downloads);
@@ -821,7 +968,11 @@ struct StagingFolder {
 }
 
 impl StagingFolder {
-    fn new(cache_dir: &Path, tag: &str) -> Self {
+    /// A staging folder inside the locked downloads folder of the tag.
+    /// A killed run cannot drop its folder. The next run of the same
+    /// tag sweeps it there. The final rename stays on one volume,
+    /// because the downloads folder sits inside the cache folder.
+    fn new(downloads: &Path, tag: &str) -> Self {
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let nanos = SystemTime::now()
@@ -829,7 +980,7 @@ impl StagingFolder {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         Self {
-            path: cache_dir.join(format!(".staging-{tag}-{}-{nanos}-{n}", std::process::id())),
+            path: downloads.join(format!(".staging-{tag}-{}-{nanos}-{n}", std::process::id())),
         }
     }
 }
@@ -837,6 +988,37 @@ impl StagingFolder {
 impl Drop for StagingFolder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Remove leftover staging folders in `downloads`.
+///
+/// A killed run cannot run its staging drop. Each leftover sits in the
+/// locked downloads folder of its tag. This runs while that lock is
+/// held, so no live staging folder is touched. Only direct children
+/// with a `.staging-` name go.
+fn sweep_staging(downloads: &Path) {
+    let Ok(entries) = fs::read_dir(downloads) else {
+        return;
+    };
+    let Ok(root_canon) = fs::canonicalize(downloads) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Ok(canon) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if canon.parent() != Some(root_canon.as_path()) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(&path);
     }
 }
 
@@ -853,6 +1035,7 @@ fn install_into_staging(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), CudaDownloadError> {
+    sweep_staging(downloads);
     let content = staging.join("content");
     let lib_dir = content.join("lib");
     fs::create_dir_all(&lib_dir)?;
@@ -1118,6 +1301,7 @@ fn download_attempt(
                 }
                 let file = std::fs::OpenOptions::new()
                     .append(true)
+                    .create(true)
                     .truncate(false)
                     .open(target)
                     .map_err(io_fatal)?;
@@ -1291,6 +1475,13 @@ fn download_agent(plan: &DownloadPlan) -> ureq::Agent {
     };
     ureq::Agent::config_builder()
         .tls_config(tls_config)
+        .https_only(
+            !plan.archives.is_empty()
+                && plan
+                    .archives
+                    .iter()
+                    .all(|archive| archive.url.starts_with("https://")),
+        )
         .timeout_connect(Some(std::time::Duration::from_secs(10)))
         .timeout_resolve(Some(std::time::Duration::from_secs(10)))
         .timeout_recv_response(Some(recv_response))
@@ -1536,12 +1727,18 @@ mod tests {
 
     #[test]
     fn driver_floor_compares_dotted_versions() {
-        assert!(driver_meets_minimum("528.33"));
-        assert!(driver_meets_minimum("576.57"));
-        assert!(driver_meets_minimum("621.47"));
-        assert!(!driver_meets_minimum("520.00"));
-        assert!(!driver_meets_minimum("528.32"));
-        assert!(!driver_meets_minimum("unknown"));
+        let ampere = Some((8, 6));
+        assert!(driver_meets_minimum("528.33", ampere));
+        assert!(driver_meets_minimum("576.57", ampere));
+        assert!(driver_meets_minimum("621.47", ampere));
+        assert!(!driver_meets_minimum("520.00", ampere));
+        assert!(!driver_meets_minimum("528.32", ampere));
+        assert!(!driver_meets_minimum("unknown", ampere));
+        let blackwell = Some((12, 0));
+        assert!(!driver_meets_minimum("551.61", blackwell));
+        assert!(!driver_meets_minimum("570.64", blackwell));
+        assert!(driver_meets_minimum("570.65", blackwell));
+        assert!(driver_meets_minimum("621.47", blackwell));
     }
 
     #[test]
@@ -1554,9 +1751,21 @@ mod tests {
         };
         let old = device("Old", "520.00", Some((6, 1)));
         let good = device("Good", "576.57", Some((8, 6)));
+        let better = device("Better", "621.47", Some((8, 9)));
         assert_eq!(
             select_device(vec![old.clone(), good.clone()]),
             Some(good.clone())
+        );
+        assert_eq!(
+            select_device(vec![good.clone(), better.clone()]),
+            Some(good.clone()),
+            "the first passing device wins"
+        );
+        let older = device("Older", "400.00", Some((6, 0)));
+        assert_eq!(
+            select_device(vec![old.clone(), older]),
+            Some(old.clone()),
+            "with no passing device the first device wins"
         );
         assert_eq!(select_device(vec![old.clone()]), Some(old));
         assert_eq!(select_device(vec![]), None);
@@ -1600,6 +1809,22 @@ mod tests {
         // 1000 - 400 kept + 300 extracted.
         assert_eq!(needed_space(&plan, &dir), 900);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agent_https_only_follows_the_plan_urls() {
+        let https_plan = default_plan();
+        assert!(
+            download_agent(&https_plan).config().https_only(),
+            "the production plan is all https"
+        );
+        let mut http_plan = default_plan();
+        http_plan.archives[0].url = "http://127.0.0.1:9/x".to_string();
+        assert!(
+            !download_agent(&http_plan).config().https_only(),
+            "a local http plan keeps plain http"
+        );
     }
 
     #[test]
