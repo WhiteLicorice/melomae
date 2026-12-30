@@ -286,13 +286,14 @@ impl DeviceSetting {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerdictView {
-    /// Below the cutoff. Restore gains nothing.
+    /// Below the high-bitrate cutoff. Restore gains the most.
     Restore,
-    /// Near the cutoff. Restore gains little.
+    /// At or above the high-bitrate cutoff. Restore gains little.
     LowBenefit,
-    /// Above the cutoff. The source may already hold restored audio.
+    /// Below the suspect cutoff in a lossless file. The source may
+    /// already hold restored audio.
     SuspectLossless,
-    /// At the ceiling. Nothing to restore.
+    /// At or above the suspect cutoff in a lossless file. Nothing to restore.
     Lossless,
     /// The probe could not read the file.
     Unreadable,
