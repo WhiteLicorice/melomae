@@ -1128,6 +1128,67 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_resample_returns_none_and_a_live_one_matches() {
+        let samples: Vec<f32> = (0..48_000usize)
+            .map(|n| (n as f32 * 0.01).sin() * 0.25)
+            .collect();
+        let buffer = AudioBuffer::new(48_000, vec![samples]);
+        assert!(
+            buffer
+                .resample_to_with_cancel(44_100, &AtomicBool::new(true))
+                .is_none(),
+            "a set flag cancels the resample"
+        );
+        let live = buffer
+            .resample_to_with_cancel(44_100, &AtomicBool::new(false))
+            .expect("a clear flag resamples");
+        assert_eq!(
+            live,
+            buffer.resample_to(44_100),
+            "the chunked resample matches the whole-buffer resample"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_decode_returns_the_cancelled_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "melomae-decode-cancel-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames = 4_410usize;
+        let data_len = (frames * 2) as u32;
+        let mut out = Vec::with_capacity(44 + frames * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let sample = (0.2
+                * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 44_100.0).sin()
+                * 32767.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&path, out).expect("write the cancel probe wav");
+
+        let error = decode_file_with_cancel(&path, &AtomicBool::new(true))
+            .expect_err("a set flag cancels the decode");
+        assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn decode_error_display_names_the_file_and_the_reason() {
         let error = DecodeError::new(
             DecodeErrorKind::Decode,

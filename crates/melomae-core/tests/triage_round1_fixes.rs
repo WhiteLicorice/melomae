@@ -9,6 +9,7 @@ mod setup;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use melomae_core::decode::decode_file;
@@ -209,10 +210,15 @@ fn triage_rescan_sees_time_and_size_changes() {
     let db = TempDb::new("rescan");
     let store = Store::open(db.path()).unwrap();
     let roots = [path.clone()];
-    assert_eq!(scan_roots(&store, &roots).unwrap().scanned, 1);
+    assert_eq!(
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .unwrap()
+            .scanned,
+        1
+    );
 
     // An unchanged file is still skipped.
-    let unchanged = scan_roots(&store, &roots).unwrap();
+    let unchanged = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(unchanged.scanned, 0);
     assert_eq!(unchanged.skipped, 1);
 
@@ -223,7 +229,9 @@ fn triage_rescan_sees_time_and_size_changes() {
     set_modified(&path, base + Duration::from_millis(800));
     assert_eq!(size, fs::metadata(&path).unwrap().len());
     assert_eq!(
-        scan_roots(&store, &roots).unwrap().scanned,
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .unwrap()
+            .scanned,
         1,
         "a same-size sub-second edit must be rescanned"
     );
@@ -231,7 +239,9 @@ fn triage_rescan_sees_time_and_size_changes() {
     // A time-only change with a sub-second step is rescanned.
     set_modified(&path, base + Duration::from_millis(900));
     assert_eq!(
-        scan_roots(&store, &roots).unwrap().scanned,
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .unwrap()
+            .scanned,
         1,
         "a sub-second time-only change must be rescanned"
     );
@@ -240,7 +250,7 @@ fn triage_rescan_sees_time_and_size_changes() {
     let shorter = vec![vec![0.0f32; planes[0].len() / 2]; planes.len()];
     write_wav_f32(&path, 44_100, &shorter);
     set_modified(&path, base + Duration::from_millis(900));
-    let size_only = scan_roots(&store, &roots).unwrap();
+    let size_only = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
     assert_eq!(size_only.scanned, 1, "a size-only change must be rescanned");
 }
 

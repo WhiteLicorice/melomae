@@ -1184,7 +1184,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone(), other.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 4);
         let one = drive.join("one.wav");
         let two = drive.join("sub").join("two.wav");
@@ -1269,7 +1270,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone(), other.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let one = drive.join("one.wav");
         let one_before = store
@@ -1321,7 +1323,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let keep_before = store
             .triage_item(&keep.to_string_lossy())
@@ -1381,7 +1384,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1438,7 +1442,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let fresh = drive.join("new.wav");
         write_tone_wav(&fresh);
@@ -1493,7 +1498,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
 
         let second = scan_roots_with(&store, &roots, |path, stored| {
@@ -1532,7 +1538,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![first_root.clone(), second_root.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let first_before = store
             .triage_item(&first_target.to_string_lossy())
@@ -1596,7 +1603,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![target.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1649,7 +1657,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1710,7 +1719,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1759,7 +1769,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let one_before = store
             .triage_item(&one.to_string_lossy())
@@ -1827,7 +1838,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![target.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1929,7 +1941,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
         assert_eq!(first.scanned, 1);
         let current = store
             .triage_item(&file.to_string_lossy())
@@ -1978,7 +1991,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
         assert_eq!(first.scanned, 1);
         let mut old = store
             .triage_item(&target.to_string_lossy())
@@ -2152,6 +2166,328 @@ mod tests {
     }
 
     #[test]
+    fn progress_reports_the_first_and_every_1024th_item() {
+        assert!(progress_due(1));
+        assert!(!progress_due(0));
+        assert!(!progress_due(2));
+        assert!(!progress_due(1023));
+        assert!(progress_due(1024));
+        assert!(progress_due(2048));
+    }
+
+    #[test]
+    fn a_scan_reports_found_and_visiting_counts() {
+        let dir = temp_dir("progresscounts");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("three.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| events.borrow_mut().push(event),
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+
+        assert!(!report.cancelled);
+        assert_eq!(report.scanned, 3);
+        let events = events.borrow();
+        let found: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Found(found) => Some(*found),
+                ScanProgress::Visiting { .. } => None,
+            })
+            .collect();
+        assert_eq!(found, vec![1, 3], "walk events: {events:?}");
+        let visiting: Vec<(usize, usize)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Visiting { done, total } => Some((*done, *total)),
+                ScanProgress::Found(_) => None,
+            })
+            .collect();
+        assert_eq!(visiting, vec![(1, 3), (3, 3)], "visit events: {events:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_in_the_walk_writes_no_row() {
+        let dir = temp_dir("cancelwalk");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("sub").join("two.wav"));
+        write_tone_wav(&dir.join("three.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if event == ScanProgress::Found(1) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(
+            store.triage_items().expect("read the rows").is_empty(),
+            "no visit ran, so no row stands"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_before_the_first_file_writes_no_row() {
+        let dir = temp_dir("cancelbefore");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let report = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(true))
+            .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(store.triage_items().expect("read the rows").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_between_files_keeps_written_rows_and_the_next_scan_repairs() {
+        let dir = temp_dir("cancelbetween");
+        write_tone_wav(&dir.join("a.wav"));
+        write_tone_wav(&dir.join("b.wav"));
+        write_tone_wav(&dir.join("c.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if matches!(event, ScanProgress::Visiting { done: 1, .. }) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 1, "one file was read and written");
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(
+            store
+                .triage_item(&dir.join("a.wav").to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the written row stands"
+        );
+        assert!(
+            store
+                .triage_item(&dir.join("b.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the next file was not read"
+        );
+
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert!(!repair.cancelled);
+        assert_eq!(repair.scanned, 2, "the next scan finishes the work");
+        assert_eq!(repair.skipped, 1, "the written file is skipped");
+        assert_eq!(store.triage_items().expect("read the rows").len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_file_deletes_no_row_and_writes_no_held_row() {
+        let dir = temp_dir("cancellast");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        let keep_before = store
+            .triage_item(&keep.to_string_lossy())
+            .expect("read the row")
+            .expect("the kept file has a row");
+        fs::remove_file(&gone).expect("delete one file for real");
+        let corrupt = dir.join("corrupt.wav");
+        fs::write(&corrupt, b"not an audio stream").expect("write a corrupt file");
+
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if matches!(event, ScanProgress::Visiting { done, total } if done == total) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed after the last file");
+        assert_eq!(second.removed, 0, "a cancelled scan deletes no row");
+        assert_eq!(second.scanned, 0, "the held row was not written");
+        assert_eq!(second.unreadable, 0);
+        assert_eq!(second.skipped, 1, "the kept file was unchanged");
+        assert_eq!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .map(|row| row.path),
+            Some(gone.to_string_lossy().into_owned()),
+            "the really deleted file keeps its row after a cancel"
+        );
+        assert!(
+            store
+                .triage_item(&corrupt.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the held unreadable row was not written"
+        );
+        assert_eq!(
+            store
+                .triage_item(&keep.to_string_lossy())
+                .expect("read the row"),
+            Some(keep_before)
+        );
+
+        let third = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert!(!third.cancelled);
+        assert_eq!(third.removed, 1, "the repair scan removes the deleted file");
+        let corrupt_row = store
+            .triage_item(&corrupt.to_string_lossy())
+            .expect("read the row")
+            .expect("the repair scan writes the held row");
+        assert_eq!(corrupt_row.verdict, Verdict::Unreadable);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_lost_mid_scan_with_a_cancel_keeps_every_row() {
+        let dir = temp_dir("cancelrootloss");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        let keep = drive.join("keep.wav");
+        let other = dir.join("b-drive");
+        let ok = other.join("ok.wav");
+        write_tone_wav(&target);
+        write_tone_wav(&keep);
+        write_tone_wav(&ok);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone(), other.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 3);
+        let before = store.triage_items().expect("read the rows");
+        let moved = dir.join("a-drive-moved");
+        let cancel = AtomicBool::new(false);
+
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            |path, stored| {
+                if path == target {
+                    fs::rename(&drive, &moved).expect("take the root away mid scan");
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                visit(path, stored)
+            },
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled);
+        assert_eq!(second.removed, 0, "no row goes after a cancel");
+        assert_eq!(
+            store.triage_items().expect("read the rows"),
+            before,
+            "every row under the lost root and beside it stands"
+        );
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_progress_callback_leaves_a_repairable_store() {
+        let dir = temp_dir("cancelpanic");
+        write_tone_wav(&dir.join("a.wav"));
+        write_tone_wav(&dir.join("b.wav"));
+        write_tone_wav(&dir.join("c.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_roots(
+                &store,
+                &roots,
+                &mut |event| {
+                    if matches!(event, ScanProgress::Visiting { done: 1, .. }) {
+                        panic!("the callback stops here");
+                    }
+                },
+                &AtomicBool::new(false),
+            )
+        }));
+        assert!(outcome.is_err(), "the panic unwinds the scan");
+
+        let first_row = store
+            .triage_item(&dir.join("a.wav").to_string_lossy())
+            .expect("read the row")
+            .expect("the written row stands complete");
+        assert_eq!(first_row.analysis_version, ANALYSIS_VERSION);
+        assert_ne!(first_row.verdict, Verdict::Unreadable);
+        assert!(
+            store
+                .triage_item(&dir.join("b.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the panic stopped the scan before this file"
+        );
+
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert_eq!(repair.scanned, 2);
+        assert_eq!(repair.skipped, 1);
+        assert_eq!(store.triage_items().expect("read the rows").len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn is_gone_decides_by_kind_or_absence() {
         use std::io::ErrorKind;
 
@@ -2172,7 +2508,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
 
         // The walk still collects the file, but the read finds it gone. The seam removes the file
