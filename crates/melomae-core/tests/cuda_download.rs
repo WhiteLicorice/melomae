@@ -16,9 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use melomae_core::cuda_download::{
-    agreements, consent_from_store, ensure_cuda_libraries, ensure_cuda_libraries_with_plan,
-    record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe, DownloadPlan,
-    EnsureOutcome, NvidiaSmiProbe, PinnedArchive, ProgressStage, UseCpuReason,
+    agreements, consent_from_store, download_dir, ensure_cuda_libraries,
+    ensure_cuda_libraries_with_plan, free_space, record_consent, CudaConsent, CudaDevice,
+    CudaDownloadError, CudaProbe, DownloadPlan, EnsureOutcome, NvidiaSmiProbe, PinnedArchive,
+    ProgressStage, UseCpuReason,
 };
 use melomae_core::store::Store;
 
@@ -63,12 +64,25 @@ enum Reply {
     Full(Vec<u8>),
     /// Send fewer bytes than the declared content length, then close.
     Truncated(Vec<u8>, u64),
+    /// Honor a `Range` request with 206 and the rest of the body.
+    RangeAware(Vec<u8>),
+    /// Ignore `Range` and send the full body with 200.
+    RangeIgnored(Vec<u8>),
+    /// Answer 416 to a `Range` request and 200 otherwise.
+    RangeUnsatisfiable(Vec<u8>),
+    /// Close the first connection without a reply, then serve in full.
+    DropOnce(Vec<u8>, Arc<AtomicBool>),
+    /// Send headers and a prefix, then send nothing for a while.
+    StallAfter(Vec<u8>, usize),
+    /// Accept the connection and send nothing for a while.
+    StallSilent,
 }
 
 /// A one-connection-at-a-time HTTP server on `127.0.0.1`.
 struct LocalServer {
     base_url: String,
     hits: Arc<AtomicUsize>,
+    name_hits: Arc<Mutex<HashMap<String, usize>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -79,15 +93,17 @@ impl LocalServer {
         listener.set_nonblocking(true).expect("set nonblocking");
         let port = listener.local_addr().expect("the server address").port();
         let hits = Arc::new(AtomicUsize::new(0));
+        let name_hits = Arc::new(Mutex::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let thread_hits = Arc::clone(&hits);
+        let thread_name_hits = Arc::clone(&name_hits);
         let thread_stop = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         thread_hits.fetch_add(1, Ordering::SeqCst);
-                        serve_one(&mut stream, &routes);
+                        serve_one(&mut stream, &routes, &thread_name_hits);
                     }
                     Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(2));
@@ -99,6 +115,7 @@ impl LocalServer {
         Self {
             base_url: format!("http://127.0.0.1:{port}"),
             hits,
+            name_hits,
             stop,
             handle: Some(handle),
         }
@@ -106,6 +123,15 @@ impl LocalServer {
 
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
+    }
+
+    fn hits_for(&self, name: &str) -> usize {
+        self.name_hits
+            .lock()
+            .expect("the name hits lock")
+            .get(name)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -118,8 +144,23 @@ impl Drop for LocalServer {
     }
 }
 
+/// A complete 200 response for `body`.
+fn ok_response(body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
 /// Read one request, then write the routed reply.
-fn serve_one(stream: &mut std::net::TcpStream, routes: &HashMap<String, Reply>) {
+fn serve_one(
+    stream: &mut std::net::TcpStream,
+    routes: &HashMap<String, Reply>,
+    name_hits: &Arc<Mutex<HashMap<String, usize>>>,
+) {
     // An accepted socket can inherit the listener non-blocking mode.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -151,6 +192,17 @@ fn serve_one(stream: &mut std::net::TcpStream, routes: &HashMap<String, Reply>) 
     if !routes.contains_key(&name) {
         eprintln!("local server: no route for {raw_path:?} (parsed {name:?})");
     }
+    *name_hits
+        .lock()
+        .expect("the name hits lock")
+        .entry(name.clone())
+        .or_insert(0) += 1;
+    let range_header = text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case("range")
+            .then(|| value.trim().to_string())
+    });
     match routes.get(&name) {
         Some(Reply::Full(body)) => {
             let mut response = format!(
@@ -170,6 +222,60 @@ fn serve_one(stream: &mut std::net::TcpStream, routes: &HashMap<String, Reply>) 
             response.extend_from_slice(body);
             let _ = stream.write_all(&response);
             let _ = stream.flush();
+        }
+        Some(Reply::RangeAware(body)) => {
+            let start = range_header
+                .as_deref()
+                .and_then(|value| value.strip_prefix("bytes="))
+                .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok())
+                .unwrap_or(0);
+            if start == 0 || start > body.len() {
+                let _ = stream.write_all(&ok_response(body));
+            } else {
+                let rest = &body[start..];
+                let mut response = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n",
+                    rest.len(),
+                    body.len() - 1,
+                    body.len()
+                )
+                .into_bytes();
+                response.extend_from_slice(rest);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        }
+        Some(Reply::RangeIgnored(body)) => {
+            let _ = stream.write_all(&ok_response(body));
+        }
+        Some(Reply::RangeUnsatisfiable(body)) => {
+            if range_header.is_some() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else {
+                let _ = stream.write_all(&ok_response(body));
+            }
+            let _ = stream.flush();
+        }
+        Some(Reply::DropOnce(body, dropped)) => {
+            if dropped.swap(true, Ordering::SeqCst) {
+                let _ = stream.write_all(&ok_response(body));
+                let _ = stream.flush();
+            }
+        }
+        Some(Reply::StallAfter(body, prefix)) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body[..(*prefix).min(body.len())]);
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_secs(6));
+        }
+        Some(Reply::StallSilent) => {
+            std::thread::sleep(std::time::Duration::from_secs(6));
         }
         None => {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -285,9 +391,18 @@ impl CudaProbe for FakeProbe {
 fn gpu_present() -> FakeProbe {
     FakeProbe(Some(CudaDevice {
         name: "Fake GPU".to_string(),
-        driver_version: "1.0".to_string(),
-        compute_capability: None,
-        free_memory_bytes: None,
+        driver_version: "576.57".to_string(),
+        compute_capability: Some((8, 6)),
+        free_memory_bytes: Some(6 * 1024 * 1024 * 1024),
+    }))
+}
+
+fn gpu_with(driver: &str, compute_capability: Option<(u32, u32)>) -> FakeProbe {
+    FakeProbe(Some(CudaDevice {
+        name: "Fake GPU".to_string(),
+        driver_version: driver.to_string(),
+        compute_capability,
+        free_memory_bytes: Some(6 * 1024 * 1024 * 1024),
     }))
 }
 
@@ -333,6 +448,7 @@ fn plan_for(base_url: &str, archives: &[(String, Vec<u8>)]) -> DownloadPlan {
                 url: format!("{base_url}/{name}"),
                 sha256: sha256_hex(body),
                 size: body.len() as u64,
+                extracted_size: body.len() as u64,
             })
             .collect(),
     }
@@ -472,9 +588,11 @@ fn cut_connection_leaves_no_library_set() {
         .map(|(name, body)| (name.clone(), Reply::Full(body.clone())))
         .collect();
     let (name, body) = &archives[0];
+    // Send half of the archive, then close. The declared length stays
+    // the full length, so the client sees a cut connection.
     routes.insert(
         name.clone(),
-        Reply::Truncated(body.clone(), body.len() as u64 + 4096),
+        Reply::Truncated(body[..body.len() / 2].to_vec(), body.len() as u64),
     );
     let server = LocalServer::start(routes);
     let plan = plan_for(&server.base_url, &archives);
@@ -723,6 +841,549 @@ fn agreements_name_each_nvidia_agreement_with_a_link() {
         list.iter().any(|a| a.agreement.contains("cuDNN")),
         "the cuDNN agreement must be named"
     );
+}
+
+/// Run `ensure` on a thread that sets the cancel flag after a delay.
+/// Returns the outcome and the elapsed time.
+fn run_with_delayed_cancel(
+    cache: PathBuf,
+    plan: DownloadPlan,
+    delay_ms: u64,
+) -> (
+    Result<EnsureOutcome, CudaDownloadError>,
+    std::time::Duration,
+) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
+    let started = std::time::Instant::now();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        thread_cancel.store(true, Ordering::SeqCst);
+    });
+    let probe = gpu_present();
+    let result = ensure_cuda_libraries_with_plan(
+        &cache,
+        CudaConsent::Accepted,
+        &probe,
+        &plan,
+        &cancel,
+        &mut |_| {},
+    );
+    let _ = handle.join();
+    (result, started.elapsed())
+}
+
+#[test]
+fn stall_mid_body_cancel_ends_promptly() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::StallAfter(archives[0].1.clone(), 16),
+    );
+    let server = LocalServer::start(routes);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    let cache = TempCache::new("stall-mid");
+    let (result, elapsed) = run_with_delayed_cancel(cache.path().to_path_buf(), plan, 200);
+    let error = result.expect_err("a stalled download must end on cancel");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the cancel took {elapsed:?}"
+    );
+}
+
+#[test]
+fn stall_no_response_cancel_ends_promptly() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    routes.insert("ort.zip".to_string(), Reply::StallSilent);
+    let server = LocalServer::start(routes);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    let cache = TempCache::new("stall-silent");
+    let (result, elapsed) = run_with_delayed_cancel(cache.path().to_path_buf(), plan, 200);
+    let error = result.expect_err("a silent stall must end on cancel");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "the cancel took {elapsed:?}"
+    );
+}
+
+#[test]
+fn dropped_connection_is_retried_and_succeeds() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    for (name, body) in &archives {
+        routes.insert(name.clone(), Reply::Full(body.clone()));
+    }
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::DropOnce(archives[0].1.clone(), Arc::new(AtomicBool::new(false))),
+    );
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("drop-retry");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a dropped connection must be retried");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(
+        server.hits_for("ort.zip") >= 2,
+        "the first archive must be requested again"
+    );
+}
+
+#[test]
+fn insufficient_disk_space_refuses_before_any_request() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("disk-full");
+    let free = free_space(cache.path()).expect("the temp volume free space");
+    plan.archives[0].size = free;
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("a full disk must refuse the download");
+    match error {
+        CudaDownloadError::OutOfDiskSpace {
+            needed,
+            free: named_free,
+        } => {
+            assert!(
+                needed > named_free,
+                "needed {needed} must exceed free {named_free}"
+            );
+            assert!(named_free <= free, "free space only shrinks between reads");
+        }
+        other => panic!("expected OutOfDiskSpace, got {other:?}"),
+    }
+    assert_eq!(server.hits(), 0, "no request may be made");
+}
+
+#[test]
+fn old_driver_reports_a_typed_reason_and_downloads_nothing() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("old-driver");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_with("520.00", Some((8, 6))),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("an old driver must report the CPU outcome");
+    assert!(
+        matches!(
+            outcome,
+            EnsureOutcome::UseCpu {
+                reason: UseCpuReason::DriverTooOld { .. }
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(server.hits(), 0, "no request may be made");
+}
+
+#[test]
+fn unsupported_compute_capability_reports_a_typed_reason() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    for cc in [Some((6, 1)), Some((7, 0)), None] {
+        let cache = TempCache::new("old-cc");
+        let cancel = AtomicBool::new(false);
+        let outcome = ensure_cuda_libraries_with_plan(
+            cache.path(),
+            CudaConsent::Accepted,
+            &gpu_with("576.57", cc),
+            &plan,
+            &cancel,
+            &mut |_| {},
+        )
+        .expect("an unsupported device must report the CPU outcome");
+        assert!(
+            matches!(
+                outcome,
+                EnsureOutcome::UseCpu {
+                    reason: UseCpuReason::UnsupportedComputeCapability { .. }
+                }
+            ),
+            "{outcome:?} for {cc:?}"
+        );
+    }
+    assert_eq!(server.hits(), 0, "no request may be made");
+}
+
+#[test]
+fn a_second_writer_is_refused_while_a_download_runs() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    routes.insert(
+        "ort.zip".to_string(),
+        Reply::StallAfter(archives[0].1.clone(), 16),
+    );
+    let server = LocalServer::start(routes);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives.truncate(1);
+    let cache = TempCache::new("locked");
+    let cache_path = cache.path().to_path_buf();
+    let plan_for_thread = plan.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let thread_cancel = Arc::clone(&cancel);
+    let handle = std::thread::spawn(move || {
+        let probe = gpu_present();
+        ensure_cuda_libraries_with_plan(
+            &cache_path,
+            CudaConsent::Accepted,
+            &probe,
+            &plan_for_thread,
+            &thread_cancel,
+            &mut |_| {},
+        )
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while server.hits() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(server.hits() > 0, "the first download never started");
+    let hits_before = server.hits();
+    let probe = gpu_present();
+    let cancel2 = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &probe,
+        &plan,
+        &cancel2,
+        &mut |_| {},
+    )
+    .expect_err("a second writer must be refused");
+    assert!(
+        matches!(error, CudaDownloadError::DownloadLocked),
+        "{error}"
+    );
+    assert_eq!(
+        server.hits(),
+        hits_before,
+        "the second writer made a request"
+    );
+    cancel.store(true, Ordering::SeqCst);
+    let first = handle.join().expect("the first thread");
+    assert!(matches!(first, Err(CudaDownloadError::Cancelled)));
+}
+
+#[test]
+fn cancel_mid_extract_of_a_large_member_leaves_no_library_set() {
+    let small = synthetic_archives();
+    let big_body = vec![7u8; 512 * 1024 * 1024];
+    let big_zip = zip_stored(&[
+        ("pkg/bin/cudart64_12.dll", &big_body),
+        ("pkg/LICENSE", b"fake license"),
+    ]);
+    let archives = vec![
+        ("ort.zip".to_string(), small[0].1.clone()),
+        ("big.zip".to_string(), big_zip),
+    ];
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("cancel-mid-extract");
+    let (result, _elapsed) = run_with_delayed_cancel(cache.path().to_path_buf(), plan, 100);
+    let error = result.expect_err("a mid-extract cancel must fail");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    assert_no_partial_set(cache.path());
+}
+
+/// Write the first `prefix` bytes of an archive into the downloads folder.
+fn seed_partial(cache: &Path, file_name: &str, prefix: &[u8]) {
+    let dir = download_dir(cache, "test-v1");
+    fs::create_dir_all(&dir).expect("create the downloads folder");
+    fs::write(dir.join(file_name), prefix).expect("seed the partial archive");
+}
+
+#[test]
+fn resume_continues_a_partial_archive_with_range() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    for (name, body) in &archives {
+        routes.insert(name.clone(), Reply::RangeAware(body.clone()));
+    }
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("resume-206");
+    seed_partial(cache.path(), "ort.zip", &archives[0].1[..100]);
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the resumed download must install");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert_eq!(
+        server.hits_for("ort.zip"),
+        1,
+        "the partial archive must continue with one range request"
+    );
+    assert!(
+        !download_dir(cache.path(), "test-v1").exists(),
+        "the downloads folder must be gone after a complete install"
+    );
+}
+
+#[test]
+fn resume_restarts_when_the_server_ignores_range() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    for (name, body) in &archives {
+        routes.insert(name.clone(), Reply::RangeIgnored(body.clone()));
+    }
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("resume-200");
+    seed_partial(cache.path(), "ort.zip", &archives[0].1[..100]);
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a 200 answer must restart the archive and install");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+}
+
+#[test]
+fn resume_recovers_from_a_416_answer() {
+    let archives = synthetic_archives();
+    let mut routes: HashMap<String, Reply> = HashMap::new();
+    for (name, body) in &archives {
+        routes.insert(name.clone(), Reply::RangeUnsatisfiable(body.clone()));
+    }
+    let server = LocalServer::start(routes);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("resume-416");
+    seed_partial(cache.path(), "ort.zip", &archives[0].1[..100]);
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("a 416 answer must restart the archive and install");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+}
+
+#[test]
+fn cancel_keeps_progress_and_the_rerun_skips_verified_archives() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("keep-progress");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |progress| {
+            if progress.stage == ProgressStage::Downloading
+                && progress.archive_index == 2
+                && progress.bytes_done > 0
+            {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect_err("the cancel must stop the second archive");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    let dir = download_dir(cache.path(), "test-v1");
+    assert!(
+        dir.join("ort.zip").is_file(),
+        "the verified first archive must stay"
+    );
+    let ort_hits = server.hits_for("ort.zip");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the rerun must finish");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert_eq!(
+        server.hits_for("ort.zip"),
+        ort_hits,
+        "a verified archive must not be requested again"
+    );
+}
+
+#[test]
+fn wrong_hash_first_archive_stops_before_the_second() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives[0].sha256 = "0".repeat(64);
+    let cache = TempCache::new("wrong-first");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("a wrong first hash must fail at once");
+    assert!(
+        matches!(error, CudaDownloadError::HashMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        server.hits_for("cudart.zip"),
+        0,
+        "the second archive was requested"
+    );
+    assert!(
+        !download_dir(cache.path(), "test-v1")
+            .join("ort.zip")
+            .exists(),
+        "a wrong-hash archive must be deleted"
+    );
+    assert_no_partial_set(cache.path());
+}
+
+#[test]
+fn oversized_body_stops_at_once() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives[0].size -= 1;
+    let cache = TempCache::new("oversized");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("an oversized body must fail");
+    assert!(
+        matches!(error, CudaDownloadError::SizeMismatch { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        server.hits_for("cudart.zip"),
+        0,
+        "the second archive was requested"
+    );
+}
+
+/// Prove resume on the real servers with the two small archives.
+/// Phase `seed` cancels mid-download and keeps the partial files.
+/// Phase `resume` finishes them with range requests.
+/// Run the compiled test binary directly, with no slot, for both phases.
+#[test]
+#[ignore]
+fn real_resume_from_partial() {
+    use melomae_core::cuda_download::default_plan;
+    let cache = real_cache();
+    let mut plan = default_plan();
+    plan.tag = "resume-test".to_string();
+    plan.archives.retain(|a| {
+        a.file_name.contains("onnxruntime")
+            || a.file_name.contains("cudart")
+            || a.file_name.contains("curand")
+    });
+    assert_eq!(
+        plan.archives.len(),
+        3,
+        "the runtime and the two small archives"
+    );
+    let phase = std::env::var("MELOMAE_CUDA_RESUME_PHASE")
+        .expect("set MELOMAE_CUDA_RESUME_PHASE to seed or resume");
+    let cancel = AtomicBool::new(false);
+    if phase == "seed" {
+        let result = ensure_cuda_libraries_with_plan(
+            &cache,
+            CudaConsent::Accepted,
+            &NvidiaSmiProbe,
+            &plan,
+            &cancel,
+            &mut |progress| {
+                if progress.stage == ProgressStage::Downloading && progress.bytes_done > 0 {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert!(
+            matches!(result, Err(CudaDownloadError::Cancelled)),
+            "the seed phase must cancel: {result:?}"
+        );
+        let dir = download_dir(&cache, "resume-test");
+        let kept: Vec<PathBuf> = fs::read_dir(&dir)
+            .expect("the downloads folder")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file())
+            .collect();
+        eprintln!("kept partials: {kept:?}");
+        assert!(!kept.is_empty(), "a partial archive must stay");
+    } else {
+        assert_eq!(phase, "resume");
+        let outcome = ensure_cuda_libraries_with_plan(
+            &cache,
+            CudaConsent::Accepted,
+            &NvidiaSmiProbe,
+            &plan,
+            &cancel,
+            &mut |progress| {
+                if progress.bytes_done > 0 && progress.archive_index == 1 {
+                    eprintln!("resumed at {} bytes", progress.bytes_done);
+                }
+            },
+        )
+        .expect("the resume phase must install");
+        assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+        assert!(
+            !download_dir(&cache, "resume-test").exists(),
+            "the downloads folder must be gone after the install"
+        );
+    }
 }
 
 /// The cache folder for a real run, from `MELOMAE_CUDA_REAL_CACHE`.

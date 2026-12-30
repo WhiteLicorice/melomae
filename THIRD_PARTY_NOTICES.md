@@ -167,6 +167,7 @@ full, below.
 | foreign-types-shared | 0.1.1 | MIT/Apache-2.0 |
 | foreign-types-shared | 0.3.1 | MIT/Apache-2.0 |
 | form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
+| fs2 | 0.4.3 | MIT/Apache-2.0 |
 | futures-channel | 0.3.34 | MIT OR Apache-2.0 |
 | futures-core | 0.3.34 | MIT OR Apache-2.0 |
 | futures-executor | 0.3.34 | MIT OR Apache-2.0 |
@@ -15665,6 +15666,7 @@ Components covered by this text:
 - flate2 1.1.10 (`LICENSE-APACHE`)
 - fnv 1.0.7 (`LICENSE-APACHE`)
 - form_urlencoded 1.2.2 (`LICENSE-APACHE`)
+- fs2 0.4.3 (`LICENSE-APACHE`)
 - futures-lite 2.6.1 (`LICENSE-APACHE`)
 - glob 0.3.4 (`LICENSE-APACHE`)
 - hash32 0.3.1 (`LICENSE-APACHE`)
@@ -18282,6 +18284,7 @@ DEALINGS IN THE SOFTWARE.
 
 Components covered by this text:
 
+- fs2 0.4.3 (`LICENSE-MIT`)
 - heck 0.4.1 (`LICENSE-MIT`)
 - heck 0.5.0 (`LICENSE-MIT`)
 - unicode-segmentation 1.13.3 (`LICENSE-MIT`)

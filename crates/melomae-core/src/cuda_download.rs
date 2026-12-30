@@ -109,49 +109,116 @@ pub struct CudaDevice {
 
 /// Detection behind one small function (task 37 scope step 1).
 ///
-/// Lane A writes a CUDA device query for compute capability and free
-/// memory on branch `lane/gpu-query`. When that query lands, its result
-/// fills `compute_capability` and `free_memory_bytes` here. The default
-/// probe below is the place that call goes. No second query lives here.
+/// The probe runs before any download. It must not load a CUDA library.
+/// A query through the CUDA runtime cannot run here. The runtime is part
+/// of the download. The probe therefore reads driver state only.
 pub trait CudaProbe {
     /// The first CUDA-capable device, or `None` when none exists.
     fn probe(&self) -> Option<CudaDevice>;
 }
 
-/// The default probe. It reads the device name and the driver version
-/// from `nvidia-smi`. It leaves the lane A fields empty until that
-/// query lands.
+/// The default probe. It reads the name, the driver version, the compute
+/// capability, and the free memory from `nvidia-smi` in one query. The
+/// field names come from `nvidia-smi --help-query-gpu`. The measured
+/// values on 2026-12-30 were `8.6` and `5546` MiB free on the dev
+/// machine. `memory.free` counts in MiB with `nounits`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvidiaSmiProbe;
 
 impl CudaProbe for NvidiaSmiProbe {
     fn probe(&self) -> Option<CudaDevice> {
-        let output = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=name,driver_version",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
+        let mut command = Command::new("nvidia-smi");
+        command.args([
+            "--query-gpu=name,driver_version,compute_cap,memory.free",
+            "--format=csv,noheader,nounits",
+        ]);
+        // A desktop app has no console. This flag also covers a console
+        // parent. Without it Windows opens a console window for the child.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let output = command.output().ok()?;
         if !output.status.success() {
             return None;
         }
         let text = String::from_utf8_lossy(&output.stdout);
         let line = text.lines().find(|line| !line.trim().is_empty())?;
-        let mut parts = line.split(',');
-        let name = parts.next()?.trim().to_string();
-        let driver_version = parts.next().unwrap_or("").trim().to_string();
-        if name.is_empty() {
-            return None;
-        }
-        // Lane A: replace this return with the lane/gpu-query result. That
-        // query reads compute_cap and memory.free for the same device.
-        Some(CudaDevice {
-            name,
-            driver_version,
-            compute_capability: None,
-            free_memory_bytes: None,
-        })
+        parse_nvidia_smi_line(line)
+    }
+}
+
+/// Parse one `nvidia-smi` CSV line into a device. Field order matches
+/// the query in [`NvidiaSmiProbe`]. A missing or unparsable numeric
+/// field stays `None`.
+fn parse_nvidia_smi_line(line: &str) -> Option<CudaDevice> {
+    let mut parts = line.split(',');
+    let name = parts.next()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let driver_version = parts.next().unwrap_or("").trim().to_string();
+    let compute_capability = parts
+        .next()
+        .and_then(|field| parse_compute_capability(field.trim()));
+    let free_memory_bytes = parts
+        .next()
+        .and_then(|field| field.trim().parse::<u64>().ok())
+        .map(|mib| mib.saturating_mul(1024 * 1024));
+    Some(CudaDevice {
+        name,
+        driver_version,
+        compute_capability,
+        free_memory_bytes,
+    })
+}
+
+/// Parse a compute capability such as `8.6` or `12.0`.
+fn parse_compute_capability(field: &str) -> Option<(u32, u32)> {
+    let (major, minor) = field.split_once('.')?;
+    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+}
+
+/// The minimum Windows driver for CUDA 12.x minor-version compatibility.
+///
+/// The CUDA 12.9.1 release notes (Table 2, checked 2026-12-30) state the
+/// floor for CUDA 12.x on Windows x86_64 as `>=528.33`. The same notes
+/// list 576.57 as the bundled Windows driver of the 12.9.1 toolkit. The
+/// gate uses the documented floor. A driver at the floor runs the
+/// downloaded runtime libraries.
+pub const MINIMUM_WINDOWS_DRIVER: &str = "528.33";
+
+/// The compute capabilities that cuDNN 9.27.0 for CUDA 12.x supports.
+///
+/// The cuDNN backend support matrix for v9.27.0 (checked 2026-12-30)
+/// lists 12.1, 12.0, 10.3, 10.0, 9.0, 8.9, 8.6, 8.0, and 7.5 for the
+/// CUDA 12.x build. It names Blackwell, Blackwell-Ultra, Hopper, Ada,
+/// Ampere, and Turing. Volta (7.0) and older are absent.
+pub const SUPPORTED_COMPUTE_CAPABILITIES: &[(u32, u32)] = &[
+    (12, 1),
+    (12, 0),
+    (10, 3),
+    (10, 0),
+    (9, 0),
+    (8, 9),
+    (8, 6),
+    (8, 0),
+    (7, 5),
+];
+
+/// Whether a dotted driver version meets the minimum. An unparsable
+/// version does not meet it.
+fn driver_meets_minimum(version: &str) -> bool {
+    fn parse(version: &str) -> Option<(u64, u64)> {
+        let mut parts = version.trim().split('.');
+        let major: u64 = parts.next()?.parse().ok()?;
+        let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
+        Some((major, minor))
+    }
+    match (parse(version), parse(MINIMUM_WINDOWS_DRIVER)) {
+        (Some(found), Some(minimum)) => found >= minimum,
+        _ => false,
     }
 }
 
@@ -197,6 +264,9 @@ pub struct PinnedArchive {
     pub sha256: String,
     /// The expected archive size in bytes.
     pub size: u64,
+    /// The bytes this archive extracts into the library folder. The
+    /// values in [`default_plan`] are measured from the pinned archives.
+    pub extracted_size: u64,
 }
 
 /// One download plan. The tag names the cache folder of a finished
@@ -227,6 +297,7 @@ pub fn default_plan() -> DownloadPlan {
              1.31.1/microsoft.ml.onnxruntime.gpu.windows.1.31.1.nupkg",
             "bf578833d5e15f593ce54dd504abcd2195d44b0761da0ff47cd249984c034a7f",
             250_515_952,
+            385_137_327,
         ),
         (
             "CUDA Runtime 12.9.79",
@@ -234,6 +305,7 @@ pub fn default_plan() -> DownloadPlan {
             "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",
             "179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8",
             3_521_238,
+            583_680,
         ),
         (
             "CUDA cuBLAS 12.9.1.4",
@@ -241,6 +313,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip",
             "d534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed",
             549_755_186,
+            771_523_072,
         ),
         (
             "CUDA cuFFT 11.4.1.4",
@@ -248,6 +321,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcufft/windows-x86_64/libcufft-windows-x86_64-11.4.1.4-archive.zip",
             "f26f80bb9abff3269c548e1559e8c2b4ba58ccb8acc6095bbc6404fc962d4b80",
             198_361_265,
+            287_300_096,
         ),
         (
             "CUDA cuRAND 10.3.10.19",
@@ -255,6 +329,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.10.19-archive.zip",
             "d0411f0b8c07e90d0fb6e01bfa7a54c9cb80f2ddf67e4ded2d96a50e19aadad6",
             67_904_600,
+            79_197_696,
         ),
         (
             "cuDNN 9.27.0.42 (cuda12)",
@@ -262,28 +337,32 @@ pub fn default_plan() -> DownloadPlan {
             "cudnn/windows-x86_64/cudnn-windows-x86_64-9.27.0.42_cuda12-archive.zip",
             "93949680d6499ad0f17fc1abb131825c9dd41b460844513f608e840e0c8ce72b",
             1_924_314_965,
+            1_148_562_016,
         ),
     ];
     DownloadPlan {
         tag: "v1.31.1-cuda12".to_string(),
         archives: pinned
             .into_iter()
-            .map(|(component, file_name, path, sha256, size)| {
-                let url = if path.starts_with("https://") {
-                    path.to_string()
-                } else if path.starts_with("cudnn/") {
-                    format!("{REDIST_CUDNN}{path}")
-                } else {
-                    format!("{REDIST_CUDA}{path}")
-                };
-                PinnedArchive {
-                    component: component.to_string(),
-                    file_name: file_name.to_string(),
-                    url,
-                    sha256: sha256.to_string(),
-                    size,
-                }
-            })
+            .map(
+                |(component, file_name, path, sha256, size, extracted_size)| {
+                    let url = if path.starts_with("https://") {
+                        path.to_string()
+                    } else if path.starts_with("cudnn/") {
+                        format!("{REDIST_CUDNN}{path}")
+                    } else {
+                        format!("{REDIST_CUDA}{path}")
+                    };
+                    PinnedArchive {
+                        component: component.to_string(),
+                        file_name: file_name.to_string(),
+                        url,
+                        sha256: sha256.to_string(),
+                        size,
+                        extracted_size,
+                    }
+                },
+            )
             .collect(),
     }
 }
@@ -325,12 +404,25 @@ pub struct DownloadProgress {
 }
 
 /// Why a job runs on the CPU instead of the GPU after this call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UseCpuReason {
     /// The user declined the NVIDIA terms.
     Declined,
     /// No CUDA-capable device exists on this machine.
     NoCudaDevice,
+    /// The driver is older than the minimum for CUDA 12.x.
+    DriverTooOld {
+        /// The driver version the probe found.
+        found: String,
+        /// The minimum version that runs the libraries.
+        minimum: &'static str,
+    },
+    /// The device generation is not in the cuDNN 9.27 support list.
+    UnsupportedComputeCapability {
+        /// The compute capability the probe found. `None` means the
+        /// probe could not read it.
+        found: Option<(u32, u32)>,
+    },
 }
 
 /// The result of [`ensure_cuda_libraries`].
@@ -380,6 +472,15 @@ pub enum CudaDownloadError {
     Io(String),
     /// An archive did not extract into the expected libraries.
     Extract(String),
+    /// The free disk space does not hold the archives and the libraries.
+    OutOfDiskSpace {
+        /// The bytes the download and the extraction need together.
+        needed: u64,
+        /// The free bytes on the cache volume.
+        free: u64,
+    },
+    /// Another process already writes this cache downloads folder.
+    DownloadLocked,
 }
 
 impl fmt::Display for CudaDownloadError {
@@ -411,6 +512,13 @@ impl fmt::Display for CudaDownloadError {
             CudaDownloadError::Io(message) => write!(formatter, "{message}"),
             CudaDownloadError::Extract(message) => {
                 write!(formatter, "the CUDA extraction failed: {message}")
+            }
+            CudaDownloadError::OutOfDiskSpace { needed, free } => write!(
+                formatter,
+                "the CUDA download needs {needed} bytes but only {free} bytes are free"
+            ),
+            CudaDownloadError::DownloadLocked => {
+                write!(formatter, "another CUDA download is already running")
             }
         }
     }
@@ -444,6 +552,82 @@ pub fn ensure_cuda_libraries(
     ensure_cuda_libraries_with_plan(cache_dir, consent, probe, &plan, cancel, progress)
 }
 
+/// The folder that keeps downloaded archives across calls.
+///
+/// It sits apart from the install staging folder. A cut, a cancel, or a
+/// closed app keeps every finished byte here. A complete install deletes
+/// the folder.
+pub fn download_dir(cache_dir: &Path, tag: &str) -> PathBuf {
+    cache_dir.join("downloads").join(tag)
+}
+
+/// The free bytes on the volume that holds `path`, when the volume list
+/// names it. The path need not exist. The nearest existing ancestor
+/// decides the volume.
+pub fn free_space(path: &Path) -> Option<u64> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let mut best: Option<(usize, u64)> = None;
+    for disk in disks.list() {
+        let mount = disk.mount_point();
+        if probe.starts_with(mount) {
+            let depth = mount.components().count();
+            if best.is_none_or(|(known, _)| depth > known) {
+                best = Some((depth, disk.available_space()));
+            }
+        }
+    }
+    best.map(|(_, free)| free)
+}
+
+/// Fail with [`CudaDownloadError::OutOfDiskSpace`] when `free` bytes do
+/// not cover `needed`. An unknown free amount passes. The download then
+/// fails at the first write that has no space.
+fn check_disk_space(free: Option<u64>, needed: u64) -> Result<(), CudaDownloadError> {
+    match free {
+        Some(free) if free < needed => Err(CudaDownloadError::OutOfDiskSpace { needed, free }),
+        _ => Ok(()),
+    }
+}
+
+/// The bytes a full download and extraction need together.
+fn needed_space(plan: &DownloadPlan) -> u64 {
+    plan.archives.iter().fold(0u64, |total, archive| {
+        total
+            .saturating_add(archive.size)
+            .saturating_add(archive.extracted_size)
+    })
+}
+
+/// An exclusive lock on the downloads folder of one cache.
+///
+/// The lock lives in an open file handle. The operating system releases
+/// it when the holder exits, crash included. A second writer gets
+/// [`CudaDownloadError::DownloadLocked`] at once.
+struct DownloadLock {
+    _file: std::fs::File,
+}
+
+impl DownloadLock {
+    fn acquire(dir: &Path) -> Result<Self, CudaDownloadError> {
+        use fs2::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".lock"))?;
+        file.try_lock_exclusive()
+            .map_err(|_| CudaDownloadError::DownloadLocked)?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// [`ensure_cuda_libraries`] over a caller-given plan. Tests use this
 /// plan to point the pins at a local server.
 pub fn ensure_cuda_libraries_with_plan(
@@ -463,9 +647,27 @@ pub fn ensure_cuda_libraries_with_plan(
         }
         CudaConsent::NotAsked => return Err(CudaDownloadError::ConsentRequired),
     }
-    if probe.probe().is_none() {
+    let Some(device) = probe.probe() else {
         return Ok(EnsureOutcome::UseCpu {
             reason: UseCpuReason::NoCudaDevice,
+        });
+    };
+    if !driver_meets_minimum(&device.driver_version) {
+        return Ok(EnsureOutcome::UseCpu {
+            reason: UseCpuReason::DriverTooOld {
+                found: device.driver_version.clone(),
+                minimum: MINIMUM_WINDOWS_DRIVER,
+            },
+        });
+    }
+    if !device
+        .compute_capability
+        .is_some_and(|cc| SUPPORTED_COMPUTE_CAPABILITIES.contains(&cc))
+    {
+        return Ok(EnsureOutcome::UseCpu {
+            reason: UseCpuReason::UnsupportedComputeCapability {
+                found: device.compute_capability,
+            },
         });
     }
     if plan.archives.is_empty() {
@@ -479,9 +681,13 @@ pub fn ensure_cuda_libraries_with_plan(
             lib_dir: tag_dir.join("lib"),
         });
     }
+    check_disk_space(free_space(cache_dir), needed_space(plan))?;
     fs::create_dir_all(cache_dir)?;
+    let downloads = download_dir(cache_dir, &plan.tag);
+    fs::create_dir_all(&downloads)?;
+    let _lock = DownloadLock::acquire(&downloads)?;
     let staging = StagingFolder::new(cache_dir, &plan.tag);
-    let result = install_into_staging(&staging.path, plan, cancel, progress);
+    let result = install_into_staging(&staging.path, &downloads, plan, cancel, progress);
     if result.is_ok() {
         let content = staging.path.join("content");
         if tag_dir.exists() {
@@ -493,6 +699,9 @@ pub fn ensure_cuda_libraries_with_plan(
                 tag_dir.display()
             ))
         })?;
+        // Best effort. A kept folder only wastes space. The next run
+        // verifies each kept archive and skips the download.
+        let _ = fs::remove_dir_all(&downloads);
     }
     result?;
     Ok(EnsureOutcome::Ready {
@@ -525,25 +734,29 @@ impl Drop for StagingFolder {
     }
 }
 
-/// Download, verify, and extract every archive into `staging/content`.
+/// Download and verify each archive into `downloads`, then extract
+/// every archive into `staging/content`.
+///
+/// Verification runs right after each archive finishes. A wrong hash
+/// deletes that archive and stops the run. Later archives then get no
+/// request. Finished archives stay in `downloads` across calls.
 fn install_into_staging(
     staging: &Path,
+    downloads: &Path,
     plan: &DownloadPlan,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<(), CudaDownloadError> {
     let content = staging.join("content");
     let lib_dir = content.join("lib");
-    let downloads = staging.join("downloads");
     fs::create_dir_all(&lib_dir)?;
-    fs::create_dir_all(&downloads)?;
-    let mut digests: Vec<String> = Vec::with_capacity(plan.archives.len());
+    #[cfg(windows)]
+    let agent = download_agent();
     for (index, archive) in plan.archives.iter().enumerate() {
-        let target = downloads.join(&archive.file_name);
-        let digest = download_one(archive, index, plan, &target, cancel, progress)?;
-        digests.push(digest);
-    }
-    for (index, archive) in plan.archives.iter().enumerate() {
+        #[cfg(windows)]
+        let digest = download_archive(&agent, archive, index, plan, downloads, cancel, progress)?;
+        #[cfg(not(windows))]
+        let digest = download_archive(archive, index, plan, downloads, cancel, progress)?;
         report(
             progress,
             ProgressStage::Verifying,
@@ -553,12 +766,12 @@ fn install_into_staging(
             archive.size,
         );
         check_cancel(cancel)?;
-        let got = &digests[index];
-        if got != &archive.sha256 {
+        if digest != archive.sha256 {
+            let _ = fs::remove_file(downloads.join(&archive.file_name));
             return Err(CudaDownloadError::HashMismatch {
                 file_name: archive.file_name.clone(),
                 expected: archive.sha256.clone(),
-                got: got.clone(),
+                got: digest,
             });
         }
     }
@@ -572,7 +785,12 @@ fn install_into_staging(
             archive.size,
         );
         check_cancel(cancel)?;
-        extract_archive(&downloads.join(&archive.file_name), &content, &lib_dir)?;
+        extract_archive(
+            &downloads.join(&archive.file_name),
+            &content,
+            &lib_dir,
+            cancel,
+        )?;
     }
     for required in [RUNTIME_NAME, PROVIDER_NAME] {
         if !lib_dir.join(required).is_file() {
@@ -585,9 +803,53 @@ fn install_into_staging(
     Ok(())
 }
 
-/// Stream one archive to `target`. The digest covers the streamed bytes.
+/// The download attempts per archive. A dropped connection retries.
+/// The count stays small and fixed.
+const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
+
+/// The pause between download attempts.
+const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Download one archive into `downloads`, with resume and retries.
+///
+/// A kept partial file continues with a `Range` request. A 200 answer
+/// restarts the file. A 416 answer deletes the kept bytes and restarts.
+/// A body larger than the pin stops at once. The returned digest covers
+/// the whole file, kept prefix included.
 #[cfg(windows)]
-fn download_one(
+fn download_archive(
+    agent: &ureq::Agent,
+    archive: &PinnedArchive,
+    index: usize,
+    plan: &DownloadPlan,
+    downloads: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<String, CudaDownloadError> {
+    let target = downloads.join(&archive.file_name);
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        match download_attempt(agent, archive, index, plan, &target, cancel, progress) {
+            Ok(digest) => return Ok(digest),
+            Err(CudaDownloadError::Cancelled) => return Err(CudaDownloadError::Cancelled),
+            Err(error @ CudaDownloadError::SizeMismatch { .. }) => return Err(error),
+            Err(error) => {
+                if attempt >= MAX_DOWNLOAD_ATTEMPTS {
+                    return Err(error);
+                }
+                check_cancel(cancel)?;
+                std::thread::sleep(RETRY_PAUSE);
+                check_cancel(cancel)?;
+            }
+        }
+    }
+}
+
+/// One download attempt for one archive. See [`download_archive`].
+#[cfg(windows)]
+fn download_attempt(
+    agent: &ureq::Agent,
     archive: &PinnedArchive,
     index: usize,
     plan: &DownloadPlan,
@@ -595,73 +857,248 @@ fn download_one(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<String, CudaDownloadError> {
-    report(
-        progress,
-        ProgressStage::Downloading,
-        index,
-        plan,
-        0,
-        archive.size,
-    );
     check_cancel(cancel)?;
-    // The build uses the operating system TLS store. The default ureq
-    // provider is Rustls. This build does not enable that feature.
-    let tls_config = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls_config)
-        .build()
-        .into();
-    let mut response = agent
-        .get(&archive.url)
-        .call()
-        .map_err(|error| CudaDownloadError::Download(format!("{}: {error}", archive.file_name)))?;
-    let mut reader = response.body_mut().as_reader();
-    let mut file = std::fs::File::create(target)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut done: u64 = 0;
-    loop {
-        let read = reader.read(&mut buf).map_err(|error| {
-            CudaDownloadError::Download(format!("{}: {error}", archive.file_name))
-        })?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buf[..read])?;
-        hasher.update(&buf[..read]);
-        done += read as u64;
+    let mut have = file_len(target);
+    if have > archive.size {
+        fs::remove_file(target)?;
+        have = 0;
+    }
+    if have == archive.size && have > 0 {
         report(
             progress,
             ProgressStage::Downloading,
             index,
             plan,
-            done,
+            have,
             archive.size,
         );
         check_cancel(cancel)?;
+        return hash_file(target, cancel);
+    }
+    let mut hasher = Sha256::new();
+    if have > 0 {
+        hash_prefix(target, &mut hasher, cancel)?;
+    }
+    report(
+        progress,
+        ProgressStage::Downloading,
+        index,
+        plan,
+        have,
+        archive.size,
+    );
+    check_cancel(cancel)?;
+    loop {
+        let mut request = agent.get(&archive.url);
+        if have > 0 {
+            request = request.header("Range", format!("bytes={have}-"));
+        }
+        let mut response = match request.call() {
+            Ok(response) => response,
+            // ureq reports a 416 answer as an error, not a response.
+            Err(ureq::Error::StatusCode(416)) if have > 0 => {
+                fs::remove_file(target)?;
+                have = 0;
+                hasher = Sha256::new();
+                continue;
+            }
+            Err(error) => {
+                check_cancel(cancel)?;
+                return Err(CudaDownloadError::Download(format!(
+                    "{}: {error}",
+                    archive.file_name
+                )));
+            }
+        };
+        match response.status().as_u16() {
+            200 => {
+                // The server ignored the range. The body starts at byte
+                // zero, so the kept prefix and its hash do not count.
+                let file = std::fs::File::create(target)?;
+                return stream_body(
+                    &mut response,
+                    file,
+                    target,
+                    archive,
+                    index,
+                    plan,
+                    0,
+                    Sha256::new(),
+                    cancel,
+                    progress,
+                );
+            }
+            206 => {
+                let file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .truncate(false)
+                    .open(target)?;
+                return stream_body(
+                    &mut response,
+                    file,
+                    target,
+                    archive,
+                    index,
+                    plan,
+                    have,
+                    hasher,
+                    cancel,
+                    progress,
+                );
+            }
+            416 => {
+                // Unreachable. ureq reports 416 as an error. The call
+                // error arm above restarts the archive instead.
+                return Err(CudaDownloadError::Download(format!(
+                    "{}: http status 416",
+                    archive.file_name
+                )));
+            }
+            status => {
+                check_cancel(cancel)?;
+                return Err(CudaDownloadError::Download(format!(
+                    "{}: http status {status}",
+                    archive.file_name
+                )));
+            }
+        }
+    }
+}
+
+/// Stream a response body into `file` from byte offset `start`.
+/// `start` counts the kept prefix bytes already in the hash.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn stream_body(
+    response: &mut ureq::http::Response<ureq::Body>,
+    mut file: std::fs::File,
+    target: &Path,
+    archive: &PinnedArchive,
+    index: usize,
+    plan: &DownloadPlan,
+    start: u64,
+    mut hasher: Sha256,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(DownloadProgress),
+) -> Result<String, CudaDownloadError> {
+    let mut reader = response.body_mut().as_reader();
+    let mut buf = [0u8; 64 * 1024];
+    let mut done = start;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                file.write_all(&buf[..read])?;
+                hasher.update(&buf[..read]);
+                done += read as u64;
+                if done > archive.size {
+                    drop(file);
+                    let _ = fs::remove_file(target);
+                    return Err(CudaDownloadError::SizeMismatch {
+                        file_name: archive.file_name.clone(),
+                        expected: archive.size,
+                        got: done,
+                    });
+                }
+                report(
+                    progress,
+                    ProgressStage::Downloading,
+                    index,
+                    plan,
+                    done,
+                    archive.size,
+                );
+                check_cancel(cancel)?;
+            }
+            Err(error) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CudaDownloadError::Cancelled);
+                }
+                return Err(CudaDownloadError::Download(format!(
+                    "{}: {error}",
+                    archive.file_name
+                )));
+            }
+        }
     }
     file.flush()?;
     if done != archive.size {
-        return Err(CudaDownloadError::SizeMismatch {
-            file_name: archive.file_name.clone(),
-            expected: archive.size,
-            got: done,
-        });
+        return Err(CudaDownloadError::Download(format!(
+            "{}: connection ended at {done} of {} bytes",
+            archive.file_name, archive.size
+        )));
     }
     Ok(hex_digest(&hasher.finalize()))
+}
+
+/// The length of a file, or 0 when it does not exist.
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Hash a whole file. The cancel flag stops the read between chunks.
+fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String, CudaDownloadError> {
+    let mut hasher = Sha256::new();
+    hash_into(path, &mut hasher, cancel)?;
+    Ok(hex_digest(&hasher.finalize()))
+}
+
+/// Hash the kept prefix of a partial archive into `hasher`.
+fn hash_prefix(
+    path: &Path,
+    hasher: &mut Sha256,
+    cancel: &AtomicBool,
+) -> Result<(), CudaDownloadError> {
+    hash_into(path, hasher, cancel)
+}
+
+/// Stream a file into `hasher` in chunks.
+fn hash_into(
+    path: &Path,
+    hasher: &mut Sha256,
+    cancel: &AtomicBool,
+) -> Result<(), CudaDownloadError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        check_cancel(cancel)?;
+    }
+    Ok(())
+}
+
+/// Build the download client. Native TLS with the operating system root
+/// store. A read stalls out after 3 seconds without bytes. A response
+/// takes at most 10 seconds to start. The stall timeout only bounds
+/// silence. It does not bound the total download time.
+#[cfg(windows)]
+fn download_agent() -> ureq::Agent {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls_config)
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_resolve(Some(std::time::Duration::from_secs(10)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(10)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(3)))
+        .build()
+        .into()
 }
 
 /// The download client exists on Windows only. Other platforms fail
 /// clean. The CUDA path is Windows-only today.
 #[cfg(not(windows))]
-fn download_one(
+fn download_archive(
     _archive: &PinnedArchive,
     _index: usize,
     _plan: &DownloadPlan,
-    _target: &Path,
+    _downloads: &Path,
     _cancel: &AtomicBool,
     _progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<String, CudaDownloadError> {
@@ -735,7 +1172,9 @@ fn extract_archive(
     archive_path: &Path,
     content_dir: &Path,
     lib_dir: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(), CudaDownloadError> {
+    check_cancel(cancel)?;
     let file = std::fs::File::open(archive_path).map_err(|error| {
         CudaDownloadError::Extract(format!(
             "could not open {}: {error}",
@@ -785,7 +1224,7 @@ fn extract_archive(
         let lower_parents: Vec<String> = parents.iter().map(|p| p.to_lowercase()).collect();
         if parts.len() == 1 && (lower_name == "license" || lower_name == "thirdpartynotices.txt") {
             let target = content_dir.join(&file_name);
-            io::copy(&mut member, &mut std::fs::File::create(&target)?)?;
+            copy_with_cancel(&mut member, &mut std::fs::File::create(&target)?, cancel)?;
             continue;
         }
         if !lower_name.ends_with(".dll") {
@@ -804,8 +1243,28 @@ fn extract_archive(
             }
         }
         let target = lib_dir.join(&file_name);
-        io::copy(&mut member, &mut std::fs::File::create(&target)?)?;
+        copy_with_cancel(&mut member, &mut std::fs::File::create(&target)?, cancel)?;
     }
+    Ok(())
+}
+
+/// Copy a member to its file in chunks. The cancel flag stops the copy
+/// between chunks, so a large member does not run to its end first.
+fn copy_with_cancel(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
+    cancel: &AtomicBool,
+) -> Result<(), CudaDownloadError> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buf[..read])?;
+        check_cancel(cancel)?;
+    }
+    writer.flush()?;
     Ok(())
 }
 
@@ -850,8 +1309,41 @@ mod tests {
                 url: "https://example.invalid/a.zip".to_string(),
                 sha256: "ab".to_string(),
                 size: 1,
+                extracted_size: 2,
             }],
         };
         assert_eq!(marker_text(&plan), "a.zip ab\n");
+    }
+
+    #[test]
+    fn nvidia_smi_line_parses_all_four_fields() {
+        let device = parse_nvidia_smi_line("NVIDIA GeForce RTX 3060 Laptop GPU, 621.47, 8.6, 5546")
+            .expect("a full query line");
+        assert_eq!(device.name, "NVIDIA GeForce RTX 3060 Laptop GPU");
+        assert_eq!(device.driver_version, "621.47");
+        assert_eq!(device.compute_capability, Some((8, 6)));
+        assert_eq!(device.free_memory_bytes, Some(5546 * 1024 * 1024));
+    }
+
+    #[test]
+    fn driver_floor_compares_dotted_versions() {
+        assert!(driver_meets_minimum("528.33"));
+        assert!(driver_meets_minimum("576.57"));
+        assert!(driver_meets_minimum("621.47"));
+        assert!(!driver_meets_minimum("520.00"));
+        assert!(!driver_meets_minimum("528.32"));
+        assert!(!driver_meets_minimum("unknown"));
+    }
+
+    #[test]
+    fn disk_space_check_names_needed_and_free() {
+        assert!(check_disk_space(Some(100), 100).is_ok());
+        assert!(check_disk_space(None, u64::MAX).is_ok());
+        match check_disk_space(Some(50), 100) {
+            Err(CudaDownloadError::OutOfDiskSpace { needed, free }) => {
+                assert_eq!((needed, free), (100, 50));
+            }
+            other => panic!("expected OutOfDiskSpace, got {other:?}"),
+        }
     }
 }

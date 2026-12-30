@@ -157,7 +157,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - Task 38 records each component with its name, version, archive URL, SHA-256, size, license name, and license version. The license version comes from the license file inside the pinned archive. The reading date is 2026-12-30.
     - Task 66 holds Decision 1. It holds the GPLv3 §7 additional permission question and its open risk. No permission text exists yet. No `LICENSE-EXCEPTION` file exists. Tasks 27 and 28 depend on task 66. No installer ships before the owner decides task 66.
     - Rejected: a silent download with the terms on the attribution screen only. The user would accept terms that the user never saw.
-    - Rejected: Melomae hosts the files under the redistribution grant. CUDA EULA §1.1.2(5) then requires Melomae's terms to be consistent with NVIDIA's terms. Melomae would also host about 2 GB for each release.
+    - Rejected: Melomae hosts the files under the redistribution grant. CUDA EULA §1.1.2(5) then requires Melomae's terms to be consistent with NVIDIA's terms. Melomae would also host the measured 3.0 GB for each release (2994373206 bytes). One connection took 88 minutes at about 0.57 MB/s on 2026-12-30.
     - Sources: the NVIDIA redist manifests at `developer.download.nvidia.com/compute/cuda/redist/` and `developer.download.nvidia.com/compute/cudnn/redist/`. The license file inside each pinned archive. Task 62. `tools/fetch_cuda.py`.
 
 ## §12 — Quality targets
