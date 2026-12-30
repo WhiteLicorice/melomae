@@ -268,8 +268,10 @@ fn read_float_wav(bytes: &[u8]) -> Vec<Vec<f32>> {
     assert_eq!(rate, SAMPLE_RATE);
     let data = data.expect("the golden has a data chunk");
     let interleaved: Vec<f32> = data
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     common::planar_from_interleaved(&interleaved, channels as usize)
 }
