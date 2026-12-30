@@ -2428,6 +2428,38 @@ mod tests {
     }
 
     #[test]
+    fn the_walk_timer_reports_the_present_count_when_the_interval_passes() {
+        use std::time::Duration;
+        let mut state = ProgressState::new();
+        let mut events = Vec::new();
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert!(events.is_empty(), "no report before the interval: {events:?}");
+        state.maybe_report_found(5, Duration::from_millis(249), &mut |event| {
+            events.push(event)
+        });
+        assert!(events.is_empty(), "no report at 249 ms: {events:?}");
+
+        // The count stands still while the walk visits entries with no audio. The time
+        // rule still reports the present count.
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(events, vec![ScanProgress::Found(5)]);
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert_eq!(events.len(), 1, "the timer resets at each report");
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(5), ScanProgress::Found(5)],
+            "the walk ticks again at the same count"
+        );
+    }
+
+    #[test]
     fn progress_reports_by_count_or_elapsed_time() {
         use std::time::Duration;
         assert!(progress_due(1, Duration::ZERO));
