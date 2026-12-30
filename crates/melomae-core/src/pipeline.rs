@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -220,10 +220,12 @@ impl BatchHandle {
     /// Cancels the whole batch and every job in it, running or waiting.
     pub fn cancel_all(&self) {
         self.batch_cancel.store(true, Ordering::Relaxed);
-        if let Ok(jobs) = self.job_cancels.lock() {
-            for flag in jobs.values() {
-                flag.store(true, Ordering::Relaxed);
-            }
+        let jobs = self
+            .job_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for flag in jobs.values() {
+            flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -387,21 +389,31 @@ impl BackendOpener for CachedOpener<'_> {
 /// The first progress report starts the clock. The ETA stays `None` until a
 /// report shows completed chunks. A fallback resets the tracker, so the CPU
 /// attempt measures from its own first chunk.
-#[derive(Default)]
 struct EtaTracker {
     started: Option<Instant>,
+    channels: usize,
 }
 
 impl EtaTracker {
+    fn new(channels: usize) -> Self {
+        Self {
+            started: None,
+            channels: channels.max(1),
+        }
+    }
+
     fn reset(&mut self) {
         self.started = None;
     }
 
     fn on_progress(&mut self, report: RestoreProgress, now: Instant) -> Option<Duration> {
         let started = *self.started.get_or_insert(now);
+        // The total covers every channel of the file from the first report.
+        // Counting only the channels seen so far would leave the later
+        // channels out of the first channel estimate.
         let completed = report.channel * report.chunks + report.chunk;
-        let total = report.chunks * (report.channel + 1);
-        eta_for(started, completed, total, now)
+        let total = report.chunks * self.channels;
+        eta_for(started, completed.min(total), total, now)
     }
 }
 
@@ -459,12 +471,27 @@ pub fn same_resolved_path(left: &Path, right: &Path) -> bool {
     canonical_prefix(left) == canonical_prefix(right)
 }
 
+/// Whether the comparison text `child` sits strictly inside `parent`.
+///
+/// The comparison splits both texts into components. A text prefix test fails
+/// at a drive root, because the canonical root text already ends with a
+/// separator. It would also accept `d:\ab` inside `d:\a` without the
+/// separator. Components decide, on both platforms.
+fn key_is_inside(child: &str, parent: &str) -> bool {
+    fn components(text: &str) -> Vec<&str> {
+        text.split(['\\', '/'])
+            .filter(|part| !part.is_empty())
+            .collect()
+    }
+
+    let child_parts = components(child);
+    let parent_parts = components(parent);
+    child_parts.len() > parent_parts.len() && child_parts[..parent_parts.len()] == parent_parts[..]
+}
+
 /// Whether `child` sits strictly inside `parent`, on resolved paths.
 fn is_strictly_inside(child: &Path, parent: &Path) -> bool {
-    let child_key = canonical_prefix(child);
-    let parent_key = canonical_prefix(parent);
-    let prefix = format!("{parent_key}{}", std::path::MAIN_SEPARATOR);
-    child_key.starts_with(&prefix)
+    key_is_inside(&canonical_prefix(child), &canonical_prefix(parent))
 }
 
 /// Validates one input root against the output root (SRS sections 8.1 to 8.4).
@@ -510,13 +537,31 @@ fn relative_mirror(input_root: &Path, input: &Path) -> Result<PathBuf, PipelineE
     }
     let root_key = canonical_prefix(input_root);
     let input_key = canonical_prefix(input);
-    let prefix = format!("{root_key}{}", std::path::MAIN_SEPARATOR);
-    if cfg!(windows) {
-        if let Some(rest) = input_key.strip_prefix(&prefix) {
-            return Ok(PathBuf::from(rest));
+    if key_is_inside(&input_key, &root_key) {
+        // The comparison text is lower-cased on Windows. The names come from
+        // the input path itself, so the mirror keeps the input case (SRS
+        // section 8.2). The count of relative components comes from the
+        // resolved comparison.
+        fn part_count(text: &str) -> usize {
+            text.split(['\\', '/'])
+                .filter(|part| !part.is_empty())
+                .count()
         }
-    } else if let Some(rest) = input_key.strip_prefix(&prefix) {
-        return Ok(PathBuf::from(rest));
+        let relative_count = part_count(&input_key) - part_count(&root_key);
+        let names: Vec<std::ffi::OsString> = input
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_os_string()),
+                _ => None,
+            })
+            .collect();
+        if names.len() >= relative_count && relative_count > 0 {
+            let mut relative = PathBuf::new();
+            for name in &names[names.len() - relative_count..] {
+                relative.push(name);
+            }
+            return Ok(relative);
+        }
     }
     Err(PipelineError::Plan(format!(
         "the input `{}` is not inside its input folder `{}`. \
@@ -912,7 +957,9 @@ fn run_restored(
         // tracker, and the fallback reason. Each callback borrows them one at
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
-        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::default()));
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(
+            audio.channel_count(),
+        )));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
         let progress_sink = &sink;
@@ -1444,8 +1491,87 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_key_inside_compares_components_not_text() {
+        // A canonical drive root ends with a separator. A text prefix check
+        // with another separator would miss the inside case.
+        assert!(key_is_inside("d:\\out", "d:\\"));
+        assert!(key_is_inside("/out", "/"));
+        assert!(key_is_inside("d:\\a\\b", "d:\\a"));
+        assert!(!key_is_inside("d:\\a", "d:\\a"));
+        assert!(!key_is_inside("d:\\ab", "d:\\a"));
+        assert!(!key_is_inside("d:\\out", "c:\\"));
+    }
+
+    #[test]
+    fn pipeline_eta_covers_every_channel_from_the_first_measurement() {
+        let mut tracker = EtaTracker::new(2);
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        assert_eq!(
+            tracker.on_progress(
+                RestoreProgress {
+                    chunk: 0,
+                    chunks: 2,
+                    channel: 0,
+                },
+                start,
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.on_progress(
+                RestoreProgress {
+                    chunk: 1,
+                    chunks: 2,
+                    channel: 0,
+                },
+                at(4),
+            ),
+            Some(Duration::from_secs(12)),
+            "one of four chunks done leaves three times the elapsed time"
+        );
+        assert_eq!(
+            tracker.on_progress(
+                RestoreProgress {
+                    chunk: 0,
+                    chunks: 2,
+                    channel: 1,
+                },
+                at(8),
+            ),
+            Some(Duration::from_secs(8)),
+            "two of four chunks done leaves the elapsed time once"
+        );
+    }
+
+    #[test]
+    fn pipeline_cancel_all_recovers_from_a_poisoned_lock() {
+        let handle = BatchHandle::new();
+        let flag = handle.register_job(7);
+        let poisoned = handle.clone();
+        let thread = std::thread::spawn(move || {
+            let _guard = poisoned
+                .job_cancels
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            panic!("poison the cancel lock");
+        });
+        assert!(thread.join().is_err());
+        handle.cancel_all();
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Relaxed),
+            "cancel_all must set the job flags even with a poisoned lock"
+        );
+        assert!(handle.cancelled(7), "the job reads as cancelled");
+        assert!(
+            handle.cancel_job(7),
+            "cancel_job also recovers from the poison"
+        );
+    }
+
+    #[test]
     fn pipeline_eta_tracker_resets_on_a_fallback() {
-        let mut tracker = EtaTracker::default();
+        let mut tracker = EtaTracker::new(1);
         let start = Instant::now();
         let first = tracker.on_progress(
             RestoreProgress {
