@@ -93,6 +93,30 @@ const PROGRESS_EVERY: usize = 1024;
 /// The time between progress reports after the first item.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
+/// The walk timer and the last reported found count.
+struct ProgressState {
+    last_report: Instant,
+    last_found: usize,
+}
+
+impl ProgressState {
+    fn new() -> Self {
+        Self {
+            last_report: Instant::now(),
+            last_found: 0,
+        }
+    }
+
+    /// Report the found count when the count rule or the time rule asks for it.
+    fn maybe_report_found(&mut self, count: usize, progress: &mut dyn FnMut(ScanProgress)) {
+        if progress_due(count, self.last_report.elapsed()) {
+            progress(ScanProgress::Found(count));
+            self.last_found = count;
+            self.last_report = Instant::now();
+        }
+    }
+}
+
 /// Whether a progress report is due at `count` items, `elapsed` after the last report.
 fn progress_due(count: usize, elapsed: Duration) -> bool {
     count == 1
@@ -1024,8 +1048,7 @@ fn collect_files(
     let mut opened = 0usize;
     let mut first_failure: Option<TriageError> = None;
     let mut cancelled = false;
-    let mut last_report = Instant::now();
-    let mut last_found = 0usize;
+    let mut state = ProgressState::new();
     for root in roots {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -1036,11 +1059,7 @@ fn collect_files(
                 opened += 1;
                 if seen.insert(root.clone()) {
                     files.push(root.clone());
-                    if progress_due(files.len(), last_report.elapsed()) {
-                        progress(ScanProgress::Found(files.len()));
-                        last_found = files.len();
-                        last_report = Instant::now();
-                    }
+                    state.maybe_report_found(files.len(), progress);
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
@@ -1051,8 +1070,7 @@ fn collect_files(
                     &mut skipped,
                     progress,
                     cancel,
-                    &mut last_report,
-                    &mut last_found,
+                    &mut state,
                 ) {
                     Ok(()) => opened += 1,
                     Err(error) => {
@@ -1092,7 +1110,7 @@ fn collect_files(
         return Err(first_failure.expect("an unopened root states its error"));
     }
     files.sort();
-    if files.len() != last_found || files.is_empty() {
+    if files.len() != state.last_found || files.is_empty() {
         progress(ScanProgress::Found(files.len()));
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1121,8 +1139,7 @@ fn walk(
     skipped: &mut Vec<ScanSkip>,
     progress: &mut dyn FnMut(ScanProgress),
     cancel: &AtomicBool,
-    last_report: &mut Instant,
-    last_found: &mut usize,
+    state: &mut ProgressState,
 ) -> Result<(), TriageError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -1171,25 +1188,12 @@ fn walk(
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
-                let _ = walk(
-                    &path,
-                    files,
-                    seen,
-                    skipped,
-                    progress,
-                    cancel,
-                    last_report,
-                    last_found,
-                );
+                let _ = walk(&path, files, seen, skipped, progress, cancel, state);
             }
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
                     files.push(path);
-                    if progress_due(files.len(), last_report.elapsed()) {
-                        progress(ScanProgress::Found(files.len()));
-                        *last_found = files.len();
-                        *last_report = Instant::now();
-                    }
+                    state.maybe_report_found(files.len(), progress);
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -1237,11 +1241,7 @@ fn walk(
                     });
                     if seen.insert(path.clone()) {
                         files.push(path);
-                        if progress_due(files.len(), last_report.elapsed()) {
-                            progress(ScanProgress::Found(files.len()));
-                            *last_found = files.len();
-                            *last_report = Instant::now();
-                        }
+                        state.maybe_report_found(files.len(), progress);
                     }
                 } else {
                     skipped.push(ScanSkip {
