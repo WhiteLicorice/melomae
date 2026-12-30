@@ -20,7 +20,7 @@ use melomae_core::decode::{decode_file, AudioBuffer};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, predicted_gpu_peak_bytes,
-    predicted_peak_bytes, ChunkBudget, FileShape,
+    predicted_peak_bytes, ChunkBudget, FileShape, MAX_CHUNK_SECONDS, MIN_CHUNK_SECONDS,
 };
 use melomae_core::inference::{
     gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device, restore_on_device,
@@ -178,7 +178,7 @@ pub struct RestoreArgs {
     /// The chunk duration in seconds. Overrides the memory-driven choice, so a
     /// measurement or a test can fix the chunk settings. The app always lets the
     /// chooser decide (SRS §6.4).
-    #[arg(long, value_name = "SECONDS")]
+    #[arg(long, value_name = "SECONDS", value_parser = parse_chunk_seconds)]
     pub chunk_seconds: Option<f64>,
     /// The Apollo ONNX model. Defaults to `apollo.onnx` beside the executable.
     #[arg(long, value_name = "PATH")]
@@ -238,17 +238,54 @@ impl ChunkChoice {
     }
 }
 
+/// The error for a `--chunk-seconds` value outside the chunk limits.
+///
+/// The value must be finite and between [`MIN_CHUNK_SECONDS`] and
+/// [`MAX_CHUNK_SECONDS`] seconds, with both bounds included. The message names
+/// the range.
+fn chunk_override_error(seconds: f64) -> Option<String> {
+    if seconds.is_finite()
+        && (MIN_CHUNK_SECONDS as f64) <= seconds
+        && seconds <= (MAX_CHUNK_SECONDS as f64)
+    {
+        None
+    } else {
+        Some(format!(
+            "--chunk-seconds must be between {MIN_CHUNK_SECONDS} and {MAX_CHUNK_SECONDS} \
+             seconds, got {seconds}"
+        ))
+    }
+}
+
+/// Parse a `--chunk-seconds` value for clap.
+///
+/// The parser rejects a value outside the chunk limits. The run stops with a
+/// usage error before it reads an input or loads the model.
+fn parse_chunk_seconds(value: &str) -> Result<f64, String> {
+    let seconds: f64 = value
+        .parse()
+        .map_err(|_| format!("--chunk-seconds must be a number, got {value}"))?;
+    match chunk_override_error(seconds) {
+        Some(error) => Err(error),
+        None => Ok(seconds),
+    }
+}
+
 /// The chunk a run uses: the caller's fixed value, or the chooser's pick.
 ///
 /// `choose` is the free-memory chooser. It runs only when `--chunk-seconds` is absent, so a
 /// fixed chunk cannot fail from the machine's free memory. Test 46 passes its own budget
-/// instead of reading the machine's memory.
+/// instead of reading the machine's memory. A fixed value outside the chunk limits is an
+/// error, and the chooser does not run for it.
 fn chunk_choice(
     override_seconds: Option<f64>,
     choose: impl FnOnce() -> Result<ChunkBudget, InferenceError>,
 ) -> Result<ChunkChoice, InferenceError> {
     match override_seconds {
-        Some(seconds) => Ok(ChunkChoice::Fixed(seconds)),
+        Some(seconds) => match chunk_override_error(seconds) {
+            Some(error) => Err(InferenceError::Settings(error)),
+            None => Ok(ChunkChoice::Fixed(seconds)),
+        },
         None => choose().map(ChunkChoice::Chosen),
     }
 }
@@ -808,6 +845,39 @@ mod tests {
             panic!("the chooser must not run for a fixed chunk on any device")
         })
         .expect("a fixed chunk always resolves");
+    }
+
+    #[test]
+    fn a_fixed_chunk_outside_the_limits_is_rejected() {
+        // Ticket 47: NaN, infinity, zero, a negative value, and both sides of
+        // the range fail. The chooser must not run for a rejected override.
+        for seconds in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0.0,
+            -1.0,
+            3.9,
+            30.1,
+            120.0,
+        ] {
+            let error = chunk_choice(Some(seconds), || {
+                panic!("the chooser must not run for a rejected override")
+            })
+            .expect_err("an out-of-limits chunk must be rejected");
+            assert!(
+                error.to_string().contains("between 4 and 30"),
+                "{seconds}: the error must name the range: {error}"
+            );
+        }
+
+        for seconds in [4.0, 30.0] {
+            let choice = chunk_choice(Some(seconds), || {
+                panic!("the chooser must not run when --chunk-seconds is given")
+            })
+            .expect("a chunk at a bound must pass");
+            assert_eq!(choice, ChunkChoice::Fixed(seconds));
+        }
     }
 
     #[test]
