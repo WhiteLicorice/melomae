@@ -2398,4 +2398,36 @@ mod tests {
             .expect("failed job with output retries");
         assert_eq!(ack.old_job_id, failed_with_output_id);
     }
+
+    #[test]
+    fn worker_failure_names_the_run_kind() {
+        let scan = worker_failed_error(Box::new("boom"), RunKind::Scan);
+        assert_eq!(scan.code, ErrorCode::ScanFailed);
+        assert!(scan.message.contains("scan"), "{}", scan.message);
+        let cuda = worker_failed_error(Box::new("boom"), RunKind::Cuda);
+        assert_eq!(cuda.code, ErrorCode::CudaFailed);
+        assert!(cuda.message.contains("CUDA"), "{}", cuda.message);
+        let batch = worker_failed_error(Box::new("boom"), RunKind::Batch);
+        assert_eq!(batch.code, ErrorCode::WorkerFailed);
+        assert!(batch.message.contains("batch"), "{}", batch.message);
+    }
+
+    #[test]
+    fn cancel_of_a_job_that_is_not_running_says_so() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-not-running");
+        let service = service_in(&work);
+        let job_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let error = service
+            .cancel_job(job_id)
+            .expect_err("queued job cannot cancel");
+        assert_eq!(error.code, ErrorCode::JobNotRunning);
+        let error = service.cancel_job(9999).expect_err("unknown job cannot cancel");
+        assert_eq!(error.code, ErrorCode::JobNotFound);
+    }
 }
