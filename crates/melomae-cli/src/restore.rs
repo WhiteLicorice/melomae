@@ -363,7 +363,9 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     };
 
     let channels = audio.channel_count();
-    let started = Instant::now();
+    // The fallback resets this clock. The CPU run then starts its chunk count and its
+    // elapsed basis again, so the caller can show a fresh ETA for the CPU run.
+    let started = std::cell::Cell::new(Instant::now());
     let mut progress = |report: RestoreProgress| {
         // One line per temporal chunk. The channels run one after the other, so the chunk is
         // reported when its last channel starts.
@@ -372,13 +374,14 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
                 "chunk {}/{} elapsed {:.1}s",
                 report.chunk + 1,
                 report.chunks,
-                started.elapsed().as_secs_f64()
+                started.get().elapsed().as_secs_f64()
             );
         }
     };
     // SRS §6.3: tell the user when the GPU path is abandoned. This runs before the CPU run, so
     // the message precedes the CPU progress lines.
     let mut on_fallback = |fallback: &Fallback| {
+        started.set(Instant::now());
         eprintln!(
             "melomae-cli: GPU restore failed: {}; falling back to the CPU",
             fallback.reason
