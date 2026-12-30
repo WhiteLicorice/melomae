@@ -5,6 +5,7 @@ import type { CommandError, JobOutcomeView, TriageView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -423,13 +424,18 @@ export function QueueScreen() {
       </div>
 
       {visibleError ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{visibleError.message}</p>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{visibleError.detail}</pre>
-          </details>
-        </div>
+        <ErrorAlert
+          error={visibleError}
+          onRetry={
+            bannerError
+              ? undefined
+              : jobsError
+                ? () => void refreshJobs().catch(() => {})
+                : triageError
+                  ? () => void refreshTriage().catch(() => {})
+                  : undefined
+          }
+        />
       ) : null}
 
       {!jobsLoaded && items.length === 0 ? (

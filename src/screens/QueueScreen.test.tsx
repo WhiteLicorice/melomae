@@ -707,6 +707,42 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("renders jobsError with ErrorAlert and retries list_jobs on Try again", async () => {
+    let fail = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") {
+        if (fail) {
+          return Promise.reject({
+            code: "store_failed",
+            message: "Could not load jobs.",
+            detail: "sqlite busy on jobs table",
+          });
+        }
+        return Promise.resolve([makeJob({ id: 1, inputPath: "D:\\Music\\ok.mp3", state: "queued" })]);
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      return Promise.resolve(null);
+    });
+
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const alertMsg = await screen.findByRole("alert");
+    expect(alertMsg).toHaveTextContent("Could not load jobs.");
+    expect(alertMsg.tagName).toBe("P");
+    const details = screen.getByText("Details").closest("details");
+    expect(details).not.toHaveAttribute("open");
+    expect(details?.textContent).toContain("sqlite busy on jobs table");
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("ok.mp3")).toBeInTheDocument();
+  });
+
   it("opens file location by sending only the job ID to reveal_job_output", async () => {
     setupInvoke({
       jobs: [
