@@ -1,0 +1,56 @@
+import type { CommandError } from "../bindings";
+import type { SetupCommandError } from "../bridge/setupClient";
+
+export interface ErrorAlertProps {
+  error: CommandError | SetupCommandError;
+  title?: string;
+  titleId?: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+}
+
+export function ErrorAlert({
+  error,
+  title,
+  titleId = "heading-error",
+  onRetry,
+  retryLabel = "Try again",
+}: ErrorAlertProps) {
+  const body = (
+    <>
+      {title !== undefined ? (
+        <h1 id={titleId} className="screen-title" tabIndex={-1}>
+          {title}
+        </h1>
+      ) : null}
+      <p className="body-text" role="alert">
+        {error.message}
+      </p>
+      {onRetry !== undefined ? (
+        <div className="error-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={onRetry}
+          >
+            {retryLabel}
+          </button>
+        </div>
+      ) : null}
+      <details className="disclosure">
+        <summary className="disclosure-summary">Details</summary>
+        <pre className="detail-pre mono">{error.detail}</pre>
+      </details>
+    </>
+  );
+
+  if (title !== undefined) {
+    return (
+      <section className="panel error-banner" aria-labelledby={titleId}>
+        {body}
+      </section>
+    );
+  }
+
+  return <div className="panel error-banner">{body}</div>;
+}
