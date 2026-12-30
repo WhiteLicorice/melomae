@@ -627,6 +627,10 @@ fn triage_scan_records_a_missing_root_beside_a_readable_one() {
     assert_eq!(report.scanned, 1, "the readable root is still triaged");
     assert_eq!(report.skipped_paths.len(), 1);
     assert_eq!(report.skipped_paths[0].path, missing);
+    assert!(
+        report.skipped_paths[0].not_found,
+        "a missing root is absent, so it protects no rows"
+    );
 }
 
 // --- Round 2: B1 and N1 ----------------------------------------------------------------------
@@ -678,6 +682,63 @@ fn triage_scan_reports_the_files_of_a_folder_it_cannot_traverse() {
     assert!(
         row.reason.is_some_and(|reason| !reason.is_empty()),
         "the row carries the operating system's reason"
+    );
+}
+
+/// Rows under a folder whose entries cannot be `stat`ed stay in the store.
+///
+/// The outer folder has mode `0400`. The scan can list its names, but `metadata` fails on each
+/// entry with `PermissionDenied`. One entry is a plain subfolder and one entry is a subfolder with
+/// an audio extension in its name. Neither entry is a deletion, so the rows below both stay. The
+/// mode guard restores the mode when it drops, also on a failed assert.
+#[cfg(unix)]
+#[test]
+fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
+    if !deny::deny_blocks_this_user() {
+        eprintln!("skip: this user ignores a mode, so the folder stays traversable");
+        return;
+    }
+    let dir = TempDir::new("melomae-triage-nostat");
+    write_fixture(&dir, "ok.wav", 44_100, 0.4);
+    write_fixture_at(
+        &dir.path().join("locked").join("sub").join("deep.wav"),
+        44_100,
+        0.4,
+    );
+    write_fixture_at(
+        &dir.path().join("locked").join("pack.mp3").join("inner.wav"),
+        44_100,
+        0.4,
+    );
+    write_fixture_at(
+        &dir.path().join("locked").join("hidden.wav"),
+        44_100,
+        0.4,
+    );
+    let deep = dir.path().join("locked").join("sub").join("deep.wav");
+    let inner = dir.path().join("locked").join("pack.mp3").join("inner.wav");
+
+    let db = TempDb::new("nostat");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+
+    let first = scan_roots(&store, &roots).expect("the first scan must not fail");
+    assert_eq!(first.scanned, 4, "every file is triaged while the folder opens");
+
+    let _denied = deny::DeniedPath::traversal(&dir.join("locked"));
+    let second = scan_roots(&store, &roots).expect("the second scan must not fail");
+
+    assert_eq!(
+        second.removed, 0,
+        "a folder whose entries cannot be stat'ed is not a deletion"
+    );
+    assert!(
+        store.triage_item(&deep.to_string_lossy()).unwrap().is_some(),
+        "the row under the plain subfolder stays"
+    );
+    assert!(
+        store.triage_item(&inner.to_string_lossy()).unwrap().is_some(),
+        "the row under the audio-named subfolder stays"
     );
 }
 

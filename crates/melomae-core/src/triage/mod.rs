@@ -94,6 +94,11 @@ pub struct ScanSkip {
     pub path: PathBuf,
     /// The reason from the operating system.
     pub reason: String,
+    /// Whether the path was absent when the scan tried to open it.
+    ///
+    /// An absent path is a deletion, so its rows go. Any other failure keeps the stored rows under
+    /// the path, because the path still exists.
+    pub not_found: bool,
 }
 
 /// What one scan did.
@@ -223,21 +228,23 @@ fn scan_roots_with(
         }
     }
 
-    let unopened: Vec<&Path> = report
+    let protected: Vec<&Path> = report
         .skipped_paths
         .iter()
+        // A skip holds its rows back unless the path was absent. A missing root, or a deleted
+        // file root, is a deletion. A path the scan could not open or stat still exists, so the
+        // rows under it stay. The scan does not ask again whether the path is a folder, because
+        // the same failure that made the skip also fails that question (N1, task 56).
+        .filter(|skip| !skip.not_found)
         .map(|skip| skip.path.as_path())
-        // A skip holds its rows back only when the path is still a folder the process can see.
-        // A missing root, or a deleted file root, is a deletion, not an unopened folder (N1).
-        .filter(|path| path.is_dir())
         .collect();
     for item in &stored {
         if present.contains(&item.path) {
             continue;
         }
         let path = Path::new(&item.path);
-        // A file under a folder that could not be opened is not absent, so its row stays.
-        if unopened.iter().any(|folder| path.starts_with(folder)) {
+        // A file under a path that could not be opened is not absent, so its row stays.
+        if protected.iter().any(|folder| path.starts_with(folder)) {
             continue;
         }
         if roots.iter().any(|root| path.starts_with(root)) {
@@ -558,6 +565,7 @@ fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
             // A reachable path that is neither a file nor a folder holds no audio.
             Ok(_) => opened += 1,
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: root.clone(),
                     source,
@@ -565,6 +573,7 @@ fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
                 skipped.push(ScanSkip {
                     path: root.clone(),
                     reason: error.to_string(),
+                    not_found,
                 });
                 first_failure.get_or_insert(error);
             }
@@ -591,6 +600,7 @@ fn walk(
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(source) => {
+            let not_found = source.kind() == std::io::ErrorKind::NotFound;
             let error = TriageError::Io {
                 path: dir.to_path_buf(),
                 source,
@@ -598,6 +608,7 @@ fn walk(
             skipped.push(ScanSkip {
                 path: dir.to_path_buf(),
                 reason: error.to_string(),
+                not_found,
             });
             return Err(error);
         }
@@ -606,6 +617,7 @@ fn walk(
         let entry = match entry {
             Ok(entry) => entry,
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: dir.to_path_buf(),
                     source,
@@ -613,6 +625,7 @@ fn walk(
                 skipped.push(ScanSkip {
                     path: dir.to_path_buf(),
                     reason: error.to_string(),
+                    not_found,
                 });
                 continue;
             }
@@ -636,6 +649,7 @@ fn walk(
             // A path that is gone between the listing and the `metadata` is not a failure.
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => {
+                let not_found = source.kind() == std::io::ErrorKind::NotFound;
                 let error = TriageError::Io {
                     path: path.clone(),
                     source,
@@ -643,6 +657,13 @@ fn walk(
                 if has_audio_extension(&path) {
                     // `visit` cannot `stat` it either, so it writes the `unreadable` row with
                     // size 0 and time 0. Collecting the path also keeps the row it already has.
+                    // The skip holds back the rows under the path. The path may be a folder with
+                    // an audio extension in its name, so its rows stay until a scan can stat it.
+                    skipped.push(ScanSkip {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                        not_found,
+                    });
                     if seen.insert(path.clone()) {
                         files.push(path);
                     }
@@ -650,6 +671,7 @@ fn walk(
                     skipped.push(ScanSkip {
                         path,
                         reason: error.to_string(),
+                        not_found,
                     });
                 }
             }
