@@ -289,7 +289,7 @@ fn provenance_history_row_holds_the_input_sha256() {
     store
         .insert_history(&HistoryRow {
             input_path: input.to_string_lossy().into_owned(),
-            input_sha256,
+            input_sha256: Some(input_sha256),
             output_path: Some(dir.path().join("out.flac").to_string_lossy().into_owned()),
             verdict: Some(Verdict::Restore),
             settings: None,
@@ -300,7 +300,7 @@ fn provenance_history_row_holds_the_input_sha256() {
         .expect("insert the history row");
     let rows = store.history().expect("read the history");
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].input_sha256, expected);
+    assert_eq!(rows[0].input_sha256.as_deref(), Some(expected.as_str()));
     assert_eq!(rows[0].provenance.as_deref(), Some(value.as_str()));
 }
 
@@ -430,6 +430,217 @@ fn provenance_lowercase_field_keeps_an_earlier_value_in_every_output() {
                 &provenance_fields(&written),
                 expected,
                 "{source_name} to {extension}"
+            );
+        }
+    }
+}
+
+/// A second earlier provenance value. It differs from [`EARLIER`] and from the new value.
+const SECOND: &str =
+    "melomae=0.0.0 model=none sha256=none device=none chunk=none date=2025-01-01T00:00:00Z";
+
+/// The values of a user field that holds one value under each of two cases.
+/// The stamp must never merge or rename this field.
+const KEEP_UPPER: (&str, &str) = ("X-KEEP", "keep-upper");
+const KEEP_LOWER: (&str, &str) = ("x-keep", "keep-lower");
+
+/// Every field whose name matches `name` without case, as `(name, values)` pairs sorted by name.
+fn fields_named(tags: &TagSet, name: &str) -> Vec<(String, Vec<String>)> {
+    let mut fields: Vec<(String, Vec<String>)> = tags
+        .custom()
+        .iter()
+        .filter(|field| field.name().eq_ignore_ascii_case(name))
+        .map(|field| (field.name().to_string(), field.values().to_vec()))
+        .collect();
+    fields.sort();
+    fields
+}
+
+/// A WAV source with the provenance field under the lowercase name first and the canonical name
+/// second, written with lofty's own ID3 writer.
+fn wav_source_with_both_case_fields(dir: &Path) -> PathBuf {
+    let source = dir.join("both-cases.wav");
+    encode(&audio(), &source, OutputFormat::Wav).expect("encode the source");
+    let mut file = fs::File::open(&source).expect("open the WAV source");
+    let wav = lofty::iff::wav::WavFile::read_from(&mut file, ParseOptions::new())
+        .expect("read the WAV source");
+    let mut id3 = wav.id3v2().cloned().unwrap_or_default();
+    id3.insert_user_text(LOWERCASE_FIELD.to_string(), EARLIER.to_string());
+    id3.insert_user_text(FIELD.to_string(), SECOND.to_string());
+    id3.insert_user_text(KEEP_UPPER.0.to_string(), KEEP_UPPER.1.to_string());
+    id3.insert_user_text(KEEP_LOWER.0.to_string(), KEEP_LOWER.1.to_string());
+    id3.save_to_path(&source, WriteOptions::default())
+        .expect("write the source fields");
+    source
+}
+
+/// A FLAC source with the provenance field under the canonical name first and the lowercase
+/// name second, written with lofty's own Vorbis writer.
+fn flac_source_with_both_case_fields(dir: &Path) -> PathBuf {
+    let source = dir.join("both-cases.flac");
+    encode(&audio(), &source, OutputFormat::Flac).expect("encode the source");
+    let mut comments = VorbisComments::new();
+    comments.push(FIELD.to_string(), EARLIER.to_string());
+    comments.push(LOWERCASE_FIELD.to_string(), SECOND.to_string());
+    comments.push(KEEP_UPPER.0.to_string(), KEEP_UPPER.1.to_string());
+    comments.push(KEEP_LOWER.0.to_string(), KEEP_LOWER.1.to_string());
+    comments
+        .save_to_path(&source, WriteOptions::default())
+        .expect("write the source fields");
+    source
+}
+
+/// The `(key, value)` pairs of one Vorbis comment block body, in file order.
+fn vorbis_block_pairs(body: &[u8]) -> Vec<(String, String)> {
+    let vendor_len = u32::from_le_bytes(body[0..4].try_into().unwrap()) as usize;
+    let mut pos = 4 + vendor_len;
+    let count = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    let mut pairs = Vec::new();
+    for _ in 0..count {
+        let len = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let entry = std::str::from_utf8(&body[pos..pos + len]).expect("comment text");
+        pos += len;
+        let (key, value) = entry.split_once('=').expect("the comment holds key=value");
+        pairs.push((key.to_string(), value.to_string()));
+    }
+    pairs
+}
+
+/// The raw provenance pairs of a FLAC or Opus file, read from the file bytes.
+///
+/// A Vorbis reader merges keys that differ only in case, so the merged view
+/// cannot show two raw keys. This reader takes the keys as the file holds
+/// them.
+fn raw_provenance_pairs(bytes: &[u8], format: OutputFormat) -> Vec<(String, String)> {
+    let pairs = match format {
+        OutputFormat::Flac => {
+            assert_eq!(&bytes[0..4], b"fLaC", "the FLAC signature");
+            let mut pos = 4;
+            loop {
+                let block_type = bytes[pos] & 0x7F;
+                let len = ((bytes[pos + 1] as usize) << 16)
+                    | ((bytes[pos + 2] as usize) << 8)
+                    | bytes[pos + 3] as usize;
+                if block_type == 4 {
+                    break vorbis_block_pairs(&bytes[pos + 4..pos + 4 + len]);
+                }
+                pos += 4 + len;
+            }
+        }
+        OutputFormat::Opus => {
+            let start = bytes
+                .windows(8)
+                .position(|window| window == b"OpusTags".as_slice())
+                .expect("the OpusTags packet")
+                + 8;
+            vorbis_block_pairs(&bytes[start..])
+        }
+        OutputFormat::Wav => panic!("a WAV file holds no Vorbis block"),
+    };
+    pairs
+        .into_iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(FIELD))
+        .collect()
+}
+
+#[test]
+fn provenance_joins_every_case_variant_for_a_vorbis_output() {
+    let dir = TempDir::new("melomae-provenance-both-cases");
+    let value = restored().value();
+    let expected_other = vec![
+        (KEEP_UPPER.0.to_string(), vec![KEEP_UPPER.1.to_string()]),
+        (KEEP_LOWER.0.to_string(), vec![KEEP_LOWER.1.to_string()]),
+    ];
+    // Each source holds both case variants. The WAV source holds the lowercase
+    // variant first. The FLAC source holds the canonical variant first. The
+    // joined field keeps the first variant name. Its values keep source order,
+    // and the new value comes last.
+    let sources = [
+        (
+            "wav",
+            read_tags(&wav_source_with_both_case_fields(dir.path())).expect("read the WAV source"),
+            LOWERCASE_FIELD,
+            vec![
+                (FIELD.to_string(), vec![SECOND.to_string()]),
+                (LOWERCASE_FIELD.to_string(), vec![EARLIER.to_string()]),
+            ],
+        ),
+        (
+            "flac",
+            read_tags(&flac_source_with_both_case_fields(dir.path()))
+                .expect("read the FLAC source"),
+            FIELD,
+            vec![
+                (FIELD.to_string(), vec![EARLIER.to_string()]),
+                (LOWERCASE_FIELD.to_string(), vec![SECOND.to_string()]),
+            ],
+        ),
+    ];
+    for (source_name, tags, _, fixture) in &sources {
+        assert_eq!(
+            &provenance_fields(tags),
+            fixture,
+            "{source_name}: the fixture holds both case variants"
+        );
+        assert_eq!(
+            &fields_named(tags, KEEP_UPPER.0),
+            &expected_other,
+            "{source_name}: the fixture holds both cases of the user field"
+        );
+    }
+
+    let earlier = [EARLIER.to_string(), SECOND.to_string()];
+    for (source_name, source_tags, merged_name, _) in &sources {
+        let mut merged = earlier.to_vec();
+        merged.push(value.clone());
+        for format in [OutputFormat::Flac, OutputFormat::Opus] {
+            let extension = match format {
+                OutputFormat::Flac => "flac",
+                OutputFormat::Opus => "opus",
+                OutputFormat::Wav => unreachable!("the loop holds Vorbis formats only"),
+            };
+            let mut tags = source_tags.clone();
+            provenance::stamp(&mut tags, &value, format);
+            assert_eq!(
+                provenance_fields(&tags),
+                vec![((*merged_name).to_string(), merged.clone())],
+                "{source_name} to {extension}: the stamp joins both variants in one field"
+            );
+            assert_eq!(
+                fields_named(&tags, KEEP_UPPER.0),
+                expected_other,
+                "{source_name} to {extension}: the stamp leaves the user field apart"
+            );
+
+            let output = dir
+                .path()
+                .join(format!("{source_name}-both-to-{extension}.{extension}"));
+            encode_with_tags(&audio(), &output, format, Some(&tags)).expect("encode the output");
+            let written = read_tags(&output).expect("read the output tags");
+            assert_eq!(
+                provenance_fields(&written),
+                vec![((*merged_name).to_string(), merged.clone())],
+                "{source_name} to {extension}: one field holds every value"
+            );
+            assert_eq!(
+                fields_named(&written, KEEP_UPPER.0),
+                expected_other,
+                "{source_name} to {extension}: the user field reads back apart"
+            );
+
+            let bytes = fs::read(&output).expect("read the output bytes");
+            let raw = raw_provenance_pairs(&bytes, format);
+            assert!(
+                raw.iter().all(|(key, _)| key == merged_name),
+                "{source_name} to {extension}: one raw key case: {raw:?}"
+            );
+            let raw_values: Vec<&str> = raw.iter().map(|(_, value)| value.as_str()).collect();
+            assert_eq!(
+                raw_values,
+                merged.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{source_name} to {extension}: raw values in source order, new value last"
             );
         }
     }

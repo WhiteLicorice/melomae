@@ -102,9 +102,9 @@ impl std::error::Error for DecodeError {}
 ///
 /// [`decode_file_with_sha256`] finishes the hash on the decode error path, so a failed job can
 /// write its history row with no second read of the file (SRS §8.8). The hash is `None` when
-/// the file could not be opened or read to its end. A caller that writes a history row must
-/// then write no row, because the store holds no row without an input hash and no hash may be
-/// invented.
+/// the file could not be opened or read to its end. A caller then writes a `failed` history
+/// row with no input hash. The store accepts a missing hash only for a failed row, and no
+/// hash may be invented.
 #[derive(Debug)]
 pub struct DecodeWithHashError {
     error: DecodeError,

@@ -54,7 +54,7 @@ fn e2e_store_persists_a_job_settings_and_history_across_a_reopen() {
 
     let written = HistoryRow {
         input_path: "/music/in/song.mp3".to_string(),
-        input_sha256: "0f1e2d3c".to_string(),
+        input_sha256: Some("0f1e2d3c".to_string()),
         output_path: Some("/music/restored/song.flac".to_string()),
         verdict: Some(Verdict::Restore),
         settings: Some("restore=true format=flac".to_string()),

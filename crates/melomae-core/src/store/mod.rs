@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -69,6 +69,40 @@ CREATE TABLE history (
 /// keep their rows.
 const MIGRATION_2: &str = r#"
 DELETE FROM triage_items;
+"#;
+
+/// Migration 3: `history.input_sha256` may be NULL only when `result` is `failed`.
+///
+/// A file with no readable hash is a failed file (SRS §8.8). Its history row
+/// holds no hash, and no code invents one. SQLite cannot drop a NOT NULL in
+/// place, so the migration builds the new table, copies each row with its id,
+/// and swaps the names in one transaction. No table holds a foreign key to
+/// `history`, and `history` holds no index or trigger, so the swap breaks
+/// nothing.
+const MIGRATION_3: &str = r#"
+CREATE TABLE history_new (
+    id           INTEGER PRIMARY KEY,
+    input_path   TEXT    NOT NULL,
+    input_sha256 TEXT,
+    output_path  TEXT,
+    verdict      TEXT,
+    settings     TEXT,
+    provenance   TEXT,
+    result       TEXT    NOT NULL,
+    recorded_at  INTEGER NOT NULL,
+    CHECK (input_sha256 IS NOT NULL OR result = 'failed')
+);
+
+INSERT INTO history_new (
+    id, input_path, input_sha256, output_path, verdict, settings,
+    provenance, result, recorded_at)
+SELECT id, input_path, input_sha256, output_path, verdict, settings,
+       provenance, result, recorded_at
+FROM history;
+
+DROP TABLE history;
+
+ALTER TABLE history_new RENAME TO history;
 "#;
 
 /// The row identifier of a job.
@@ -269,10 +303,13 @@ pub struct TriageItem {
 }
 
 /// One restore recorded in the history (SRS §8.8).
+///
+/// `input_sha256` is `None` only for a `failed` row whose file had no
+/// readable hash. No row holds an empty string in place of a hash.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {
     pub input_path: String,
-    pub input_sha256: String,
+    pub input_sha256: Option<String>,
     pub output_path: Option<String>,
     pub verdict: Option<Verdict>,
     pub settings: Option<String>,
@@ -292,6 +329,8 @@ pub enum StoreError {
     UnknownValue { column: &'static str, value: String },
     /// No job has the requested id.
     JobNotFound(JobId),
+    /// A history row needs an input hash, unless its result is `failed`.
+    MissingInputHash { result: HistoryResult },
     /// The database schema is newer than this build supports.
     UnsupportedSchema { found: i64, supported: i64 },
 }
@@ -307,6 +346,11 @@ impl fmt::Display for StoreError {
                 write!(formatter, "unknown {column} value: {value}")
             }
             StoreError::JobNotFound(id) => write!(formatter, "no job with id {id}"),
+            StoreError::MissingInputHash { result } => write!(
+                formatter,
+                "a {} history row needs an input hash",
+                result.as_str()
+            ),
             StoreError::UnsupportedSchema { found, supported } => write!(
                 formatter,
                 "the database schema is version {found}, but this build supports version {supported}"
@@ -527,7 +571,16 @@ impl Store {
     }
 
     /// Appends one history row and returns its id.
+    ///
+    /// A row with no input hash needs the `failed` result. An empty string
+    /// is not a hash, so no row holds one in place of a hash. Both cases
+    /// return [`StoreError::MissingInputHash`]. The schema CHECK enforces
+    /// the same rule for writers that bypass this method.
     pub fn insert_history(&self, row: &HistoryRow) -> Result<i64, StoreError> {
+        let empty_hash = row.input_sha256.as_deref() == Some("");
+        if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
+            return Err(StoreError::MissingInputHash { result: row.result });
+        }
         self.connection.execute(
             "INSERT INTO history (
                  input_path, input_sha256, output_path, verdict, settings,
@@ -535,7 +588,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.input_path,
-                row.input_sha256,
+                row.input_sha256.as_deref(),
                 row.output_path,
                 row.verdict.map(Verdict::as_str),
                 row.settings,
@@ -579,6 +632,12 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
         let transaction = connection.transaction()?;
         transaction.execute_batch(MIGRATION_2)?;
         transaction.execute_batch("PRAGMA user_version = 2;")?;
+        transaction.commit()?;
+    }
+    if from < 3 {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(MIGRATION_3)?;
+        transaction.execute_batch("PRAGMA user_version = 3;")?;
         transaction.commit()?;
     }
     Ok(())
@@ -766,7 +825,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -842,7 +901,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -852,6 +911,254 @@ mod tests {
             Some("/music/out")
         );
         assert_eq!(store.job(1).unwrap().input_path, "/music/a.mp3");
+    }
+
+    /// Builds a version 2 database with one history row for each result.
+    ///
+    /// The rows keep the ids 10, 20, and 30, so a migration that renumbers or
+    /// drops a row fails the checks that read this file back.
+    fn version2_db_with_history(tag: &str) -> TempDb {
+        let db = TempDb::new(tag);
+        let connection = Connection::open(db.path()).unwrap();
+        connection.execute_batch(MIGRATION_1).unwrap();
+        connection.execute_batch(MIGRATION_2).unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 2;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history
+                     (id, input_path, input_sha256, output_path, verdict, settings,
+                      provenance, result, recorded_at)
+                 VALUES (10, '/music/a.mp3', 'aaa111', '/music/out/a.flac', 'restore',
+                         'restore=true', 'model=apollo', 'restored', 1700000000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history
+                     (id, input_path, input_sha256, output_path, verdict, settings,
+                      provenance, result, recorded_at)
+                 VALUES (20, '/music/b.mp3', 'bbb222', NULL, NULL, NULL, NULL,
+                         'skipped', 1700000100)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO history
+                     (id, input_path, input_sha256, output_path, verdict, settings,
+                      provenance, result, recorded_at)
+                 VALUES (30, '/music/c.mp3', 'ccc333', NULL, 'unreadable',
+                         'restore=false', NULL, 'failed', 1700000200)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (input_path, restore_enabled, state, created_at)
+                 VALUES ('/music/a.mp3', 1, 'done', 1700000000)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('output_dir', '/music/out')",
+                [],
+            )
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn migration_3_keeps_every_history_value_and_id() {
+        let db = version2_db_with_history("migrate3");
+        let store = Store::open(db.path()).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), 3);
+        let expected = vec![
+            HistoryRow {
+                input_path: "/music/a.mp3".to_string(),
+                input_sha256: Some("aaa111".to_string()),
+                output_path: Some("/music/out/a.flac".to_string()),
+                verdict: Some(Verdict::Restore),
+                settings: Some("restore=true".to_string()),
+                provenance: Some("model=apollo".to_string()),
+                result: HistoryResult::Restored,
+                recorded_at: 1_700_000_000,
+            },
+            HistoryRow {
+                input_path: "/music/b.mp3".to_string(),
+                input_sha256: Some("bbb222".to_string()),
+                output_path: None,
+                verdict: None,
+                settings: None,
+                provenance: None,
+                result: HistoryResult::Skipped,
+                recorded_at: 1_700_000_100,
+            },
+            HistoryRow {
+                input_path: "/music/c.mp3".to_string(),
+                input_sha256: Some("ccc333".to_string()),
+                output_path: None,
+                verdict: Some(Verdict::Unreadable),
+                settings: Some("restore=false".to_string()),
+                provenance: None,
+                result: HistoryResult::Failed,
+                recorded_at: 1_700_000_200,
+            },
+        ];
+        assert_eq!(store.history().unwrap(), expected);
+        let ids: Vec<i64> = store
+            .connection
+            .prepare("SELECT id FROM history ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, vec![10, 20, 30]);
+        assert_eq!(
+            store.setting("output_dir").unwrap().as_deref(),
+            Some("/music/out")
+        );
+        assert_eq!(store.job(1).unwrap().input_path, "/music/a.mp3");
+    }
+
+    #[test]
+    fn a_failed_history_row_without_a_hash_round_trips() {
+        let db = TempDb::new("hashless-failed");
+        let store = Store::open(db.path()).unwrap();
+        let row = HistoryRow {
+            input_path: "/music/locked.mp3".to_string(),
+            input_sha256: None,
+            output_path: None,
+            verdict: Some(Verdict::Unreadable),
+            settings: None,
+            provenance: None,
+            result: HistoryResult::Failed,
+            recorded_at: 1_700_000_300,
+        };
+        store.insert_history(&row).unwrap();
+
+        assert_eq!(store.history().unwrap(), vec![row]);
+        let nulls: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE input_sha256 IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulls, 1);
+    }
+
+    #[test]
+    fn a_non_failed_history_row_without_a_hash_is_refused() {
+        let db = TempDb::new("hashless-restored");
+        let store = Store::open(db.path()).unwrap();
+        for result in [HistoryResult::Restored, HistoryResult::Skipped] {
+            let row = HistoryRow {
+                input_path: "/music/a.mp3".to_string(),
+                input_sha256: None,
+                output_path: None,
+                verdict: None,
+                settings: None,
+                provenance: None,
+                result,
+                recorded_at: 1_700_000_400,
+            };
+            let error = store.insert_history(&row).unwrap_err();
+            match error {
+                StoreError::MissingInputHash { result: refused } => {
+                    assert_eq!(refused, result);
+                }
+                other => panic!("expected a MissingInputHash error, got {other:?}"),
+            }
+        }
+        // An empty string is not a hash. No row may hold it in place of one.
+        let row = HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some(String::new()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result: HistoryResult::Failed,
+            recorded_at: 1_700_000_500,
+        };
+        let error = store.insert_history(&row).unwrap_err();
+        assert!(
+            matches!(error, StoreError::MissingInputHash { .. }),
+            "an empty hash is refused, got {error:?}"
+        );
+        assert!(store.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_database_has_the_migrated_history_schema() {
+        let migrated_db = version2_db_with_history("schema-migrated");
+        let migrated = Store::open(migrated_db.path()).unwrap();
+        let fresh_db = TempDb::new("schema-fresh");
+        let fresh = Store::open(fresh_db.path()).unwrap();
+
+        let info = |store: &Store| -> Vec<(String, String, i64, i64)> {
+            store
+                .connection
+                .prepare("PRAGMA table_info(history)")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let sql = |store: &Store| -> String {
+            let text: String = store
+                .connection
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'history'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(info(&fresh), info(&migrated));
+        assert_eq!(sql(&fresh), sql(&migrated));
+        assert!(
+            sql(&fresh).contains("CHECK (input_sha256 IS NOT NULL OR result = 'failed')"),
+            "the schema holds the failed-only NULL rule: {}",
+            sql(&fresh)
+        );
+
+        // The database itself refuses a missing hash outside a failed row.
+        let refused = fresh.connection.execute(
+            "INSERT INTO history
+                 (input_path, input_sha256, result, recorded_at)
+             VALUES ('/music/x.mp3', NULL, 'restored', 1700000600)",
+            [],
+        );
+        assert!(
+            refused.is_err(),
+            "the CHECK refuses a hashless restored row"
+        );
+        fresh
+            .connection
+            .execute(
+                "INSERT INTO history
+                     (input_path, input_sha256, result, recorded_at)
+                 VALUES ('/music/y.mp3', NULL, 'failed', 1700000700)",
+                [],
+            )
+            .unwrap();
     }
 
     #[test]

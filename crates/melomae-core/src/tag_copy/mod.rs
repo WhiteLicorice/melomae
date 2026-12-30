@@ -90,20 +90,44 @@ impl TagSet {
     ///
     /// The target format decides the match. A WAV output matches the name exactly, because an
     /// ID3 `TXXX` description is case sensitive, so a field whose name differs only in case
-    /// stays apart and a new field `name` holds the value. A FLAC or Opus output matches
-    /// ignoring ASCII case, because Vorbis comment keys ignore case. With no match, a new field
-    /// `name` holds the value.
+    /// stays apart and a new field `name` holds the value. A FLAC or Opus output joins every
+    /// field whose name matches ignoring case into the first such field, because Vorbis
+    /// comment keys ignore case. The joined field keeps the first field name. Its values keep
+    /// source order, and `value` comes last. With no match, a new field `name` holds the value.
     pub(crate) fn push_custom_value(&mut self, name: &str, value: &str, format: OutputFormat) {
-        let found = self.custom.iter_mut().find(|field| match format {
-            OutputFormat::Wav => field.name == name,
-            OutputFormat::Flac | OutputFormat::Opus => field.name.eq_ignore_ascii_case(name),
-        });
-        match found {
-            Some(field) => field.values.push(value.to_string()),
-            None => self.custom.push(CustomField {
-                name: name.to_string(),
-                values: vec![value.to_string()],
-            }),
+        match format {
+            OutputFormat::Wav => match self.custom.iter_mut().find(|field| field.name == name) {
+                Some(field) => field.values.push(value.to_string()),
+                None => self.custom.push(CustomField {
+                    name: name.to_string(),
+                    values: vec![value.to_string()],
+                }),
+            },
+            OutputFormat::Flac | OutputFormat::Opus => {
+                let matches: Vec<usize> = self
+                    .custom
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| field.name.eq_ignore_ascii_case(name))
+                    .map(|(index, _)| index)
+                    .collect();
+                if matches.is_empty() {
+                    self.custom.push(CustomField {
+                        name: name.to_string(),
+                        values: vec![value.to_string()],
+                    });
+                } else {
+                    let mut values: Vec<String> = Vec::new();
+                    for &index in &matches {
+                        values.extend(self.custom[index].values.iter().cloned());
+                    }
+                    values.push(value.to_string());
+                    self.custom[matches[0]].values = values;
+                    for &index in matches.iter().skip(1).rev() {
+                        self.custom.remove(index);
+                    }
+                }
+            }
         }
     }
 
