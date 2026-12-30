@@ -28,6 +28,7 @@ Run each selected file through every stage, from input to mirrored output, with 
 5. Remove each job's temporary files when it ends.
 6. Never write to an input file.
 7. At the end of a batch, build the batch report (SRS §9.5).
+8. For a file with no readable hash, write a `failed` history row with no input hash. Invent no hash. Store no empty string in its place.
 
 ## Out of scope
 

@@ -158,7 +158,7 @@ Task numbers record creation order. The executor still selects the lowest eligib
 | 19 | [Build the app shell, theme, settings, and E2E harness](mvp/19-build-the-app-shell-theme-settings-and-e2e-harness.md) | TODO | 18, 39 |
 | 21 | [Show the job queue with progress, ETA, and cancel](mvp/21-show-the-job-queue-with-progress-eta-and-cancel.md) | TODO | 19, 69 |
 | 23 | [Compare before and after audio](mvp/23-compare-before-and-after-audio.md) | TODO | 21 |
-| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | TODO | 07, 16, 21 |
+| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | TODO | 07, 16, 21, 69 |
 | 25 | [Add the first-run setup and the attribution screen](mvp/25-add-the-first-run-setup-and-the-attribution-screen.md) | TODO | 08, 19 |
 | 32 | [Add a blind ABX mode to the compare player](mvp/32-add-a-blind-abx-mode-to-the-compare-player.md) | TODO | 23 |
 | 39 | [Record the product and design context](mvp/39-record-the-product-and-design-context.md) | DONE | — |

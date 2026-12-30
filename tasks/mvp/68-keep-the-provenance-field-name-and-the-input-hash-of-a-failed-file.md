@@ -7,7 +7,7 @@
 **Stack:** §F, §G
 **Assigned to:** Agent
 **Started:** 2026-12-30. Base `4fa81a7003156aa3a672ff4e9f8fc43ac504aca9` on `lane/provenance`, a clean tree. Pull request 4 merged task 31 as its author wrote it. Review `R1-review.md` found the defects below. No shipped path reaches them yet, because task 17 makes the first call. Task 17 depends on this task.
-**Outcome:** Lane H implemented the fixes below. The provenance integration tests pass 7 tests. The library tests pass 4 provenance tests, 56 decode tests, and 7 tag copy tests. Mutation M8 from `R1-review.md` now fails 2 tests. The `pnpm verify` box stays open for the orchestrator gate.
+**Outcome:** Lane H implemented the fixes below. The provenance integration tests pass 7 tests. The library tests pass 4 provenance tests, 56 decode tests, and 7 tag copy tests. Mutation M8 from `R1-review.md` now fails 2 tests. The `pnpm verify` box stays open for the orchestrator gate. The fix round from review R10 added migration 3 and the case-variant join. The provenance integration tests pass 8 tests. The store tests cover the migration and the hashless failed row. The red log is `.claygo/rep/68-red-2.txt`.
 
 ## Goal
 
@@ -23,8 +23,8 @@ Keep the WAV provenance field under its exact name in every output. Keep the inp
 
 ## Scope
 
-1. Match the provenance field name by the target container. A WAV output matches the name `MELOMAE_PROVENANCE` exactly. A FLAC or Opus output matches the name ignoring case, because Vorbis comment keys ignore case. Give the stamp function the target format. Check every caller.
-2. Return the input hash with a decode error when the file was read to its end. Use one small error type that holds the `DecodeError` and an optional hash. A file that cannot be opened or read to its end carries no hash. Change no store schema.
+1. Match the provenance field name by the target container. A WAV output matches the name `MELOMAE_PROVENANCE` exactly. A FLAC or Opus output matches the name ignoring case, because Vorbis comment keys ignore case. Give the stamp function the target format. Check every caller. A FLAC or Opus output joins every case variant into one field. The earlier values keep source order. The new value comes last.
+2. Return the input hash with a decode error when the file was read to its end. Use one small error type that holds the `DecodeError` and an optional hash. A file that cannot be opened or read to its end carries no hash. Add migration 3 for the history row with no hash.
 3. Assert in the tests that exactly one field holds the canonical name and holds the earlier value and then the new one. Mutation M8 must fail.
 4. Correct the integration test comment that claimed more than the test checks. Add no function that only a test uses.
 5. Correct the task 64 record. Fix the GPU row line anchor. Rewrite the acceptance line so it says what happened.
@@ -32,7 +32,7 @@ Keep the WAV provenance field under its exact name in every output. Keep the inp
 ## Out of scope
 
 - The job pipeline that calls the stamp and writes failed history rows. Task 17 does that work.
-- The store schema. The column `input_sha256` stays `NOT NULL`.
+- The store schema beyond migration 3. Migration 3 only makes `input_sha256` nullable for `failed` rows. It keeps every row and id.
 
 ## Decisions
 
@@ -46,7 +46,9 @@ Keep the WAV provenance field under its exact name in every output. Keep the inp
 
 - The FLAC and Opus output keeps the lowercase name when the source used it. Vorbis comment keys ignore case, so the field is the provenance field under any case. The new value joins that field instead of starting a second field with the same key.
 - The error type is `DecodeWithHashError`. It holds the `DecodeError` and the optional input hash. The function finishes the hash on the decode error path. A finish that fails leaves no hash, and the decode error stays the failure. An open failure and a hash setup failure carry no hash.
-- Task 17 must do this with the hash. With a hash, task 17 writes the `failed` history row with that hash and reads the file no second time. With no hash, task 17 writes no history row. The column is `NOT NULL`, so no row can hold a missing hash, and no hash may be invented. The job failure goes to the job state and the batch report only.
+- Task 17 must do this with the hash. With a hash, task 17 writes the `failed` history row with that hash and reads the file no second time. With no hash, task 17 writes a `failed` history row with no input hash. Migration 3 allows the missing hash only for a `failed` row. No code invents a hash. No row holds an empty string in place of a hash. The job failure also goes to the job state and the batch report.
+- Migration 3 rebuilds `history`. The new table holds a CHECK that allows a NULL hash only when `result` is `failed`. The migration copies each row with its id inside one transaction. No foreign key, index, or trigger touches `history`. The store returns the typed error `MissingInputHash` for a row with no hash and another result. The row type holds `Option<String>` for the hash.
+- A FLAC or Opus output joins every case variant of the provenance field into one field. The joined field keeps the first variant name. The earlier values keep source order. The new value comes last. A WAV output changes nothing here. No other user field joins or takes a new name.
 - The task 64 GPU row anchor is now `docs/melomae-stack.md:115`. Review `R1-review.md` found line 112 at head `a31614c`. The file gained lines since that head. I confirmed line 115 on the base code on 2026-12-30 by two searches.
 
 ## Test-first plan
@@ -64,6 +66,9 @@ Keep the WAV provenance field under its exact name in every output. Keep the inp
 - [x] The tests assert exactly one canonical field in the stamped tag set and in the written output. Mutation M8 fails.
 - [x] The integration test comment claims only what the test checks.
 - [x] The task 64 record cites the GPU row at its current line and states that no single `pnpm verify` run exited 0 for its author.
+- [x] Migration 3 keeps every version 2 history row, value, and id. A `failed` row with no hash goes in and comes back. A restored row with no hash gets the typed `MissingInputHash` error.
+- [x] A FLAC or Opus output joins every case variant of the provenance field into one field. The earlier values keep source order. The new value comes last. A WAV output keeps the variants apart.
+- [x] A new database has the same `history` schema as a migrated one.
 - [ ] `pnpm verify` passes.
 
 ## Verify

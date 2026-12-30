@@ -33,6 +33,7 @@ How does an existing database get the new column. Two options stand:
 
 - Add the column with a default that no current analysis version matches. Each old row then reads again once, at the next scan. No row is lost.
 - Delete the triage rows, as migration 2 did for the modification time unit change. Each file then reads again at the next scan, and no column default is needed. The verdict history in the cache is lost, and the cache is derived data.
+- Migration 3 now holds the `history` change from task 68. The next migration number is 4.
 
 The implementation task decides between these options and records the decision here.
 
