@@ -202,6 +202,22 @@ async function setColorScheme(browser, value) {
   return false;
 }
 
+const SETUP_DONE_JSON = JSON.stringify({
+  completedSteps: ["caveat", "outputFolder", "benchmark"],
+  benchmark: null,
+});
+
+async function markSetupComplete(browser) {
+  await browser.execute((payload) => {
+    window.localStorage.setItem("melomae:mock-setup:v1", payload);
+  }, SETUP_DONE_JSON);
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000 },
+  );
+}
+
 async function navToQueue(browser) {
   const btn = await browser.$("//nav[@aria-label='Primary']//button[normalize-space(.)='Queue']");
   await btn.click();
@@ -376,10 +392,7 @@ async function run() {
     browser = await startSession();
     const dbPath = join(E2E_DATA_DIR, "melomae.db");
     await waitForFile(dbPath);
-    await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000 },
-    );
+    await markSetupComplete(browser);
 
     // 1. Empty state matrix (0 jobs)
     await navToQueue(browser);
@@ -500,10 +513,7 @@ async function run() {
       driver = spawnDriver();
       await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
       browser = await startSession();
-      await browser.waitUntil(
-        async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-        { timeout: 15000 },
-      );
+      await markSetupComplete(browser);
       await navToQueue(browser);
       await sleep(250);
       if (mode === "500") {
@@ -542,6 +552,7 @@ async function run() {
     const makeReplayScript = (isFallback) => `
 <script>
 (() => {
+  window.localStorage.setItem("melomae:mock-setup:v1", JSON.stringify({ completedSteps: ["caveat", "outputFolder", "benchmark"], benchmark: null }));
   const isFallback = ${isFallback ? "true" : "false"};
   const activePath = isFallback
     ? "D:\\\\Music\\\\Album\\\\04 - Live Session (Tape Master).mp3"
@@ -741,10 +752,7 @@ async function run() {
     await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
     browser = await startSession();
     await waitForFile(dbPath);
-    await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000 },
-    );
+    await markSetupComplete(browser);
     await browser.execute(
       async (folder, rootDir, files) => {
         await window.__TAURI_INTERNALS__.invoke("set_settings", {
@@ -786,15 +794,15 @@ async function run() {
     driver = null;
     await sleep(300);
 
-    // Restart against the same DB and press Continue.
+    // Restart against the same DB and verify Queue opens first with Continue!
     driver = spawnDriver();
     await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
     browser = await startSession();
+    await markSetupComplete(browser);
     await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000 },
+      async () => (await browser.$("#heading-queue")).isDisplayed(),
+      { timeout: 10000, timeoutMsg: "Queue did not open as first screen when jobs wait after restart" },
     );
-    await navToQueue(browser);
     const continueBtn = await browser.$("//button[normalize-space(.)='Continue']");
     await continueBtn.waitForClickable({ timeout: 10000 });
     await browser.setWindowSize(1100, 720);
