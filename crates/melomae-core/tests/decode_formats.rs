@@ -379,11 +379,18 @@ fn variable_rate_source(fixtures: &Fixtures) -> PathBuf {
 
 /// An MP3 with a Xing, Info, or VBRI header declares its frame count, and that count excludes the
 /// encoder delay and padding. The decoder must keep trimming to it, so the padding stays out.
+///
+/// The frame count alone cannot prove the trim. The container duration bounds the decoded
+/// length to the same count with the trim off, so a shifted signal passes a count check. The
+/// sample comparison catches the shift. The task 45 review measured a maximum absolute
+/// difference of 4e-6 with the trim on and 1.187 with the signal shifted by the 576 sample
+/// encoder delay.
 #[test]
 fn mp3_with_a_xing_header_keeps_the_gapless_trim() {
     let fixtures = Fixtures::build();
     let decoded = decode_file_native(&fixtures.path("mp3_44100.mp3")).expect("decode the MP3");
-    let reference_frames = fixtures.reference("mp3_44100.mp3").len() / 2;
+    let reference = fixtures.reference("mp3_44100.mp3");
+    let reference_frames = reference.len() / 2;
     eprintln!(
         "measured: Xing-header MP3 decoded {} frames, oracle {reference_frames} frames",
         decoded.frames()
@@ -392,5 +399,17 @@ fn mp3_with_a_xing_header_keeps_the_gapless_trim() {
         decoded.frames(),
         reference_frames,
         "the Xing-header MP3 no longer matches the oracle's gapless trim"
+    );
+    let ours = interleave(decoded.channels());
+    assert_eq!(
+        ours.len(),
+        reference.len(),
+        "decoded and reference sample counts differ"
+    );
+    let max = max_abs_diff(&ours, &reference);
+    eprintln!("measured: Xing-header MP3 max |diff| vs the ffmpeg oracle = {max:e}");
+    assert!(
+        max <= 1.0e-4,
+        "Xing-header MP3 differs from the ffmpeg oracle by {max:e}"
     );
 }
