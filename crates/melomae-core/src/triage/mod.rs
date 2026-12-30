@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use symphonia::core::codecs::audio::well_known::*;
@@ -171,7 +171,7 @@ pub struct ScanReport {
 
 /// Triage one file and return its row. The file is opened read-only.
 pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
-    triage_file_with(path, &AtomicBool::new(false))
+    triage_file_with(path, &AtomicBool::new(false), None)
 }
 
 /// Triage one file, unless `cancel` is set during the read.
@@ -179,7 +179,14 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 /// The flag reaches the decode packet loop and the resample chunks. A set flag returns
 /// [`TriageError::Cancelled`] and no row. The cutoff measurement holds at most 128
 /// positions, so it needs no check of its own.
-fn triage_file_with(path: &Path, cancel: &AtomicBool) -> Result<TriageItem, TriageError> {
+fn triage_file_with(
+    path: &Path,
+    cancel: &AtomicBool,
+    reads: Option<&AtomicUsize>,
+) -> Result<TriageItem, TriageError> {
+    if let Some(reads) = reads {
+        reads.fetch_add(1, Ordering::Relaxed);
+    }
     let metadata = fs::metadata(path).map_err(|source| TriageError::Io {
         path: path.to_path_buf(),
         source,
@@ -553,11 +560,25 @@ enum Visit {
 /// answers drops the held row, and the stored row under it survives.
 #[cfg(test)]
 fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
-    visit_with_cancel(path, stored, &AtomicBool::new(false))
+    visit_counted(path, stored, &AtomicBool::new(false), None)
 }
 
 /// Check one collected path against its stored row, then triage it, unless `cancel` is set.
 fn visit_with_cancel(path: &Path, stored: Option<&TriageItem>, cancel: &AtomicBool) -> Visit {
+    visit_counted(path, stored, cancel, None)
+}
+
+/// Check one path, then triage it, unless `cancel` is set.
+///
+/// A `reads` counter counts each entry to the file read. The shortcut returns before the
+/// counter moves, so an unchanged file counts no read. A failed `metadata` call also counts
+/// no read, because no file opens on that path.
+fn visit_counted(
+    path: &Path,
+    stored: Option<&TriageItem>,
+    cancel: &AtomicBool,
+    reads: Option<&AtomicUsize>,
+) -> Visit {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
@@ -590,7 +611,7 @@ fn visit_with_cancel(path: &Path, stored: Option<&TriageItem>, cancel: &AtomicBo
         }
     }
 
-    match triage_file_with(path, cancel) {
+    match triage_file_with(path, cancel, reads) {
         Ok(item) => {
             // A decode failure after the drive went away must not overwrite the good row. The
             // file holds no entry at this point, so it is gone, not unreadable.
