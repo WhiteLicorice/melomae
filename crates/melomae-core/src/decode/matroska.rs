@@ -493,7 +493,7 @@ fn parse_cluster<R: Read + Seek>(
                 }
                 scanner.seek(end)?;
             }
-            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state)?,
+            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
     }
@@ -520,6 +520,7 @@ fn parse_block_group<R: Read + Seek>(
     ancestor_end: Option<u64>,
     end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = end.ok_or(Fail::Bad("a block group has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
@@ -527,6 +528,9 @@ fn parse_block_group<R: Read + Seek>(
     let mut frames = 1usize;
     let mut padding_ns = 0i64;
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
