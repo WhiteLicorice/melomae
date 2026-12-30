@@ -1,13 +1,18 @@
 """Tests for the CUDA ONNX Runtime fetch script.
 
-These tests never touch the network.
+These tests never touch the network. The install tests point the module
+folders at a temporary folder and replace the download with a stub.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import zipfile
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "fetch_cuda.py"
 
@@ -124,3 +129,127 @@ def test_fetch_archive_reuses_matching_cache_and_rejects_mismatch_without_replac
         module.fetch_archive("pkg.nupkg", "stub", "f" * 64, fetch=lambda url: b"corrupt")
     assert sorted(path.name for path in archives.iterdir()) == ["pkg.nupkg"]
     assert cached.read_bytes() == payload
+
+
+def load_isolated_module(tmp_path: Path):
+    module = load_module()
+    module.TAG_DIR = tmp_path / "cuda" / module.TAG
+    module.ARCHIVE_DIR = tmp_path / "archives"
+    return module
+
+
+def archive_bytes() -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime")
+        handle.writestr(
+            "runtimes/win-x64/native/onnxruntime_providers_cuda.dll", b"win-x64 provider"
+        )
+        handle.writestr(
+            "runtimes/win-x64/native/onnxruntime_providers_shared.dll", b"win-x64 shared"
+        )
+        handle.writestr("nvidia/cudart/bin/cudart64_12.dll", b"cudart")
+    return buffer.getvalue()
+
+
+def write_archive(path: Path, members: list[tuple[str, bytes]]) -> None:
+    with zipfile.ZipFile(path, "w") as handle:
+        for name, content in members:
+            handle.writestr(name, content)
+
+
+def test_a_matching_archive_is_reused_without_a_download(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    payload = archive_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    module.ARCHIVE_DIR.mkdir(parents=True)
+    (module.ARCHIVE_DIR / "package.nupkg").write_bytes(payload)
+
+    def explode(url: str) -> bytes:
+        raise AssertionError("a matching archive must not download again")
+
+    result = module.install_all(
+        [("package.nupkg", "stub", digest, "onnxruntime")], fetch=explode
+    )
+
+    assert result == module.TAG_DIR
+    lib = module.TAG_DIR / "lib"
+    assert (lib / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+    assert (lib / "onnxruntime_providers_cuda.dll").read_bytes() == b"win-x64 provider"
+    assert (lib / "cudart64_12.dll").read_bytes() == b"cudart"
+    marker = module.TAG_DIR / module.COMPLETE_MARKER
+    assert marker.read_text(encoding="utf-8") == f"package.nupkg {digest}\n"
+    assert module.is_complete(module.TAG_DIR)
+
+
+def test_a_wrong_hash_raises_and_extracts_nothing(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    payload = archive_bytes()
+
+    with pytest.raises(module.ChecksumError):
+        module.install_all(
+            [("package.nupkg", "stub", "0" * 64, "onnxruntime")],
+            fetch=lambda url: payload,
+        )
+
+    assert not module.TAG_DIR.exists(), "a failed install must leave no tag folder"
+    assert list(module.TAG_DIR.parent.iterdir()) == [], "a failed install must leave no staging folder"
+    assert not (module.ARCHIVE_DIR / "package.nupkg").exists()
+
+
+def test_a_complete_install_is_not_downloaded_again(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    lib = module.TAG_DIR / "lib"
+    lib.mkdir(parents=True)
+    (lib / module.RUNTIME_NAME).write_bytes(b"runtime")
+    (lib / module.PROVIDER_NAME).write_bytes(b"provider")
+    (module.TAG_DIR / module.COMPLETE_MARKER).write_text("done\n", encoding="utf-8")
+
+    def explode(url: str) -> bytes:
+        raise AssertionError("a complete install must not download again")
+
+    result = module.install_all(
+        [("package.nupkg", "stub", "0" * 64, "onnxruntime")], fetch=explode
+    )
+
+    assert result == module.TAG_DIR
+    assert (lib / module.RUNTIME_NAME).read_bytes() == b"runtime"
+
+
+def test_extract_skips_a_library_for_another_rid(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    package = tmp_path / "package.nupkg"
+    write_archive(
+        package,
+        [
+            ("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime"),
+            ("runtimes/win-arm64/native/onnxruntime.dll", b"other rid runtime"),
+            ("runtimes/linux-x64/native/onnxruntime.dll", b"linux runtime"),
+        ],
+    )
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+
+    module.extract_libraries(package, dest)
+
+    assert (dest / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+
+
+def test_extract_skips_a_traversal_member(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    package = tmp_path / "package.nupkg"
+    write_archive(
+        package,
+        [
+            ("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime"),
+            ("runtimes/win-x64/native/../../evil.dll", b"traversal payload"),
+        ],
+    )
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+
+    module.extract_libraries(package, dest)
+
+    assert (dest / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+    assert not (dest / "evil.dll").exists()
+    assert not any(path.name == "evil.dll" for path in tmp_path.rglob("*"))
