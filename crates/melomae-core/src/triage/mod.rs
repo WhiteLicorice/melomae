@@ -2913,7 +2913,10 @@ mod tests {
             "the held row was not written"
         );
         assert!(
-            !second.skipped_paths.iter().any(|skip| skip.path == drive),
+            !second
+                .skipped_paths
+                .iter()
+                .any(|skip| path_key(&skip.path) == path_key(&drive)),
             "the before-held check stops before the root check adds its skip"
         );
         assert!(
