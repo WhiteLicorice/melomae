@@ -333,7 +333,7 @@ pub struct BridgeService {
     last_scan_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     model_cache: Mutex<Option<LastLoadedModel>>,
-    gpu_cache: Mutex<Option<bool>>,
+    gpu_cache: Mutex<Option<GpuCacheEntry>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
 }
 
@@ -348,6 +348,21 @@ fn default_reveal_opener() -> Arc<RevealOpener> {
 /// The model state cache entry: the fingerprint (mtime, size) it was
 /// loaded at, and the loaded state.
 type LastLoadedModel = (Option<(SystemTime, u64)>, ModelView);
+
+/// The GPU probe cache entry. The answer belongs to the model file and
+/// the runtime file it was made with. A changed fingerprint re-probes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GpuCacheEntry {
+    model: Option<(SystemTime, u64)>,
+    runtime: Option<(SystemTime, u64)>,
+    available: bool,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
+}
 
 impl BridgeService {
     /// Open the service on one database file. The parent folder is created.
@@ -495,17 +510,30 @@ impl BridgeService {
     }
 
     fn gpu_available(&self) -> bool {
-        if let Some(value) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
-            return value;
-        }
         let runtime = self.batch_runtime_path();
-        let available = runtime.is_file()
-            && OnnxOpener {
-                runtime,
-                model: self.resolve_model_path(),
+        self.gpu_available_with(&OnnxOpener {
+            runtime,
+            model: self.resolve_model_path(),
+        })
+    }
+
+    /// The GPU probe answer for one opener, cached under the model and
+    /// runtime fingerprints. Tests pass a fake opener seam.
+    fn gpu_available_with(&self, opener: &dyn BackendOpener) -> bool {
+        let model_key = file_fingerprint(&self.resolve_model_path());
+        let runtime = self.batch_runtime_path();
+        let runtime_key = file_fingerprint(&runtime);
+        if let Some(entry) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
+            if entry.model == model_key && entry.runtime == runtime_key {
+                return entry.available;
             }
-            .gpu_available();
-        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(available);
+        }
+        let available = runtime.is_file() && opener.gpu_available();
+        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(GpuCacheEntry {
+            model: model_key,
+            runtime: runtime_key,
+            available,
+        });
         available
     }
 
@@ -1972,7 +2000,11 @@ mod tests {
         let service = service_in(&work);
         service.get_app_state().expect("state reads");
         assert_eq!(
-            *service.gpu_cache.lock().expect("gpu cache"),
+            service
+                .gpu_cache
+                .lock()
+                .expect("gpu cache")
+                .map(|entry| entry.available),
             Some(false),
             "gpu probe result is cached"
         );
