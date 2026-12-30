@@ -1553,6 +1553,203 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     assert_eq!(job.state, JobState::Cancelled);
 }
 
+/// Installs an abort trigger on the test database (fix round 3, F2 shapes).
+fn install_trigger(db: &TempDb, sql: &str) {
+    let connection = rusqlite::Connection::open(&db.path).expect("open the raw database");
+    connection.execute_batch(sql).expect("install the trigger");
+}
+
+#[test]
+fn pipeline_store_refusal_of_the_history_insert_stops_the_batch() {
+    let dir = TempDir::new("melomae-pipeline-store-s1");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first = input_root.join("a-song.wav");
+    let second = input_root.join("b-song.wav");
+    write_tone_wav(&first);
+    write_tone_wav(&second);
+
+    let db = TempDb::new("store-s1");
+    let store = db.open();
+    install_trigger(
+        &db,
+        "CREATE TRIGGER probe_history BEFORE INSERT ON history BEGIN
+             SELECT RAISE(ABORT, 'probe history refused');
+         END;",
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, first.clone()), item(&input_root, second)],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut move |event| sink.lock().expect("the event list").push(event),
+    )
+    .expect("the batch returns a report");
+
+    let jobs = store.jobs().expect("read the jobs");
+    let first_id = jobs[0].id;
+    let failure = report
+        .store_failure
+        .clone()
+        .expect("the batch stopped on the refusal");
+    assert_eq!(failure.job_id, first_id);
+    assert!(
+        failure.error.contains("probe history refused"),
+        "{}",
+        failure.error
+    );
+    assert!(report.outcomes.is_empty(), "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 0);
+    assert_eq!(report.count(JobResult::Failed), 0);
+    assert!(store.history().expect("read the history").is_empty());
+    assert_eq!(
+        jobs[0].state,
+        JobState::Encoding,
+        "the stopped job keeps its state"
+    );
+    assert_eq!(
+        jobs[1].state,
+        JobState::Queued,
+        "the later job never started"
+    );
+    assert!(
+        output_root.join("a-song.flac").is_file(),
+        "the encode finished on disk"
+    );
+    let stopped_events = events.lock().expect("read the events");
+    assert!(
+        !stopped_events.iter().any(|event| {
+            event.job_id == first_id
+                && matches!(event.stage, Stage::Failed | Stage::Done | Stage::Cancelled)
+        }),
+        "no final event claims an ending the store does not hold"
+    );
+    drop(stopped_events);
+
+    // The next start repairs the finished output once the refusal is gone.
+    install_trigger(&db, "DROP TRIGGER probe_history;");
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(
+        store.job(first_id).expect("read the job").state,
+        JobState::Done
+    );
+    assert_eq!(store.history().expect("read the history").len(), 1);
+}
+
+#[test]
+fn pipeline_store_refusal_of_a_restored_row_stops_the_batch() {
+    let dir = TempDir::new("melomae-pipeline-store-s2");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first = input_root.join("a-song.wav");
+    write_tone_wav(&first);
+
+    let db = TempDb::new("store-s2");
+    let store = db.open();
+    install_trigger(
+        &db,
+        "CREATE TRIGGER probe_restored BEFORE INSERT ON history
+             WHEN NEW.result = 'restored' BEGIN
+             SELECT RAISE(ABORT, 'probe restored refused');
+         END;",
+    );
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, first)],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("the batch returns a report");
+
+    let failure = report
+        .store_failure
+        .clone()
+        .expect("the batch stopped on the refusal");
+    assert!(
+        failure.error.contains("probe restored refused"),
+        "{}",
+        failure.error
+    );
+    assert!(report.outcomes.is_empty(), "{report:?}");
+    assert!(
+        store.history().expect("read the history").is_empty(),
+        "no failed row stands in for the refused restored row"
+    );
+    let job = store.job(failure.job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Encoding);
+}
+
+#[test]
+fn pipeline_store_refusal_of_a_cancel_stops_the_batch() {
+    let dir = TempDir::new("melomae-pipeline-store-s3");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+
+    let db = TempDb::new("store-s3");
+    let store = db.open();
+    install_trigger(
+        &db,
+        "CREATE TRIGGER probe_cancel BEFORE UPDATE OF state ON jobs
+             WHEN NEW.state = 'cancelled' BEGIN
+             SELECT RAISE(ABORT, 'probe cancel refused');
+         END;",
+    );
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let mut cancelled_once = false;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &FakeOpener::new(),
+        &handle,
+        &mut move |event| {
+            if !cancelled_once && event.stage == Stage::Restoring {
+                cancelled_once = true;
+                cancelling.cancel_job(event.job_id);
+            }
+            sink.lock().expect("the event list").push(event);
+        },
+    )
+    .expect("the batch returns a report");
+
+    let failure = report
+        .store_failure
+        .clone()
+        .expect("the batch stopped on the refusal");
+    assert!(
+        failure.error.contains("probe cancel refused"),
+        "{}",
+        failure.error
+    );
+    assert!(report.outcomes.is_empty(), "{report:?}");
+    assert!(store.history().expect("read the history").is_empty());
+    assert!(!output_root.join("song.flac").exists());
+    let job = store.job(failure.job_id).expect("read the job");
+    assert_eq!(
+        job.state,
+        JobState::Restoring,
+        "the job keeps its recorded state"
+    );
+    let events = events.lock().expect("read the events");
+    assert!(
+        !events
+            .iter()
+            .any(|event| { matches!(event.stage, Stage::Failed | Stage::Done | Stage::Cancelled) }),
+        "no final event claims an ending the store does not hold"
+    );
+}
+
 #[test]
 fn pipeline_finish_job_writes_history_state_and_error_together() {
     let db = TempDb::new("finish-job");

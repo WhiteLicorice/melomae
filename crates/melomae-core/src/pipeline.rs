@@ -140,12 +140,44 @@ pub struct JobOutcome {
     pub tag_warning: Option<String>,
 }
 
+/// A store write the batch could not record (fix round 3, F2).
+///
+/// The batch stops at this job. No outcome or final event claims a result
+/// the store does not hold. The job row stays in its last recorded state and
+/// later jobs stay queued. The next start repairs or requeues through
+/// [`recover_and_clean`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreFailure {
+    /// The job whose store write was refused.
+    pub job_id: JobId,
+    /// The refusal text.
+    pub error: String,
+}
+
 /// The endings of one batch. Restored, skipped, and failed counts match the history rows.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BatchReport {
-    /// One outcome per job, in run order.
+    /// One outcome per job, in run order. A job the batch stopped on has none.
     pub outcomes: Vec<JobOutcome>,
+    /// Why the batch stopped, when the store refused a write.
+    pub store_failure: Option<StoreFailure>,
 }
+
+/// Internal stop signal: one refused store write ends the batch (fix round 3, F2).
+struct StopBatch {
+    job_id: JobId,
+    error: StoreError,
+}
+
+fn stop(spec: &JobSpec, error: StoreError) -> StopBatch {
+    StopBatch {
+        job_id: spec.job_id,
+        error,
+    }
+}
+
+/// One job ending, or the stop that ends the batch.
+type JobEnd = Result<JobOutcome, StopBatch>;
 
 impl BatchReport {
     /// How many outcomes ended with `result`.
@@ -819,6 +851,9 @@ fn history_row(
 }
 
 /// Ends a job failed in one transaction and builds its outcome.
+///
+/// A refused write stops the batch instead. No failed outcome or final
+/// event exists then, because the store holds neither.
 fn finish_failed(
     store: &Store,
     spec: &JobSpec,
@@ -827,60 +862,49 @@ fn finish_failed(
     reason: String,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
-) -> JobOutcome {
+) -> JobEnd {
     let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
-    let recorded = store
+    store
         .finish_job(spec.job_id, Some(&row), JobState::Failed, Some(&reason))
-        .map_err(|error| format!("{reason} (and the job could not be recorded: {error})"));
-    let error_text = match recorded {
-        Ok(()) => reason.clone(),
-        Err(text) => text,
-    };
+        .map_err(|error| stop(spec, error))?;
     emit(
         events,
         spec.job_id,
         Stage::Failed,
         None,
         None,
-        Some(error_text.clone()),
+        Some(reason.clone()),
     );
-    JobOutcome {
-        error: Some(error_text),
+    Ok(JobOutcome {
+        error: Some(reason),
         result: JobResult::Failed,
         ..base.clone()
-    }
+    })
 }
 
 /// Ends a job cancelled. No history row is written for a cancelled job.
+///
+/// A refused write stops the batch instead, with no cancelled or failed
+/// outcome and no final event.
 fn finish_cancelled(
     store: &Store,
     spec: &JobSpec,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
-) -> JobOutcome {
-    if let Err(error) = store.finish_job(spec.job_id, None, JobState::Cancelled, None) {
-        emit(
-            events,
-            spec.job_id,
-            Stage::Failed,
-            None,
-            None,
-            Some(error.to_string()),
-        );
-        return JobOutcome {
-            result: JobResult::Failed,
-            error: Some(format!("cancel the job: {error}")),
-            ..base.clone()
-        };
-    }
+) -> JobEnd {
+    store
+        .finish_job(spec.job_id, None, JobState::Cancelled, None)
+        .map_err(|error| stop(spec, error))?;
     emit(events, spec.job_id, Stage::Cancelled, None, None, None);
-    JobOutcome {
+    Ok(JobOutcome {
         result: JobResult::Cancelled,
         ..base.clone()
-    }
+    })
 }
 
 /// Ends a job skipped in one transaction, with its reason on the outcome.
+///
+/// A refused write stops the batch instead.
 fn finish_skipped(
     store: &Store,
     spec: &JobSpec,
@@ -888,34 +912,24 @@ fn finish_skipped(
     reason: String,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
-) -> JobOutcome {
+) -> JobEnd {
     let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
-    match store.finish_job(spec.job_id, Some(&row), JobState::Done, None) {
-        Ok(()) => {
-            emit(
-                events,
-                spec.job_id,
-                Stage::Skipped,
-                None,
-                None,
-                Some(reason.clone()),
-            );
-            JobOutcome {
-                result: JobResult::Skipped,
-                skip_reason: Some(reason),
-                ..base.clone()
-            }
-        }
-        Err(error) => finish_failed(
-            store,
-            spec,
-            Some(row.input_sha256.clone().unwrap_or_default()).filter(|text| !text.is_empty()),
-            None,
-            format!("skip the job: {error}"),
-            events,
-            base,
-        ),
-    }
+    store
+        .finish_job(spec.job_id, Some(&row), JobState::Done, None)
+        .map_err(|error| stop(spec, error))?;
+    emit(
+        events,
+        spec.job_id,
+        Stage::Skipped,
+        None,
+        None,
+        Some(reason.clone()),
+    );
+    Ok(JobOutcome {
+        result: JobResult::Skipped,
+        skip_reason: Some(reason),
+        ..base.clone()
+    })
 }
 
 /// Runs one job from its first check to its ending transaction.
@@ -927,7 +941,7 @@ fn run_one_job(
     handle: &BatchHandle,
     winners: &mut HashMap<Vec<String>, PathBuf>,
     events: &mut dyn FnMut(PipelineEvent),
-) -> JobOutcome {
+) -> JobEnd {
     let base = JobOutcome {
         job_id: spec.job_id,
         input_path: spec.input_path.clone(),
@@ -1099,7 +1113,7 @@ fn run_restored(
     audio: crate::decode::AudioBuffer,
     hash: String,
     mut tags: TagSet,
-) -> JobOutcome {
+) -> JobEnd {
     let output = spec
         .output_path
         .clone()
@@ -1112,15 +1126,7 @@ fn run_restored(
 
     let restored_audio = if spec.restore_enabled {
         if let Err(error) = store.transition_job(spec.job_id, JobState::Restoring) {
-            return finish_failed(
-                store,
-                spec,
-                Some(hash),
-                None,
-                format!("move the job to restoring: {error}"),
-                events,
-                base,
-            );
+            return Err(stop(spec, error));
         }
         emit(events, spec.job_id, Stage::Restoring, None, None, None);
         if handle.cancelled(spec.job_id) {
@@ -1134,8 +1140,8 @@ fn run_restored(
         let chosen_settings = std::cell::Cell::new(None::<RestoreSettings>);
         let chosen_line = std::cell::Cell::new(None::<String>);
         // The settings text lands in the job row when the choice is made. A
-        // refusal is stashed and stops the job after the restore call.
-        let settings_write_error = std::cell::Cell::new(None::<String>);
+        // refusal is stashed and stops the batch after the restore call.
+        let settings_write_error = std::cell::RefCell::new(None::<StoreError>);
         let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
             let (settings, line) =
                 chunk_settings(config.chunk_seconds, shape, device, || match device {
@@ -1145,7 +1151,7 @@ fn run_restored(
                     _ => choose_chunk_for_machine(shape),
                 })?;
             if let Err(error) = store.set_job_settings(spec.job_id, Some(&line)) {
-                settings_write_error.set(Some(format!("record the job settings: {error}")));
+                *settings_write_error.borrow_mut() = Some(error);
             }
             chosen_line.set(Some(line));
             chosen_settings.set(Some(settings.clone()));
@@ -1210,18 +1216,8 @@ fn run_restored(
         if fallback_reason.is_none() {
             fallback_reason = fallback_cell.borrow_mut().take();
         }
-        if let Some(reason) = settings_write_error.take() {
-            let mut failed_base = base.clone();
-            failed_base.fallback_reason = fallback_reason.clone();
-            return finish_failed(
-                store,
-                spec,
-                Some(hash),
-                budget_line,
-                reason,
-                events,
-                &failed_base,
-            );
+        if let Some(error) = settings_write_error.borrow_mut().take() {
+            return Err(stop(spec, error));
         }
         let report = match report {
             Ok(report) => report,
@@ -1268,15 +1264,7 @@ fn run_restored(
     encode_base.fallback_reason = fallback_reason.clone();
 
     if let Err(error) = store.transition_job(spec.job_id, JobState::Encoding) {
-        return finish_failed(
-            store,
-            spec,
-            Some(hash),
-            budget_line,
-            format!("move the job to encoding: {error}"),
-            events,
-            &encode_base,
-        );
+        return Err(stop(spec, error));
     }
     emit(events, spec.job_id, Stage::Encoding, None, None, None);
     if handle.cancelled(spec.job_id) {
@@ -1304,15 +1292,7 @@ fn run_restored(
     if let Err(error) =
         store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy())
     {
-        return finish_failed(
-            store,
-            spec,
-            Some(hash),
-            budget_line,
-            format!("record the provenance and temporary path: {error}"),
-            events,
-            &encode_base,
-        );
+        return Err(stop(spec, error));
     }
 
     let (result, unsupported) = match encode_with_temporary(
@@ -1361,24 +1341,16 @@ fn run_restored(
             match store.finish_job(spec.job_id, Some(&row), JobState::Done, None) {
                 Ok(()) => {
                     emit(events, spec.job_id, Stage::Done, None, None, None);
-                    JobOutcome {
+                    Ok(JobOutcome {
                         result: JobResult::Restored,
                         unsupported_fields: unsupported,
                         clamped: encode_outcome.clamped,
                         device: device_used,
                         fallback_reason,
                         ..base.clone()
-                    }
+                    })
                 }
-                Err(error) => finish_failed(
-                    store,
-                    spec,
-                    row.input_sha256.clone(),
-                    row.settings.clone(),
-                    format!("record the finished job: {error}"),
-                    events,
-                    &encode_base,
-                ),
+                Err(error) => Err(stop(spec, error)),
             }
         }
     }
@@ -1392,25 +1364,37 @@ fn run_specs(
     opener: &dyn BackendOpener,
     handle: &BatchHandle,
     events: &mut dyn FnMut(PipelineEvent),
-) -> BatchReport {
+) -> (Vec<JobOutcome>, Option<StopBatch>) {
     // A GPU start failure latches across the batch. The latch lives on the
     // cached opener, so later files fall back without a repeated failed start.
     let cached = CachedOpener::new(opener);
     let mut winners: HashMap<Vec<String>, PathBuf> = HashMap::new();
     let mut outcomes = Vec::with_capacity(specs.len());
+    let mut stopped_at = None;
     for spec in &specs {
         handle.register_job(spec.job_id);
-        outcomes.push(run_one_job(
-            store,
-            config,
-            spec,
-            &cached,
-            handle,
-            &mut winners,
-            events,
-        ));
+        match run_one_job(store, config, spec, &cached, handle, &mut winners, events) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(stopped) => {
+                // One refused write stops the batch. Later jobs stay queued
+                // and the stopped job keeps its last recorded state.
+                stopped_at = Some(stopped);
+                break;
+            }
+        }
     }
-    BatchReport { outcomes }
+    (outcomes, stopped_at)
+}
+
+/// Builds the public report from the outcomes and any stop.
+fn batch_report(outcomes: Vec<JobOutcome>, stopped_at: Option<StopBatch>) -> BatchReport {
+    BatchReport {
+        outcomes,
+        store_failure: stopped_at.map(|stopped| StoreFailure {
+            job_id: stopped.job_id,
+            error: stopped.error.to_string(),
+        }),
+    }
 }
 
 /// Plans, inserts, and runs one batch from items (SRS sections 8 and 9).
@@ -1464,7 +1448,8 @@ pub fn run_batch(
             restore_enabled: item.restore_enabled,
         });
     }
-    Ok(run_specs(store, config, specs, opener, handle, events))
+    let (outcomes, stopped) = run_specs(store, config, specs, opener, handle, events);
+    Ok(batch_report(outcomes, stopped))
 }
 
 /// Runs the jobs a previous batch left queued, on their existing rows.
@@ -1493,7 +1478,8 @@ pub fn run_pending_jobs(
             restore_enabled: job.restore_enabled,
         })
         .collect();
-    Ok(run_specs(store, config, specs, opener, handle, events))
+    let (outcomes, stopped) = run_specs(store, config, specs, opener, handle, events);
+    Ok(batch_report(outcomes, stopped))
 }
 
 /// Retries a failed or cancelled job as a new job row (ticket 17 Q4).
@@ -1544,8 +1530,11 @@ pub fn retry_failed_job(
         verdict: job.verdict,
         restore_enabled: job.restore_enabled,
     };
-    let mut report = run_specs(store, config, vec![spec], opener, handle, events);
-    Ok(report.outcomes.remove(0))
+    let (mut outcomes, stopped) = run_specs(store, config, vec![spec], opener, handle, events);
+    if let Some(stopped) = stopped {
+        return Err(PipelineError::Store(stopped.error));
+    }
+    Ok(outcomes.remove(0))
 }
 
 /// What startup recovery did.
