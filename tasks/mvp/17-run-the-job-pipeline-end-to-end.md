@@ -17,9 +17,9 @@ Run each selected file through every stage, from input to mirrored output, with 
 
 1. Run the stages in this order for each job:
    1. decode (task 03)
-   2. restore through `RestoreBackend` (tasks 04 and 05), unless the job has restore turned off
+   2. restore through `RestoreBackend` (tasks 04 and 05) and `restore_on_device` for the CPU fallback (task 50), unless the job has restore turned off
    3. encode (task 06)
-   4. copy tags and pictures (task 15)
+   4. copy tags and pictures (task 15) through the same `encode` call, which writes the tags into its temporary file before the rename
    5. write provenance and the history row (task 31)
    6. move the output into its mirrored path atomically (SRS §8.1 to §8.3)
 2. Run one restore worker at a time.

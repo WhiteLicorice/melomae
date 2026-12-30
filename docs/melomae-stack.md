@@ -38,7 +38,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 - ONNX Runtime peak memory is about 0.36 GB plus 0.58 GB per channel-second (ticket 01). This is about 2.2 times the torch figure in §K.
 - The chunking algorithm is a port of `C:\Lab\Apollo\inference.py:86-221`: padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add.
 - The pipeline calls restore through a file-level `RestoreBackend` trait (task 04). It takes one file's 44.1 kHz float channels, the settings, a progress callback, and a cancel flag. It returns the restored channels. The local ONNX Runtime engine is the only implementation. Chunking stays inside it. The MVP has no network backend (SRS §2.4). Backlog B-012 holds the hosted option.
-- GPU: ticket 08 picks the execution provider for each OS. Candidates: DirectML (in maintenance mode, WinML is its successor), CUDA, and WinML.
+- GPU: ticket 08 picks the execution provider for each OS. Candidates: DirectML (in maintenance mode, WinML is its successor), CUDA, and WinML. `restore_on_device` retries a GPU run once on the CPU after ProviderStart, Run, OutOfMemory, NonFinite, or a host memory refusal (InsufficientMemory) at the settings stage. A double failure returns `BothFailed` with both reasons.
 - Fallback: if spike 01 returns NO-GO, a Python sidecar (standalone Python plus a CPU torch wheel) replaces ONNX Runtime. A board amendment must define it first.
 
 ## §D — Audio I/O
