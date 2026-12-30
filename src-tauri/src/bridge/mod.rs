@@ -1862,4 +1862,27 @@ mod tests {
         let state = service.get_app_state().expect("app state still reads");
         assert_eq!(state.settings.invalid_keys.len(), 3);
     }
+
+    #[test]
+    fn typed_settings_patch_rejects_unknown_keys_and_applies_known_ones() {
+        let work = TempWorkspace::new("typed-patch");
+        let service = service_in(&work);
+        let patch: SettingsPatch =
+            serde_json::from_value(serde_json::json!({ "bogus_key": 1 }))
+                .expect("patch parses with the unknown key captured");
+        let error = service
+            .set_settings_patch(&patch)
+            .expect_err("unknown key must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+        assert!(error.detail.contains("bogus_key"), "detail: {}", error.detail);
+        assert_eq!(service.get_settings().expect("settings read").output_format, "flac");
+
+        let patch: SettingsPatch = serde_json::from_value(
+            serde_json::json!({ "outputFormat": "wav", "restoreDefault": false }),
+        )
+        .expect("known patch parses");
+        let view = service.set_settings_patch(&patch).expect("known keys apply");
+        assert_eq!(view.output_format, "wav");
+        assert!(!view.restore_default);
+    }
 }

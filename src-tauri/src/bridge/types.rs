@@ -168,6 +168,26 @@ impl std::fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+/// One settings write from the page. Every field is optional. Unknown
+/// keys land in `extra` so the bridge can refuse them with a typed error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    /// The default output folder as text.
+    pub output_folder: Option<String>,
+    /// One of flac, wav, or opus.
+    pub output_format: Option<String>,
+    /// Whether a new batch restores by default.
+    pub restore_default: Option<bool>,
+    /// One of auto, cpu, or gpu.
+    pub device: Option<String>,
+    /// Whether the compare player matches volume by default.
+    pub volume_matching: Option<bool>,
+    /// Any other key the page sent. The bridge refuses these keys.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
 /// The saved settings as the page reads them. Numbers and words only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
