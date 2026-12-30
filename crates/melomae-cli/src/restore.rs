@@ -21,8 +21,7 @@ use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, file_reserve_bytes, host_available_bytes,
     predicted_gpu_host_peak_bytes, predicted_gpu_peak_bytes, predicted_peak_bytes, ChunkBudget,
-    FileShape, MAX_CHUNK_SECONDS,
-    MIN_CHUNK_SECONDS,
+    FileShape, MAX_CHUNK_SECONDS, MIN_CHUNK_SECONDS,
 };
 use melomae_core::inference::{
     cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
