@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 flacenc = "0.5.1"
+fs2 = "0.4.3"
 libloading = "0.9.0"
 lofty = "0.25.4"
 opusic-c = "1.6.1"
@@ -15,7 +16,13 @@ rubato = "5.0.1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 sha2 = "0.10.9"
 symphonia = { version = "0.6.1", features = ["all"] }
-sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# The download client is Windows-only. The CUDA path is Windows-only today.
+# Native TLS uses SChannel and the Windows certificate store.
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
 [dev-dependencies]
 cargo_metadata = "0.23.1"

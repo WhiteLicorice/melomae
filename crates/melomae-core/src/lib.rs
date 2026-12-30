@@ -4,6 +4,7 @@
 //! and job code. It must not depend on any `tauri`
 //! crate. The `no_tauri_dependency` test enforces that rule.
 
+pub mod cuda_download;
 pub mod decode;
 pub mod encode;
 pub mod inference;
