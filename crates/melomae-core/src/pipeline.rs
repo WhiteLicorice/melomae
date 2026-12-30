@@ -555,19 +555,64 @@ pub fn validate_roots(input_root: &Path, output_root: &Path) -> Result<(), Pipel
     Ok(())
 }
 
+/// The written relative path of `input` under `input_root`, by components.
+///
+/// The prefix test compares components with letter case folded on Windows
+/// only. The rest keeps the spelling of the input path. A rest with a `..`
+/// component gives `None`. So does a prefix that does not share. An empty
+/// rest (the input is the root file itself) gives the file name.
+fn written_relative(input_root: &Path, input: &Path) -> Option<PathBuf> {
+    let root_parts: Vec<Component<'_>> = input_root.components().collect();
+    let input_parts: Vec<Component<'_>> = input.components().collect();
+    if input_parts.len() < root_parts.len() {
+        return None;
+    }
+    if input_parts[..root_parts.len()]
+        .iter()
+        .map(|part| component_key(*part))
+        .collect::<Vec<String>>()
+        != root_parts
+            .iter()
+            .map(|part| component_key(*part))
+            .collect::<Vec<String>>()
+    {
+        return None;
+    }
+    let rest = &input_parts[root_parts.len()..];
+    if rest.iter().any(|part| matches!(part, Component::ParentDir)) {
+        return None;
+    }
+    if rest.is_empty() {
+        return input.file_name().map(PathBuf::from);
+    }
+    let mut relative = PathBuf::new();
+    for part in rest {
+        relative.push(part.as_os_str());
+    }
+    Some(relative)
+}
+
 /// The path of `input` relative to its root, for mirroring, with its resolved keys.
 ///
-/// The relative path builds from the resolved input. The parent folder of
-/// the input resolves through `canonicalize`, which returns the real letter
-/// case on Windows. The resolved root leaves by components. The file name of
-/// the input itself joins last. A junction or a `..` segment in the written
-/// path therefore cannot shift the depth or lose the case (SRS section 8).
-/// The second value holds the resolved comparison components of the input.
+/// The written path comes first (fix round 2 correction). If the input path
+/// starts with the root path by components and the rest holds no `..`, the
+/// rest is the relative path with its own spelling. A junction inside the
+/// root, or one that points out of it, keeps its written place. The scan
+/// stores these written paths, and SRS section 8 keeps the relative path as
+/// the user sees it. Only when the written paths do not share the prefix, or
+/// the rest holds a `..`, does the resolved fallback apply: the parent
+/// resolves through `canonicalize`, the resolved root leaves by components,
+/// and the file name of the input itself joins last. The safety checks keep
+/// the resolved comparison either way. The second value holds the resolved
+/// comparison components of the input.
 fn relative_mirror(
     input_root: &Path,
     resolved_root: &Path,
     input: &Path,
 ) -> Result<(PathBuf, Vec<String>), PipelineError> {
+    if let Some(relative) = written_relative(input_root, input) {
+        return Ok((relative, key_components(input)));
+    }
     let resolved_input = resolved_path(input);
     let input_key = component_keys(&resolved_input);
     if component_keys(resolved_root) == input_key {

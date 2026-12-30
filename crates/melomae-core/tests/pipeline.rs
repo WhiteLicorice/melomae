@@ -1844,18 +1844,18 @@ fn make_link(link: &Path, target: &Path) {
 }
 
 #[test]
-fn pipeline_plan_builds_the_relative_path_from_the_resolved_input() {
+fn pipeline_plan_keeps_the_written_path_through_a_junction_inside_the_root() {
     let dir = TempDir::new("melomae-pipeline-junction");
     let base = dir.join("library");
-    // The junction target sits deeper than the junction itself.
+    // The junction target sits deeper than the junction itself, inside the root.
     let target = base.join("store/deep/real");
     let real_input = target.join("sub/Song.wav");
     fs::create_dir_all(real_input.parent().expect("a parent")).expect("create the real tree");
     fs::write(&real_input, b"x").expect("write the real input");
     let link = base.join("link");
     make_link(&link, &target);
-    // The input root is the real base folder. The input path goes through
-    // the junction, so its resolved depth differs from its written depth.
+    // The user and the scan see the file through the junction name. SRS
+    // section 8 keeps that written relative path.
     let via_link = link.join("sub/Song.wav");
     let output_root = dir.join("out");
 
@@ -1863,9 +1863,84 @@ fn pipeline_plan_builds_the_relative_path_from_the_resolved_input() {
         .expect("plan through the junction");
     assert_eq!(
         planned,
-        output_root.join("store/deep/real/sub/Song.flac"),
-        "the mirror follows the resolved input path with its real case"
+        output_root.join("link/sub/Song.flac"),
+        "the mirror keeps the written path through the junction"
     );
+}
+
+#[test]
+fn pipeline_plan_keeps_the_written_path_through_a_junction_outside_the_root() {
+    let dir = TempDir::new("melomae-pipeline-junction-out");
+    let base = dir.join("library");
+    // The junction in the root points at another drive folder outside the root.
+    let outside = dir.join("other-drive/real");
+    let real_input = outside.join("sub/Song.wav");
+    fs::create_dir_all(real_input.parent().expect("a parent")).expect("create the real tree");
+    fs::write(&real_input, b"x").expect("write the real input");
+    fs::create_dir_all(&base).expect("create the library root");
+    let link = base.join("link");
+    make_link(&link, &outside);
+    let via_link = link.join("sub/Song.wav");
+    let output_root = dir.join("out");
+
+    let planned = plan_output_path(&base, &output_root, &via_link, OutputFormat::Flac)
+        .expect("plan through the outward junction");
+    assert_eq!(
+        planned,
+        output_root.join("link/sub/Song.flac"),
+        "an outward junction keeps its written place in the mirror"
+    );
+}
+
+#[test]
+fn pipeline_plan_keeps_input_names_when_the_root_spelling_differs_in_case() {
+    let dir = TempDir::new("melomae-pipeline-root-case");
+    let real_root = dir.join("RealCase");
+    let input = real_root.join("Sub/Song.WAV");
+    fs::create_dir_all(input.parent().expect("a parent")).expect("create the tree");
+    fs::write(&input, b"x").expect("write the input placeholder");
+    // The same root, spelled with different letter case than the input path.
+    let spelled_root = dir.join("realcase");
+    let output_root = dir.join("Out");
+
+    let planned = plan_output_path(&spelled_root, &output_root, &input, OutputFormat::Flac)
+        .expect("plan under a case-different root spelling");
+    assert_eq!(
+        planned,
+        output_root.join("Sub/Song.flac"),
+        "the mirror keeps the names of the input path"
+    );
+}
+
+#[test]
+fn pipeline_plan_resolves_a_dotdot_inside_the_written_rest() {
+    let dir = TempDir::new("melomae-pipeline-dotdot-rest");
+    let root = dir.join("library");
+    let input = root.join("a/../b.wav");
+    fs::create_dir_all(root.join("a")).expect("create the tree");
+    fs::write(root.join("b.wav"), b"x").expect("write the real input");
+    let output_root = dir.join("out");
+
+    let planned = plan_output_path(&root, &output_root, &input, OutputFormat::Flac)
+        .expect("plan a written rest with a dotdot");
+    assert_eq!(
+        planned,
+        output_root.join("b.flac"),
+        "a dotdot in the rest falls back to the resolved relative path"
+    );
+}
+
+#[test]
+fn pipeline_plan_refuses_an_input_outside_the_root_through_a_dotdot() {
+    let dir = TempDir::new("melomae-pipeline-dotdot-out");
+    let root = dir.join("library");
+    fs::create_dir_all(&root).expect("create the root");
+    let input = root.join("../other.wav");
+    let output_root = dir.join("out");
+
+    let error = plan_output_path(&root, &output_root, &input, OutputFormat::Flac)
+        .expect_err("an input outside the root must be refused");
+    assert!(error.to_string().contains("is not inside"), "{error}");
 }
 
 #[test]
