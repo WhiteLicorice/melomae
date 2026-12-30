@@ -2580,4 +2580,49 @@ mod tests {
             .expect("waiting job outcome");
         assert_eq!(waiting.result, JobResultView::Cancelled);
     }
+
+    #[test]
+    fn cancel_reaches_a_waiting_resumed_job() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let first_id = insert_queued_job(&service, &input_dir, &first, &output_dir, true);
+        let second_id = insert_queued_job(&service, &input_dir, &second, &output_dir, true);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .resume_batch_with_opener(
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("resume starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        service
+            .cancel_job(second_id)
+            .expect("waiting resumed job cancels");
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let first_outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == first_id)
+            .expect("first job outcome");
+        assert_eq!(first_outcome.result, JobResultView::Restored);
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == second_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
 }
