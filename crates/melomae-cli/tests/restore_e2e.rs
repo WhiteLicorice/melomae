@@ -163,6 +163,56 @@ fn number_after(text: &str, marker: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// The predicted total in a `chunk budget:` line: the reserve plus the peak.
+///
+/// The whole-process peak holds the whole-file reserve, so the prediction it
+/// faces is the total, not the inference peak alone (ticket 61).
+fn predicted_total_from_budget_line(budget_line: &str) -> u64 {
+    number_after(budget_line, "total ").unwrap_or(0)
+}
+
+/// The peak error in percent against the predicted total.
+///
+/// A zero prediction gives NaN, as the printed line has always shown.
+fn peak_error_percent(peak_bytes: u64, predicted_total_bytes: u64) -> f64 {
+    if predicted_total_bytes == 0 {
+        f64::NAN
+    } else {
+        (peak_bytes as f64 - predicted_total_bytes as f64) / predicted_total_bytes as f64 * 100.0
+    }
+}
+
+/// Ticket 61: the printed error compares whole-process peak with predicted total.
+///
+/// The sample line carries the task B-070 numbers for the 240 s stereo input.
+/// The reserve is 254016000 bytes. The old parse took the inference peak
+/// 4538515797 bytes as the prediction and printed an error about 5.6% high.
+#[test]
+fn predicted_total_and_peak_error_compare_like_numbers() {
+    let line = "melomae-cli: chunk budget: chunk 6s: reserve 254016000 bytes, \
+                predicted inference peak 4538515797 bytes for the 6 s chunk, \
+                total 4792531797 bytes, budget 0 bytes, available 0 bytes, \
+                fixed by --chunk-seconds";
+    let predicted_total = predicted_total_from_budget_line(line);
+    assert_eq!(
+        predicted_total, 4_792_531_797,
+        "the prediction must be the total, reserve plus inference peak"
+    );
+    let peak = 4_752_982_016u64;
+    let error = peak_error_percent(peak, predicted_total);
+    let want = (peak as f64 - predicted_total as f64) / predicted_total as f64 * 100.0;
+    assert!(
+        (error - want).abs() < 1e-9,
+        "the error must divide by the predicted total: {error}"
+    );
+    assert!(
+        error.abs() < 1.0,
+        "the corrected error is about -0.83%, not the old 4.73%: {error}"
+    );
+    assert!(peak_error_percent(peak, 0).is_nan());
+    assert_eq!(predicted_total_from_budget_line("no budget line"), 0);
+}
+
 /// Run `melomae-cli restore` at the fixed test chunk, with explicit model and runtime paths.
 fn run_restore(input: &Path, output: &Path, format: &str) -> Output {
     run_restore_at_chunk(input, output, format, TEST_CHUNK_SECONDS)
@@ -447,8 +497,9 @@ fn e2e_restore_device_gpu_falls_back_to_cpu() {
 /// It runs the real model for minutes and uses several GB, so it is ignored by default.
 /// Run it while holding the gate slot (`cargo test --release -p melomae-cli -- --ignored`).
 /// The printed line carries the wall time, the end-to-end RTF, the fixed chunk, the
-/// predicted memory of that chunk, and the process peak, read the way task 05 read it
-/// (`PeakWorkingSetSize`).
+/// predicted total memory of that chunk, and the process peak, read the way task 05 read it
+/// (`PeakWorkingSetSize`). The chunk is fixed at 6 s, so the printed RTF is not a
+/// shipping-chunk check of SRS §12.2 (ticket B-070).
 #[test]
 #[ignore = "runs the real model for minutes and several GB; run in the gate slot"]
 fn e2e_restore_four_minutes_on_cpu() {
@@ -501,16 +552,12 @@ fn e2e_restore_four_minutes_on_cpu() {
         .find(|line| line.contains("chunk budget"))
         .unwrap_or_default();
     let chunk = number_after(budget, "chunk budget: chunk ").unwrap_or(0);
-    let predicted = number_after(budget, "predicted inference peak ").unwrap_or(0);
+    let predicted_total = predicted_total_from_budget_line(budget);
     let audio_seconds = 40.0 * 6.0;
-    let error_percent = if predicted == 0 {
-        f64::NAN
-    } else {
-        (peak as f64 - predicted as f64) / predicted as f64 * 100.0
-    };
+    let error_percent = peak_error_percent(peak, predicted_total);
     println!(
         "four-minute restore: wall {:.1}s, audio {audio_seconds}s, end-to-end RTF {:.4}, \
-         chunk {chunk}s, predicted {predicted} bytes, peak {peak} bytes, \
+         chunk {chunk}s, predicted total {predicted_total} bytes, peak {peak} bytes, \
          error {error_percent:.2}%, SRS §12.2 baseline torch CPU RTF 2.70",
         elapsed.as_secs_f64(),
         elapsed.as_secs_f64() / audio_seconds
