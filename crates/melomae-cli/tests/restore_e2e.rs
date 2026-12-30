@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use melomae_core::decode::decode_file;
-use melomae_core::inference::{chunk_starts, SAMPLE_RATE};
+use melomae_core::inference::{chunk_offsets, SAMPLE_RATE};
 
 use common::{max_abs_diff, sine, write_wav_f32};
 use setup::TempDir;
@@ -329,7 +329,7 @@ fn e2e_restore_wav_matches_golden() {
 ///
 /// The input is 18 s, three tiles of the 6 s parity input, so the fixed 6 s chunk runs more
 /// than one chunk on any machine. The expected line count is computed from the decoded frame
-/// count, the fixed chunk, and the core `chunk_starts` helper, not read from the output's own
+/// count, the fixed chunk, and the core `chunk_offsets` helper, not read from the output's own
 /// denominator. Both a mono and a stereo input are checked.
 #[test]
 fn e2e_restore_reports_one_progress_line_per_chunk() {
@@ -368,7 +368,7 @@ fn e2e_restore_reports_one_progress_line_per_chunk() {
         let decoded = decode_file(&input).expect("decode the input");
         let chunk = (chunk_seconds as f64 * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
         let overlap = SAMPLE_RATE as usize;
-        let expected = chunk_starts(decoded.frames(), chunk, overlap).len();
+        let expected = chunk_offsets(decoded.frames(), chunk, overlap).len();
         assert!(
             expected > 1,
             "the fixture must take more than one chunk: {channels} channels"

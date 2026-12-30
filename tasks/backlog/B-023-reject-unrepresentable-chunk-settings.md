@@ -6,7 +6,9 @@
 
 ## Impact
 
-`resolve_chunking` in `crates/melomae-core/src/inference/mod.rs` converts seconds to samples with a saturating float cast. An extreme setting such as an overlap of 1e300 seconds reaches `usize::MAX`, and the next multiplication overflows. A debug build panics. The stock `inference.py` rejects the same setting with Python integer arithmetic. The first task 04 review found this (N3).
+`chunk_sizes` in `crates/melomae-core/src/inference/mod.rs` converts seconds to samples with a saturating float cast. An extreme chunk or pad, such as 1e300 seconds, becomes `usize::MAX` samples and gives no error. The first task 04 review found this (N3).
+
+Task 67 replaced the code on 2026-12-31. The check of the overlap no longer multiplies, so an extreme overlap gives a typed settings error and no panic. The planner of the chunks uses saturating arithmetic for the padded length. The silent saturation of the chunk and the pad stays.
 
 ## Why this does not block MVP
 
@@ -18,9 +20,9 @@ Chunk, overlap, and pad settings whose sample counts cannot be represented retur
 
 ## Promotion condition
 
-Promote this task when the app exposes chunk settings to the user, or with the next change to `resolve_chunking`.
+Promote this task when the app exposes chunk settings to the user, or with the next change to `chunk_sizes`.
 
 ## Acceptance criteria
 
-- [ ] A test with an extreme overlap returns a typed error, and fails before the change.
+- [ ] A test with an extreme chunk and an extreme pad returns a typed error, and fails before the change.
 - [ ] Every duration-derived addition and multiplication in the chunking code is checked.
