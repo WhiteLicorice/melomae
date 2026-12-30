@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import sys
 import zipfile
 from pathlib import Path
 
@@ -72,24 +73,36 @@ def test_extract_libraries_skips_other_platforms_regardless_of_case_or_separator
         handle.writestr("runtimes\\win-arm64\\native\\onnxruntime.dll", "arm64 backslash")
         handle.writestr("nested/runtimes/win-arm64/native/onnxruntime.dll", "arm64 nested")
         handle.writestr("runtimes/win-x64/native/..\\escaped.dll", "traversal")
+        handle.writestr("Runtimes/Win-X64/NATIVE/SHARED.DLL", "x64 shared upper case")
     dest = tmp_path / "lib"
     dest.mkdir()
 
     module.extract_libraries(package, dest)
 
-    assert sorted(path.name for path in dest.iterdir()) == ["onnxruntime.dll"]
+    assert sorted(path.name for path in dest.iterdir()) == ["SHARED.DLL", "onnxruntime.dll"]
     assert (dest / "onnxruntime.dll").read_text(encoding="utf-8") == "x64 runtime"
+    assert (dest / "SHARED.DLL").read_text(encoding="utf-8") == "x64 shared upper case"
     assert not any(path.name == "escaped.dll" for path in tmp_path.rglob("*"))
 
 
-def test_is_complete_requires_both_the_runtime_and_the_cuda_provider(tmp_path: Path) -> None:
+def test_is_complete_requires_the_marker_the_runtime_and_the_cuda_provider(
+    tmp_path: Path,
+) -> None:
     module = load_module()
     tag_dir = tmp_path / "cuda" / module.TAG
     lib_dir = tag_dir / "lib"
     lib_dir.mkdir(parents=True)
-    (tag_dir / module.COMPLETE_MARKER).write_text("done\n", encoding="utf-8")
     (lib_dir / module.RUNTIME_NAME).write_bytes(b"runtime")
+    (lib_dir / module.PROVIDER_NAME).write_bytes(b"provider")
 
+    assert not module.is_complete(tag_dir), "a cache without the marker must not be complete"
+
+    (tag_dir / module.COMPLETE_MARKER).write_text("done\n", encoding="utf-8")
+    (lib_dir / module.RUNTIME_NAME).unlink()
+    assert not module.is_complete(tag_dir), "a cache missing the runtime must not be complete"
+
+    (lib_dir / module.RUNTIME_NAME).write_bytes(b"runtime")
+    (lib_dir / module.PROVIDER_NAME).unlink()
     assert not module.is_complete(tag_dir), "a cache missing the CUDA provider must not be complete"
 
     (lib_dir / module.PROVIDER_NAME).write_bytes(b"provider")
@@ -182,9 +195,14 @@ def test_a_matching_archive_is_reused_without_a_download(tmp_path: Path) -> None
     assert module.is_complete(module.TAG_DIR)
 
 
-def test_a_wrong_hash_raises_and_extracts_nothing(tmp_path: Path) -> None:
+def test_a_wrong_hash_raises_and_extracts_nothing(tmp_path: Path, monkeypatch) -> None:
     module = load_isolated_module(tmp_path)
     payload = archive_bytes()
+
+    def explode_extract(archive, dest) -> None:
+        raise AssertionError("a wrong hash must fail before any extraction")
+
+    monkeypatch.setattr(module, "extract_libraries", explode_extract)
 
     with pytest.raises(module.ChecksumError):
         module.install_all(
@@ -225,6 +243,8 @@ def test_extract_skips_a_library_for_another_rid(tmp_path: Path) -> None:
             ("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime"),
             ("runtimes/win-arm64/native/onnxruntime.dll", b"other rid runtime"),
             ("runtimes/linux-x64/native/onnxruntime.dll", b"linux runtime"),
+            ("runtimes/native/extra.dll", b"no rid after runtimes"),
+            ("native/runtimes/extra.dll", b"runtimes is the last parent"),
         ],
     )
     dest = tmp_path / "unpacked"
@@ -233,6 +253,7 @@ def test_extract_skips_a_library_for_another_rid(tmp_path: Path) -> None:
     module.extract_libraries(package, dest)
 
     assert (dest / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+    assert not (dest / "extra.dll").exists()
 
 
 def test_extract_skips_a_traversal_member(tmp_path: Path) -> None:
@@ -253,3 +274,91 @@ def test_extract_skips_a_traversal_member(tmp_path: Path) -> None:
     assert (dest / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
     assert not (dest / "evil.dll").exists()
     assert not any(path.name == "evil.dll" for path in tmp_path.rglob("*"))
+
+
+def test_extract_skips_a_library_outside_lib_bin_and_native(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    package = tmp_path / "package.nupkg"
+    write_archive(
+        package,
+        [
+            ("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime"),
+            ("metadata/onnxruntime.dll", b"metadata runtime"),
+            ("docs/readme.dll", b"docs payload"),
+            ("readme.dll", b"root payload"),
+            (".", b""),
+            ("native/fake.dll/", b""),
+            ("nvidia/cudart/bin/cudart64_12.dll", b"cudart"),
+        ],
+    )
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+
+    module.extract_libraries(package, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == [
+        "cudart64_12.dll",
+        "onnxruntime.dll",
+    ]
+    assert (dest / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+
+
+def test_an_install_missing_the_cuda_provider_is_rejected(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("runtimes/win-x64/native/onnxruntime.dll", b"win-x64 runtime")
+    payload = buffer.getvalue()
+    digest = hashlib.sha256(payload).hexdigest()
+
+    with pytest.raises(RuntimeError, match="did not provide onnxruntime_providers_cuda"):
+        module.install_all(
+            [("package.nupkg", "stub", digest, "onnxruntime")],
+            fetch=lambda url: payload,
+        )
+
+    assert not module.TAG_DIR.exists(), "a failed install must leave no tag folder"
+    assert list(module.TAG_DIR.parent.iterdir()) == [], "a failed install must leave no staging folder"
+
+
+def test_an_incomplete_tag_folder_is_replaced_by_a_new_install(tmp_path: Path) -> None:
+    module = load_isolated_module(tmp_path)
+    payload = archive_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    lib = module.TAG_DIR / "lib"
+    lib.mkdir(parents=True)
+    (lib / "stale.dll").write_bytes(b"stale")
+
+    result = module.install_all(
+        [("package.nupkg", "stub", digest, "onnxruntime")],
+        fetch=lambda url: payload,
+    )
+
+    assert result == module.TAG_DIR
+    assert not (lib / "stale.dll").exists()
+    assert (lib / "onnxruntime.dll").read_bytes() == b"win-x64 runtime"
+    assert module.is_complete(module.TAG_DIR)
+
+
+def test_the_pinned_assets_list_the_ort_package_first_then_the_nvidia_wheels() -> None:
+    module = load_module()
+
+    entries = module.assets()
+
+    assert entries[0] == (module.ORT_ASSET, module.ORT_URL, module.ORT_SHA256, "onnxruntime")
+    assert entries[1:] == [
+        (name, url, sha, "nvidia") for name, url, sha in module.NVIDIA_WHEELS
+    ]
+
+
+def test_main_rejects_a_non_windows_platform_without_installing(monkeypatch) -> None:
+    module = load_module()
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    def explode_install(archives, *, fetch=None) -> None:
+        raise AssertionError("main must not install on a non Windows platform")
+
+    monkeypatch.setattr(module, "install_all", explode_install)
+
+    with pytest.raises(SystemExit):
+        module.main()
