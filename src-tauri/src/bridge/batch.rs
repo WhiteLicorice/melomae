@@ -460,6 +460,32 @@ impl BridgeService {
         Ok(())
     }
 
+    /// Show the output file of one job in the file manager. The page
+    /// sends only the job ID. The stored output path is the only path
+    /// used. The file must exist.
+    pub fn reveal_job_output(&self, job_id: i64) -> Result<(), CommandError> {
+        let job = self.store_retry(|store| store.job(job_id))?;
+        let output = job.output_path.ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::JobNoOutput,
+                format!("job {job_id} has no output path"),
+            )
+        })?;
+        let path = PathBuf::from(&output);
+        if !path.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::JobOutputGone,
+                format!("output file is gone: {output}"),
+            ));
+        }
+        let opener = self
+            .reveal_opener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        opener(&path)
+    }
+
     /// Attach a new sink to the running batch and replay its latest
     /// events. Between the slot clear and the terminal event, and after
     /// the run ends, attach falls back to the last batch hub.
