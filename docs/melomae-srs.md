@@ -87,7 +87,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC and Opus.
 6. The provenance value is one line of space-separated `key=value` pairs: `melomae` (the app version), `model` (`apollo`, or `none` when restore is off), `sha256` (the model checkpoint hash), `device`, `chunk` (chunk, overlap, and pad seconds, as `20/1/1`), and `date` (UTC, ISO 8601).
 7. Provenance never replaces or edits another field. When the source already has `MELOMAE_PROVENANCE` values from earlier restores, Melomae keeps them and adds the new value.
-8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
+8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, the temporary output path, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
 
 ## §9 — Batch jobs
 
