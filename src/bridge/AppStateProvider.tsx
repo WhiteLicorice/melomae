@@ -48,7 +48,30 @@ function isCommandError(value: unknown): value is CommandError {
     value !== null &&
     "code" in value &&
     "message" in value &&
-    "detail" in value
+    typeof (value as { message: unknown }).message === "string" &&
+    "detail" in value &&
+    typeof (value as { detail: unknown }).detail === "string"
+  );
+}
+
+function toCommandError(caught: unknown, fallbackMessage: string): CommandError {
+  if (isCommandError(caught)) {
+    return caught;
+  }
+  return {
+    code: "internal",
+    message: fallbackMessage,
+    detail: String(caught),
+  };
+}
+
+function isTerminalPayload(event: Envelope): boolean {
+  const kind = event.payload.kind;
+  return (
+    kind === "scanFinished" ||
+    kind === "batchFinished" ||
+    kind === "cudaFinished" ||
+    kind === "failed"
   );
 }
 
@@ -77,9 +100,14 @@ export interface AppContextValue {
   navigate: (next: RouteId) => void;
   appState: AppStateView | null;
   error: CommandError | null;
+  appStateError: CommandError | null;
   bridge: BridgeState;
   jobs: JobView[];
+  jobsLoaded: boolean;
+  jobsError: CommandError | null;
   triageItems: TriageView[];
+  triageLoaded: boolean;
+  triageError: CommandError | null;
   historyVersion: number;
   refresh: () => Promise<void>;
   refreshJobs: () => Promise<JobView[]>;
@@ -103,20 +131,61 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   );
   const [appState, setAppState] = useState<AppStateView | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
+  const [appStateError, setAppStateError] = useState<CommandError | null>(null);
   const [bridge, setBridge] = useState<BridgeState>(createBridgeState);
   const [jobs, setJobs] = useState<JobView[]>([]);
+  const [jobsLoaded, setJobsLoaded] = useState(false);
+  const [jobsError, setJobsError] = useState<CommandError | null>(null);
   const [triageItems, setTriageItems] = useState<TriageView[]>([]);
+  const [triageLoaded, setTriageLoaded] = useState(false);
+  const [triageError, setTriageError] = useState<CommandError | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
   const shouldFocusHeading = useRef(false);
   const activeRunsRef = useRef<Partial<Record<RunKind, ActiveRun>>>({});
+  const pendingEnvelopesRef = useRef<Envelope[]>([]);
+  const rafIdRef = useRef<number | null>(null);
+  const jobsSeqRef = useRef(0);
+  const triageSeqRef = useRef(0);
+  const appStateSeqRef = useRef(0);
+
+  const cancelScheduledFlush = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+  }, []);
+
+  const flushPendingEnvelopes = useCallback(() => {
+    cancelScheduledFlush();
+    const queued = pendingEnvelopesRef.current;
+    if (queued.length === 0) {
+      return;
+    }
+    pendingEnvelopesRef.current = [];
+    if (aliveRef.current) {
+      setBridge((prev) => queued.reduce(applyEnvelope, prev));
+    }
+  }, [cancelScheduledFlush]);
+
+  const scheduleFlush = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      return;
+    }
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      flushPendingEnvelopes();
+    });
+  }, [flushPendingEnvelopes]);
 
   useEffect(() => {
     aliveRef.current = true;
     const runs = activeRunsRef.current;
     return () => {
       aliveRef.current = false;
+      cancelScheduledFlush();
+      pendingEnvelopesRef.current = [];
       for (const kind of Object.keys(runs) as RunKind[]) {
         const entry = runs[kind];
         if (entry) {
@@ -125,7 +194,7 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         }
       }
     };
-  }, []);
+  }, [cancelScheduledFlush]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -154,29 +223,70 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refreshJobs = useCallback(async (): Promise<JobView[]> => {
-    const next = await commands.listJobs();
-    if (aliveRef.current) {
-      setJobs(next);
+    const seq = ++jobsSeqRef.current;
+    try {
+      const next = await commands.listJobs();
+      if (aliveRef.current && seq === jobsSeqRef.current) {
+        setJobs(next);
+        setJobsLoaded(true);
+        setJobsError(null);
+      }
+      return next;
+    } catch (caught: unknown) {
+      if (aliveRef.current && seq === jobsSeqRef.current) {
+        setJobsError(
+          toCommandError(caught, "Melomae could not read the queue. Try again."),
+        );
+      }
+      throw caught;
     }
-    return next;
   }, []);
 
   const refreshTriage = useCallback(async (): Promise<TriageView[]> => {
-    const next = await commands.listTriageItems();
-    if (aliveRef.current) {
-      setTriageItems(next);
+    const seq = ++triageSeqRef.current;
+    try {
+      const next = await commands.listTriageItems();
+      if (aliveRef.current && seq === triageSeqRef.current) {
+        setTriageItems(next);
+        setTriageLoaded(true);
+        setTriageError(null);
+      }
+      return next;
+    } catch (caught: unknown) {
+      if (aliveRef.current && seq === triageSeqRef.current) {
+        setTriageError(
+          toCommandError(
+            caught,
+            "Melomae could not read the scanned files. Try again.",
+          ),
+        );
+      }
+      throw caught;
     }
-    return next;
   }, []);
 
   const reloadAppStateSnapshot = useCallback(async (): Promise<AppStateView> => {
-    const state = await loadAppState();
-    if (aliveRef.current) {
-      setError(null);
-      setAppState(state);
-      setBridge((prev) => applySnapshot(prev, state.processStartId));
+    const seq = ++appStateSeqRef.current;
+    try {
+      const state = await loadAppState();
+      if (aliveRef.current && seq === appStateSeqRef.current) {
+        setError(null);
+        setAppStateError(null);
+        setAppState(state);
+        setBridge((prev) => applySnapshot(prev, state.processStartId));
+      }
+      return state;
+    } catch (caught: unknown) {
+      if (aliveRef.current && seq === appStateSeqRef.current) {
+        setAppStateError(
+          toCommandError(
+            caught,
+            "Melomae could not refresh its state. Try again.",
+          ),
+        );
+      }
+      throw caught;
     }
-    return state;
   }, []);
 
   const clearRun = useCallback((kind: RunKind, token?: symbol) => {
@@ -200,23 +310,28 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       if (!current || current.token !== token) {
         return;
       }
-      setBridge((prev) => applyEnvelope(prev, event));
+
+      pendingEnvelopesRef.current.push(event);
+      if (!isTerminalPayload(event)) {
+        scheduleFlush();
+        return;
+      }
+
+      // End events flush synchronously so a hidden window never drops completion.
+      flushPendingEnvelopes();
+      clearRun(kind, token);
 
       const payloadKind = event.payload.kind;
       if (payloadKind === "scanFinished") {
-        clearRun("scan", token);
         void refreshTriage().catch(() => {});
         void reloadAppStateSnapshot().catch(() => {});
       } else if (payloadKind === "batchFinished") {
-        clearRun("batch", token);
         setHistoryVersion((v) => v + 1);
         void refreshJobs().catch(() => {});
         void reloadAppStateSnapshot().catch(() => {});
       } else if (payloadKind === "cudaFinished") {
-        clearRun("cuda", token);
         void reloadAppStateSnapshot().catch(() => {});
       } else if (payloadKind === "failed") {
-        clearRun(event.runKind, token);
         if (event.runKind === "batch") {
           void refreshJobs().catch(() => {});
         } else if (event.runKind === "scan") {
@@ -225,21 +340,54 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         void reloadAppStateSnapshot().catch(() => {});
       }
     },
-    [clearRun, refreshJobs, refreshTriage, reloadAppStateSnapshot],
+    [
+      clearRun,
+      flushPendingEnvelopes,
+      refreshJobs,
+      refreshTriage,
+      reloadAppStateSnapshot,
+      scheduleFlush,
+    ],
   );
 
-  const openRunChannel = useCallback(
-    (kind: RunKind): { token: symbol; channel: Channel<Envelope> } => {
-      const existing = activeRunsRef.current[kind];
-      if (existing) {
-        existing.channel.onmessage = () => {};
-      }
+  const startRun = useCallback(
+    async <TAck extends { attemptId: number }>(
+      kind: RunKind,
+      invoke: (channel: Channel<Envelope>) => Promise<TAck>,
+    ): Promise<TAck> => {
       const token = Symbol(kind);
+      let accepted = false;
+      const buffered: Envelope[] = [];
       const channel = makeEventChannel((event) => {
-        handleEnvelope(kind, token, event);
+        if (accepted) {
+          handleEnvelope(kind, token, event);
+        } else {
+          buffered.push(event);
+        }
       });
-      activeRunsRef.current[kind] = { attemptId: null, token, channel };
-      return { token, channel };
+
+      try {
+        const ack = await invoke(channel);
+        const existing = activeRunsRef.current[kind];
+        if (existing) {
+          existing.channel.onmessage = () => {};
+        }
+        accepted = true;
+        activeRunsRef.current[kind] = {
+          attemptId: ack.attemptId,
+          token,
+          channel,
+        };
+        for (const event of buffered) {
+          handleEnvelope(kind, token, event);
+        }
+        return ack;
+      } catch (caught: unknown) {
+        // Keep any existing live run untouched when the new start is refused.
+        channel.onmessage = () => {};
+        buffered.length = 0;
+        throw caught;
+      }
     },
     [handleEnvelope],
   );
@@ -254,7 +402,17 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
         return existing.attemptId;
       }
 
-      const { token, channel } = openRunChannel(kind);
+      const token = Symbol(kind);
+      let accepted = false;
+      const buffered: Envelope[] = [];
+      const channel = makeEventChannel((event) => {
+        if (accepted) {
+          handleEnvelope(kind, token, event);
+        } else {
+          buffered.push(event);
+        }
+      });
+
       const request =
         kind === "scan"
           ? commands.attachScan(channel)
@@ -268,25 +426,39 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
           if (entry && entry.token === token) {
             if (attemptId === null) {
               clearRun(kind, token);
+              buffered.length = 0;
+              if (kind === "batch") {
+                setHistoryVersion((v) => v + 1);
+              }
+              void refreshJobs().catch(() => {});
+              void refreshTriage().catch(() => {});
+              void reloadAppStateSnapshot().catch(() => {});
             } else {
+              accepted = true;
               entry.attemptId = attemptId;
               entry.pendingAttach = undefined;
+              for (const event of buffered) {
+                handleEnvelope(kind, token, event);
+              }
             }
           }
           return attemptId;
         })
         .catch((caught: unknown) => {
           clearRun(kind, token);
+          buffered.length = 0;
           throw caught;
         });
 
-      const entry = activeRunsRef.current[kind];
-      if (entry && entry.token === token) {
-        entry.pendingAttach = tracked;
-      }
+      activeRunsRef.current[kind] = {
+        attemptId: null,
+        token,
+        channel,
+        pendingAttach: tracked,
+      };
       return tracked;
     },
-    [clearRun, openRunChannel],
+    [clearRun, handleEnvelope, refreshJobs, refreshTriage, reloadAppStateSnapshot],
   );
 
   const attachRunning = useCallback(
@@ -303,123 +475,82 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
     setError(null);
     try {
       const state = await reloadAppStateSnapshot();
-      if (aliveRef.current && state.running.length > 0) {
+      if (!aliveRef.current) {
+        return;
+      }
+      void refreshJobs().catch(() => {});
+      void refreshTriage().catch(() => {});
+      if (state.running.length > 0) {
         await attachRunning(state.running);
       }
     } catch (caught: unknown) {
-      if (aliveRef.current && isCommandError(caught)) {
-        setError(caught);
+      if (aliveRef.current) {
+        const err = toCommandError(caught, "Melomae could not load. Try again.");
+        setError(err);
+        setAppStateError(err);
       }
     }
-  }, [attachRunning, reloadAppStateSnapshot]);
+  }, [attachRunning, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
 
   useEffect(() => {
     let active = true;
+    const seq = ++appStateSeqRef.current;
     loadAppState()
       .then(async (state) => {
-        if (!active) {
+        if (!active || seq !== appStateSeqRef.current) {
           return;
         }
         setError(null);
+        setAppStateError(null);
         setAppState(state);
         setBridge((prev) => applySnapshot(prev, state.processStartId));
+        void refreshJobs().catch(() => {});
+        void refreshTriage().catch(() => {});
         if (state.running.length > 0) {
           await attachRunning(state.running);
         }
       })
       .catch((caught: unknown) => {
-        if (active && isCommandError(caught)) {
-          setError(caught);
+        if (active && seq === appStateSeqRef.current) {
+          const err = toCommandError(caught, "Melomae could not load. Try again.");
+          setError(err);
+          setAppStateError(err);
         }
       });
     return () => {
       active = false;
     };
-  }, [attachRunning]);
+  }, [attachRunning, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
-    async (roots: string[]): Promise<ScanAck> => {
-      const { token, channel } = openRunChannel("scan");
-      try {
-        const ack = await commands.startScan(roots, channel);
-        const entry = activeRunsRef.current.scan;
-        if (entry && entry.token === token) {
-          entry.attemptId = ack.attemptId;
-        }
-        return ack;
-      } catch (caught: unknown) {
-        clearRun("scan", token);
-        throw caught;
-      }
-    },
-    [clearRun, openRunChannel],
+    (roots: string[]): Promise<ScanAck> =>
+      startRun("scan", (channel) => commands.startScan(roots, channel)),
+    [startRun],
   );
 
   const startBatch = useCallback(
-    async (items: BatchItemInput[]): Promise<BatchAck> => {
-      const { token, channel } = openRunChannel("batch");
-      try {
-        const ack = await commands.startBatch(items, channel);
-        const entry = activeRunsRef.current.batch;
-        if (entry && entry.token === token) {
-          entry.attemptId = ack.attemptId;
-        }
-        return ack;
-      } catch (caught: unknown) {
-        clearRun("batch", token);
-        throw caught;
-      }
-    },
-    [clearRun, openRunChannel],
+    (items: BatchItemInput[]): Promise<BatchAck> =>
+      startRun("batch", (channel) => commands.startBatch(items, channel)),
+    [startRun],
   );
 
-  const resumeBatch = useCallback(async (): Promise<BatchAck> => {
-    const { token, channel } = openRunChannel("batch");
-    try {
-      const ack = await commands.resumeBatch(channel);
-      const entry = activeRunsRef.current.batch;
-      if (entry && entry.token === token) {
-        entry.attemptId = ack.attemptId;
-      }
-      return ack;
-    } catch (caught: unknown) {
-      clearRun("batch", token);
-      throw caught;
-    }
-  }, [clearRun, openRunChannel]);
+  const resumeBatch = useCallback(
+    (): Promise<BatchAck> =>
+      startRun("batch", (channel) => commands.resumeBatch(channel)),
+    [startRun],
+  );
 
   const retryJob = useCallback(
-    async (jobId: number): Promise<RetryAck> => {
-      const { token, channel } = openRunChannel("batch");
-      try {
-        const ack = await commands.retryJob(jobId, channel);
-        const entry = activeRunsRef.current.batch;
-        if (entry && entry.token === token) {
-          entry.attemptId = ack.attemptId;
-        }
-        return ack;
-      } catch (caught: unknown) {
-        clearRun("batch", token);
-        throw caught;
-      }
-    },
-    [clearRun, openRunChannel],
+    (jobId: number): Promise<RetryAck> =>
+      startRun("batch", (channel) => commands.retryJob(jobId, channel)),
+    [startRun],
   );
 
-  const startCudaDownload = useCallback(async (): Promise<CudaAck> => {
-    const { token, channel } = openRunChannel("cuda");
-    try {
-      const ack = await commands.startCudaDownload(channel);
-      const entry = activeRunsRef.current.cuda;
-      if (entry && entry.token === token) {
-        entry.attemptId = ack.attemptId;
-      }
-      return ack;
-    } catch (caught: unknown) {
-      clearRun("cuda", token);
-      throw caught;
-    }
-  }, [clearRun, openRunChannel]);
+  const startCudaDownload = useCallback(
+    (): Promise<CudaAck> =>
+      startRun("cuda", (channel) => commands.startCudaDownload(channel)),
+    [startRun],
+  );
 
   const attachScan = useCallback(() => attachRun("scan"), [attachRun]);
   const attachBatch = useCallback(() => attachRun("batch"), [attachRun]);
@@ -456,9 +587,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       navigate,
       appState,
       error,
+      appStateError,
       bridge,
       jobs,
+      jobsLoaded,
+      jobsError,
       triageItems,
+      triageLoaded,
+      triageError,
       historyVersion,
       refresh,
       refreshJobs,
@@ -478,9 +614,14 @@ export function AppStateProvider({ children }: { children: ReactNode }) {
       navigate,
       appState,
       error,
+      appStateError,
       bridge,
       jobs,
+      jobsLoaded,
+      jobsError,
       triageItems,
+      triageLoaded,
+      triageError,
       historyVersion,
       refresh,
       refreshJobs,

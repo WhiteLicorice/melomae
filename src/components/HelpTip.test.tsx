@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { HelpTip } from "./HelpTip";
@@ -10,42 +10,118 @@ describe("HelpTip", () => {
   });
 
   it("links the tooltip id with aria-describedby and opens on hover, focus, and click", () => {
-    render(
-      <div>
-        <input aria-label="Folder" aria-describedby="tip-folder" />
+    vi.useFakeTimers();
+    try {
+      render(
+        <div>
+          <input aria-label="Folder" aria-describedby="tip-folder" />
+          <HelpTip
+            id="tip-folder"
+            label="Folder"
+            text="Mirrors the input folder tree."
+          />
+        </div>,
+      );
+
+      const input = screen.getByLabelText("Folder");
+      expect(input).toHaveAttribute("aria-describedby", "tip-folder");
+
+      const trigger = screen.getByRole("button", { name: "Help: Folder" });
+      const tooltip = document.getElementById("tip-folder");
+      expect(tooltip).toHaveAttribute("role", "tooltip");
+      expect(tooltip).toHaveAttribute("hidden");
+
+      fireEvent.mouseEnter(trigger);
+      expect(tooltip).not.toHaveAttribute("hidden");
+      fireEvent.mouseLeave(trigger);
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(tooltip).toHaveAttribute("hidden");
+
+      fireEvent.focus(trigger);
+      expect(tooltip).not.toHaveAttribute("hidden");
+      fireEvent.blur(trigger);
+      expect(tooltip).toHaveAttribute("hidden");
+
+      fireEvent.click(trigger);
+      expect(tooltip).not.toHaveAttribute("hidden");
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(tooltip).toHaveAttribute("hidden");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stays open when the pointer moves from the trigger onto the tooltip", () => {
+    vi.useFakeTimers();
+    try {
+      render(
         <HelpTip
-          id="tip-folder"
-          label="Folder"
-          text="Mirrors the input folder tree."
-        />
-      </div>,
+          id="tip-hover"
+          label="Hover"
+          text="You can hover this text."
+        />,
+      );
+
+      const trigger = screen.getByRole("button", { name: "Help: Hover" });
+      const tooltip = document.getElementById("tip-hover")!;
+
+      fireEvent.mouseEnter(trigger);
+      expect(tooltip).not.toHaveAttribute("hidden");
+
+      // Pointer crosses the gap from trigger into popup.
+      fireEvent.mouseLeave(trigger);
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      fireEvent.mouseEnter(tooltip);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(tooltip).not.toHaveAttribute("hidden");
+
+      // Leaving the popup closes it after the grace delay.
+      fireEvent.mouseLeave(tooltip);
+      act(() => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(tooltip).toHaveAttribute("hidden");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes on a second click even when the trigger keeps focus", () => {
+    render(
+      <HelpTip
+        id="tip-toggle"
+        label="Toggle"
+        text="Click again to close."
+      />,
     );
 
-    const input = screen.getByLabelText("Folder");
-    expect(input).toHaveAttribute("aria-describedby", "tip-folder");
-
-    const trigger = screen.getByRole("button", { name: "Help: Folder" });
-    const tooltip = document.getElementById("tip-folder");
-    expect(tooltip).toHaveAttribute("role", "tooltip");
-    expect(tooltip).toHaveAttribute("hidden");
+    const trigger = screen.getByRole("button", { name: "Help: Toggle" });
+    const tooltip = document.getElementById("tip-toggle")!;
 
     fireEvent.mouseEnter(trigger);
-    expect(tooltip).not.toHaveAttribute("hidden");
-    fireEvent.mouseLeave(trigger);
-    expect(tooltip).toHaveAttribute("hidden");
-
     fireEvent.focus(trigger);
-    expect(tooltip).not.toHaveAttribute("hidden");
-    fireEvent.blur(trigger);
-    expect(tooltip).toHaveAttribute("hidden");
-
     fireEvent.click(trigger);
     expect(tooltip).not.toHaveAttribute("hidden");
     expect(trigger).toHaveAttribute("aria-expanded", "true");
 
-    fireEvent.keyDown(document, { key: "Escape" });
+    // Second click while focused and hovered must close the tooltip.
+    fireEvent.click(trigger);
     expect(tooltip).toHaveAttribute("hidden");
     expect(trigger).toHaveAttribute("aria-expanded", "false");
+
+    // Third click while still focused re-opens it.
+    fireEvent.click(trigger);
+    expect(tooltip).not.toHaveAttribute("hidden");
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
   });
 
   it("closes on outside click when pinned open", () => {

@@ -144,4 +144,41 @@ describe("bridge reducer", () => {
     expect(stream?.latestByStage["encoding"]?.seq).toBe(2);
     expect(stream?.latest?.seq).toBe(2);
   });
+
+  it("keeps fallbackMessage sticky across chunks and resets it on a new attempt", () => {
+    let state = createBridgeState();
+    const fallbackNotice = {
+      jobId: 9,
+      runKind: "batch",
+      attemptId: 1,
+      seq: 1,
+      stage: "restoring",
+      payload: {
+        kind: "batchProgress",
+        event: {
+          jobId: 9,
+          stage: "restoring",
+          chunk: null,
+          chunks: null,
+          channel: null,
+          etaSeconds: null,
+          message: "the GPU restore failed: no provider. Falling back to the CPU.",
+        },
+      },
+    } as unknown as TestEnvelope;
+    state = applyEnvelope(state, fallbackNotice);
+    expect(state.streams["batch:9"]?.fallbackMessage).toBe(
+      "the GPU restore failed: no provider. Falling back to the CPU.",
+    );
+
+    // Next restoring chunk has message: null and must not clear fallbackMessage.
+    state = applyEnvelope(state, batchEvent(9, 1, 2, 0, "restoring"));
+    expect(state.streams["batch:9"]?.fallbackMessage).toBe(
+      "the GPU restore failed: no provider. Falling back to the CPU.",
+    );
+
+    // A fresh attempt resets fallbackMessage.
+    state = applyEnvelope(state, batchEvent(9, 2, 1, 0, "restoring"));
+    expect(state.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
 });
