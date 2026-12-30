@@ -386,6 +386,10 @@ full, below.
 | socket2 | 0.6.5 | MIT OR Apache-2.0 |
 | soup3 | 0.9.0 | MIT |
 | soup3-sys | 0.9.0 | MIT |
+| specta | 2.0.0-rc.29 | MIT |
+| specta-macros | 2.0.0-rc.29 | MIT |
+| specta-serde | 0.0.16 | MIT |
+| specta-typescript | 0.0.16 | MIT |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | static_vcruntime | 3.0.0 | MIT OR Apache-2.0 OR Zlib |
 | strength_reduce | 0.2.4 | MIT OR Apache-2.0 |
@@ -427,6 +431,8 @@ full, below.
 | tauri-plugin-opener | 2.5.5 | Apache-2.0 OR MIT |
 | tauri-runtime | 2.13.1 | Apache-2.0 OR MIT |
 | tauri-runtime-wry | 2.14.0 | Apache-2.0 OR MIT |
+| tauri-specta | 2.0.0-rc.30 | MIT |
+| tauri-specta-macros | 2.0.0-rc.30 | MIT |
 | tauri-utils | 2.11.1 | Apache-2.0 OR MIT |
 | tauri-winres | 0.3.7 | MIT |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 |
@@ -21126,6 +21132,36 @@ SOFTWARE.
 
 Components covered by this text:
 
+- tauri-specta 2.0.0-rc.30 (`LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2022 Oscar Beaumont
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - muda 0.22.3 (`LICENSE-MIT`)
 - tray-icon 0.27.0 (`LICENSE-MIT`)
 
@@ -21381,7 +21417,12 @@ Components that ship no license file, covered by the standard text:
 - r-efi 5.3.0
 - r-efi 6.0.0
 - realfft 3.5.0
+- specta 2.0.0-rc.29
+- specta-macros 2.0.0-rc.29
+- specta-serde 0.0.16
+- specta-typescript 0.0.16
 - tauri-plugin 2.6.3
+- tauri-specta-macros 2.0.0-rc.30
 - webview2-com 0.39.1
 - webview2-com-macros 0.8.1
 - webview2-com-sys 0.39.1
