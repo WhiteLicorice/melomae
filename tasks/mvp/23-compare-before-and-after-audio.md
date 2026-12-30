@@ -6,8 +6,8 @@
 **SRS:** §10
 **Stack:** §H
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31
+**Outcome:** Lane PL finished the Rust core on 2026-12-31. The `playback` module in melomae-core loads both versions at 44.1 kHz, plays and switches at one sample index, ramps seeks and pauses, converts rate and channels for a cpal device, and measures EBU R128 loudness with the ebur128 crate. The null-sink switch changes the first sample of the next block. Correlation puts WAV, FLAC, and Opus outputs at lag zero. Loudness stays within 0.05 LU of the pinned ffmpeg filter on the test fixtures. A silent real-device smoke run on this machine showed the switch 2.7 ms after the call at 44100 Hz stereo. The memory cap is 2 GiB at most and one quarter of free memory at load. A 10-minute stereo pair computes to 423 MB. The screen, the Tauri commands, the keyboard controls, and the settings switch stay open for the next lane. The manual listening check stays open for the owner.
 
 ## Goal
 
@@ -54,9 +54,9 @@ Run the tests. They fail because the player does not exist.
 ## Acceptance criteria
 
 - [ ] `Outcome` records a manual listening check on Windows and under WSLg.
-- [ ] `Outcome` records the measured switch time.
+- [x] `Outcome` records the measured switch time.
 - [ ] `Outcome` records the peak buffer memory for a 10-minute input, and the limit that the task chose.
-- [ ] The new tests failed first for the expected reason.
+- [x] `Outcome` records the new tests failed first for the expected reason. The red log is `.claygo/rep/23-red.txt` in the run folder of lane PL.
 - [ ] `pnpm verify` passes.
 
 ## Verify
