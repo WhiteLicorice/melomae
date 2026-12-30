@@ -15,7 +15,7 @@ use tauri::State;
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError, CudaAck,
     CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView, RetryAck,
-    ScanAck, SettingsView, TriageView,
+    ScanAck, SettingsPatch, SettingsView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -92,15 +92,15 @@ async fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, Comma
     blocking(move || service.get_settings()).await
 }
 
-/// Write settings from a JSON object. Unknown keys and bad values fail
+/// Write settings from the typed patch. Unknown keys and bad values fail
 /// with a typed `invalid_settings` error in the bridge.
 #[tauri::command]
 async fn set_settings(
     state: State<'_, AppBridge>,
-    patch: serde_json::Map<String, serde_json::Value>,
+    patch: SettingsPatch,
 ) -> Result<SettingsView, CommandError> {
     let service = state.0.clone();
-    blocking(move || service.set_settings(&patch)).await
+    blocking(move || service.set_settings_patch(&patch)).await
 }
 
 /// Check one output folder without saving it.

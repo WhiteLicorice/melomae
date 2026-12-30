@@ -1,6 +1,6 @@
 //! Settings read, write, and validation (ticket 18).
 
-use super::types::{CommandError, ErrorCode, OutputFolderView, SettingsView};
+use super::types::{CommandError, ErrorCode, OutputFolderView, SettingsPatch, SettingsView};
 use super::{check_output_folder, parse_bridge_path, BridgeService};
 
 const SETTING_OUTPUT_FOLDER: &str = "output_folder";
@@ -79,6 +79,50 @@ impl BridgeService {
             volume_matching,
             invalid_keys,
         })
+    }
+
+    /// Write settings from the typed patch. Unknown keys captured in
+    /// `extra` fail with `invalid_settings` before any write. The typed
+    /// fields then go through the same validation as the map form.
+    pub fn set_settings_patch(
+        &self,
+        patch: &SettingsPatch,
+    ) -> Result<SettingsView, CommandError> {
+        let mut map = serde_json::Map::new();
+        if let Some(value) = &patch.output_folder {
+            map.insert(
+                SETTING_OUTPUT_FOLDER.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = &patch.output_format {
+            map.insert(
+                SETTING_OUTPUT_FORMAT.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = patch.restore_default {
+            map.insert(
+                SETTING_RESTORE_DEFAULT.to_string(),
+                serde_json::Value::Bool(value),
+            );
+        }
+        if let Some(value) = &patch.device {
+            map.insert(
+                SETTING_DEVICE.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = patch.volume_matching {
+            map.insert(
+                SETTING_VOLUME_MATCHING.to_string(),
+                serde_json::Value::Bool(value),
+            );
+        }
+        for (key, value) in &patch.extra {
+            map.insert(key.clone(), value.clone());
+        }
+        self.set_settings(&map)
     }
 
     /// Write settings. Every key and value is validated before any write.
