@@ -23,6 +23,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 | `crates/melomae-cli` | A headless command line over the core. Agents and tests use it as the end-to-end path. |
 | `src-tauri` | The Tauri app. It holds commands, events, and packaging config only. |
 
+- The job pipeline (`crates/melomae-core/src/pipeline.rs`, ticket 17) runs one worker. It loads each device backend once per batch through a caching opener. A GPU start failure latches to the CPU for the rest of the batch. Any other GPU failure evicts the GPU backend, so the next file tries the GPU again. A job ends through one store transaction that writes the history row, the error text, and the final state together. Startup recovery repairs a finished output whose provenance fits its job, requeues the other active jobs, and removes only their encode temporary files.
 - Long-running work runs off the main thread. Progress goes to the UI over Tauri Channels.
 - The TypeScript bindings are generated from Rust types. Ticket 18 picks tauri-specta or ts-rs.
 
@@ -37,7 +38,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 - Known limitation, accepted by the owner on 2026-09-25: the output is bit-exact on one machine with one thread count, but not across machines. ONNX Runtime CPU output moves by up to 3.4e-5 with the intra-op thread count, which is set to the physical core count. It can also move with the CPU instruction set (inferred). GPU output differs from CPU by up to 7.2e-4 (§K). Tests compare with a tolerance, never a byte hash.
 - ONNX Runtime peak memory is about 0.36 GB plus 0.58 GB per channel-second (ticket 01). This is about 2.2 times the torch figure in §K.
 - The chunking algorithm is a port of `C:\Lab\Apollo\inference.py:86-221`: padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add.
-- The pipeline calls restore through a file-level `RestoreBackend` trait (task 04). It takes one file's 44.1 kHz float channels, the settings, a progress callback, and a cancel flag. It returns the restored channels. The local ONNX Runtime engine is the only implementation. Chunking stays inside it. The MVP has no network backend (SRS §2.4). Backlog B-012 holds the hosted option.
+- The pipeline calls restore through a file-level `RestoreBackend` trait (task 04). It takes one file's 44.1 kHz float channels, the settings, a progress callback, and a cancel flag. It returns the restored channels. The local ONNX Runtime engine is the only implementation. Chunking stays inside it. The pipeline caches one backend per device for a batch and evicts it after a failed restore (ticket 17). The MVP has no network backend (SRS §2.4). Backlog B-012 holds the hosted option.
 - GPU: ticket 08 picks the execution provider for each OS. Candidates: DirectML (in maintenance mode, WinML is its successor), CUDA, and WinML. `restore_on_device` retries a GPU run once on the CPU after ProviderStart, Run, OutOfMemory, NonFinite, or a host memory refusal (InsufficientMemory) at the settings stage. A double failure returns `BothFailed` with both reasons.
 - Fallback: if spike 01 returns NO-GO, a Python sidecar (standalone Python plus a CPU torch wheel) replaces ONNX Runtime. A board amendment must define it first.
 
