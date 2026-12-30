@@ -2,7 +2,7 @@
 
 **Status:** TODO
 **Phase:** 4 — Desktop UI
-**Depends on:** 07, 16, 21
+**Depends on:** 07, 16, 21, 69
 **SRS:** §4, §8, §9
 **Stack:** §A, §D, §F
 **Assigned to:** Agent

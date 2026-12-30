@@ -138,13 +138,15 @@ The validator rejects any other status value.
 | 31 | [Record restore provenance in tags and history](mvp/31-record-restore-provenance-in-tags-and-history.md) | DONE | 14, 15 |
 | 43 | [Copy tags and pictures on the CLI restore path](mvp/43-copy-tags-and-pictures-on-the-cli-restore-path.md) | TODO | 07, 15 |
 | 44 | [Keep the triage scan running when a file or folder cannot be read](mvp/44-keep-the-triage-scan-running-when-a-file-or-folder-cannot-be-read.md) | DONE | 16 |
+| 68 | [Keep the provenance field name and the input hash of a failed file](mvp/68-keep-the-provenance-field-name-and-the-input-hash-of-a-failed-file.md) | TODO | 31 |
+| 69 | [Scan a file again when the analysis changes](mvp/69-scan-a-file-again-when-the-analysis-changes.md) | TODO | 16 |
 
 ## Phase 3 — Jobs and pipeline
 
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | 14 | [Persist jobs and settings in SQLite](mvp/14-persist-jobs-and-settings-in-sqlite.md) | DONE | 00 |
-| 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | TODO | 07, 14, 15, 16, 31 |
+| 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | TODO | 07, 14, 15, 16, 31, 68 |
 
 Task numbers record creation order. The executor still selects the lowest eligible `TODO`. Task 14 sits in Phase 3 but tasks 16 and 31 need it first.
 
@@ -154,9 +156,9 @@ Task numbers record creation order. The executor still selects the lowest eligib
 | --- | --- | --- | --- |
 | 18 | [Generate typed Tauri commands and progress events](mvp/18-generate-typed-tauri-commands-and-progress-events.md) | TODO | 17 |
 | 19 | [Build the app shell, theme, settings, and E2E harness](mvp/19-build-the-app-shell-theme-settings-and-e2e-harness.md) | TODO | 18, 39 |
-| 21 | [Show the job queue with progress, ETA, and cancel](mvp/21-show-the-job-queue-with-progress-eta-and-cancel.md) | TODO | 19 |
+| 21 | [Show the job queue with progress, ETA, and cancel](mvp/21-show-the-job-queue-with-progress-eta-and-cancel.md) | TODO | 19, 69 |
 | 23 | [Compare before and after audio](mvp/23-compare-before-and-after-audio.md) | TODO | 21 |
-| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | TODO | 07, 16, 21 |
+| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | TODO | 07, 16, 21, 69 |
 | 25 | [Add the first-run setup and the attribution screen](mvp/25-add-the-first-run-setup-and-the-attribution-screen.md) | TODO | 08, 19 |
 | 32 | [Add a blind ABX mode to the compare player](mvp/32-add-a-blind-abx-mode-to-the-compare-player.md) | TODO | 23 |
 | 39 | [Record the product and design context](mvp/39-record-the-product-and-design-context.md) | DONE | — |

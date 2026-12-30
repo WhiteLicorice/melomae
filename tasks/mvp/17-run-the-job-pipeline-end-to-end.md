@@ -2,7 +2,7 @@
 
 **Status:** TODO
 **Phase:** 3 — Jobs and pipeline
-**Depends on:** 07, 14, 15, 16, 31
+**Depends on:** 07, 14, 15, 16, 31, 68
 **SRS:** §6, §7, §8, §9
 **Stack:** §B, §G
 **Assigned to:** Agent
@@ -28,6 +28,7 @@ Run each selected file through every stage, from input to mirrored output, with 
 5. Remove each job's temporary files when it ends.
 6. Never write to an input file.
 7. At the end of a batch, build the batch report (SRS §9.5).
+8. For a file with no readable hash, write a `failed` history row with no input hash. Invent no hash. Store no empty string in its place.
 
 ## Out of scope
 

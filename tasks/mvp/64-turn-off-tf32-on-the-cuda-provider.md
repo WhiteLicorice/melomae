@@ -22,7 +22,7 @@ Make a GPU restore match the CPU restore and the golden within SRS §12.1 on eve
   - `cargo test -p melomae-core --test inference_gpu gpu_restore_matches` failed in `pnpm verify` and again when run alone. Both runs gave `GPU vs CPU channel 0: max abs 2.631911e-1, RMSE 1.712537e-2, limits 1e-3 and 1e-4`.
   - The same test with `.with_tf32(false)` added at `onnx.rs:85` passed. GPU vs CPU: max abs 6.935745e-5 and 4.011020e-5, RMSE 4.326720e-6 and 3.488743e-6. GPU vs golden: max abs 3.365576e-4 and 3.070235e-4, RMSE 2.233395e-5 and 1.877611e-5.
 - Task 63 recorded a pass of the same test on the owner's earlier machine. The owner stated on 2026-12-20 that its GPU was an RTX 4060 Laptop (Ada, compute capability 8.9). Ada has TF32 tensor cores, and the provider default was the same, so TF32 was on in that pass too. The failure therefore depends on the GPU generation, not on TF32 support alone. The cause on Blackwell is not confirmed.
-- Stack §K (`docs/melomae-stack.md:111`) names an RTX 3060 Laptop for its 2026-09-24 measurements. That differs from the owner's statement. This task does not settle which record is right.
+- Stack §K (`docs/melomae-stack.md:115`) names an RTX 3060 Laptop for its 2026-09-24 measurements. That differs from the owner's statement. This task does not settle which record is right.
 - Because of this failure, `pnpm verify` cannot pass on this machine, so task 31 cannot finish here.
 
 ## Scope
@@ -50,7 +50,7 @@ The red step needs a GPU on which the test fails with TF32 on. The RTX 5050 fail
 
 - [x] The GPU parity test fails first on the RTX 5050, and passes after the change.
 - [x] `Outcome` records the GPU real-time factor with TF32 on and off, each with its log.
-- [x] `pnpm verify` passes on the RTX 5050 machine. Its pytest step ran apart from the rest (see `Outcome`).
+- [x] Every step of the gate passed on the RTX 3060 machine on 2026-12-30 at pull request head `a31614c`, in separate commands: 319 Rust tests, 6 Vitest tests, and 55 pytest tests. No single `pnpm verify` run exited 0 for the author of this change.
 
 ## Measured speed
 
