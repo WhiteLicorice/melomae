@@ -1,0 +1,1382 @@
+//! The UI bridge logic (ticket 18): typed views, errors, settings, and workers.
+//!
+//! This module holds no Tauri type. `lib.rs` wires these functions to Tauri
+//! commands and Channels. Tests at the bottom of this file call this logic
+//! without a Tauri runtime.
+
+pub mod batch;
+pub mod cuda;
+pub mod hub;
+pub mod scan;
+pub mod settings;
+pub mod types;
+
+pub use self::batch::batch_report_view;
+pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
+pub use self::types::*;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use melomae_core::decode::hash_file;
+use melomae_core::inference::{BackendOpener, OnnxOpener};
+use melomae_core::pipeline::{recover_and_clean, BatchHandle, PipelineItem};
+use melomae_core::store::{Job, JobState, Store, StoreError, TriageItem, Verdict};
+
+/// Parse one path text from the page. Empty text and NUL bytes fail for
+/// that file. The bridge never lossy-converts a path into another path.
+pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
+    if text.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "path text is empty",
+        ));
+    }
+    if text.contains('\0') {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "path text contains a NUL byte",
+        ));
+    }
+    Ok(PathBuf::from(text))
+}
+
+/// Check an output folder by writing one probe file and deleting it. The
+/// check leaves no file in the folder. Task 41 reuses this one check.
+pub fn check_output_folder(path: &Path) -> Result<OutputFolderView, CommandError> {
+    if !path.is_dir() {
+        return Err(CommandError::new(
+            ErrorCode::OutputFolderInvalid,
+            format!("not an existing folder: {}", path.display()),
+        ));
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = path.join(format!(
+        ".melomae-write-check-{}-{stamp}",
+        std::process::id()
+    ));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(b"melomae")
+        });
+    if let Err(error) = written {
+        return Err(CommandError::new(
+            ErrorCode::OutputFolderUnusable,
+            format!("cannot write in {}: {error}", path.display()),
+        ));
+    }
+    if let Err(error) = fs::remove_file(&probe) {
+        return Err(CommandError::new(
+            ErrorCode::OutputFolderUnusable,
+            format!(
+                "cannot remove the probe file in {}: {error}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(OutputFolderView {
+        path: display_path(path),
+        ok: true,
+    })
+}
+
+fn display_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// The ONNX Runtime library file name beside the executable, as the CLI finds it.
+pub fn runtime_library_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "onnxruntime.dll"
+    }
+    #[cfg(not(windows))]
+    {
+        "libonnxruntime.so"
+    }
+}
+
+/// The model path beside the executable. A debug build reads the
+/// `MELOMAE_MODEL` override first. A release build ignores the variable.
+pub fn resolve_model_path(exe_dir: &Path) -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("MELOMAE_MODEL") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    exe_dir.join("apollo.onnx")
+}
+
+/// The runtime path beside the executable. A debug build reads the
+/// `MELOMAE_ONNXRUNTIME` override first. A release build ignores it.
+pub fn resolve_runtime_path(exe_dir: &Path) -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = std::env::var("MELOMAE_ONNXRUNTIME") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    exe_dir.join(runtime_library_name())
+}
+
+/// Pick the runtime library for a new batch. A finished CUDA install in
+/// `cuda_lib_dir` wins when it holds the runtime library. A running batch
+/// never re-picks: it keeps the opener it started with.
+pub fn pick_runtime_path(exe_runtime: &Path, cuda_lib_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = cuda_lib_dir {
+        let candidate = dir.join(runtime_library_name());
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    exe_runtime.to_path_buf()
+}
+
+/// The pinned SHA-256 of `models/apollo.onnx` (models/apollo.onnx.sha256).
+pub const EXPECTED_MODEL_SHA256: &str =
+    "fdf62f6c0ba5daf3a38c1761443456e4656707218b91a19cdad41a5d4bad78b9";
+
+/// Hash one model file and compare it with the pin.
+pub fn compute_model_state(model_path: &Path) -> ModelView {
+    let path_text = Some(display_path(model_path));
+    if !model_path.is_file() {
+        return ModelView {
+            state: ModelState::Missing,
+            path: path_text,
+            expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+            actual_sha256: None,
+        };
+    }
+    match hash_file(model_path, &AtomicBool::new(false)) {
+        Ok(hash) if hash.eq_ignore_ascii_case(EXPECTED_MODEL_SHA256) => ModelView {
+            state: ModelState::Ready,
+            path: path_text,
+            expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+            actual_sha256: Some(hash),
+        },
+        Ok(hash) => ModelView {
+            state: ModelState::WrongHash,
+            path: path_text,
+            expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+            actual_sha256: Some(hash),
+        },
+        Err(_) => ModelView {
+            state: ModelState::WrongHash,
+            path: path_text,
+            expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+            actual_sha256: None,
+        },
+    }
+}
+
+fn worker_failed_error(panic: Box<dyn std::any::Any + Send>) -> CommandError {
+    let detail = if let Some(text) = panic.downcast_ref::<&str>() {
+        format!("worker thread panicked: {text}")
+    } else if let Some(text) = panic.downcast_ref::<String>() {
+        format!("worker thread panicked: {text}")
+    } else {
+        "worker thread panicked".to_string()
+    };
+    CommandError::new(ErrorCode::WorkerFailed, detail)
+}
+
+fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryView {
+    let count = |value: usize| i64::try_from(value).unwrap_or(i64::MAX);
+    RecoveryView {
+        requeued: count(report.requeued),
+        repaired: count(report.repaired),
+        removed_temporaries: report
+            .removed_temporaries
+            .iter()
+            .map(|path| display_path(path))
+            .collect(),
+    }
+}
+
+fn job_view(job: &Job) -> JobView {
+    JobView {
+        id: job.id,
+        input_path: job.input_path.clone(),
+        output_path: job.output_path.clone(),
+        restore_enabled: job.restore_enabled,
+        state: job.state.as_str().to_string(),
+        error: job.error.clone(),
+        created_at: job.created_at,
+        verdict: job.verdict.map(|v| v.as_str().to_string()),
+        settings: job.settings.clone(),
+        provenance: job.provenance.clone(),
+    }
+}
+
+fn triage_view(item: &TriageItem) -> TriageView {
+    TriageView {
+        path: item.path.clone(),
+        size_bytes: item.size_bytes,
+        modified_at: item.modified_at,
+        container: item.container.clone(),
+        codec: item.codec.clone(),
+        bitrate_kbps: item.bitrate_kbps,
+        sample_rate_hz: item.sample_rate_hz,
+        bit_depth: item.bit_depth,
+        duration_seconds: item.duration_seconds,
+        spectral_cutoff_hz: item.spectral_cutoff_hz,
+        verdict: item.verdict.as_str().to_string(),
+        reason: item.reason.clone(),
+        scanned_at: item.scanned_at,
+    }
+}
+
+fn verdict_word(verdict: Verdict) -> &'static str {
+    verdict.as_str()
+}
+fn mint_process_start_id() -> i64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let mixed = nanos ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pid << 32);
+    ((mixed % (1u64 << 53)) as i64).max(1)
+}
+
+/// The running batch slot: its event hub, cancel handle, and attempt.
+pub struct RunningBatch {
+    hub: Arc<EventHub>,
+    handle: BatchHandle,
+    attempt_id: i64,
+}
+
+/// The running scan slot: its event hub, cancel flag, and attempt.
+pub struct RunningScan {
+    hub: Arc<EventHub>,
+    cancel: Arc<AtomicBool>,
+    attempt_id: i64,
+}
+
+/// The running CUDA download slot.
+pub struct RunningCuda {
+    hub: Arc<EventHub>,
+    cancel: Arc<AtomicBool>,
+    attempt_id: i64,
+}
+
+enum BatchKind {
+    Start(Vec<PipelineItem>),
+    Resume,
+    Retry(i64),
+}
+
+/// The bridge service. Commands share one store connection behind a short
+/// mutex. Each worker opens its own connection to the same database file
+/// and owns it for the whole run. One batch, one scan, and one download
+/// run at a time.
+pub struct BridgeService {
+    db_path: PathBuf,
+    exe_dir: PathBuf,
+    cache_dir: PathBuf,
+    store: Mutex<Store>,
+    process_start_id: i64,
+    next_attempt: AtomicI64,
+    recovery_gate: RecoveryGate,
+    needs_recovery: AtomicBool,
+    batch_slot: Mutex<Option<RunningBatch>>,
+    scan_slot: Mutex<Option<RunningScan>>,
+    cuda_slot: Mutex<Option<RunningCuda>>,
+    model_cache: Mutex<Option<ModelView>>,
+    gpu_cache: Mutex<Option<bool>>,
+}
+
+impl BridgeService {
+    /// Open the service on one database file. The parent folder is created.
+    pub fn new(
+        db_path: PathBuf,
+        exe_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Result<Self, CommandError> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let _ = fs::create_dir_all(&cache_dir);
+        let store = Store::open(&db_path).map_err(CommandError::from_store)?;
+        Ok(Self {
+            db_path,
+            exe_dir,
+            cache_dir,
+            store: Mutex::new(store),
+            process_start_id: mint_process_start_id(),
+            next_attempt: AtomicI64::new(0),
+            recovery_gate: RecoveryGate::new(),
+            needs_recovery: AtomicBool::new(true),
+            batch_slot: Mutex::new(None),
+            scan_slot: Mutex::new(None),
+            cuda_slot: Mutex::new(None),
+            model_cache: Mutex::new(None),
+            gpu_cache: Mutex::new(None),
+        })
+    }
+
+    /// The ID minted at process start. A change means a restarted core.
+    pub fn process_start_id(&self) -> i64 {
+        self.process_start_id
+    }
+
+    fn mint_attempt(&self) -> i64 {
+        self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn store_retry<T>(
+        &self,
+        mut op: impl FnMut(&Store) -> Result<T, StoreError>,
+    ) -> Result<T, CommandError> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut backoff = Duration::from_millis(2);
+        loop {
+            let result = {
+                let store = self.lock_store();
+                op(&store)
+            };
+            match result {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let text = error.to_string();
+                    let busy = text.contains("busy") || text.contains("locked");
+                    if busy && Instant::now() < deadline {
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_millis(100));
+                        continue;
+                    }
+                    return Err(CommandError::from_store(error));
+                }
+            }
+        }
+    }
+
+    /// Every job row in insertion order.
+    pub fn list_jobs(&self) -> Result<Vec<JobView>, CommandError> {
+        let jobs = self.store_retry(|store| store.jobs())?;
+        Ok(jobs.iter().map(job_view).collect())
+    }
+
+    /// Every triage row in insertion order, for a page reload.
+    pub fn list_triage_items(&self) -> Result<Vec<TriageView>, CommandError> {
+        let items = self.store_retry(|store| store.triage_items())?;
+        Ok(items.iter().map(triage_view).collect())
+    }
+
+    /// One newest-first history page. Paging is by offset because
+    /// `HistoryRow` exposes no row ID for a cursor. Ticket 42 adds the
+    /// store page query. The limit clamps to 1 to 500 rows.
+    pub fn list_history(&self, limit: i64, offset: i64) -> Result<HistoryPageView, CommandError> {
+        let rows = self.store_retry(|store| store.history())?;
+        let total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        let take = usize::try_from(limit.clamp(1, 500)).unwrap_or(500);
+        let skip = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
+        let page = rows
+            .iter()
+            .rev()
+            .skip(skip)
+            .take(take)
+            .map(|row| HistoryView {
+                input_path: row.input_path.clone(),
+                input_sha256: row.input_sha256.clone(),
+                output_path: row.output_path.clone(),
+                verdict: row.verdict.map(verdict_word).map(str::to_string),
+                settings: row.settings.clone(),
+                provenance: row.provenance.clone(),
+                result: row.result.as_str().to_string(),
+                recorded_at: row.recorded_at,
+            })
+            .collect();
+        Ok(HistoryPageView { rows: page, total })
+    }
+}
+
+impl BridgeService {
+    /// The model path for this service. Debug builds honor `MELOMAE_MODEL`.
+    pub fn resolve_model_path(&self) -> PathBuf {
+        resolve_model_path(&self.exe_dir)
+    }
+
+    /// The runtime path beside the executable for this service.
+    pub fn resolve_runtime_path(&self) -> PathBuf {
+        resolve_runtime_path(&self.exe_dir)
+    }
+
+    /// The runtime library a new batch opener loads. A finished CUDA
+    /// install wins. A running batch keeps the opener it started with, so
+    /// a download that finishes mid-batch affects only the next batch.
+    pub fn batch_runtime_path(&self) -> PathBuf {
+        pick_runtime_path(
+            &self.resolve_runtime_path(),
+            self.installed_cuda_lib_dir().as_deref(),
+        )
+    }
+
+    fn gpu_available(&self) -> bool {
+        if let Some(value) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
+            return value;
+        }
+        let runtime = self.batch_runtime_path();
+        let available = runtime.is_file()
+            && OnnxOpener {
+                runtime,
+                model: self.resolve_model_path(),
+            }
+            .gpu_available();
+        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(available);
+        available
+    }
+
+    fn model_state(&self) -> ModelView {
+        if let Some(view) = self
+            .model_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return view;
+        }
+        let view = compute_model_state(&self.resolve_model_path());
+        *self.model_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(view.clone());
+        view
+    }
+
+    fn recover_with(&self, store: &Store) -> Result<RecoveryView, CommandError> {
+        if self.needs_recovery.load(Ordering::SeqCst) {
+            self.recovery_gate.invalidate();
+        }
+        let result = self.recovery_gate.ensure(|| {
+            recover_and_clean(store)
+                .map_err(CommandError::from_pipeline)
+                .map(|report| recovery_view(&report))
+        });
+        if result.is_ok() {
+            self.needs_recovery.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Run startup recovery once. After a worker panic this runs again
+    /// before the next batch may start, not only at the next launch.
+    pub fn ensure_recovery(&self) -> Result<RecoveryView, CommandError> {
+        if !self.needs_recovery.load(Ordering::SeqCst) {
+            if let Some(result) = self.recovery_gate.peek() {
+                return result;
+            }
+        }
+        let store = self.lock_store();
+        self.recover_with(&store)
+    }
+
+    fn running_view(&self) -> Option<RunningView> {
+        if let Some(slot) = self
+            .batch_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Some(RunningView {
+                kind: "batch".to_string(),
+                attempt_id: slot.attempt_id,
+                last_seq: slot.hub.last_seq(),
+            });
+        }
+        if let Some(slot) = self
+            .scan_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Some(RunningView {
+                kind: "scan".to_string(),
+                attempt_id: slot.attempt_id,
+                last_seq: slot.hub.last_seq(),
+            });
+        }
+        if let Some(slot) = self
+            .cuda_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Some(RunningView {
+                kind: "cuda".to_string(),
+                attempt_id: slot.attempt_id,
+                last_seq: slot.hub.last_seq(),
+            });
+        }
+        None
+    }
+
+    /// The full state for a page load or a reload. Pending recovery runs
+    /// first, on this call. Heavy probes (model hash, GPU check) run on
+    /// the calling thread, so the Tauri layer calls this off the main
+    /// thread.
+    pub fn get_app_state(&self) -> Result<AppStateView, CommandError> {
+        let _ = self.ensure_recovery();
+        let recovery = self.recovery_gate.peek().and_then(|result| result.ok());
+        let recovery_pending =
+            self.needs_recovery.load(Ordering::SeqCst) || !self.recovery_gate.is_done();
+        let settings = self.get_settings()?;
+        let pending_jobs: Vec<JobView> = self
+            .list_jobs()?
+            .into_iter()
+            .filter(|job| job.state == JobState::Queued.as_str())
+            .collect();
+        Ok(AppStateView {
+            process_start_id: self.process_start_id,
+            recovery,
+            recovery_pending,
+            pending_jobs,
+            running: self.running_view(),
+            device: DeviceView {
+                gpu_available: self.gpu_available(),
+                configured: settings.device.clone(),
+            },
+            model: self.model_state(),
+            settings,
+            cuda: self.get_cuda_state()?,
+        })
+    }
+}
+
+pub(crate) fn spawn_named(
+    name: &'static str,
+    body: impl FnOnce() + Send + 'static,
+) -> Result<(), CommandError> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(body)
+        .map(|_| ())
+        .map_err(|error| {
+            CommandError::new(
+                ErrorCode::WorkerFailed,
+                format!("cannot start worker thread: {error}"),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use melomae_core::inference::{
+        BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
+        RestoreSettings,
+    };
+    use melomae_core::store::{HistoryResult, HistoryRow, Store, TriageItem, Verdict};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "melomae-t-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp workspace");
+            Self { root }
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let path = self.root.join(name);
+            fs::create_dir_all(&path).expect("create temp dir");
+            path
+        }
+
+        fn db_path(&self) -> PathBuf {
+            self.root.join("melomae.db")
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fixture_wav() -> PathBuf {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/ori_wav.wav");
+        let canonical = path.canonicalize().expect("fixture wav exists");
+        canonical
+    }
+
+    fn service_in(work: &TempWorkspace) -> Arc<BridgeService> {
+        Arc::new(
+            BridgeService::new(work.db_path(), work.dir("exe"), work.dir("cache"))
+                .expect("service opens"),
+        )
+    }
+
+    fn slow_channels(
+        channels: &[Vec<f32>],
+        delay: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        let deadline = Instant::now() + delay;
+        while Instant::now() < deadline {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(RestoreOutcome::Cancelled);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RestoreOutcome::Cancelled);
+        }
+        Ok(RestoreOutcome::Complete(channels.to_vec()))
+    }
+
+    #[derive(Clone)]
+    struct SlowBackend {
+        delay: Duration,
+    }
+
+    impl RestoreBackend for SlowBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            progress(RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            });
+            slow_channels(channels, self.delay, cancel)
+        }
+    }
+
+    struct SlowOpener {
+        delay: Duration,
+    }
+
+    impl BackendOpener for SlowOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(SlowBackend { delay: self.delay }))
+        }
+    }
+
+    struct PanicBackend;
+
+    impl RestoreBackend for PanicBackend {
+        fn restore(
+            &self,
+            _channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            _progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            panic!("fake backend panic for lane T");
+        }
+    }
+
+    struct PanicOpener;
+
+    impl BackendOpener for PanicOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(PanicBackend))
+        }
+    }
+
+    fn wait_for<F: FnMut() -> bool>(what: &str, mut done: F) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn batch_item(input_dir: &Path, input_path: &Path) -> BatchItemInput {
+        BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_path.to_string_lossy().into_owned(),
+            restore_enabled: true,
+        }
+    }
+
+    fn setup_batch_workspace(label: &str) -> (TempWorkspace, PathBuf, PathBuf) {
+        let work = TempWorkspace::new(label);
+        let input_dir = work.dir("input");
+        let output_dir = work.dir("output");
+        fs::copy(fixture_wav(), input_dir.join("song.wav")).expect("copy fixture");
+        (work, input_dir, output_dir)
+    }
+
+    #[test]
+    fn settings_reject_unknown_keys_and_bad_values_with_a_typed_error() {
+        let work = TempWorkspace::new("settings");
+        let service = service_in(&work);
+
+        let unknown = serde_json::json!({ "bogus_key": 1 });
+        let error = service
+            .set_settings(unknown.as_object().expect("object"))
+            .expect_err("unknown key must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+        assert!(!error.message.is_empty());
+        assert!(
+            error.detail.contains("bogus_key"),
+            "detail: {}",
+            error.detail
+        );
+        assert!(
+            !error.message.contains("bogus_key"),
+            "message must stay plain: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("unknown field"),
+            "message must not be raw serde text"
+        );
+
+        let bad_format = serde_json::json!({ "output_format": "mp3" });
+        let error = service
+            .set_settings(bad_format.as_object().expect("object"))
+            .expect_err("bad format must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+        assert!(
+            error.detail.contains("output_format"),
+            "detail: {}",
+            error.detail
+        );
+
+        let bad_type = serde_json::json!({ "restore_default": "yes" });
+        let error = service
+            .set_settings(bad_type.as_object().expect("object"))
+            .expect_err("bad type must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+
+        let good = serde_json::json!({ "output_format": "wav", "restore_default": false });
+        let view = service
+            .set_settings(good.as_object().expect("object"))
+            .expect("good patch applies");
+        assert_eq!(view.output_format, "wav");
+        assert!(!view.restore_default);
+        assert_eq!(view.device, "auto");
+        assert!(view.volume_matching);
+        assert_eq!(view.output_folder, None);
+    }
+
+    #[test]
+    fn settings_survive_a_new_service_on_the_same_database() {
+        let work = TempWorkspace::new("settings-persist");
+        let first = service_in(&work);
+        let patch = serde_json::json!({ "device": "cpu", "volume_matching": false });
+        first
+            .set_settings(patch.as_object().expect("object"))
+            .expect("patch applies");
+        let second = service_in(&work);
+        let view = second.get_settings().expect("settings read");
+        assert_eq!(view.device, "cpu");
+        assert!(!view.volume_matching);
+    }
+
+    #[test]
+    fn output_folder_check_passes_a_usable_folder_and_leaves_no_file() {
+        let work = TempWorkspace::new("outfolder");
+        let folder = work.dir("out");
+        let view = check_output_folder(&folder).expect("usable folder passes");
+        assert_eq!(view.path, folder.to_string_lossy().into_owned());
+        assert!(view.ok);
+        assert_eq!(
+            fs::read_dir(&folder).expect("read dir").count(),
+            0,
+            "probe file must be gone"
+        );
+    }
+
+    #[test]
+    fn output_folder_check_rejects_missing_and_file_paths() {
+        let work = TempWorkspace::new("outfolder-bad");
+        let missing = work.root.join("missing");
+        let error = check_output_folder(&missing).expect_err("missing folder must fail");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+
+        let file = work.root.join("a-file.txt");
+        fs::write(&file, b"x").expect("write file");
+        let error = check_output_folder(&file).expect_err("file path must fail");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+    }
+
+    #[test]
+    fn bridge_paths_reject_empty_and_nul_text() {
+        let error = parse_bridge_path("").expect_err("empty path must fail");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        let error = parse_bridge_path("a\u{0}b.wav").expect_err("NUL path must fail");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        let ok = parse_bridge_path("some/dir/song.wav").expect("normal path parses");
+        assert_eq!(ok, PathBuf::from("some/dir/song.wav"));
+    }
+
+    #[test]
+    fn history_pages_read_newest_first_with_a_total() {
+        let work = TempWorkspace::new("history");
+        {
+            let store = Store::open(work.db_path()).expect("store opens");
+            for index in 1..=3 {
+                store
+                    .insert_history(&HistoryRow {
+                        input_path: format!("in{index}.wav"),
+                        input_sha256: Some(format!("hash{index}")),
+                        output_path: Some(format!("out{index}.flac")),
+                        verdict: Some(Verdict::Restore),
+                        settings: None,
+                        provenance: None,
+                        result: HistoryResult::Restored,
+                        recorded_at: 100 + index,
+                    })
+                    .expect("history row inserts");
+            }
+        }
+        let service = service_in(&work);
+        let page = service.list_history(2, 0).expect("first page");
+        assert_eq!(page.total, 3);
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!(page.rows[0].input_path, "in3.wav");
+        assert_eq!(page.rows[1].input_path, "in2.wav");
+        let page2 = service.list_history(2, 2).expect("second page");
+        assert_eq!(page2.rows.len(), 1);
+        assert_eq!(page2.rows[0].input_path, "in1.wav");
+        assert_eq!(page2.rows[0].result, "restored");
+        assert_eq!(page2.rows[0].verdict.as_deref(), Some("restore"));
+    }
+
+    #[test]
+    fn batch_store_failure_maps_to_its_own_code() {
+        let report = melomae_core::pipeline::BatchReport {
+            outcomes: Vec::new(),
+            store_failure: Some(melomae_core::pipeline::StoreFailure {
+                job_id: 7,
+                error: "database is gone".to_string(),
+            }),
+        };
+        let view = batch_report_view(report);
+        let failure = view.store_failure.expect("store failure reaches the page");
+        assert_eq!(failure.code, ErrorCode::BatchStoreFailed);
+        assert!(failure.detail.contains('7'), "detail: {}", failure.detail);
+        assert!(
+            failure.detail.contains("database is gone"),
+            "detail: {}",
+            failure.detail
+        );
+        assert!(
+            !failure.message.contains("database is gone"),
+            "message stays plain"
+        );
+    }
+
+    #[test]
+    fn verdict_comes_from_the_stored_triage_row_only() {
+        let work = TempWorkspace::new("verdict");
+        let input_dir = work.dir("input");
+        let input_path = input_dir.join("song.wav");
+        fs::write(&input_path, b"fake").expect("write placeholder");
+        let service = service_in(&work);
+        {
+            let store = service.store.lock().expect("store lock");
+            store
+                .upsert_triage_item(&TriageItem {
+                    path: input_path.to_string_lossy().into_owned(),
+                    size_bytes: 4,
+                    modified_at: 1,
+                    analysis_version: 1,
+                    container: None,
+                    codec: None,
+                    bitrate_kbps: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    duration_seconds: None,
+                    spectral_cutoff_hz: None,
+                    verdict: Verdict::SuspectLossless,
+                    reason: None,
+                    scanned_at: 1,
+                })
+                .expect("triage row inserts");
+        }
+        let prepared = service
+            .prepare_batch_items(&[batch_item(&input_dir, &input_path)])
+            .expect("items prepare");
+        assert_eq!(prepared[0].verdict, Some(Verdict::SuspectLossless));
+
+        let missing_row_path = input_dir.join("other.wav");
+        fs::write(&missing_row_path, b"fake").expect("write placeholder");
+        let prepared = service
+            .prepare_batch_items(&[batch_item(&input_dir, &missing_row_path)])
+            .expect("items prepare without a row");
+        assert_eq!(prepared[0].verdict, None);
+    }
+
+    #[test]
+    fn batch_item_with_a_missing_file_fails_before_any_row() {
+        let work = TempWorkspace::new("missing-item");
+        let input_dir = work.dir("input");
+        let service = service_in(&work);
+        let ghost = input_dir.join("ghost.wav");
+        let error = service
+            .prepare_batch_items(&[batch_item(&input_dir, &ghost)])
+            .expect_err("missing input must fail in the bridge");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        assert_eq!(service.list_jobs().expect("jobs read").len(), 0);
+    }
+
+    fn set_output_folder(service: &BridgeService, folder: &Path) {
+        let patch = serde_json::json!({ "output_folder": folder.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+    }
+
+    fn finished_batch(sink: &CollectSink) -> Option<BatchReportView> {
+        let events = sink.events();
+        events.iter().find_map(|event| match &event.payload {
+            BridgeEventPayload::BatchFinished { report } => Some(report.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn settings_write_answers_fast_during_a_slow_batch_and_second_start_fails() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("slow-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let sink = Arc::new(CollectSink::default());
+        let input_path = input_dir.join("song.wav");
+        let ack = service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_path)],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(1500),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        assert!(ack.attempt_id >= 1);
+
+        let second = service.start_batch_with_opener(
+            vec![batch_item(&input_dir, &input_path)],
+            Arc::new(SlowOpener {
+                delay: Duration::from_millis(10),
+            }),
+            sink.clone(),
+        );
+        assert_eq!(
+            second.expect_err("second start must fail").code,
+            ErrorCode::BatchAlreadyRunning
+        );
+
+        let patch = serde_json::json!({ "output_format": "wav" });
+        let started = Instant::now();
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings write during batch");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "settings write took {elapsed:?}"
+        );
+
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, "restored");
+        assert!(report.store_failure.is_none());
+    }
+
+    #[test]
+    fn worker_panic_frees_the_slot_and_the_next_start_recovers_the_row() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("panic-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_path)],
+                Arc::new(PanicOpener),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("worker failed event", || {
+            sink.events().iter().any(|event| {
+                matches!(&event.payload, BridgeEventPayload::Failed { error } if error.code == ErrorCode::WorkerFailed)
+            })
+        });
+        let jobs = service.list_jobs().expect("jobs read");
+        assert_eq!(jobs.len(), 1);
+        let panicked_job_id = jobs[0].id;
+        assert_eq!(jobs[0].state, "restoring", "panic leaves the row active");
+
+        let state = service.get_app_state().expect("state after panic");
+        assert!(!state.recovery_pending, "state read runs pending recovery");
+        let pending_ids: Vec<i64> = state.pending_jobs.iter().map(|job| job.id).collect();
+        assert_eq!(
+            pending_ids,
+            vec![panicked_job_id],
+            "recovered row is queued again"
+        );
+
+        let sink2 = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_path)],
+                Arc::new(SlowOpener {
+                    delay: Duration::from_millis(30),
+                }),
+                sink2.clone(),
+            )
+            .expect("next batch starts after panic");
+        wait_for("second batch finished", || finished_batch(&sink2).is_some());
+        let jobs = service.list_jobs().expect("jobs read");
+        let old = jobs
+            .iter()
+            .find(|job| job.id == panicked_job_id)
+            .expect("old row kept");
+        assert_eq!(old.state, "queued");
+    }
+
+    #[test]
+    fn scan_runs_on_a_worker_and_reports_the_empty_folder() {
+        let work = TempWorkspace::new("scan");
+        let empty = work.dir("music");
+        let service = service_in(&work);
+        let sink = Arc::new(CollectSink::default());
+        let ack = service
+            .start_scan(vec![empty.to_string_lossy().into_owned()], sink.clone())
+            .expect("scan starts");
+        assert!(ack.attempt_id >= 1);
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let report = sink.events().iter().find_map(|event| match &event.payload {
+            BridgeEventPayload::ScanFinished { report } => Some(report.clone()),
+            _ => None,
+        });
+        let report = report.expect("scan report");
+        assert_eq!(report.scanned, 0);
+        assert!(!report.cancelled);
+    }
+
+    #[test]
+    fn second_scan_start_fails_while_a_scan_holds_the_slot() {
+        let work = TempWorkspace::new("scan-slot");
+        let service = service_in(&work);
+        let folder = work.dir("music");
+        {
+            let mut slot = service.scan_slot.lock().expect("scan slot");
+            let hub = Arc::new(EventHub::new(99));
+            *slot = Some(RunningScan {
+                hub,
+                cancel: Arc::new(AtomicBool::new(false)),
+                attempt_id: 99,
+            });
+        }
+        let sink = Arc::new(CollectSink::default());
+        let error = service
+            .start_scan(vec![folder.to_string_lossy().into_owned()], sink)
+            .expect_err("second scan must fail");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+    }
+
+    struct NoCudaProbe;
+
+    impl melomae_core::cuda_download::CudaProbe for NoCudaProbe {
+        fn probe(&self) -> Option<melomae_core::cuda_download::CudaDevice> {
+            None
+        }
+    }
+
+    #[test]
+    fn cuda_download_needs_stored_acceptance_and_a_declined_choice_means_cpu() {
+        let work = TempWorkspace::new("cuda");
+        let service = service_in(&work);
+        let sink = Arc::new(CollectSink::default());
+
+        let state = service.get_cuda_state().expect("cuda state");
+        assert_eq!(state.consent, "not_asked");
+        assert!(!state.agreements.is_empty());
+        assert!(state
+            .agreements
+            .iter()
+            .all(|a| a.url.starts_with("https://")));
+
+        let error = service
+            .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
+            .expect_err("download without acceptance must fail");
+        assert_eq!(error.code, ErrorCode::CudaConsentRequired);
+
+        let declined = service.set_cuda_consent(false).expect("decline records");
+        assert_eq!(declined.consent, "declined");
+        let error = service
+            .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
+            .expect_err("declined download must fail");
+        assert_eq!(error.code, ErrorCode::CudaConsentRequired);
+
+        let accepted = service.set_cuda_consent(true).expect("accept records");
+        assert_eq!(accepted.consent, "accepted");
+        service
+            .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
+            .expect("download starts after acceptance");
+        wait_for("cuda finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::CudaFinished { .. }))
+        });
+        let outcome = sink.events().iter().find_map(|event| match &event.payload {
+            BridgeEventPayload::CudaFinished { outcome } => Some(outcome.clone()),
+            _ => None,
+        });
+        let outcome = outcome.expect("cuda outcome");
+        assert_eq!(outcome.kind, "use_cpu");
+        assert_eq!(outcome.reason.as_deref(), Some("no_cuda_device"));
+    }
+
+    fn progress_payload(chunk: usize, stage: &str) -> BridgeEventPayload {
+        BridgeEventPayload::BatchProgress {
+            event: PipelineEventView {
+                job_id: 9,
+                stage: stage.to_string(),
+                chunk: Some(chunk),
+                chunks: Some(10),
+                channel: Some(0),
+                eta_seconds: None,
+                message: None,
+            },
+        }
+    }
+
+    #[test]
+    fn coalescer_holds_progress_and_flushes_the_last_one_on_a_stage_change() {
+        let hub = EventHub::new(3);
+        let sink = Arc::new(CollectSink::default());
+        hub.add_sink(sink.clone());
+        for chunk in 0..5 {
+            hub.emit(Some(9), "restoring", progress_payload(chunk, "restoring"));
+        }
+        hub.emit(Some(9), "encoding", progress_payload(5, "encoding"));
+        let events = sink.events();
+        let chunks: Vec<Option<usize>> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                BridgeEventPayload::BatchProgress { event } => Some(event.chunk),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            vec![Some(0), Some(4), Some(5)],
+            "first, last held, then stage change"
+        );
+        let seqs: Vec<i64> = events.iter().map(|event| event.seq).collect();
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] > pair[0]),
+            "seq rises: {seqs:?}"
+        );
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed = late.events();
+        assert!(
+            !replayed.is_empty(),
+            "attach replays the latest event of each stage"
+        );
+        assert!(replayed.iter().any(|event| event.stage == "encoding"));
+    }
+
+    #[test]
+    fn recovery_gate_runs_the_recovery_once_for_many_callers() {
+        let gate = RecoveryGate::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let view = RecoveryView {
+            requeued: 2,
+            repaired: 1,
+            removed_temporaries: Vec::new(),
+        };
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone_gate();
+            let calls = calls.clone();
+            let view = view.clone();
+            handles.push(std::thread::spawn(move || {
+                gate.ensure(|| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(view)
+                })
+                .expect("recovery succeeds")
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("caller thread");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn runtime_pick_prefers_a_finished_cuda_install() {
+        let work = TempWorkspace::new("runtime-pick");
+        let exe_runtime = work.root.join("exe").join(runtime_library_name());
+        let cuda_lib = work.dir("cuda-lib");
+        assert_eq!(
+            pick_runtime_path(&exe_runtime, Some(&cuda_lib)),
+            exe_runtime
+        );
+        fs::write(cuda_lib.join(runtime_library_name()), b"fake").expect("fake runtime");
+        assert_eq!(
+            pick_runtime_path(&exe_runtime, Some(&cuda_lib)),
+            cuda_lib.join(runtime_library_name())
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn model_override_from_the_environment_works_in_debug_builds() {
+        let work = TempWorkspace::new("env-model");
+        let overridden = work.root.join("custom-model.onnx");
+        fs::write(&overridden, b"fake").expect("write fake model");
+        std::env::set_var("MELOMAE_MODEL", &overridden);
+        let resolved = resolve_model_path(&work.dir("exe"));
+        std::env::remove_var("MELOMAE_MODEL");
+        assert_eq!(resolved, overridden);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn core_scan_stores_a_lossy_path_for_a_non_unicode_name() {
+        // Characterization proof for lane T point 7. The core stores
+        // to_string_lossy text (triage/mod.rs:197), so a file whose name is
+        // not valid Unicode gets a row with a different path. The bridge
+        // must not edit the core for this. It only refuses whole batch
+        // items whose text path is not an existing file.
+        let work = TempWorkspace::new("nonunicode");
+        let music = work.dir("music");
+        let original = non_unicode_wav_path(&music);
+        assert!(
+            original.to_str().is_none(),
+            "fixture name must not be valid Unicode"
+        );
+        fs::write(&original, b"not audio").expect("create non-Unicode file");
+
+        let store = Store::open(work.db_path()).expect("store opens");
+        let cancelled = AtomicBool::new(false);
+        let mut sink = |_: melomae_core::triage::ScanProgress| {};
+        let report =
+            melomae_core::triage::scan_roots(&store, &[music.clone()], &mut sink, &cancelled)
+                .expect("scan completes");
+        assert_eq!(report.scanned, 1);
+        let rows = store.triage_items().expect("rows read");
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].path.contains('\u{FFFD}'),
+            "stored path must show the lossy replacement: {:?}",
+            rows[0].path
+        );
+        assert_ne!(Path::new(&rows[0].path), original.as_path());
+        assert!(
+            !Path::new(&rows[0].path).exists(),
+            "the stored path is a different path"
+        );
+    }
+
+    #[cfg(windows)]
+    fn non_unicode_wav_path(dir: &Path) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if !wide.ends_with(&[u16::from(b'\\')]) {
+            wide.push(u16::from(b'\\'));
+        }
+        wide.push(0xD800);
+        wide.extend(".wav".encode_utf16());
+        PathBuf::from(OsString::from_wide(&wide))
+    }
+
+    #[cfg(unix)]
+    fn non_unicode_wav_path(dir: &Path) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = dir.as_os_str().as_encoded_bytes().to_vec();
+        bytes.push(u16::from(b'/') as u8);
+        bytes.extend_from_slice(b"bad\xff.wav");
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+
+    #[test]
+    fn process_start_id_is_stable_within_one_service() {
+        let work = TempWorkspace::new("process-id");
+        let service = service_in(&work);
+        let first = service.process_start_id();
+        assert!(first > 0);
+        assert_eq!(first, service.process_start_id());
+        let state = service.get_app_state().expect("state reads");
+        assert_eq!(state.process_start_id, first);
+    }
+
+    #[test]
+    fn attempt_ids_rise_within_one_process() {
+        let work = TempWorkspace::new("attempts");
+        let folder = work.dir("music");
+        let service = service_in(&work);
+        let sink = Arc::new(CollectSink::default());
+        let first = service
+            .start_scan(vec![folder.to_string_lossy().into_owned()], sink.clone())
+            .expect("first scan");
+        wait_for("first scan finished", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let second = service
+            .start_scan(vec![folder.to_string_lossy().into_owned()], sink.clone())
+            .expect("second scan");
+        assert!(second.attempt_id > first.attempt_id);
+        wait_for("second scan finished", || {
+            sink.events()
+                .iter()
+                .filter(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+                .count()
+                >= 2
+        });
+    }
+}

@@ -1,0 +1,508 @@
+//! Batch preparation, planning, and workers (ticket 18).
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use melomae_core::encode::OutputFormat;
+use melomae_core::inference::{BackendOpener, Device, OnnxOpener};
+use melomae_core::pipeline::{
+    plan_batch, retry_failed_job, run_batch, run_pending_jobs, validate_roots, BatchHandle,
+    BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
+};
+use melomae_core::store::Store;
+
+use super::hub::EventHub;
+use super::types::{
+    BatchAck, BatchItemInput, BatchPreviewView, BatchReportView, BridgeEventPayload, CommandError,
+    ErrorCode, JobOutcomeView, PipelineEventView, PlannedView, RetryAck,
+};
+use super::{
+    display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
+    EventSink, RunningBatch,
+};
+
+fn stage_str(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Decoding => "decoding",
+        Stage::Restoring => "restoring",
+        Stage::Encoding => "encoding",
+        Stage::Tagging => "tagging",
+        Stage::Done => "done",
+        Stage::Failed => "failed",
+        Stage::Cancelled => "cancelled",
+        Stage::Skipped => "skipped",
+    }
+}
+
+fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
+    PipelineEventView {
+        job_id: event.job_id,
+        stage: stage_str(event.stage).to_string(),
+        chunk: event.progress.map(|p| p.chunk),
+        chunks: event.progress.map(|p| p.chunks),
+        channel: event.progress.map(|p| p.channel),
+        eta_seconds: event.eta.map(|d| d.as_secs_f64()),
+        message: event.message,
+    }
+}
+
+/// Map a core batch report. A store failure keeps its own code so the
+/// page shows it in the terminal event (orchestrator point 6).
+pub fn batch_report_view(report: BatchReport) -> BatchReportView {
+    let outcomes = report
+        .outcomes
+        .iter()
+        .map(|outcome| JobOutcomeView {
+            job_id: outcome.job_id,
+            input_path: display_path(&outcome.input_path),
+            output_path: outcome.output_path.as_deref().map(display_path),
+            result: match outcome.result {
+                JobResult::Restored => "restored".to_string(),
+                JobResult::Skipped => "skipped".to_string(),
+                JobResult::Failed => "failed".to_string(),
+                JobResult::Cancelled => "cancelled".to_string(),
+            },
+            error: outcome.error.clone(),
+            skip_reason: outcome.skip_reason.clone(),
+            unsupported_fields: outcome.unsupported_fields.clone(),
+            clamped: outcome.clamped,
+            device: outcome.device.map(|d| d.label().to_string()),
+            fallback_reason: outcome.fallback_reason.clone(),
+            tag_warning: outcome.tag_warning.clone(),
+        })
+        .collect();
+    let store_failure = report.store_failure.as_ref().map(|failure| {
+        CommandError::new(
+            ErrorCode::BatchStoreFailed,
+            format!("job {}: {}", failure.job_id, failure.error),
+        )
+    });
+    BatchReportView {
+        outcomes,
+        store_failure,
+    }
+}
+
+impl BridgeService {
+    /// Prepare batch items. The page sends paths and the restore choice.
+    /// The verdict comes from the stored triage row for that exact path
+    /// text. A text path with no existing file fails here, before any row.
+    pub fn prepare_batch_items(
+        &self,
+        items: &[BatchItemInput],
+    ) -> Result<Vec<PipelineItem>, CommandError> {
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in items {
+            let input_root = parse_bridge_path(&item.input_root)?;
+            let input_path = parse_bridge_path(&item.input_path)?;
+            if !input_path.is_file() {
+                return Err(CommandError::new(
+                    ErrorCode::InvalidPath,
+                    format!("input file does not exist: {}", item.input_path),
+                ));
+            }
+            let verdict = {
+                let store = self.lock_store();
+                store
+                    .triage_item(&item.input_path)
+                    .map_err(CommandError::from_store)?
+                    .map(|row| row.verdict)
+            };
+            prepared.push(PipelineItem {
+                input_root,
+                input_path,
+                verdict,
+                restore_enabled: item.restore_enabled,
+            });
+        }
+        Ok(prepared)
+    }
+
+    fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
+        let settings = self.get_settings()?;
+        let output_root = match &settings.output_folder {
+            Some(text) => parse_bridge_path(text)?,
+            None => {
+                if require_output {
+                    return Err(CommandError::new(
+                        ErrorCode::OutputFolderInvalid,
+                        "no output folder is saved in the settings",
+                    ));
+                }
+                self.exe_dir.clone()
+            }
+        };
+        let format = match settings.output_format.as_str() {
+            "wav" => OutputFormat::Wav,
+            "opus" => OutputFormat::Opus,
+            _ => OutputFormat::Flac,
+        };
+        let device = match settings.device.as_str() {
+            "cpu" => Device::Cpu,
+            "gpu" => Device::Gpu,
+            _ => Device::Auto,
+        };
+        Ok(PipelineConfig {
+            output_root,
+            format,
+            device,
+            chunk_seconds: None,
+        })
+    }
+
+    /// Plan a batch with no job row written. Folder rule errors from
+    /// `validate_roots` and the plan come back in `errors`.
+    pub fn preview_batch(
+        &self,
+        items: &[BatchItemInput],
+    ) -> Result<BatchPreviewView, CommandError> {
+        let mut errors: Vec<CommandError> = Vec::new();
+        let prepared = match self.prepare_batch_items(items) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                errors.push(error);
+                Vec::new()
+            }
+        };
+        let settings = self.get_settings()?;
+        let Some(output_text) = settings.output_folder.clone() else {
+            errors.push(CommandError::new(
+                ErrorCode::OutputFolderInvalid,
+                "no output folder is saved in the settings",
+            ));
+            return Ok(BatchPreviewView {
+                planned: Vec::new(),
+                errors,
+            });
+        };
+        let output_root = parse_bridge_path(&output_text)?;
+        if prepared.is_empty() {
+            return Ok(BatchPreviewView {
+                planned: Vec::new(),
+                errors,
+            });
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for item in &prepared {
+            if !roots.contains(&item.input_root) {
+                roots.push(item.input_root.clone());
+            }
+        }
+        for root in &roots {
+            if let Err(error) = validate_roots(root, &output_root) {
+                errors.push(CommandError::from_pipeline(error));
+            }
+        }
+        if !errors.is_empty() {
+            return Ok(BatchPreviewView {
+                planned: Vec::new(),
+                errors,
+            });
+        }
+        let format = match settings.output_format.as_str() {
+            "wav" => OutputFormat::Wav,
+            "opus" => OutputFormat::Opus,
+            _ => OutputFormat::Flac,
+        };
+        match plan_batch(&prepared, &output_root, format) {
+            Ok(planned) => Ok(BatchPreviewView {
+                planned: prepared
+                    .iter()
+                    .zip(planned.iter())
+                    .map(|(item, output)| PlannedView {
+                        input_path: display_path(&item.input_path),
+                        output_path: display_path(output),
+                    })
+                    .collect(),
+                errors,
+            }),
+            Err(error) => {
+                errors.push(CommandError::from_pipeline(error));
+                Ok(BatchPreviewView {
+                    planned: Vec::new(),
+                    errors,
+                })
+            }
+        }
+    }
+
+    fn check_batch_files(&self) -> Result<(), CommandError> {
+        let model = self.resolve_model_path();
+        if !model.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::ModelMissing,
+                format!("model file does not exist: {}", model.display()),
+            ));
+        }
+        let runtime = self.batch_runtime_path();
+        if !runtime.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::RuntimeMissing,
+                format!("runtime library does not exist: {}", runtime.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn production_opener(&self) -> Arc<dyn BackendOpener + Send + Sync> {
+        Arc::new(OnnxOpener {
+            runtime: self.batch_runtime_path(),
+            model: self.resolve_model_path(),
+        })
+    }
+
+    fn clear_batch_slot(&self, attempt_id: i64) {
+        let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|run| run.attempt_id == attempt_id)
+        {
+            *slot = None;
+        }
+    }
+
+    fn start_batch_inner(
+        self: &Arc<Self>,
+        items: Vec<BatchItemInput>,
+        opener: Arc<dyn BackendOpener + Send + Sync>,
+        sink: Arc<dyn EventSink>,
+        resume: bool,
+        retry: Option<i64>,
+    ) -> Result<i64, CommandError> {
+        {
+            let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = slot.as_ref() {
+                return Err(CommandError::new(
+                    ErrorCode::BatchAlreadyRunning,
+                    format!("batch attempt {} is running", running.attempt_id),
+                ));
+            }
+        }
+        let require_output = !resume && retry.is_none();
+        let config = self.pipeline_config(require_output)?;
+        let kind = if resume {
+            BatchKind::Resume
+        } else if let Some(old_id) = retry {
+            BatchKind::Retry(old_id)
+        } else {
+            BatchKind::Start(self.prepare_batch_items(&items)?)
+        };
+        let attempt_id = self.mint_attempt();
+        let hub = Arc::new(EventHub::new(attempt_id));
+        hub.add_sink(sink);
+        let handle = BatchHandle::new();
+        {
+            let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = slot.as_ref() {
+                return Err(CommandError::new(
+                    ErrorCode::BatchAlreadyRunning,
+                    format!("batch attempt {} is running", running.attempt_id),
+                ));
+            }
+            *slot = Some(RunningBatch {
+                hub: hub.clone(),
+                handle: handle.clone(),
+                attempt_id,
+            });
+        }
+        let service = self.clone();
+        let hub_worker = hub.clone();
+        if let Err(error) = spawn_named("melomae-batch", move || {
+            run_batch_worker(
+                service, hub_worker, handle, kind, config, opener, attempt_id,
+            );
+        }) {
+            self.clear_batch_slot(attempt_id);
+            return Err(error);
+        }
+        Ok(attempt_id)
+    }
+
+    /// Start a batch with the production opener. The model and runtime
+    /// files must exist before any worker starts.
+    pub fn start_batch(
+        self: &Arc<Self>,
+        items: Vec<BatchItemInput>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<BatchAck, CommandError> {
+        self.check_batch_files()?;
+        let opener = self.production_opener();
+        let attempt_id = self.start_batch_inner(items, opener, sink, false, None)?;
+        Ok(BatchAck { attempt_id })
+    }
+
+    /// Start a batch with a caller opener. Tests pass fake backends here.
+    pub fn start_batch_with_opener(
+        self: &Arc<Self>,
+        items: Vec<BatchItemInput>,
+        opener: Arc<dyn BackendOpener + Send + Sync>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<BatchAck, CommandError> {
+        let attempt_id = self.start_batch_inner(items, opener, sink, false, None)?;
+        Ok(BatchAck { attempt_id })
+    }
+
+    /// Resume the pending (queued) jobs on their existing rows.
+    pub fn resume_batch(
+        self: &Arc<Self>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<BatchAck, CommandError> {
+        self.check_batch_files()?;
+        let opener = self.production_opener();
+        let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, true, None)?;
+        Ok(BatchAck { attempt_id })
+    }
+
+    /// Resume the pending jobs with a caller opener. Tests use this seam.
+    pub fn resume_batch_with_opener(
+        self: &Arc<Self>,
+        opener: Arc<dyn BackendOpener + Send + Sync>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<BatchAck, CommandError> {
+        let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, true, None)?;
+        Ok(BatchAck { attempt_id })
+    }
+
+    /// Retry one failed or cancelled job as a new job row.
+    pub fn retry_job(
+        self: &Arc<Self>,
+        job_id: i64,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<RetryAck, CommandError> {
+        self.check_batch_files()?;
+        let opener = self.production_opener();
+        let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
+        Ok(RetryAck {
+            attempt_id,
+            old_job_id: job_id,
+        })
+    }
+
+    /// Retry one job with a caller opener. Tests use this seam.
+    pub fn retry_job_with_opener(
+        self: &Arc<Self>,
+        job_id: i64,
+        opener: Arc<dyn BackendOpener + Send + Sync>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<RetryAck, CommandError> {
+        let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
+        Ok(RetryAck {
+            attempt_id,
+            old_job_id: job_id,
+        })
+    }
+
+    /// Cancel one running job. It stops within one chunk.
+    pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
+        self.store_retry(|store| store.job(job_id).map(|_| ()))?;
+        let handle = {
+            let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref().map(|running| running.handle.clone())
+        };
+        match handle {
+            Some(handle) if handle.cancel_job(job_id) => Ok(()),
+            _ => Err(CommandError::new(
+                ErrorCode::JobNotFound,
+                format!("job {job_id} is not running in the current batch"),
+            )),
+        }
+    }
+
+    /// Cancel every waiting and running job of the current batch.
+    pub fn cancel_batch(&self) -> Result<(), CommandError> {
+        let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(running) = slot.as_ref() {
+            running.handle.cancel_all();
+        }
+        Ok(())
+    }
+
+    /// Attach a new sink to the running batch and replay its latest events.
+    pub fn attach_batch(&self, sink: Arc<dyn EventSink>) -> Result<Option<i64>, CommandError> {
+        let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+        match slot.as_ref() {
+            Some(running) => {
+                running.hub.add_sink(sink);
+                Ok(Some(running.attempt_id))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+fn run_batch_worker(
+    service: Arc<BridgeService>,
+    hub: Arc<EventHub>,
+    handle: BatchHandle,
+    kind: BatchKind,
+    config: PipelineConfig,
+    opener: Arc<dyn BackendOpener + Send + Sync>,
+    attempt_id: i64,
+) {
+    let service_in = service.clone();
+    let hub_in = hub.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let store = Store::open(&service_in.db_path).map_err(CommandError::from_store)?;
+        service_in.recover_with(&store)?;
+        let hub = hub_in.clone();
+        let mut events = |event: PipelineEvent| {
+            let stage = stage_str(event.stage);
+            hub.emit(
+                Some(event.job_id),
+                stage,
+                BridgeEventPayload::BatchProgress {
+                    event: pipeline_event_view(event),
+                },
+            );
+        };
+        let result = match kind {
+            BatchKind::Start(items) => run_batch(
+                &store,
+                &config,
+                &items,
+                opener.as_ref(),
+                &handle,
+                &mut events,
+            ),
+            BatchKind::Resume => {
+                run_pending_jobs(&store, &config, opener.as_ref(), &handle, &mut events)
+            }
+            BatchKind::Retry(old_id) => retry_failed_job(
+                &store,
+                &config,
+                old_id,
+                opener.as_ref(),
+                &handle,
+                &mut events,
+            )
+            .map(|one| BatchReport {
+                outcomes: vec![one],
+                store_failure: None,
+            }),
+        };
+        result.map_err(CommandError::from_pipeline)
+    }));
+    match outcome {
+        Ok(Ok(report)) => hub.emit(
+            None,
+            "finished",
+            BridgeEventPayload::BatchFinished {
+                report: batch_report_view(report),
+            },
+        ),
+        Ok(Err(error)) => hub.emit(None, "failed", BridgeEventPayload::Failed { error }),
+        Err(panic) => {
+            service.needs_recovery.store(true, Ordering::SeqCst);
+            service.recovery_gate.invalidate();
+            hub.emit(
+                None,
+                "failed",
+                BridgeEventPayload::Failed {
+                    error: worker_failed_error(panic),
+                },
+            );
+        }
+    }
+    service.clear_batch_slot(attempt_id);
+}

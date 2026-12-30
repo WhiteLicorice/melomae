@@ -1,0 +1,294 @@
+//! Event sink, event hub, and recovery gate (ticket 18).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::types::{BridgeEventPayload, CommandError, Envelope, RecoveryView};
+
+/// Receives bridge events. Production wraps a Tauri Channel. Tests collect.
+pub trait EventSink: Send + Sync {
+    /// Send one envelope to the page. A closed sink drops the event.
+    fn send(&self, event: Envelope);
+}
+
+/// A sink that collects events for tests.
+#[derive(Debug, Default)]
+pub struct CollectSink {
+    events: Mutex<Vec<Envelope>>,
+}
+
+impl CollectSink {
+    /// Every collected envelope in arrival order.
+    pub fn events(&self) -> Vec<Envelope> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl EventSink for CollectSink {
+    fn send(&self, event: Envelope) {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+    }
+}
+
+/// The event hub of one attempt. It owns the sequence numbers, the rate
+/// bound, and the last event of each stage for attach replay.
+///
+/// Rate bound: progress events go out at most 10 per second per job (100
+/// ms). Stage changes and terminal events always go out at once and flush
+/// the held progress event first. The hub keeps only the last event of
+/// each stage per job, so a slow page never builds a queue.
+pub struct EventHub {
+    attempt_id: i64,
+    seq: AtomicI64,
+    sinks: Mutex<Vec<Arc<dyn EventSink>>>,
+    latest: Mutex<HashMap<(Option<i64>, String), Envelope>>,
+    last_progress_at: Mutex<HashMap<i64, Instant>>,
+    last_progress_stage: Mutex<HashMap<i64, String>>,
+    held: Mutex<HashMap<i64, Envelope>>,
+}
+
+impl EventHub {
+    /// A hub for one attempt with no sink yet.
+    pub fn new(attempt_id: i64) -> Self {
+        Self {
+            attempt_id,
+            seq: AtomicI64::new(0),
+            sinks: Mutex::new(Vec::new()),
+            latest: Mutex::new(HashMap::new()),
+            last_progress_at: Mutex::new(HashMap::new()),
+            last_progress_stage: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The attempt ID of this hub.
+    pub fn attempt_id(&self) -> i64 {
+        self.attempt_id
+    }
+
+    /// The last sequence number sent for this attempt.
+    pub fn last_seq(&self) -> i64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Register a sink and replay the latest event of each stage to it.
+    pub fn add_sink(&self, sink: Arc<dyn EventSink>) {
+        {
+            let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+            sinks.push(sink.clone());
+        }
+        let mut replay: Vec<Envelope> = self
+            .latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        replay.sort_by_key(|event| event.seq);
+        for event in replay {
+            sink.send(event);
+        }
+    }
+
+    /// Emit one event under the rate bound. Terminal events flush held
+    /// progress first.
+    pub fn emit(&self, job_id: Option<i64>, stage: &str, payload: BridgeEventPayload) {
+        let is_progress = matches!(
+            payload,
+            BridgeEventPayload::BatchProgress { .. }
+                | BridgeEventPayload::ScanProgress { .. }
+                | BridgeEventPayload::CudaProgress { .. }
+        );
+        if !is_progress {
+            self.flush_all();
+            self.send_now(job_id, stage, payload);
+            return;
+        }
+        let key = job_id.unwrap_or(0);
+        let now = Instant::now();
+        let throttled = {
+            let last_at = self
+                .last_progress_at
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let last_stage = self
+                .last_progress_stage
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            last_at
+                .get(&key)
+                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(100))
+                && last_stage.get(&key).map(|s| s.as_str()) == Some(stage)
+        };
+        if throttled {
+            let held = Envelope {
+                job_id,
+                attempt_id: self.attempt_id,
+                seq: 0,
+                stage: stage.to_string(),
+                payload,
+            };
+            self.held
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key, held);
+            return;
+        }
+        self.flush_held(key);
+        self.send_now(job_id, stage, payload);
+        self.last_progress_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, Instant::now());
+        self.last_progress_stage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, stage.to_string());
+    }
+
+    /// Send every held progress event, oldest stage first. Held events get
+    /// fresh sequence numbers at send time, so order never breaks.
+    pub fn flush_all(&self) {
+        let keys: Vec<i64> = self
+            .held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        for key in keys {
+            self.flush_held(key);
+        }
+    }
+
+    fn flush_held(&self, key: i64) {
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        if let Some(event) = held {
+            self.send_now(event.job_id, &event.stage.clone(), event.payload);
+        }
+    }
+
+    fn send_now(&self, job_id: Option<i64>, stage: &str, payload: BridgeEventPayload) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let event = Envelope {
+            job_id,
+            attempt_id: self.attempt_id,
+            seq,
+            stage: stage.to_string(),
+            payload,
+        };
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert((job_id, stage.to_string()), event.clone());
+        let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        for sink in sinks {
+            sink.send(event.clone());
+        }
+    }
+}
+enum RecoveryGateState {
+    Pending,
+    Running,
+    Done(Result<RecoveryView, CommandError>),
+}
+
+struct RecoveryGateInner {
+    state: Mutex<RecoveryGateState>,
+    settled: Condvar,
+}
+
+/// Runs startup recovery once. Concurrent callers wait for the same result.
+#[derive(Clone)]
+pub struct RecoveryGate {
+    inner: Arc<RecoveryGateInner>,
+}
+
+impl RecoveryGate {
+    /// A gate that has not run recovery yet.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RecoveryGateInner {
+                state: Mutex::new(RecoveryGateState::Pending),
+                settled: Condvar::new(),
+            }),
+        }
+    }
+
+    /// Another handle to the same gate, for a worker thread.
+    pub fn clone_gate(&self) -> Self {
+        self.clone()
+    }
+
+    /// The finished result, when recovery has run. None while it has not.
+    pub fn peek(&self) -> Option<Result<RecoveryView, CommandError>> {
+        let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        match &*state {
+            RecoveryGateState::Done(result) => Some(result.clone()),
+            _ => None,
+        }
+    }
+
+    /// True when recovery has a finished result.
+    pub fn is_done(&self) -> bool {
+        self.peek().is_some()
+    }
+
+    /// Forget the finished result. The next `ensure` runs recovery again.
+    pub fn invalidate(&self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, RecoveryGateState::Done(_)) {
+            *state = RecoveryGateState::Pending;
+        }
+    }
+
+    /// Run `run` once and share its result with every caller.
+    pub fn ensure(
+        &self,
+        run: impl FnOnce() -> Result<RecoveryView, CommandError>,
+    ) -> Result<RecoveryView, CommandError> {
+        let mut run = Some(run);
+        loop {
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            match &*state {
+                RecoveryGateState::Done(result) => return result.clone(),
+                RecoveryGateState::Pending => {
+                    *state = RecoveryGateState::Running;
+                    drop(state);
+                    let runner = run.take().expect("one caller runs recovery");
+                    let result = runner();
+                    {
+                        let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                        *done = RecoveryGateState::Done(result.clone());
+                    }
+                    self.inner.settled.notify_all();
+                    return result;
+                }
+                RecoveryGateState::Running => {
+                    state = self
+                        .inner
+                        .settled
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+    }
+}
+impl Default for RecoveryGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -13,9 +13,9 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use bridge::{
-    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError,
-    CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView,
-    RetryAck, ScanAck, SettingsView, TriageView,
+    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError, CudaAck,
+    CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView, RetryAck,
+    ScanAck, SettingsView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -44,10 +44,7 @@ async fn get_app_state(state: State<'_, AppBridge>) -> Result<AppStateView, Comm
     tauri::async_runtime::spawn_blocking(move || service.get_app_state())
         .await
         .map_err(|error| {
-            CommandError::new(
-                ErrorCode::Internal,
-                format!("state task failed: {error}"),
-            )
+            CommandError::new(ErrorCode::Internal, format!("state task failed: {error}"))
         })?
 }
 
@@ -144,10 +141,7 @@ async fn preview_batch(
     tauri::async_runtime::spawn_blocking(move || service.preview_batch(&items))
         .await
         .map_err(|error| {
-            CommandError::new(
-                ErrorCode::Internal,
-                format!("preview task failed: {error}"),
-            )
+            CommandError::new(ErrorCode::Internal, format!("preview task failed: {error}"))
         })?
 }
 
@@ -213,10 +207,7 @@ fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, CommandError>
 
 /// Record the CUDA consent choice. Decline means the CPU.
 #[tauri::command]
-fn set_cuda_consent(
-    state: State<'_, AppBridge>,
-    accepted: bool,
-) -> Result<CudaView, CommandError> {
+fn set_cuda_consent(state: State<'_, AppBridge>, accepted: bool) -> Result<CudaView, CommandError> {
     state.0.set_cuda_consent(accepted)
 }
 
@@ -250,30 +241,32 @@ fn attach_cuda_download(
 /// share this one list, so the generated bindings cannot drift from the
 /// registered handler.
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
-    tauri_specta::Builder::<R>::new().dangerously_cast_bigints_to_number().commands(tauri_specta::collect_commands![
-        get_app_state,
-        list_jobs,
-        list_triage_items,
-        list_history,
-        get_settings,
-        set_settings,
-        validate_output_folder,
-        start_scan,
-        cancel_scan,
-        attach_scan,
-        preview_batch,
-        start_batch,
-        resume_batch,
-        retry_job,
-        cancel_job,
-        cancel_batch,
-        attach_batch,
-        get_cuda_state,
-        set_cuda_consent,
-        start_cuda_download,
-        cancel_cuda_download,
-        attach_cuda_download
-    ])
+    tauri_specta::Builder::<R>::new()
+        .dangerously_cast_bigints_to_number()
+        .commands(tauri_specta::collect_commands![
+            get_app_state,
+            list_jobs,
+            list_triage_items,
+            list_history,
+            get_settings,
+            set_settings,
+            validate_output_folder,
+            start_scan,
+            cancel_scan,
+            attach_scan,
+            preview_batch,
+            start_batch,
+            resume_batch,
+            retry_job,
+            cancel_job,
+            cancel_batch,
+            attach_batch,
+            get_cuda_state,
+            set_cuda_consent,
+            start_cuda_download,
+            cancel_cuda_download,
+            attach_cuda_download
+        ])
 }
 
 /// The TypeScript export settings. Integers export as JavaScript numbers
@@ -305,9 +298,8 @@ pub fn run() {
                 .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
                 .unwrap_or_default();
             let service = Arc::new(
-                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir).map_err(
-                    |error| -> Box<dyn std::error::Error> { Box::new(error) },
-                )?,
+                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir)
+                    .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
             );
             app.manage(AppBridge(service.clone()));
             std::thread::spawn(move || {
@@ -341,9 +333,7 @@ mod tests {
         root
     }
 
-    fn mock_app_with_service(
-        label: &str,
-    ) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+    fn mock_app_with_service(label: &str) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
         let root = temp_root(label);
         let exe_dir = root.join("exe");
         std::fs::create_dir_all(&exe_dir).expect("exe dir");
@@ -379,10 +369,10 @@ mod tests {
 
     #[test]
     fn mock_runtime_returns_typed_settings_and_a_typed_error() {
-        use tauri::Manager;
         let (app, root) = mock_app_with_service("invoke");
-        let webview =
-            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
 
         tauri::test::assert_ipc_response(
             &webview,
@@ -452,7 +442,10 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        assert!(saw_finished, "scanFinished event must arrive on the Channel");
+        assert!(
+            saw_finished,
+            "scanFinished event must arrive on the Channel"
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }
