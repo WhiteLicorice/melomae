@@ -28,8 +28,10 @@ use melomae_core::inference::{BackendOpener, OnnxOpener};
 use melomae_core::pipeline::{recover_and_clean, BatchHandle, PipelineItem};
 use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, TriageItem, Verdict};
 
-/// Parse one path text from the page. Empty text and NUL bytes fail for
-/// that file. The bridge never lossy-converts a path into another path.
+/// Parse one path text from the page. Empty text, NUL bytes, and
+/// relative paths fail for that file. A relative path would resolve
+/// against the process folder, which depends on how the app started.
+/// The bridge never lossy-converts a path into another path.
 pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
     if text.is_empty() {
         return Err(CommandError::new(
@@ -43,7 +45,14 @@ pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
             "path text contains a NUL byte",
         ));
     }
-    Ok(PathBuf::from(text))
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            format!("path text is not absolute: {text}"),
+        ));
+    }
+    Ok(path)
 }
 
 /// Check an output folder by writing one probe file and deleting it. The
