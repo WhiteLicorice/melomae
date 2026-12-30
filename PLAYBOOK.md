@@ -1,0 +1,48 @@
+# Playbook
+
+Lessons and conventions of this repository that the code does not show. `AGENTS.md` says how to work in general. `tasks/README.md` defines the board. This file holds what a run in this repository taught us. Each entry gives its date or its evidence. Correct an entry when a new measurement contradicts it.
+
+## Gate
+
+- The gate is `pnpm verify`. It stops at the first failed step, so one early failure hides the state of every later step.
+- Set `UV_PYTHON=3.14`. CI also runs Python 3.14, through `actions/setup-python`. With Python 3.15, pytest cannot start, because the locked `onnxruntime` 1.30.0 has no wheel for it (task 64).
+- Remove `NODE_ENV` from the shell before Vitest. `NODE_ENV=production` fails with `React.act is not a function` (B-014).
+- `pnpm verify` runs Clippy without `--all-targets`, so a warning in a test passes the gate. Also run `cargo clippy --workspace --all-targets -- -D warnings`.
+- `node_modules` must be complete before the gate starts. If it is not, `tsc`, `eslint`, `vitest`, and `vite` fail in less than one second with `not recognized as an internal or external command`.
+
+## Memory and time
+
+Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU with 6 GB.
+
+| Step | Peak memory | Rule |
+| --- | --- | --- |
+| pytest in `tools/export/tests/test_parity.py` (torch) | about 21 GB of private memory (2026-12-30) | Run it alone. Start no build beside it. |
+| `restore_e2e`, the golden case with a 17 s chunk | 9.91 GB, which is 9.23 GiB (task 46) | One restore test binary at a time. |
+| Other restore tests with a fixed 6 s chunk | about 4.5 GiB for each CLI (written as 4.50 GB in task 46) | One restore test binary at a time. |
+| A debug Cargo target folder | 7 to 12 GB of disk (2026-11-18) | One for each worktree. Delete it when the work merges. |
+
+- A build that fails with `STATUS_DLL_INIT_FAILED` (0xc0000142) or `bad allocation` ran out of memory. It is not a code fault. Run it again with less beside it.
+- Never share one Cargo target or build folder between worktrees. Cargo compares file times, so a test can run the binary of another branch (2026-11-18).
+
+## Worktrees
+
+- Keep worktree and target paths short, for example `.claygo/wA` and `.claygo/tA`. The vendored libopus build fails on long Windows paths.
+- `.cache` is not in Git. A new worktree needs it. In Git Bash, `cp -rl .cache <worktree>/.cache` makes hard links and uses no extra disk. Never write into an existing file there, because every worktree shares it.
+- A worktree that copies `.cache` hides a dead download URL. Test the fetch scripts from an empty cache (task 62).
+
+## GPU
+
+- ONNX Runtime turns TF32 on by default in the CUDA provider. The doc comment in `ort` 2.0.0-rc.15 says the opposite and is wrong (task 64).
+- TF32 results depend on the GPU generation. An RTX 5050 Laptop (compute capability 12.0, driver 617.71) fails SRS §12.1 with TF32 on, with a max abs of 0.263 (task 64). An RTX 3060 Laptop (8.6, driver 621.47) passes at `3827c67` on 2026-12-30: the max abs is 5.49e-4 against the CPU and 6.75e-4 against the golden, and the limit is 1e-3. Name the GPU, its compute capability, and the driver with every GPU number.
+- The GPU path uses CUDA 12. The package of the same name on nuget.org is a CUDA 13 build. `tools/fetch_cuda.py` holds the correct source.
+
+## Tests
+
+- A restore test passes its own `--chunk-seconds`. A test that sizes its chunk from free memory gives a result that depends on the machine load (task 46).
+- A guard test proves its worth only when it fails with the defect in place. Record that red run.
+
+## Records
+
+- When one person or agent does one task, steps 10 and 15 of the executor protocol in `tasks/README.md` hold. When several lanes run at the same time, a lane leaves `**Status:** TODO` and `tasks/README.md` alone, and the person who integrates changes both after the full gate. Parallel lanes then do not conflict on the board.
+- A question that blocks a release becomes an owner task on the MVP board. It does not stay in an `Outcome` or in the backlog.
+- Commits are short Conventional Commits with no trailer.
