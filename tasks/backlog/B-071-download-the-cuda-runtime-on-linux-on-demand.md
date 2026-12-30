@@ -19,6 +19,8 @@ A Linux user gets no CUDA download from the app. The GPU engine path works on Li
 - The `onnxruntime-cuda-12` Azure feed answers a range request for the `microsoft.ml.onnxruntime.gpu.linux` 1.31.1 package with a redirect (checked 2026-12-31). That feed publishes no hash in a manifest.
 - The Windows driver floors in `cuda_download.rs` name Windows drivers. No Linux driver floor exists in code. Task 37 records one cuDNN footnote value for Linux drivers. The base CUDA 12.x Linux floor has no reading in a task record yet.
 - The WSL2 run for B-069 assembled one flat folder from the manifest archives and the GitHub ORT archive. The folder held the versioned libraries and their soname symlinks. The GPU parity test passed from that folder with no preload of `libnvJitLink.so.12`.
+- One marked test carries its mark for path rules and not for the download. `traversing_tag_and_file_names_are_rejected` in `crates/melomae-core/tests/cuda_download.rs` holds the Windows-only mark. `validate_plan_names` in `crates/melomae-core/src/cuda_download.rs` splits names with `Path::components`. That split follows the host separator only. On Linux the tag `a\b` and the file name `C:\evil.zip` each hold one normal path component. `validate_plan_names` accepts both names on Linux. The mark text names the download as the reason. The reason gap is path semantics.
+- Two unmarked tests pass on Linux through the stub error only. `cut_connection_leaves_no_library_set` asserts an error result and no partial library set. `never_answers_fails_after_the_stall_limit` asserts a download error and a bounded wait. The off-Windows download stub returns a download error before any server contact. Both tests pass on Linux without a cut connection and without a stall. Their Linux pass proves error-ness only. Their Windows pass exercises the server paths.
 
 ## Why this does not block MVP
 
@@ -36,6 +38,7 @@ With accepted consent, the app downloads the pinned Linux archives from their or
 - Linux driver floors for the probe gate, read from the live CUDA and cuDNN documents.
 - Measured extracted sizes for each Linux archive under the chosen extraction rule.
 - A decision on the `libnvjitlink` archive. The B-069 folder held the file and the parity run passed with no preload of it.
+- A separator rule in `validate_plan_names`. The rule refuses both path separators and drive letters on every system. It refuses a backslash name and a drive-letter name on Linux and on Windows. `traversing_tag_and_file_names_are_rejected` then runs unmarked on both systems. This rule needs no download and can land before the Linux download.
 
 ## Promotion condition
 
@@ -46,4 +49,5 @@ A Linux release is planned (task 28), or a Linux user needs the download instead
 - [ ] A Linux machine with an empty cache runs a GPU restore after the accepted download.
 - [ ] A declined consent downloads nothing and the job runs on the CPU.
 - [ ] Each archive hash matches the official manifest or release digest in the plan.
+- [ ] `validate_plan_names` refuses both separators and drive letters on every system. `traversing_tag_and_file_names_are_rejected` runs unmarked on Linux and Windows.
 - [ ] `pnpm verify` passes.
