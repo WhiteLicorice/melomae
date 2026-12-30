@@ -411,6 +411,8 @@ Cancel stops the model calls within one chunk.
 A flag set in a progress callback still allows that chunk model call.
 The post call check then stops the restore.
 A flag set before the first chunk gives no progress and no model call.
+Restore checks the flag once more after the last channel.
+A flag set at that point returns Cancelled, also for a call with zero channels.
 `chunk_tests.rs` pins the preset flag case.
 
 Fixed cancel cases:
@@ -435,6 +437,13 @@ A model error returns at once.
 No further chunk or channel runs.
 Progress for the failed chunk has already happened.
 `chunk_tests.rs` pins both paths.
+A model error wins over a cancel flag that the same call set.
+
+Restore takes the model lock after it resolves the settings.
+A panic in an earlier model call leaves the lock poisoned.
+Restore then returns a model error with the text `the model lock was poisoned`.
+It does not panic.
+This error wins over a cancel flag that is already set.
 
 The model output must be at least the segment length.
 A model that returns one sample fewer fails.
@@ -443,6 +452,7 @@ The error holds an expected length and an actual length.
 Tests assert the variant fields and the word `shorter`.
 Cancel after a model call wins over the short check.
 `chunk_tests.rs` pins that order.
+The short check runs before the finite check of section 9.3.
 
 ### 9.3 Non finite samples
 
@@ -480,6 +490,7 @@ Fallback returns true for run errors.
 Fallback returns true for out of memory errors.
 Fallback returns true for non finite errors.
 Fallback returns true for insufficient memory errors.
+Fallback returns false for settings errors.
 Fallback returns false for model errors.
 Fallback returns false for short output errors.
 Fallback returns false for runtime errors.

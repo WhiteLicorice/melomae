@@ -130,7 +130,7 @@ Derived estimates. These are inferred, not measured:
 
 Facts checked in the Apollo clone:
 
-- The briefer's "known facts" are out of date. `inference.py` is already device-agnostic (`:19-32`). It already uses soundfile for I/O (`:62-83`). It already has padded, chunked inference (`:140-221`).
+- The briefer's "known facts" are out of date. `inference.py` is already device-agnostic. It already uses soundfile for I/O. It already has padded, chunked inference.
 - The local `LICENSE` is CC BY-SA 4.0. The Hugging Face card (`Apollo/README.md`) says `license: cc-by-sa-4.0`.
 - The model math matches upstream `e84bcac`. The only local change (`32a2d35`) removes a `print`.
 - The Apple M3 CPU figure in `MACOS_ARM64.md:82` (316 s for 6 s) does not reproduce on this x86 machine.
