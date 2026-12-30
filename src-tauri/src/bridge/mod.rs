@@ -2532,4 +2532,52 @@ mod tests {
         let error = service.cancel_job(9999).expect_err("unknown job cannot cancel");
         assert_eq!(error.code, ErrorCode::JobNotFound);
     }
+
+    #[test]
+    fn cancel_reaches_a_job_the_worker_has_not_reached_yet() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&input_dir, &first),
+                    batch_item(&input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let jobs = service.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 2);
+        let waiting_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service
+            .cancel_job(waiting_id)
+            .expect("waiting job cancels");
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
 }
