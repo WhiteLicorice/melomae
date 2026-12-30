@@ -100,7 +100,13 @@ describe("App", () => {
   });
 
   it("loads the app state from get_app_state and opens Restore by default", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
@@ -114,7 +120,13 @@ describe("App", () => {
   });
 
   it("opens FirstRun without the sidebar on a fresh profile and resumes on step 2 after restart", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     const setupClient = makeSetupClient({ completedSteps: [], benchmark: null });
 
     const { unmount } = render(<App setupClient={setupClient} />);
@@ -138,7 +150,13 @@ describe("App", () => {
   });
 
   it("opens NVIDIA setup and About from Settings while keeping Settings active in the rail", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
@@ -165,18 +183,26 @@ describe("App", () => {
   });
 
   it("opens Queue first when jobs are waiting and no batch is running", async () => {
-    invokeMock.mockResolvedValue({
-      ...readyState,
-      pendingJobs: [
-        {
-          id: 1,
-          inputPath: "D:\\Music\\a.mp3",
-          restoreEnabled: true,
-          state: "queued",
-          createdAt: 1,
-        },
-      ],
-      running: [],
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          pendingJobs: [
+            {
+              id: 1,
+              inputPath: "D:\\Music\\a.mp3",
+              restoreEnabled: true,
+              state: "queued",
+              createdAt: 1,
+            },
+          ],
+          running: [],
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
@@ -223,13 +249,24 @@ describe("App", () => {
   });
 
   it("replaces the screen with an error state and Try again action on failed first load", async () => {
-    invokeMock
-      .mockRejectedValueOnce({
-        code: "store_error",
-        message: "Melomae could not save to its database. Try again.",
-        detail: "database is locked (raw detail)",
-      })
-      .mockResolvedValueOnce(readyState);
+    let firstLoad = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state" && firstLoad) {
+        firstLoad = false;
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not save to its database. Try again.",
+          detail: "database is locked (raw detail)",
+        });
+      }
+      if (command === "get_app_state") {
+        return Promise.resolve(readyState);
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
@@ -248,13 +285,21 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/not ready yet/i)).toBeInTheDocument();
+    expect(screen.getByText("Drop music here")).toBeInTheDocument();
   });
 
   it("shows a fixed user message and raw detail disclosure when first load rejects with a string", async () => {
-    invokeMock.mockRejectedValueOnce(
-      "invalid args `x` for command `get_app_state`: missing field",
-    );
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.reject(
+          "invalid args `x` for command `get_app_state`: missing field",
+        );
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     const alert = await screen.findByRole("alert");

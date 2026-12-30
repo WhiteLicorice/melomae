@@ -110,6 +110,36 @@ export function formatCount(value: number): string {
   return COUNT_FORMATTER.format(value);
 }
 
+/**
+ * Map raw decoder/probe error strings to a short plain summary.
+ * Keeps the raw text in `detail` so the row can put it behind Details.
+ */
+export function humanizeRowReason(raw: string): {
+  summary: string;
+  detail: string | null;
+} {
+  const trimmed = raw.trim();
+  if (/no suitable format reader|unsupported feature|probe/i.test(trimmed)) {
+    return { summary: "Unsupported or corrupt file", detail: trimmed };
+  }
+  if (/permission denied|access is denied/i.test(trimmed)) {
+    return { summary: "Cannot open file", detail: trimmed };
+  }
+  if (/no such file|not found|cannot find/i.test(trimmed)) {
+    return { summary: "File missing", detail: trimmed };
+  }
+  if (/malformed|unexpected eof|corrupt|invalid frame|decode/i.test(trimmed)) {
+    if (trimmed.length <= 36 && !/[():]/.test(trimmed)) {
+      return { summary: trimmed, detail: null };
+    }
+    return { summary: "Cannot decode", detail: trimmed };
+  }
+  if (trimmed.length > 36 || /[():]/.test(trimmed)) {
+    return { summary: "Cannot decode", detail: trimmed };
+  }
+  return { summary: trimmed, detail: null };
+}
+
 /** Default selection follows SRS §4.5. */
 export function defaultSelectedForVerdict(verdict: VerdictView): boolean {
   return VERDICT_META[verdict].defaultSelected;

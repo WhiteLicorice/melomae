@@ -42,6 +42,7 @@ import {
   formatAudioFormat,
   formatCount,
   formatDuration,
+  humanizeRowReason,
   isSelectable,
   pickAudioFiles,
   pickFolders,
@@ -245,6 +246,7 @@ export function RestoreScreenView({
   );
   const [verdictFilter, setVerdictFilter] = useState<VerdictView | null>(null);
   const [resultFilter, setResultFilter] = useState<JobResultView | null>(null);
+  const [openDetailPath, setOpenDetailPath] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [actionError, setActionError] = useState<CommandError | null>(null);
   const [folderError, setFolderError] = useState<CommandError | null>(null);
@@ -477,6 +479,7 @@ export function RestoreScreenView({
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: 8,
+    scrollPaddingStart: ROW_HEIGHT,
     initialRect: { width: 800, height: 460 },
   });
 
@@ -806,6 +809,29 @@ export function RestoreScreenView({
     onNavigateQueue,
   ]);
 
+  useEffect(() => {
+    if (openDetailPath === null) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpenDetailPath(null);
+      }
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest(".restore-row-detail-popup, .restore-row-details-btn")) {
+        setOpenDetailPath(null);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [openDetailPath]);
+
   const hasRows = triageItems.length > 0;
   const scanPercent =
     scanState.done !== null && scanState.total !== null && scanState.total > 0
@@ -827,10 +853,44 @@ export function RestoreScreenView({
 
   return (
     <section className="screen restore-screen" aria-labelledby="heading-restore">
-      <header className="screen-header">
+      <header className="screen-header restore-header">
         <h1 id="heading-restore" className="screen-title" tabIndex={-1}>
           Restore
         </h1>
+        {scanState.active ? (
+          <div
+            className="restore-scan-inline"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="restore-scan-count tabular">
+              {scanState.label}
+            </span>
+            <div
+              className="progress-track restore-scan-track"
+              role="progressbar"
+              aria-label="Scan progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={scanPercent !== null ? scanPercent : undefined}
+              aria-valuetext={scanState.label}
+            >
+              <div
+                className="progress-fill"
+                style={{
+                  width: scanPercent !== null ? `${scanPercent}%` : "0%",
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void handleCancelScan()}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : null}
         {hasRows ? (
           <div className="restore-header-actions">
             <button
@@ -936,58 +996,16 @@ export function RestoreScreenView({
         </div>
       ) : (
         <>
-          <div
-            className={
-              scanState.active
-                ? "restore-scan-slot restore-scan-slot-active"
-                : "restore-scan-slot"
-            }
-            aria-live="polite"
-            aria-hidden={!scanState.active}
-          >
-            <span className="restore-scan-count tabular">
-              {scanState.active ? scanState.label : ""}
-            </span>
-            <div
-              className="progress-track restore-scan-track"
-              role={scanState.active ? "progressbar" : undefined}
-              aria-label={scanState.active ? "Scan progress" : undefined}
-              aria-valuemin={scanState.active ? 0 : undefined}
-              aria-valuemax={scanState.active ? 100 : undefined}
-              aria-valuenow={
-                scanState.active && scanPercent !== null
-                  ? scanPercent
-                  : undefined
-              }
-              aria-valuetext={scanState.active ? scanState.label : undefined}
-            >
-              <div
-                className="progress-fill"
-                style={{
-                  width:
-                    scanState.active && scanPercent !== null
-                      ? `${scanPercent}%`
-                      : "0%",
-                }}
-              />
-            </div>
-            <button
-              type="button"
-              className="btn"
-              tabIndex={scanState.active ? 0 : -1}
-              onClick={() => void handleCancelScan()}
-            >
-              Cancel
-            </button>
-          </div>
-
           {batchResultCounts !== null ? (
             <div
               className="restore-batch-bar"
               role="group"
               aria-label="Batch results"
             >
-              {BATCH_RESULT_ORDER.map((result) => {
+              {BATCH_RESULT_ORDER.filter(
+                (result) =>
+                  batchResultCounts[result] > 0 || resultFilter === result,
+              ).map((result) => {
                 const meta = BATCH_RESULT_META[result];
                 const active = resultFilter === result;
                 return (
@@ -1023,7 +1041,10 @@ export function RestoreScreenView({
             role="group"
             aria-label="Filter by estimate"
           >
-            {VERDICT_ORDER.map((verdict) => {
+            {VERDICT_ORDER.filter(
+              (verdict) =>
+                verdictCounts[verdict] > 0 || verdictFilter === verdict,
+            ).map((verdict) => {
               const meta = VERDICT_META[verdict];
               const count = verdictCounts[verdict];
               const active = verdictFilter === verdict;
@@ -1068,194 +1089,237 @@ export function RestoreScreenView({
               className="restore-grid"
               onKeyDown={handleGridKeyDown}
             >
-              <div role="row" aria-rowindex={1} className="restore-grid-header">
-                <div role="columnheader" className="restore-col-header restore-cell-check">
-                  <input
-                    ref={headerCheckboxRef}
-                    type="checkbox"
-                    className="restore-checkbox"
-                    aria-label="Select visible files"
-                    checked={allVisibleSelected}
-                    disabled={visibleSelectable.length === 0}
-                    onChange={handleHeaderToggle}
-                  />
-                </div>
-                <div role="columnheader" className="restore-col-header">
-                  Name
-                </div>
-                <div role="columnheader" className="restore-col-header">
-                  <span>Estimate</span>
-                  <EstimateLegendTip />
-                </div>
-                <div role="columnheader" className="restore-col-header">
-                  Format
-                </div>
-                <div
-                  role="columnheader"
-                  className="restore-col-header restore-col-header-cutoff"
-                >
-                  <span>Cutoff</span>
-                  <span className="restore-cutoff-scale" aria-hidden="true">
-                    <span>0</span>
-                    <span>22.05 kHz</span>
-                  </span>
-                </div>
-                <div
-                  role="columnheader"
-                  className="restore-col-header restore-col-header-duration"
-                >
-                  Duration
-                </div>
-              </div>
-
               <div
                 ref={scrollRef}
                 className="restore-grid-viewport"
-                role="rowgroup"
               >
-                {visibleRows.length === 0 ? (
-                  <div className="restore-empty-filter body-text">
-                    No matching files
+                <div role="row" aria-rowindex={1} className="restore-grid-header">
+                  <div role="columnheader" className="restore-col-header restore-cell-check">
+                    <input
+                      ref={headerCheckboxRef}
+                      type="checkbox"
+                      className="restore-checkbox"
+                      aria-label="Select visible files"
+                      checked={allVisibleSelected}
+                      disabled={visibleSelectable.length === 0}
+                      onChange={handleHeaderToggle}
+                    />
                   </div>
-                ) : (
+                  <div role="columnheader" className="restore-col-header">
+                    Name
+                  </div>
+                  <div role="columnheader" className="restore-col-header">
+                    <span>Estimate</span>
+                    <EstimateLegendTip />
+                  </div>
+                  <div role="columnheader" className="restore-col-header">
+                    Format
+                  </div>
                   <div
-                    className="restore-grid-spacer"
-                    style={{ height: `${virtualizer.getTotalSize()}px` }}
+                    role="columnheader"
+                    className="restore-col-header restore-col-header-cutoff"
                   >
-                    {virtualRows.map((virtualRow) => {
-                      const index = virtualRow.index;
-                      const row = visibleRows[index];
-                      if (!row) {
-                        return null;
-                      }
-                      const selectable = isSelectable(row);
-                      const checked = selectable && selectedPaths.has(row.path);
-                      const meta = VERDICT_META[row.verdict];
-                      const name = fileNameOf(row.path);
-                      const outcome = outcomesByPath.get(row.path);
-                      const batchMeta = outcome
-                        ? BATCH_RESULT_META[outcome.result]
-                        : null;
-                      const rowReason =
-                        row.verdict === "unreadable"
-                          ? row.reason ?? "Cannot decode"
-                          : outcome
-                            ? outcomeReason(outcome)
-                            : null;
-                      const isTabTarget = index === safeFocusedIndex;
-
-                      return (
-                        <div
-                          key={row.path}
-                          data-row-index={index}
-                          role="row"
-                          aria-rowindex={index + 2}
-                          aria-selected={selectable ? checked : undefined}
-                          tabIndex={isTabTarget ? 0 : -1}
-                          className={[
-                            "restore-row",
-                            checked ? "restore-row-selected" : "",
-                            selectable ? "" : "restore-row-unreadable",
-                          ]
-                            .filter(Boolean)
-                            .join(" ")}
-                          style={{
-                            top: `${virtualRow.start}px`,
-                          }}
-                          onFocus={() => setFocusedIndex(index)}
-                          onClick={(event: ReactMouseEvent<HTMLDivElement>) => {
-                            const target = event.target as HTMLElement | null;
-                            if (target?.tagName === "INPUT") {
-                              return;
-                            }
-                            setFocusedIndex(index);
-                            if (selectable) {
-                              handleRowSelection(index, event.shiftKey);
-                            }
-                          }}
-                        >
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-check"
-                          >
-                            <input
-                              type="checkbox"
-                              className="restore-checkbox"
-                              aria-label={`Select ${name}`}
-                              checked={checked}
-                              disabled={!selectable}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                setFocusedIndex(index);
-                                handleRowSelection(index, event.shiftKey);
-                              }}
-                              onChange={() => {}}
-                            />
-                          </div>
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-name"
-                          >
-                            <span className="restore-file-name" title={row.path}>
-                              {name}
-                            </span>
-                            {rowReason ? (
-                              <span
-                                className={
-                                  row.verdict === "unreadable" ||
-                                  outcome?.result === "failed"
-                                    ? "restore-row-reason"
-                                    : "restore-row-reason restore-row-reason-warn"
-                                }
-                                title={rowReason}
-                              >
-                                {rowReason}
-                              </span>
-                            ) : null}
-                          </div>
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-estimate"
-                          >
-                            {batchMeta ? (
-                              <span
-                                className={`restore-verdict-chip restore-tone-${batchMeta.tone}`}
-                              >
-                                <BatchResultShape result={batchMeta.result} />
-                                <span>{batchMeta.label}</span>
-                              </span>
-                            ) : (
-                              <span
-                                className={`restore-verdict-chip restore-tone-${meta.tone}`}
-                              >
-                                <VerdictShape verdict={row.verdict} />
-                                <span>{meta.label}</span>
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-format"
-                          >
-                            {formatAudioFormat(row)}
-                          </div>
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-cutoff"
-                          >
-                            <CutoffMeter cutoffHz={row.spectralCutoffHz} />
-                          </div>
-                          <div
-                            role="gridcell"
-                            className="restore-cell restore-cell-duration"
-                          >
-                            {formatDuration(row.durationSeconds)}
-                          </div>
-                        </div>
-                      );
-                    })}
+                    <span>Cutoff</span>
+                    <span className="restore-cutoff-scale-row" aria-hidden="true">
+                      <span className="restore-cutoff-scale">
+                        <span>0</span>
+                        <span>22.05 kHz</span>
+                      </span>
+                      <span className="restore-cutoff-value-spacer" />
+                    </span>
                   </div>
-                )}
+                  <div
+                    role="columnheader"
+                    className="restore-col-header restore-col-header-duration"
+                  >
+                    Duration
+                  </div>
+                </div>
+
+                <div role="rowgroup" className="restore-grid-body">
+                  {visibleRows.length === 0 ? (
+                    <div className="restore-empty-filter body-text">
+                      No matching files
+                    </div>
+                  ) : (
+                    <div
+                      className="restore-grid-spacer"
+                      style={{ height: `${virtualizer.getTotalSize()}px` }}
+                    >
+                      {virtualRows.map((virtualRow) => {
+                        const index = virtualRow.index;
+                        const row = visibleRows[index];
+                        if (!row) {
+                          return null;
+                        }
+                        const selectable = isSelectable(row);
+                        const checked = selectable && selectedPaths.has(row.path);
+                        const meta = VERDICT_META[row.verdict];
+                        const name = fileNameOf(row.path);
+                        const outcome = outcomesByPath.get(row.path);
+                        const batchMeta = outcome
+                          ? BATCH_RESULT_META[outcome.result]
+                          : null;
+                        const rawReason =
+                          row.verdict === "unreadable"
+                            ? row.reason ?? "Cannot decode"
+                            : outcome
+                              ? outcomeReason(outcome)
+                              : null;
+                        const reasonInfo = rawReason
+                          ? humanizeRowReason(rawReason)
+                          : null;
+                        const detailOpen =
+                          reasonInfo?.detail != null &&
+                          openDetailPath === row.path;
+                        const isTabTarget = index === safeFocusedIndex;
+
+                        return (
+                          <div
+                            key={row.path}
+                            data-row-index={index}
+                            role="row"
+                            aria-rowindex={index + 2}
+                            aria-selected={selectable ? checked : undefined}
+                            tabIndex={isTabTarget ? 0 : -1}
+                            className={[
+                              "restore-row",
+                              checked ? "restore-row-selected" : "",
+                              selectable ? "" : "restore-row-unreadable",
+                              detailOpen ? "restore-row-detail-open" : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                            style={{
+                              top: `${virtualRow.start}px`,
+                            }}
+                            onFocus={() => setFocusedIndex(index)}
+                            onClick={(event: ReactMouseEvent<HTMLDivElement>) => {
+                              const target = event.target as HTMLElement | null;
+                              if (
+                                target?.tagName === "INPUT" ||
+                                target?.closest(".restore-row-details-btn, .restore-row-detail-popup")
+                              ) {
+                                return;
+                              }
+                              setFocusedIndex(index);
+                              if (selectable) {
+                                handleRowSelection(index, event.shiftKey);
+                              }
+                            }}
+                          >
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-check"
+                            >
+                              <input
+                                type="checkbox"
+                                className="restore-checkbox"
+                                aria-label={`Select ${name}`}
+                                checked={checked}
+                                disabled={!selectable}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setFocusedIndex(index);
+                                  handleRowSelection(index, event.shiftKey);
+                                }}
+                                onChange={() => {}}
+                              />
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-name"
+                            >
+                              <span className="restore-file-name" title={row.path}>
+                                {name}
+                              </span>
+                              {reasonInfo ? (
+                                <span className="restore-row-reason-line">
+                                  <span
+                                    className={
+                                      row.verdict === "unreadable" ||
+                                      outcome?.result === "failed"
+                                        ? "restore-row-reason"
+                                        : "restore-row-reason restore-row-reason-warn"
+                                    }
+                                    title={reasonInfo.summary}
+                                  >
+                                    {reasonInfo.summary}
+                                  </span>
+                                  {reasonInfo.detail ? (
+                                    <button
+                                      type="button"
+                                      className="restore-row-details-btn"
+                                      aria-expanded={detailOpen}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        setOpenDetailPath((prev) =>
+                                          prev === row.path ? null : row.path,
+                                        );
+                                      }}
+                                    >
+                                      Details
+                                    </button>
+                                  ) : null}
+                                  {detailOpen && reasonInfo.detail ? (
+                                    <div
+                                      className="restore-row-detail-popup"
+                                      role="region"
+                                      aria-label={`Details for ${name}`}
+                                      onClick={(event) => event.stopPropagation()}
+                                    >
+                                      <pre className="detail-pre mono">
+                                        {reasonInfo.detail}
+                                      </pre>
+                                    </div>
+                                  ) : null}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-estimate"
+                            >
+                              {batchMeta ? (
+                                <span
+                                  className={`restore-verdict-chip restore-tone-${batchMeta.tone}`}
+                                >
+                                  <BatchResultShape result={batchMeta.result} />
+                                  <span>{batchMeta.label}</span>
+                                </span>
+                              ) : (
+                                <span
+                                  className={`restore-verdict-chip restore-tone-${meta.tone}`}
+                                >
+                                  <VerdictShape verdict={row.verdict} />
+                                  <span>{meta.label}</span>
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-format"
+                            >
+                              {formatAudioFormat(row)}
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-cutoff"
+                            >
+                              <CutoffMeter cutoffHz={row.spectralCutoffHz} />
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-duration"
+                            >
+                              {formatDuration(row.durationSeconds)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>

@@ -472,6 +472,14 @@ describe("RestoreScreen", () => {
     expect(corruptCheckbox).not.toBeChecked();
     expect(screen.getByText("Invalid frame header at byte 0")).toBeInTheDocument();
 
+    // Zero-count verdict chips are hidden.
+    const single = renderScreen({
+      triageItems: [makeRow({ verdict: "restore" })],
+    });
+    expect(within(single.container).queryByRole("button", { name: /Looks converted/ })).not.toBeInTheDocument();
+    expect(within(single.container).queryByRole("button", { name: /Already full bandwidth/ })).not.toBeInTheDocument();
+    single.unmount();
+
     const losslessCheckbox = screen.getByRole("checkbox", {
       name: /Select d-full\.flac/,
     });
@@ -673,6 +681,33 @@ describe("RestoreScreen", () => {
 
     fireEvent.click(within(summary).getByRole("button", { name: /Skipped\s*1/ }));
     expect(screen.getByText("Output already exists")).toBeInTheDocument();
+  });
+
+  it("humanizes raw decoder probe errors and shows raw text behind Details", () => {
+    renderScreen({
+      triageItems: [
+        makeRow({
+          path: "D:\\Music\\broken.mp3",
+          verdict: "unreadable",
+          reason: "unsupported feature: core (probe): no suitable format reader found",
+        }),
+      ],
+    });
+
+    expect(screen.getByText("Unsupported or corrupt file")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/unsupported feature: core \(probe\)/i),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(
+      screen.getByText("unsupported feature: core (probe): no suitable format reader found"),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      screen.queryByText(/unsupported feature: core \(probe\)/i),
+    ).not.toBeInTheDocument();
   });
 
   it("virtualizes 5,000 rows, keeps selection on scroll, and enforces keyboard contract", async () => {

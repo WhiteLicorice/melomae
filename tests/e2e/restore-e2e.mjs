@@ -214,7 +214,10 @@ async function checkLayout(browser, label) {
     const h1 = document.querySelector("h1");
     const grid = document.querySelector(".restore-grid");
     const header = document.querySelector(".restore-grid-header");
+    const firstRow = document.querySelector(".restore-row");
     const bar = document.querySelector(".restore-bottom-bar");
+    const formatSelect = document.querySelector(".restore-bar-select");
+    const outputBtn = document.querySelector(".restore-output-folder .btn");
     const markers = [...document.querySelectorAll(".cutoff-meter-marker")].map((el) => {
       const parent = el.parentElement;
       const r = el.getBoundingClientRect();
@@ -223,17 +226,89 @@ async function checkLayout(browser, label) {
         inTrack: pr ? r.left >= pr.left - 2 && r.right <= pr.right + 2 : false,
       };
     });
+
+    const visibleHeaderCells = header
+      ? [...header.querySelectorAll("[role='columnheader']")].filter(
+          (el) => window.getComputedStyle(el).display !== "none",
+        )
+      : [];
+    const visibleRowCells = firstRow
+      ? [...firstRow.querySelectorAll("[role='gridcell']")].filter(
+          (el) => window.getComputedStyle(el).display !== "none",
+        )
+      : [];
+    const columnDrifts = visibleHeaderCells.map((hc, idx) => {
+      const rc = visibleRowCells[idx];
+      if (!rc) return { idx, leftDiff: 0, rightDiff: 0 };
+      const hr = hc.getBoundingClientRect();
+      const rr = rc.getBoundingClientRect();
+      return {
+        idx,
+        leftDiff: Math.abs(hr.left - rr.left),
+        rightDiff: Math.abs(hr.right - rr.right),
+      };
+    });
+    const maxColDriftPx = columnDrifts.reduce(
+      (max, d) => Math.max(max, d.leftDiff, d.rightDiff),
+      0,
+    );
+
+    const cutoffScale = document.querySelector(".restore-cutoff-scale");
+    const cutoffTrack = document.querySelector(".restore-cutoff-track");
+    const cutoffScaleDrift =
+      cutoffScale && cutoffTrack
+        ? {
+            scaleLeft: cutoffScale.getBoundingClientRect().left,
+            scaleRight: cutoffScale.getBoundingClientRect().right,
+            trackLeft: cutoffTrack.getBoundingClientRect().left,
+            trackRight: cutoffTrack.getBoundingClientRect().right,
+            leftDiff: Math.abs(
+              cutoffScale.getBoundingClientRect().left -
+                cutoffTrack.getBoundingClientRect().left,
+            ),
+            rightDiff: Math.abs(
+              cutoffScale.getBoundingClientRect().right -
+                cutoffTrack.getBoundingClientRect().right,
+            ),
+          }
+        : null;
+
+    const zeroCountChips = [...document.querySelectorAll(".restore-filter-chip .restore-chip-count")]
+      .filter((el) => el.textContent?.trim() === "0")
+      .map((el) => el.parentElement?.textContent?.trim() ?? "0");
+
+    const formatSelectHeight = formatSelect
+      ? formatSelect.getBoundingClientRect().height
+      : null;
+    const outputBtnHeight = outputBtn
+      ? outputBtn.getBoundingClientRect().height
+      : null;
+
+    const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
     return {
       scrollWidth: doc.scrollWidth,
       clientWidth: doc.clientWidth,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
       overflowX: doc.scrollWidth > doc.clientWidth,
       h1Text: h1?.textContent ?? null,
       hasGrid: Boolean(grid),
       headerRect: header ? header.getBoundingClientRect().toJSON() : null,
-      barRect: bar ? bar.getBoundingClientRect().toJSON() : null,
+      barRect,
+      bottomBarInView: barRect ? barRect.bottom <= window.innerHeight + 1 : true,
+      maxColDriftPx,
+      cutoffScaleDrift,
+      zeroCountChips,
+      formatSelectHeight,
+      outputBtnHeight,
+      formatSelectHeightDiff:
+        formatSelectHeight !== null && outputBtnHeight !== null
+          ? Math.abs(formatSelectHeight - outputBtnHeight)
+          : null,
       markerCount: markers.length,
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
+      tableBottom: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().bottom ?? null,
     };
   });
   if (info.overflowX) {
@@ -241,6 +316,24 @@ async function checkLayout(browser, label) {
   }
   if (!info.markersAllInTrack) {
     throw new Error(`Cutoff marker escaped track on ${label}`);
+  }
+  if (info.maxColDriftPx > 1.5) {
+    throw new Error(`Header/row column misalignment on ${label}: maxColDriftPx=${info.maxColDriftPx}`);
+  }
+  if (
+    info.cutoffScaleDrift &&
+    (info.cutoffScaleDrift.leftDiff > 1.5 || info.cutoffScaleDrift.rightDiff > 1.5)
+  ) {
+    throw new Error(`Cutoff scale/track misaligned on ${label}: ${JSON.stringify(info.cutoffScaleDrift)}`);
+  }
+  if (info.zeroCountChips.length > 0) {
+    throw new Error(`Zero-count chips visible on ${label}: ${JSON.stringify(info.zeroCountChips)}`);
+  }
+  if (info.formatSelectHeightDiff !== null && info.formatSelectHeightDiff > 1.5) {
+    throw new Error(`Format select height mismatch on ${label}: ${info.formatSelectHeight} vs ${info.outputBtnHeight}`);
+  }
+  if (info.innerWidth >= 640 && !info.bottomBarInView) {
+    throw new Error(`Bottom action bar below viewport on ${label}: bottom=${info.barRect?.bottom} innerHeight=${info.innerHeight}`);
   }
   return info;
 }
@@ -347,6 +440,17 @@ async function run() {
     });
 
     await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+    // Mark FirstRun mock setup steps complete (lane/first-run merge opens FirstRun on fresh profiles).
+    await browser.execute(() => {
+      window.localStorage.setItem(
+        "melomae:mock-setup:v1",
+        JSON.stringify({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        }),
+      );
+    });
+    await browser.refresh();
     await browser.waitUntil(
       async () => (await browser.$("#heading-restore")).isExisting(),
       { timeout: 15000 },
@@ -457,6 +561,14 @@ async function run() {
     await sleep(200);
     await saveShot(browser, "real-scan-light-1100x720.png", measurements);
 
+    // Open row Details popup on the corrupt track to verify plain summary + raw disclosure.
+    const detailsBtn = await browser.$(".restore-row-details-btn");
+    await detailsBtn.click();
+    await sleep(120);
+    await saveShot(browser, "real-scan-details-light-1100x720.png", measurements);
+    await browser.keys(["Escape"]);
+    await sleep(100);
+
     // Check Estimate ? legend open at 1100x720 and 400x300
     const helpBtn = await browser.$("button[aria-label='Help: Estimate']");
     await helpBtn.click();
@@ -513,6 +625,8 @@ async function run() {
     await saveShot(browser, "real-scan-dark-400x300.png", measurements);
 
     // Open legend in dark mode too at 400x300
+    await helpBtn.scrollIntoView({ block: "center", inline: "center" });
+    await sleep(100);
     await helpBtn.click();
     await sleep(150);
     const legend400 = await browser.execute(() => {
@@ -620,27 +734,25 @@ async function run() {
     await sleep(150);
     await saveShot(browser, "5000-long-dark-400x300.png", measurements);
 
-    // === 5. Running scan bar visual check & zero layout jump ===
+    // === 5. Running scan bar inside title row & zero layout jump ===
     await setDarkMode(browser, false);
     await browser.setWindowSize(1100, 720);
     await sleep(200);
     const tableTopBefore = await browser.execute(
       () => document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
     );
-    // Measure the fixed-height scan slot by toggling its active class in both themes
+    // Insert the exact inline scan element inside .restore-header between <h1> and actions
     // (the 4-file real fixture scan finishes faster than WebDriver captures a frame).
     const scanSlotMetrics = await browser.execute(() => {
-      const slot = document.querySelector(".restore-scan-slot");
-      if (!slot) return null;
-      const count = slot.querySelector(".restore-scan-count");
-      const fill = slot.querySelector(".progress-fill");
-      const cancel = slot.querySelector("button");
+      const header = document.querySelector(".restore-header");
+      const actions = document.querySelector(".restore-header-actions");
+      if (!header || !actions) return null;
       const beforeTop = document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
-      slot.classList.add("restore-scan-slot-active");
-      slot.setAttribute("aria-hidden", "false");
-      if (count) count.textContent = "812 / 1,204";
-      if (fill) fill.style.width = "67%";
-      if (cancel) cancel.tabIndex = 0;
+      const inline = document.createElement("div");
+      inline.className = "restore-scan-inline";
+      inline.id = "e2e-inline-scan";
+      inline.innerHTML = `<span class="restore-scan-count tabular">812 / 1,204</span><div class="progress-track restore-scan-track" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="67"><div class="progress-fill" style="width:67%"></div></div><button type="button" class="btn">Cancel</button>`;
+      header.insertBefore(inline, actions);
       const duringTop = document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
       return { beforeTop, duringTop, deltaTop: duringTop - beforeTop };
     });
@@ -650,15 +762,7 @@ async function run() {
     await sleep(150);
     await saveShot(browser, "scanning-dark-1100x720.png", measurements);
     const tableTopAfter = await browser.execute(() => {
-      const slot = document.querySelector(".restore-scan-slot");
-      const count = slot?.querySelector(".restore-scan-count");
-      const fill = slot?.querySelector(".progress-fill");
-      if (slot) {
-        slot.classList.remove("restore-scan-slot-active");
-        slot.setAttribute("aria-hidden", "true");
-      }
-      if (count) count.textContent = "";
-      if (fill) fill.style.width = "0%";
+      document.getElementById("e2e-inline-scan")?.remove();
       return document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
     });
     measurements.scanLayoutShift = {
