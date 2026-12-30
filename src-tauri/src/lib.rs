@@ -13,9 +13,9 @@ use tauri::ipc::Channel;
 use tauri::State;
 
 use bridge::{
-    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError,
-    CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView,
-    RetryAck, ScanAck, SettingsView, TriageView,
+    AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BridgeService, CommandError, CudaAck,
+    CudaView, Envelope, ErrorCode, EventSink, HistoryPageView, JobView, OutputFolderView, RetryAck,
+    ScanAck, SettingsPatch, SettingsView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -36,57 +36,69 @@ fn channel_sink(channel: Channel<Envelope>) -> Arc<dyn EventSink> {
     Arc::new(ChannelSink { channel })
 }
 
-/// Read the full app state. Runs off the main thread because the first
-/// read runs recovery and hashes the model file.
+/// Run one bridge call on a blocking thread. Every command goes through
+/// this helper. Tauri runs a command without `async` on the main thread,
+/// and the main thread must never wait for bridge work.
+async fn blocking<T>(
+    work: impl FnOnce() -> Result<T, CommandError> + Send + 'static,
+) -> Result<T, CommandError>
+where
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| CommandError::new(ErrorCode::Internal, format!("task failed: {error}")))?
+}
+
+/// Read the full app state. The first read runs recovery and hashes the
+/// model file, so it runs on a blocking thread like every command.
 #[tauri::command]
 async fn get_app_state(state: State<'_, AppBridge>) -> Result<AppStateView, CommandError> {
     let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.get_app_state())
-        .await
-        .map_err(|error| {
-            CommandError::new(
-                ErrorCode::Internal,
-                format!("state task failed: {error}"),
-            )
-        })?
+    blocking(move || service.get_app_state()).await
 }
 
 /// Every job row in insertion order.
 #[tauri::command]
-fn list_jobs(state: State<'_, AppBridge>) -> Result<Vec<JobView>, CommandError> {
-    state.0.list_jobs()
+async fn list_jobs(state: State<'_, AppBridge>) -> Result<Vec<JobView>, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.list_jobs()).await
 }
 
 /// Every triage row in insertion order.
 #[tauri::command]
-fn list_triage_items(state: State<'_, AppBridge>) -> Result<Vec<TriageView>, CommandError> {
-    state.0.list_triage_items()
+async fn list_triage_items(state: State<'_, AppBridge>) -> Result<Vec<TriageView>, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.list_triage_items()).await
 }
 
 /// One newest-first history page.
 #[tauri::command]
-fn list_history(
+async fn list_history(
     state: State<'_, AppBridge>,
     limit: i64,
     offset: i64,
 ) -> Result<HistoryPageView, CommandError> {
-    state.0.list_history(limit, offset)
+    let service = state.0.clone();
+    blocking(move || service.list_history(limit, offset)).await
 }
 
 /// Read the saved settings with defaults.
 #[tauri::command]
-fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, CommandError> {
-    state.0.get_settings()
+async fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.get_settings()).await
 }
 
-/// Write settings from a JSON object. Unknown keys and bad values fail
+/// Write settings from the typed patch. Unknown keys and bad values fail
 /// with a typed `invalid_settings` error in the bridge.
 #[tauri::command]
-fn set_settings(
+async fn set_settings(
     state: State<'_, AppBridge>,
-    patch: serde_json::Map<String, serde_json::Value>,
+    patch: SettingsPatch,
 ) -> Result<SettingsView, CommandError> {
-    state.0.set_settings(&patch)
+    let service = state.0.clone();
+    blocking(move || service.set_settings_patch(&patch)).await
 }
 
 /// Check one output folder without saving it.
@@ -96,184 +108,182 @@ async fn validate_output_folder(
     path: String,
 ) -> Result<OutputFolderView, CommandError> {
     let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.validate_output_folder(&path))
-        .await
-        .map_err(|error| {
-            CommandError::new(
-                ErrorCode::Internal,
-                format!("folder check task failed: {error}"),
-            )
-        })?
+    blocking(move || service.validate_output_folder(&path)).await
 }
 
 /// Start a triage scan on a worker thread. Progress arrives on the Channel.
 #[tauri::command]
-fn start_scan(
+async fn start_scan(
     state: State<'_, AppBridge>,
     roots: Vec<String>,
     on_event: Channel<Envelope>,
 ) -> Result<ScanAck, CommandError> {
     let service = state.0.clone();
-    service.start_scan(roots, channel_sink(on_event))
+    blocking(move || service.start_scan(roots, channel_sink(on_event))).await
 }
 
 /// Cancel the running scan.
 #[tauri::command]
-fn cancel_scan(state: State<'_, AppBridge>) -> Result<(), CommandError> {
-    state.0.cancel_scan()
+async fn cancel_scan(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.cancel_scan()).await
 }
 
 /// Attach a new Channel to the running scan after a page reload. Returns
 /// the running attempt ID, or null when no scan runs.
 #[tauri::command]
-fn attach_scan(
+async fn attach_scan(
     state: State<'_, AppBridge>,
     on_event: Channel<Envelope>,
 ) -> Result<Option<i64>, CommandError> {
-    state.0.attach_scan(channel_sink(on_event))
+    let service = state.0.clone();
+    blocking(move || service.attach_scan(channel_sink(on_event))).await
 }
 
-/// Plan a batch with no job row written. Runs off the main thread because
-/// planning resolves path spellings on disk.
+/// Plan a batch with no job row written. Planning resolves path
+/// spellings on disk, so it runs on a blocking thread.
 #[tauri::command]
 async fn preview_batch(
     state: State<'_, AppBridge>,
     items: Vec<BatchItemInput>,
 ) -> Result<BatchPreviewView, CommandError> {
     let service = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || service.preview_batch(&items))
-        .await
-        .map_err(|error| {
-            CommandError::new(
-                ErrorCode::Internal,
-                format!("preview task failed: {error}"),
-            )
-        })?
+    blocking(move || service.preview_batch(&items)).await
 }
 
 /// Start a batch on a worker thread. One batch runs at a time. Progress
 /// arrives on the Channel.
 #[tauri::command]
-fn start_batch(
+async fn start_batch(
     state: State<'_, AppBridge>,
     items: Vec<BatchItemInput>,
     on_event: Channel<Envelope>,
 ) -> Result<BatchAck, CommandError> {
     let service = state.0.clone();
-    service.start_batch(items, channel_sink(on_event))
+    blocking(move || service.start_batch(items, channel_sink(on_event))).await
 }
 
 /// Resume the pending (queued) jobs.
 #[tauri::command]
-fn resume_batch(
+async fn resume_batch(
     state: State<'_, AppBridge>,
     on_event: Channel<Envelope>,
 ) -> Result<BatchAck, CommandError> {
     let service = state.0.clone();
-    service.resume_batch(channel_sink(on_event))
+    blocking(move || service.resume_batch(channel_sink(on_event))).await
 }
 
 /// Retry one failed or cancelled job as a new job row.
 #[tauri::command]
-fn retry_job(
+async fn retry_job(
     state: State<'_, AppBridge>,
     job_id: i64,
     on_event: Channel<Envelope>,
 ) -> Result<RetryAck, CommandError> {
     let service = state.0.clone();
-    service.retry_job(job_id, channel_sink(on_event))
+    blocking(move || service.retry_job(job_id, channel_sink(on_event))).await
 }
 
 /// Cancel one running job.
 #[tauri::command]
-fn cancel_job(state: State<'_, AppBridge>, job_id: i64) -> Result<(), CommandError> {
-    state.0.cancel_job(job_id)
+async fn cancel_job(state: State<'_, AppBridge>, job_id: i64) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.cancel_job(job_id)).await
 }
 
 /// Cancel the whole running batch.
 #[tauri::command]
-fn cancel_batch(state: State<'_, AppBridge>) -> Result<(), CommandError> {
-    state.0.cancel_batch()
+async fn cancel_batch(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.cancel_batch()).await
 }
 
 /// Attach a new Channel to the running batch after a page reload.
 #[tauri::command]
-fn attach_batch(
+async fn attach_batch(
     state: State<'_, AppBridge>,
     on_event: Channel<Envelope>,
 ) -> Result<Option<i64>, CommandError> {
-    state.0.attach_batch(channel_sink(on_event))
+    let service = state.0.clone();
+    blocking(move || service.attach_batch(channel_sink(on_event))).await
 }
 
 /// Read the CUDA consent, agreements, and installed state.
 #[tauri::command]
-fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, CommandError> {
-    state.0.get_cuda_state()
+async fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.get_cuda_state()).await
 }
 
 /// Record the CUDA consent choice. Decline means the CPU.
 #[tauri::command]
-fn set_cuda_consent(
+async fn set_cuda_consent(
     state: State<'_, AppBridge>,
     accepted: bool,
 ) -> Result<CudaView, CommandError> {
-    state.0.set_cuda_consent(accepted)
+    let service = state.0.clone();
+    blocking(move || service.set_cuda_consent(accepted)).await
 }
 
 /// Start the CUDA download on a worker thread. No download starts before
 /// the stored acceptance.
 #[tauri::command]
-fn start_cuda_download(
+async fn start_cuda_download(
     state: State<'_, AppBridge>,
     on_event: Channel<Envelope>,
 ) -> Result<CudaAck, CommandError> {
     let service = state.0.clone();
-    service.start_cuda_download(channel_sink(on_event))
+    blocking(move || service.start_cuda_download(channel_sink(on_event))).await
 }
 
 /// Cancel the running CUDA download.
 #[tauri::command]
-fn cancel_cuda_download(state: State<'_, AppBridge>) -> Result<(), CommandError> {
-    state.0.cancel_cuda_download()
+async fn cancel_cuda_download(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.cancel_cuda_download()).await
 }
 
 /// Attach a new Channel to the running download after a page reload.
 #[tauri::command]
-fn attach_cuda_download(
+async fn attach_cuda_download(
     state: State<'_, AppBridge>,
     on_event: Channel<Envelope>,
 ) -> Result<Option<i64>, CommandError> {
-    state.0.attach_cuda_download(channel_sink(on_event))
+    let service = state.0.clone();
+    blocking(move || service.attach_cuda_download(channel_sink(on_event))).await
 }
 
 /// The Specta builder with every command. The export binary and the app
 /// share this one list, so the generated bindings cannot drift from the
 /// registered handler.
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
-    tauri_specta::Builder::<R>::new().dangerously_cast_bigints_to_number().commands(tauri_specta::collect_commands![
-        get_app_state,
-        list_jobs,
-        list_triage_items,
-        list_history,
-        get_settings,
-        set_settings,
-        validate_output_folder,
-        start_scan,
-        cancel_scan,
-        attach_scan,
-        preview_batch,
-        start_batch,
-        resume_batch,
-        retry_job,
-        cancel_job,
-        cancel_batch,
-        attach_batch,
-        get_cuda_state,
-        set_cuda_consent,
-        start_cuda_download,
-        cancel_cuda_download,
-        attach_cuda_download
-    ])
+    tauri_specta::Builder::<R>::new()
+        .dangerously_cast_bigints_to_number()
+        .disable_serde_phases()
+        .commands(tauri_specta::collect_commands![
+            get_app_state,
+            list_jobs,
+            list_triage_items,
+            list_history,
+            get_settings,
+            set_settings,
+            validate_output_folder,
+            start_scan,
+            cancel_scan,
+            attach_scan,
+            preview_batch,
+            start_batch,
+            resume_batch,
+            retry_job,
+            cancel_job,
+            cancel_batch,
+            attach_batch,
+            get_cuda_state,
+            set_cuda_consent,
+            start_cuda_download,
+            cancel_cuda_download,
+            attach_cuda_download
+        ])
 }
 
 /// The TypeScript export settings. Integers export as JavaScript numbers
@@ -305,9 +315,8 @@ pub fn run() {
                 .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
                 .unwrap_or_default();
             let service = Arc::new(
-                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir).map_err(
-                    |error| -> Box<dyn std::error::Error> { Box::new(error) },
-                )?,
+                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir)
+                    .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
             );
             app.manage(AppBridge(service.clone()));
             std::thread::spawn(move || {
@@ -341,9 +350,7 @@ mod tests {
         root
     }
 
-    fn mock_app_with_service(
-        label: &str,
-    ) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+    fn mock_app_with_service(label: &str) -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
         let root = temp_root(label);
         let exe_dir = root.join("exe");
         std::fs::create_dir_all(&exe_dir).expect("exe dir");
@@ -379,20 +386,21 @@ mod tests {
 
     #[test]
     fn mock_runtime_returns_typed_settings_and_a_typed_error() {
-        use tauri::Manager;
         let (app, root) = mock_app_with_service("invoke");
-        let webview =
-            tauri::WebviewWindowBuilder::new(&app, "main", Default::default()).build().unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
 
         tauri::test::assert_ipc_response(
             &webview,
             invoke_request("get_settings", serde_json::Value::Null),
             Ok(bridge::SettingsView {
                 output_folder: None,
-                output_format: "flac".to_string(),
+                output_format: bridge::OutputFormatView::Flac,
                 restore_default: true,
-                device: "auto".to_string(),
+                device: bridge::DeviceSetting::Auto,
                 volume_matching: true,
+                invalid_keys: Vec::new(),
             }),
         );
 
@@ -428,11 +436,11 @@ mod tests {
             Ok(())
         });
         let state: State<'_, AppBridge> = app.state();
-        let ack = start_scan(
+        let ack = tauri::async_runtime::block_on(start_scan(
             state,
             vec![empty_dir.to_string_lossy().into_owned()],
             channel,
-        )
+        ))
         .expect("scan starts through the command");
         assert!(ack.attempt_id >= 1);
 
@@ -452,7 +460,76 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        assert!(saw_finished, "scanFinished event must arrive on the Channel");
+        assert!(
+            saw_finished,
+            "scanFinished event must arrive on the Channel"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mock_settings_command_answers_while_recovery_is_held() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = temp_root("held-recovery-ipc");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let blocked_once = Arc::new(AtomicBool::new(false));
+        service.set_recovery_seam_for_test(Arc::new(move || {
+            if blocked_once.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            let _ = entered_tx.send(());
+            if let Ok(rx) = release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+        }));
+        let app = tauri::test::mock_builder()
+            .manage(AppBridge(service.clone()))
+            .invoke_handler(specta_builder::<tauri::test::MockRuntime>().invoke_handler())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let recovery_service = service.clone();
+        let recovery_thread = std::thread::spawn(move || recovery_service.ensure_recovery());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recovery seam is held");
+
+        let (done_tx, done_rx) = mpsc::channel::<serde_json::Value>();
+        let ipc_thread = std::thread::spawn(move || {
+            let response = tauri::test::get_ipc_response(
+                &webview,
+                invoke_request("get_settings", serde_json::Value::Null),
+            );
+            let value = match response {
+                Ok(tauri::ipc::InvokeResponseBody::Json(text)) => {
+                    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+                }
+                _ => serde_json::Value::Null,
+            };
+            let _ = done_tx.send(value);
+        });
+        let value = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get_settings answers while recovery is held");
+        assert_eq!(value["outputFormat"], "flac");
+        let _ = release_tx.send(());
+        recovery_thread
+            .join()
+            .expect("recovery thread")
+            .expect("recovery finishes");
+        ipc_thread.join().expect("ipc thread");
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }

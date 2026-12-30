@@ -17,13 +17,14 @@ const readyState = {
   recovery: null,
   recoveryPending: false,
   pendingJobs: [],
-  running: null,
+  running: [],
   settings: {
     outputFolder: null,
     outputFormat: "flac",
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
+    invalidKeys: [],
   },
   device: { configured: "auto", gpuAvailable: false },
   model: {

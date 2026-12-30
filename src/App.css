@@ -243,6 +243,10 @@ textarea {
   border-color: var(--color-danger);
 }
 
+.warn-banner {
+  border-color: var(--color-warn);
+}
+
 .error-actions {
   display: flex;
   gap: var(--space-sm);
@@ -354,6 +358,69 @@ textarea {
 .progress-fill {
   height: 100%;
   background-color: var(--color-progress-fill);
+}
+
+/* Shared tooltip */
+
+.label-with-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+}
+
+.help-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.help-tip-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--color-control-edge);
+  background-color: var(--color-surface);
+  color: var(--color-ink-muted);
+  font-size: var(--text-label-size);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+}
+
+.help-tip-trigger::after {
+  content: "";
+  position: absolute;
+  top: -12px;
+  bottom: -12px;
+  left: -12px;
+  right: -12px;
+}
+
+.help-tip-trigger:hover,
+.help-tip-trigger[aria-expanded="true"] {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+
+.help-tip-popup {
+  position: fixed;
+  z-index: 200;
+  max-width: min(260px, calc(100vw - 16px));
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-control-edge);
+  background-color: var(--color-surface);
+  color: var(--color-ink);
+  font-size: var(--text-body-size);
+  font-weight: var(--text-body-weight);
+  line-height: var(--text-body-line);
 }
 
 /* Settings screen */
@@ -474,6 +541,10 @@ textarea {
 
 .status-chip-danger {
   color: var(--color-danger);
+}
+
+.status-chip-warn {
+  color: var(--color-warn);
 }
 
 .status-chip-muted {

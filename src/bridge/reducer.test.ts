@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { Envelope_Serialize } from "../bindings";
+import type { Envelope } from "../bindings";
 import {
   applyEnvelope,
   applySnapshot,
   createBridgeState,
 } from "./reducer";
 
-type TestEnvelope = Envelope_Serialize;
+type TestEnvelope = Envelope;
 
 function batchEvent(
   jobId: number,
@@ -18,6 +18,7 @@ function batchEvent(
 ): TestEnvelope {
   return {
     jobId,
+    runKind: "batch",
     attemptId,
     seq,
     stage,
@@ -39,6 +40,7 @@ function batchEvent(
 function scanEvent(attemptId: number, seq: number): TestEnvelope {
   return {
     jobId: null,
+    runKind: "scan",
     attemptId,
     seq,
     stage: "scanning",
@@ -101,6 +103,36 @@ describe("bridge reducer", () => {
     expect(reset.streams).toEqual({});
     const restarted = applyEnvelope(reset, batchEvent(9, 1, 1, 0));
     expect(latestChunk(restarted, 9)).toBe(0);
+  });
+
+  it("starts the stage map fresh on a new attempt", () => {
+    let state = createBridgeState();
+    state = applyEnvelope(state, batchEvent(9, 1, 1, 1, "restoring"));
+    state = applyEnvelope(state, batchEvent(9, 1, 2, 2, "encoding"));
+    state = applyEnvelope(state, batchEvent(9, 2, 1, 0, "restoring"));
+    const stream = state.streams["batch:9"];
+    expect(stream?.latestByStage["restoring"]?.seq).toBe(1);
+    expect(stream?.latestByStage["encoding"]).toBeUndefined();
+  });
+
+  it("routes a failed event by its run kind", () => {
+    let state = createBridgeState();
+    state = applyEnvelope(state, batchEvent(9, 7, 1, 1));
+    const failed = {
+      jobId: null,
+      runKind: "batch",
+      attemptId: 7,
+      seq: 2,
+      stage: "failed",
+      payload: {
+        kind: "failed",
+        error: { code: "worker_failed", message: "Stopped.", detail: "raw" },
+      },
+    } as unknown as TestEnvelope;
+    state = applyEnvelope(state, failed);
+    expect(state.streams["batch:null"]?.latest?.stage).toBe("failed");
+    expect(state.streams["batch:9"]?.latest?.stage).toBe("restoring");
+    expect(state.streams["scan"]).toBeUndefined();
   });
 
   it("keeps the last event of each stage for the stream", () => {

@@ -1,0 +1,226 @@
+//! Settings read, write, and validation (ticket 18).
+
+use super::types::{
+    CommandError, DeviceSetting, ErrorCode, OutputFolderView, OutputFormatView, SettingsPatch,
+    SettingsView,
+};
+use super::{check_output_folder, parse_bridge_path, BridgeService};
+
+const SETTING_OUTPUT_FOLDER: &str = "output_folder";
+const SETTING_OUTPUT_FORMAT: &str = "output_format";
+const SETTING_RESTORE_DEFAULT: &str = "restore_default";
+const SETTING_DEVICE: &str = "device";
+const SETTING_VOLUME_MATCHING: &str = "volume_matching";
+
+fn parse_stored_flag(
+    stored: &Option<String>,
+    key: &str,
+    default: bool,
+    invalid_keys: &mut Vec<String>,
+) -> bool {
+    match stored.as_deref() {
+        None => default,
+        Some("true") => true,
+        Some("false") => false,
+        Some(_) => {
+            invalid_keys.push(key.to_string());
+            default
+        }
+    }
+}
+
+impl BridgeService {
+    fn read_settings_raw(&self) -> Result<Vec<Option<String>>, CommandError> {
+        let keys = [
+            SETTING_OUTPUT_FOLDER,
+            SETTING_OUTPUT_FORMAT,
+            SETTING_RESTORE_DEFAULT,
+            SETTING_DEVICE,
+            SETTING_VOLUME_MATCHING,
+        ];
+        self.store_retry(|store| {
+            let mut values = Vec::with_capacity(keys.len());
+            for key in keys {
+                values.push(store.setting(key)?);
+            }
+            Ok(values)
+        })
+    }
+
+    /// Read the saved settings with task 19 defaults filled in. A stored
+    /// word outside its set falls back to the default for that key and
+    /// names the key in `invalid_keys`. One bad key never blocks the app.
+    pub fn get_settings(&self) -> Result<SettingsView, CommandError> {
+        let values = self.read_settings_raw()?;
+        let mut invalid_keys: Vec<String> = Vec::new();
+        let output_folder = values[0].clone().filter(|text| !text.is_empty());
+        let output_format = match values[1].as_deref() {
+            None => OutputFormatView::Flac,
+            Some("wav") => OutputFormatView::Wav,
+            Some("opus") => OutputFormatView::Opus,
+            Some("flac") => OutputFormatView::Flac,
+            Some(_) => {
+                invalid_keys.push(SETTING_OUTPUT_FORMAT.to_string());
+                OutputFormatView::Flac
+            }
+        };
+        let restore_default =
+            parse_stored_flag(&values[2], SETTING_RESTORE_DEFAULT, true, &mut invalid_keys);
+        let device = match values[3].as_deref() {
+            None => DeviceSetting::Auto,
+            Some("cpu") => DeviceSetting::Cpu,
+            Some("gpu") => DeviceSetting::Gpu,
+            Some("auto") => DeviceSetting::Auto,
+            Some(_) => {
+                invalid_keys.push(SETTING_DEVICE.to_string());
+                DeviceSetting::Auto
+            }
+        };
+        let volume_matching =
+            parse_stored_flag(&values[4], SETTING_VOLUME_MATCHING, true, &mut invalid_keys);
+        Ok(SettingsView {
+            output_folder,
+            output_format,
+            restore_default,
+            device,
+            volume_matching,
+            invalid_keys,
+        })
+    }
+
+    /// Write settings from the typed patch. Unknown keys captured in
+    /// `extra` fail with `invalid_settings` before any write. The typed
+    /// fields then go through the same validation as the map form.
+    pub fn set_settings_patch(&self, patch: &SettingsPatch) -> Result<SettingsView, CommandError> {
+        let mut map = serde_json::Map::new();
+        if let Some(value) = &patch.output_folder {
+            map.insert(
+                SETTING_OUTPUT_FOLDER.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = &patch.output_format {
+            map.insert(
+                SETTING_OUTPUT_FORMAT.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = patch.restore_default {
+            map.insert(
+                SETTING_RESTORE_DEFAULT.to_string(),
+                serde_json::Value::Bool(value),
+            );
+        }
+        if let Some(value) = &patch.device {
+            map.insert(
+                SETTING_DEVICE.to_string(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        if let Some(value) = patch.volume_matching {
+            map.insert(
+                SETTING_VOLUME_MATCHING.to_string(),
+                serde_json::Value::Bool(value),
+            );
+        }
+        for (key, value) in &patch.extra {
+            map.insert(key.clone(), value.clone());
+        }
+        self.set_settings(&map)
+    }
+
+    /// Write settings. Every key and value is validated before any write.
+    /// An unknown key or a bad value fails with `invalid_settings` and
+    /// writes nothing. Valid writes commit per key through the store.
+    /// A crash between two keys leaves the earlier keys applied and the
+    /// rest at their old values. Keys are independent and defaults fill
+    /// gaps, so the settings stay consistent.
+    pub fn set_settings(
+        &self,
+        patch: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<SettingsView, CommandError> {
+        let mut writes: Vec<(&'static str, String)> = Vec::new();
+        for (key, value) in patch {
+            match key.as_str() {
+                SETTING_OUTPUT_FOLDER => {
+                    let text = value.as_str().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "output_folder must be a path string",
+                        )
+                    })?;
+                    if !text.is_empty() {
+                        parse_bridge_path(text)?;
+                    }
+                    writes.push((SETTING_OUTPUT_FOLDER, text.to_string()));
+                }
+                SETTING_OUTPUT_FORMAT => {
+                    let word = value.as_str().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "output_format must be flac, wav, or opus",
+                        )
+                    })?;
+                    if !matches!(word, "flac" | "wav" | "opus") {
+                        return Err(CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            format!("output_format `{word}` is not flac, wav, or opus"),
+                        ));
+                    }
+                    writes.push((SETTING_OUTPUT_FORMAT, word.to_string()));
+                }
+                SETTING_RESTORE_DEFAULT => {
+                    let flag = value.as_bool().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "restore_default must be true or false",
+                        )
+                    })?;
+                    writes.push((SETTING_RESTORE_DEFAULT, flag.to_string()));
+                }
+                SETTING_DEVICE => {
+                    let word = value.as_str().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "device must be auto, cpu, or gpu",
+                        )
+                    })?;
+                    if !matches!(word, "auto" | "cpu" | "gpu") {
+                        return Err(CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            format!("device `{word}` is not auto, cpu, or gpu"),
+                        ));
+                    }
+                    writes.push((SETTING_DEVICE, word.to_string()));
+                }
+                SETTING_VOLUME_MATCHING => {
+                    let flag = value.as_bool().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "volume_matching must be true or false",
+                        )
+                    })?;
+                    writes.push((SETTING_VOLUME_MATCHING, flag.to_string()));
+                }
+                other => {
+                    return Err(CommandError::new(
+                        ErrorCode::InvalidSettings,
+                        format!("unknown setting `{other}`"),
+                    ));
+                }
+            }
+        }
+        for (key, value) in writes {
+            self.store_retry(|store| store.set_setting(key, &value))?;
+        }
+        self.get_settings()
+    }
+
+    /// Check one output folder text. The folder text round-trips unchanged.
+    pub fn validate_output_folder(&self, text: &str) -> Result<OutputFolderView, CommandError> {
+        let path = parse_bridge_path(text)?;
+        let mut view = check_output_folder(&path)?;
+        view.path = text.to_string();
+        Ok(view)
+    }
+}

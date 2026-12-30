@@ -318,6 +318,19 @@ marker.
 - **Alignment:** beside a primary button, the 8 px track centers on the
   button height.
 
+### Tooltips
+
+- **Trigger:** a circled `?` button (`20 px` drawn diameter, `44 px` hit area)
+  beside a label. It uses `surface`, a 1 px `control-edge` outline, and
+  `ink-muted` text, turning `accent` on hover or open.
+- **Popup:** `surface` fill, 1 px `control-edge` outline, 4 px radius (`sm`),
+  `body` type, `ink` text, `max-width: 260 px` (or viewport minus 16 px).
+- **Position:** fixed, 6 px below the trigger (flipped above near the bottom
+  edge), clamped 8 px inside the window on every side.
+- **States:** opens on hover, keyboard focus, or click/tap. `Esc`, blur, or
+  an outside click closes it. Linked to its control with `aria-describedby`.
+- **Focus:** a 2 px `focus` ring with a 2 px offset on the trigger button.
+
 ### Motion
 
 Motion is short and quiet. The A/B switch in the compare player has no
@@ -331,6 +344,20 @@ crossfade, because the comparison must land on the same sample (SRS §10.2).
 transform is removed. Opacity and color changes stay, because they carry the
 state and they do not move. No component is exempt.
 
+## Text and Tooltips
+
+Keep screens free of explanatory prose. No subtitle sits under a page title,
+no hint paragraph sits under a setting, and no sentence repeats its label.
+Communicate state and meaning through labels, grouping, values, icons with
+labels, color-plus-shape states, and data-bearing bars.
+
+Only these text kinds stay visible: labels, values, units, status words,
+results, errors (what happened and what to do), one short status line in an
+empty state, confirm-dialog consequences, and legal or safety text. When a
+control still needs words, put one circled `?` tooltip beside its label with
+one or two short sentences. If most rows on a screen need a `?`, redesign the
+screen instead of adding tooltips.
+
 ## Do's and Don'ts
 
 ### Do:
@@ -342,6 +369,8 @@ state and they do not move. No component is exempt.
 - **Do** keep a focus ring at 2 px with a 2 px offset on every control.
 - **Do** keep motion at 80 ms for hover and press and 140 ms for a panel.
 - **Do** mark the restored side with the words "Generated detail".
+- **Do** put needed control explanations behind a shared `?` tooltip linked
+  with `aria-describedby`.
 
 ### Don't:
 
@@ -353,3 +382,5 @@ state and they do not move. No component is exempt.
 - **Don't** show a state in color alone.
 - **Don't** animate a transform when the OS asks for reduced motion.
 - **Don't** bundle a font file or request one from a network.
+- **Don't** show explanatory subtitles or hint paragraphs under titles or
+  settings.

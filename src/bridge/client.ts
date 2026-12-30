@@ -1,23 +1,19 @@
 import { Channel } from "@tauri-apps/api/core";
 
-import {
-  commands,
-  type AppStateView_Serialize,
-  type Envelope_Serialize,
-} from "../bindings";
+import { commands, type AppStateView, type Envelope } from "../bindings";
 
-export type { AppStateView_Serialize, Envelope_Serialize };
+export type { AppStateView, Envelope };
 
 /** Load the full app state. A reload calls this again and loses no batch. */
-export function loadAppState(): Promise<AppStateView_Serialize> {
+export function loadAppState(): Promise<AppStateView> {
   return commands.getAppState();
 }
 
 /** Make one Tauri Channel that forwards every envelope to the handler. */
 export function makeEventChannel(
-  onEvent: (event: Envelope_Serialize) => void,
-): Channel<Envelope_Serialize> {
-  const channel = new Channel<Envelope_Serialize>();
+  onEvent: (event: Envelope) => void,
+): Channel<Envelope> {
+  const channel = new Channel<Envelope>();
   channel.onmessage = onEvent;
   return channel;
 }
@@ -28,7 +24,7 @@ export function makeEventChannel(
  * Returns the running attempt IDs it attached to.
  */
 export async function attachAll(
-  onEvent: (event: Envelope_Serialize) => void,
+  onEvent: (event: Envelope) => void,
 ): Promise<number[]> {
   const attempts: number[] = [];
   const batch = await commands.attachBatch(makeEventChannel(onEvent));

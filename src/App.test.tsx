@@ -1,4 +1,11 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
@@ -17,13 +24,14 @@ const readyState = {
   recovery: null,
   recoveryPending: false,
   pendingJobs: [],
-  running: null,
+  running: [],
   settings: {
     outputFolder: null,
     outputFormat: "flac",
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
+    invalidKeys: [],
   },
   device: { configured: "auto", gpuAvailable: false },
   model: {
@@ -91,5 +99,70 @@ describe("App", () => {
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
     expect(screen.getByText(/not ready yet/i)).toBeInTheDocument();
+  });
+
+  it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {
+    const stateWithInvalidKey = {
+      ...readyState,
+      settings: {
+        ...readyState.settings,
+        invalidKeys: ["output_format"],
+      },
+    };
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(stateWithInvalidKey);
+      }
+      if (command === "validate_output_folder") {
+        return Promise.resolve({ path: "D:\\Music\\Out", ok: true });
+      }
+      if (command === "set_settings") {
+        const patch = (args as { patch: Record<string, unknown> }).patch;
+        return Promise.resolve({
+          ...readyState.settings,
+          ...patch,
+          invalidKeys: [],
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App />);
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+
+    const warning = await screen.findByText(/Defaults active:/i);
+    expect(warning).toBeInTheDocument();
+    expect(warning).toHaveTextContent(/Output format/);
+
+    fireEvent.change(screen.getByLabelText("Output format"), {
+      target: { value: "opus" },
+    });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "set_settings",
+        { patch: { outputFormat: "opus" } },
+        undefined,
+      );
+    });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(screen.queryByText(/Defaults active:/i)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Default output folder"), {
+      target: { value: "D:\\Music\\Out" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "validate_output_folder",
+        { path: "D:\\Music\\Out" },
+        undefined,
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        "set_settings",
+        { patch: { outputFolder: "D:\\Music\\Out" } },
+        undefined,
+      );
+    });
   });
 });

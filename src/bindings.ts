@@ -7,67 +7,67 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 /** Commands */
 export const commands = {
 	/**
-	 * Read the full app state. Runs off the main thread because the first
-	 * read runs recovery and hashes the model file.
+	 * Read the full app state. The first read runs recovery and hashes the
+	 * model file, so it runs on a blocking thread like every command.
 	 */
-	getAppState: (options?: InvokeOptions) => __TAURI_INVOKE<AppStateView_Serialize>("get_app_state", undefined, options),
+	getAppState: (options?: InvokeOptions) => __TAURI_INVOKE<AppStateView>("get_app_state", undefined, options),
 	/** Every job row in insertion order. */
-	listJobs: (options?: InvokeOptions) => __TAURI_INVOKE<JobView_Serialize[]>("list_jobs", undefined, options),
+	listJobs: (options?: InvokeOptions) => __TAURI_INVOKE<JobView[]>("list_jobs", undefined, options),
 	/** Every triage row in insertion order. */
-	listTriageItems: (options?: InvokeOptions) => __TAURI_INVOKE<TriageView_Serialize[]>("list_triage_items", undefined, options),
+	listTriageItems: (options?: InvokeOptions) => __TAURI_INVOKE<TriageView[]>("list_triage_items", undefined, options),
 	/** One newest-first history page. */
-	listHistory: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryPageView_Serialize>("list_history", { limit, offset }, options),
+	listHistory: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryPageView>("list_history", { limit, offset }, options),
 	/** Read the saved settings with defaults. */
-	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<SettingsView_Serialize>("get_settings", undefined, options),
+	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<SettingsView>("get_settings", undefined, options),
 	/**
-	 * Write settings from a JSON object. Unknown keys and bad values fail
+	 * Write settings from the typed patch. Unknown keys and bad values fail
 	 * with a typed `invalid_settings` error in the bridge.
 	 */
-	setSettings: (patch: { [key in string]: Value }, options?: InvokeOptions) => __TAURI_INVOKE<SettingsView_Serialize>("set_settings", { patch }, options),
+	setSettings: (patch: SettingsPatch, options?: InvokeOptions) => __TAURI_INVOKE<SettingsView>("set_settings", { patch }, options),
 	/** Check one output folder without saving it. */
 	validateOutputFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<OutputFolderView>("validate_output_folder", { path }, options),
 	/** Start a triage scan on a worker thread. Progress arrives on the Channel. */
-	startScan: (roots: string[], onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<ScanAck>("start_scan", { roots, onEvent }, options),
+	startScan: (roots: string[], onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<ScanAck>("start_scan", { roots, onEvent }, options),
 	/** Cancel the running scan. */
 	cancelScan: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_scan", undefined, options),
 	/**
 	 * Attach a new Channel to the running scan after a page reload. Returns
 	 * the running attempt ID, or null when no scan runs.
 	 */
-	attachScan: (onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_scan", { onEvent }, options),
+	attachScan: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_scan", { onEvent }, options),
 	/**
-	 * Plan a batch with no job row written. Runs off the main thread because
-	 * planning resolves path spellings on disk.
+	 * Plan a batch with no job row written. Planning resolves path
+	 * spellings on disk, so it runs on a blocking thread.
 	 */
 	previewBatch: (items: BatchItemInput[], options?: InvokeOptions) => __TAURI_INVOKE<BatchPreviewView>("preview_batch", { items }, options),
 	/**
 	 * Start a batch on a worker thread. One batch runs at a time. Progress
 	 * arrives on the Channel.
 	 */
-	startBatch: (items: BatchItemInput[], onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<BatchAck>("start_batch", { items, onEvent }, options),
+	startBatch: (items: BatchItemInput[], onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<BatchAck>("start_batch", { items, onEvent }, options),
 	/** Resume the pending (queued) jobs. */
-	resumeBatch: (onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<BatchAck>("resume_batch", { onEvent }, options),
+	resumeBatch: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<BatchAck>("resume_batch", { onEvent }, options),
 	/** Retry one failed or cancelled job as a new job row. */
-	retryJob: (jobId: number, onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<RetryAck>("retry_job", { jobId, onEvent }, options),
+	retryJob: (jobId: number, onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<RetryAck>("retry_job", { jobId, onEvent }, options),
 	/** Cancel one running job. */
 	cancelJob: (jobId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_job", { jobId }, options),
 	/** Cancel the whole running batch. */
 	cancelBatch: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_batch", undefined, options),
 	/** Attach a new Channel to the running batch after a page reload. */
-	attachBatch: (onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_batch", { onEvent }, options),
+	attachBatch: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_batch", { onEvent }, options),
 	/** Read the CUDA consent, agreements, and installed state. */
-	getCudaState: (options?: InvokeOptions) => __TAURI_INVOKE<CudaView_Serialize>("get_cuda_state", undefined, options),
+	getCudaState: (options?: InvokeOptions) => __TAURI_INVOKE<CudaView>("get_cuda_state", undefined, options),
 	/** Record the CUDA consent choice. Decline means the CPU. */
-	setCudaConsent: (accepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CudaView_Serialize>("set_cuda_consent", { accepted }, options),
+	setCudaConsent: (accepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CudaView>("set_cuda_consent", { accepted }, options),
 	/**
 	 * Start the CUDA download on a worker thread. No download starts before
 	 * the stored acceptance.
 	 */
-	startCudaDownload: (onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<CudaAck>("start_cuda_download", { onEvent }, options),
+	startCudaDownload: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<CudaAck>("start_cuda_download", { onEvent }, options),
 	/** Cancel the running CUDA download. */
 	cancelCudaDownload: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_cuda_download", undefined, options),
 	/** Attach a new Channel to the running download after a page reload. */
-	attachCudaDownload: (onEvent: Channel<Envelope_Serialize>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_cuda_download", { onEvent }, options),
+	attachCudaDownload: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_cuda_download", { onEvent }, options),
 };
 
 /** Built-in Tauri events */
@@ -112,14 +112,7 @@ export const tauriEvents = {
  *  running batch. A changed `process_start_id` means a restarted core, so
  *  the page resets its reducer state.
  */
-export type AppStateView = AppStateView_Serialize | AppStateView_Deserialize;
-
-/**
- *  The full app state at the start. A reload reads this again and loses no
- *  running batch. A changed `process_start_id` means a restarted core, so
- *  the page resets its reducer state.
- */
-export type AppStateView_Deserialize = {
+export type AppStateView = {
 	/**  A random ID minted at process start. It fits a JavaScript number. */
 	processStartId: number,
 	/**  The last recovery result, or null before recovery runs. */
@@ -127,43 +120,17 @@ export type AppStateView_Deserialize = {
 	/**  True when a panic left active rows and recovery has not run since. */
 	recoveryPending: boolean,
 	/**  Jobs in the queued state, in insertion order. */
-	pendingJobs: JobView_Deserialize[],
+	pendingJobs: JobView[],
 	/**  The running worker, when one runs. */
-	running?: RunningView | null,
+	running: RunningView[],
 	/**  The saved settings with defaults filled in. */
-	settings: SettingsView_Deserialize,
+	settings: SettingsView,
 	/**  The configured device and the GPU provider state. */
 	device: DeviceView,
 	/**  The model file state. */
-	model: ModelView_Deserialize,
+	model: ModelView,
 	/**  The CUDA setup state. */
-	cuda: CudaView_Deserialize,
-};
-
-/**
- *  The full app state at the start. A reload reads this again and loses no
- *  running batch. A changed `process_start_id` means a restarted core, so
- *  the page resets its reducer state.
- */
-export type AppStateView_Serialize = {
-	/**  A random ID minted at process start. It fits a JavaScript number. */
-	processStartId: number,
-	/**  The last recovery result, or null before recovery runs. */
-	recovery: RecoveryView | null,
-	/**  True when a panic left active rows and recovery has not run since. */
-	recoveryPending: boolean,
-	/**  Jobs in the queued state, in insertion order. */
-	pendingJobs: JobView_Serialize[],
-	/**  The running worker, when one runs. */
-	running: RunningView | null,
-	/**  The saved settings with defaults filled in. */
-	settings: SettingsView_Serialize,
-	/**  The configured device and the GPU provider state. */
-	device: DeviceView,
-	/**  The model file state. */
-	model: ModelView_Serialize,
-	/**  The CUDA setup state. */
-	cuda: CudaView_Serialize,
+	cuda: CudaView,
 };
 
 /**  The acknowledgement of a batch start or resume. */
@@ -197,47 +164,27 @@ export type BatchPreviewView = {
  *  The endings of one batch. A store failure rides in its own field with
  *  code `batch_store_failed`, so the page never loses that ending.
  */
-export type BatchReportView = BatchReportView_Serialize | BatchReportView_Deserialize;
-
-/**
- *  The endings of one batch. A store failure rides in its own field with
- *  code `batch_store_failed`, so the page never loses that ending.
- */
-export type BatchReportView_Deserialize = {
+export type BatchReportView = {
 	/**  One outcome per ended job, in run order. */
-	outcomes: JobOutcomeView_Deserialize[],
+	outcomes: JobOutcomeView[],
 	/**  The store failure that stopped the batch, when the core stopped it. */
 	storeFailure?: CommandError | null,
 };
 
-/**
- *  The endings of one batch. A store failure rides in its own field with
- *  code `batch_store_failed`, so the page never loses that ending.
- */
-export type BatchReportView_Serialize = {
-	/**  One outcome per ended job, in run order. */
-	outcomes: JobOutcomeView_Serialize[],
-	/**  The store failure that stopped the batch, when the core stopped it. */
-	storeFailure: CommandError | null,
-};
-
 /**  The payload of one progress envelope. The `kind` tag picks the variant. */
-export type BridgeEventPayload = BridgeEventPayload_Serialize | BridgeEventPayload_Deserialize;
-
-/**  The payload of one progress envelope. The `kind` tag picks the variant. */
-export type BridgeEventPayload_Deserialize = 
+export type BridgeEventPayload = 
 /**  One pipeline progress report. */
 { kind: "batchProgress"; 
 /**  The typed pipeline event. */
-event: PipelineEventView_Deserialize } | 
+event: PipelineEventView } | 
 /**  The batch report. It is the last event of a batch run. */
 { kind: "batchFinished"; 
 /**  The batch outcomes and any store failure. */
-report: BatchReportView_Deserialize } | 
+report: BatchReportView } | 
 /**  One scan progress report. */
 { kind: "scanProgress"; 
 /**  The found or visiting counts. */
-progress: ScanProgressView_Deserialize } | 
+progress: ScanProgressView } | 
 /**  The scan report with its skips. It is the last event of a scan. */
 { kind: "scanFinished"; 
 /**  The scan counts and skips. */
@@ -249,38 +196,7 @@ progress: DownloadProgressView } |
 /**  The CUDA outcome. It is the last event of a download run. */
 { kind: "cudaFinished"; 
 /**  Ready with a library folder, or use_cpu with a reason word. */
-outcome: EnsureOutcomeView_Deserialize } | 
-/**  A failed run. The error carries a code, a user message, and a detail. */
-{ kind: "failed"; 
-/**  The typed command error of the failed run. */
-error: CommandError };
-
-/**  The payload of one progress envelope. The `kind` tag picks the variant. */
-export type BridgeEventPayload_Serialize = 
-/**  One pipeline progress report. */
-{ kind: "batchProgress"; 
-/**  The typed pipeline event. */
-event: PipelineEventView_Serialize } | 
-/**  The batch report. It is the last event of a batch run. */
-{ kind: "batchFinished"; 
-/**  The batch outcomes and any store failure. */
-report: BatchReportView_Serialize } | 
-/**  One scan progress report. */
-{ kind: "scanProgress"; 
-/**  The found or visiting counts. */
-progress: ScanProgressView_Serialize } | 
-/**  The scan report with its skips. It is the last event of a scan. */
-{ kind: "scanFinished"; 
-/**  The scan counts and skips. */
-report: ScanReportView } | 
-/**  One download progress report. */
-{ kind: "cudaProgress"; 
-/**  The stage and byte counts. */
-progress: DownloadProgressView } | 
-/**  The CUDA outcome. It is the last event of a download run. */
-{ kind: "cudaFinished"; 
-/**  Ready with a library folder, or use_cpu with a reason word. */
-outcome: EnsureOutcomeView_Serialize } | 
+outcome: EnsureOutcomeView } | 
 /**  A failed run. The error carries a code, a user message, and a detail. */
 { kind: "failed"; 
 /**  The typed command error of the failed run. */
@@ -299,6 +215,15 @@ export type CommandError = {
 	detail: string,
 };
 
+/**  The CUDA consent word of the store. */
+export type ConsentView = 
+/**  No answer recorded yet. */
+"not_asked" | 
+/**  The user accepted the NVIDIA terms. */
+"accepted" | 
+/**  The user declined. The CPU runs and nothing downloads. */
+"declined";
+
 /**  The acknowledgement of a CUDA download start. */
 export type CudaAck = {
 	/**  The attempt ID of this download. It rises within one process. */
@@ -316,12 +241,9 @@ export type CudaAgreementView = {
 };
 
 /**  The CUDA setup state: consent, agreements, and the installed library set. */
-export type CudaView = CudaView_Serialize | CudaView_Deserialize;
-
-/**  The CUDA setup state: consent, agreements, and the installed library set. */
-export type CudaView_Deserialize = {
+export type CudaView = {
 	/**  One of not_asked, accepted, or declined. */
-	consent: string,
+	consent: ConsentView,
 	/**  The agreement names and links of the pinned download. */
 	agreements: CudaAgreementView[],
 	/**  True when a finished library set sits in the cache. */
@@ -330,22 +252,19 @@ export type CudaView_Deserialize = {
 	libDir?: string | null,
 };
 
-/**  The CUDA setup state: consent, agreements, and the installed library set. */
-export type CudaView_Serialize = {
-	/**  One of not_asked, accepted, or declined. */
-	consent: string,
-	/**  The agreement names and links of the pinned download. */
-	agreements: CudaAgreementView[],
-	/**  True when a finished library set sits in the cache. */
-	installed: boolean,
-	/**  The library folder text, when a finished set is installed. */
-	libDir: string | null,
-};
+/**  The configured device word. Auto picks the GPU when one can start. */
+export type DeviceSetting = 
+/**  GPU when available, else CPU. */
+"auto" | 
+/**  CPU only. */
+"cpu" | 
+/**  GPU with CPU fallback per file. */
+"gpu";
 
 /**  The configured device and whether a GPU provider can start. */
 export type DeviceView = {
 	/**  One of auto, cpu, or gpu, from the settings. */
-	configured: string,
+	configured: DeviceSetting,
 	/**  True when the runtime in use reports a CUDA provider. */
 	gpuAvailable: boolean,
 };
@@ -353,7 +272,7 @@ export type DeviceView = {
 /**  One download progress report for the CUDA setup. */
 export type DownloadProgressView = {
 	/**  One of downloading, verifying, or extracting. */
-	stage: string,
+	stage: DownloadStageView,
 	/**  The one-based archive index in the plan. */
 	archiveIndex: number,
 	/**  The number of archives in the plan. */
@@ -364,27 +283,30 @@ export type DownloadProgressView = {
 	bytesTotal: number,
 };
 
-/**  The ending of one CUDA setup run. */
-export type EnsureOutcomeView = EnsureOutcomeView_Serialize | EnsureOutcomeView_Deserialize;
+/**  The stage word of one download progress report. */
+export type DownloadStageView = 
+/**  Bytes arrive. */
+"downloading" | 
+/**  Hashes check. */
+"verifying" | 
+/**  Archives unpack. */
+"extracting";
+
+/**  The ending kind of one CUDA setup run. */
+export type EnsureKindView = 
+/**  Libraries are installed. */
+"ready" | 
+/**  Jobs run on the CPU. */
+"use_cpu";
 
 /**  The ending of one CUDA setup run. */
-export type EnsureOutcomeView_Deserialize = {
+export type EnsureOutcomeView = {
 	/**  One of ready or use_cpu. */
-	kind: string,
+	kind: EnsureKindView,
 	/**  The library folder text, on a ready outcome. */
 	libDir?: string | null,
 	/**  Why the job runs on the CPU, on a use_cpu outcome. */
-	reason?: string | null,
-};
-
-/**  The ending of one CUDA setup run. */
-export type EnsureOutcomeView_Serialize = {
-	/**  One of ready or use_cpu. */
-	kind: string,
-	/**  The library folder text, on a ready outcome. */
-	libDir: string | null,
-	/**  Why the job runs on the CPU, on a use_cpu outcome. */
-	reason: string | null,
+	reason?: UseCpuReasonView | null,
 };
 
 /**
@@ -398,54 +320,19 @@ export type EnsureOutcomeView_Serialize = {
  *  job row ID. A download mints one attempt per start. Sequence numbers
  *  rise in emission order within one attempt and need not be contiguous.
  */
-export type Envelope = Envelope_Serialize | Envelope_Deserialize;
-
-/**
- *  The one envelope of every progress event.
- * 
- *  Attempt IDs are numbers that rise within one process. The reducer needs
- *  that order: it drops events of an older attempt and events whose
- *  sequence number is not newer than the last applied one. A scan mints one
- *  attempt per start. A batch run (start, resume, retry) mints one attempt
- *  for all of its jobs, and a retry runs under a fresh attempt and a fresh
- *  job row ID. A download mints one attempt per start. Sequence numbers
- *  rise in emission order within one attempt and need not be contiguous.
- */
-export type Envelope_Deserialize = {
+export type Envelope = {
 	/**  The job row ID, or null for a scan or a download. */
 	jobId?: number | null,
+	/**  Which kind of run sent this event: scan, batch, or cuda. */
+	runKind: RunKind,
 	/**  The attempt ID. Numbers rise within one process. */
 	attemptId: number,
 	/**  The sequence number within this attempt. It only rises. */
 	seq: number,
 	/**  The stage word of this event, such as restoring or finished. */
-	stage: string,
+	stage: EventStage,
 	/**  The typed payload of this event. */
-	payload: BridgeEventPayload_Deserialize,
-};
-
-/**
- *  The one envelope of every progress event.
- * 
- *  Attempt IDs are numbers that rise within one process. The reducer needs
- *  that order: it drops events of an older attempt and events whose
- *  sequence number is not newer than the last applied one. A scan mints one
- *  attempt per start. A batch run (start, resume, retry) mints one attempt
- *  for all of its jobs, and a retry runs under a fresh attempt and a fresh
- *  job row ID. A download mints one attempt per start. Sequence numbers
- *  rise in emission order within one attempt and need not be contiguous.
- */
-export type Envelope_Serialize = {
-	/**  The job row ID, or null for a scan or a download. */
-	jobId: number | null,
-	/**  The attempt ID. Numbers rise within one process. */
-	attemptId: number,
-	/**  The sequence number within this attempt. It only rises. */
-	seq: number,
-	/**  The stage word of this event, such as restoring or finished. */
-	stage: string,
-	/**  The typed payload of this event. */
-	payload: BridgeEventPayload_Serialize,
+	payload: BridgeEventPayload,
 };
 
 /**  The machine code of one command error. The page switches on this value. */
@@ -491,30 +378,53 @@ export type ErrorCode =
 /**  An unexpected failure with no narrower code. */
 "internal";
 
-/**  One newest-first page of history with the full row count. */
-export type HistoryPageView = HistoryPageView_Serialize | HistoryPageView_Deserialize;
+/**
+ *  The stage word of one event. Pipeline stages and run endings share
+ *  this one type. Terminal events use finished or failed.
+ */
+export type EventStage = 
+/**  Reading the source file. */
+"decoding" | 
+/**  Running the Apollo model. */
+"restoring" | 
+/**  Writing the output file. */
+"encoding" | 
+/**  Copying tags. */
+"tagging" | 
+/**  The job ended well. */
+"done" | 
+/**  The job or run failed. */
+"failed" | 
+/**  The job or run was cancelled. */
+"cancelled" | 
+/**  The job skipped. */
+"skipped" | 
+/**  The run ended. The payload carries the report or the outcome. */
+"finished" | 
+/**  The scan walks folders. */
+"scanning" | 
+/**  The CUDA download runs. */
+"downloading";
 
 /**  One newest-first page of history with the full row count. */
-export type HistoryPageView_Deserialize = {
+export type HistoryPageView = {
 	/**  The rows of this page, newest first. */
-	rows: HistoryView_Deserialize[],
+	rows: HistoryView[],
 	/**  The total number of history rows. */
 	total: number,
 };
 
-/**  One newest-first page of history with the full row count. */
-export type HistoryPageView_Serialize = {
-	/**  The rows of this page, newest first. */
-	rows: HistoryView_Serialize[],
-	/**  The total number of history rows. */
-	total: number,
-};
+/**  The ending word of one history row. */
+export type HistoryResultView = 
+/**  The output file was written. */
+"restored" | 
+/**  The job skipped by rule. */
+"skipped" | 
+/**  The job failed. */
+"failed";
 
 /**  One history row as the history screen reads it (task 42). */
-export type HistoryView = HistoryView_Serialize | HistoryView_Deserialize;
-
-/**  One history row as the history screen reads it (task 42). */
-export type HistoryView_Deserialize = {
+export type HistoryView = {
 	/**  The input path text. */
 	inputPath: string,
 	/**  The SHA-256 hex of the input, or null on a failed row with no readable hash. */
@@ -522,42 +432,19 @@ export type HistoryView_Deserialize = {
 	/**  The output path text, when the job has one. */
 	outputPath?: string | null,
 	/**  The verdict word from the job, when it carries one. */
-	verdict?: string | null,
+	verdict?: VerdictView | null,
 	/**  The settings text the pipeline recorded. */
 	settings?: string | null,
 	/**  The provenance value of the output. */
 	provenance?: string | null,
 	/**  One of restored, skipped, or failed. */
-	result: string,
-	/**  Seconds since the Unix epoch when the row was recorded. */
-	recordedAt: number,
-};
-
-/**  One history row as the history screen reads it (task 42). */
-export type HistoryView_Serialize = {
-	/**  The input path text. */
-	inputPath: string,
-	/**  The SHA-256 hex of the input, or null on a failed row with no readable hash. */
-	inputSha256: string | null,
-	/**  The output path text, when the job has one. */
-	outputPath: string | null,
-	/**  The verdict word from the job, when it carries one. */
-	verdict: string | null,
-	/**  The settings text the pipeline recorded. */
-	settings: string | null,
-	/**  The provenance value of the output. */
-	provenance: string | null,
-	/**  One of restored, skipped, or failed. */
-	result: string,
+	result: HistoryResultView,
 	/**  Seconds since the Unix epoch when the row was recorded. */
 	recordedAt: number,
 };
 
 /**  One ended job as the batch report reads it. */
-export type JobOutcomeView = JobOutcomeView_Serialize | JobOutcomeView_Deserialize;
-
-/**  One ended job as the batch report reads it. */
-export type JobOutcomeView_Deserialize = {
+export type JobOutcomeView = {
 	/**  The job row ID of this run. A retry has a new ID. */
 	jobId: number,
 	/**  The input path text. */
@@ -565,7 +452,7 @@ export type JobOutcomeView_Deserialize = {
 	/**  The planned output path text, when the job has one. */
 	outputPath?: string | null,
 	/**  One of restored, skipped, failed, or cancelled. */
-	result: string,
+	result: JobResultView,
 	/**  The failure text, on a failed job. This is detail text, not the message. */
 	error?: string | null,
 	/**  Why the job skipped, when it skipped. */
@@ -575,44 +462,43 @@ export type JobOutcomeView_Deserialize = {
 	/**  Samples the integer format clamped. */
 	clamped: number,
 	/**  The device word that ran the restore, after any fallback. */
-	device?: string | null,
+	device?: DeviceSetting | null,
 	/**  The GPU failure text, when the restore fell back to the CPU. */
 	fallbackReason?: string | null,
 	/**  A tag copy warning, when the source held one. */
 	tagWarning?: string | null,
 };
 
-/**  One ended job as the batch report reads it. */
-export type JobOutcomeView_Serialize = {
-	/**  The job row ID of this run. A retry has a new ID. */
-	jobId: number,
-	/**  The input path text. */
-	inputPath: string,
-	/**  The planned output path text, when the job has one. */
-	outputPath: string | null,
-	/**  One of restored, skipped, failed, or cancelled. */
-	result: string,
-	/**  The failure text, on a failed job. This is detail text, not the message. */
-	error: string | null,
-	/**  Why the job skipped, when it skipped. */
-	skipReason: string | null,
-	/**  Tag fields the output format could not hold. */
-	unsupportedFields: string[],
-	/**  Samples the integer format clamped. */
-	clamped: number,
-	/**  The device word that ran the restore, after any fallback. */
-	device: string | null,
-	/**  The GPU failure text, when the restore fell back to the CPU. */
-	fallbackReason: string | null,
-	/**  A tag copy warning, when the source held one. */
-	tagWarning: string | null,
-};
+/**  The ending word of one job outcome. */
+export type JobResultView = 
+/**  The output file was written. */
+"restored" | 
+/**  The job skipped by rule. */
+"skipped" | 
+/**  The job failed. */
+"failed" | 
+/**  The user cancelled the job. */
+"cancelled";
+
+/**  The job state word of the store. */
+export type JobStateView = 
+/**  Waiting to run. */
+"queued" | 
+/**  The restore runs. */
+"restoring" | 
+/**  The encode runs. */
+"encoding" | 
+/**  Tags copy. */
+"tagging" | 
+/**  Ended well. */
+"done" | 
+/**  Ended with a failure. */
+"failed" | 
+/**  Cancelled by the user. */
+"cancelled";
 
 /**  One job row as the queue screen reads it. */
-export type JobView = JobView_Serialize | JobView_Deserialize;
-
-/**  One job row as the queue screen reads it. */
-export type JobView_Deserialize = {
+export type JobView = {
 	/**  The job row ID. A retry gets a new row and a new ID. */
 	id: number,
 	/**  The input path text. */
@@ -622,41 +508,17 @@ export type JobView_Deserialize = {
 	/**  Whether this job restores. */
 	restoreEnabled: boolean,
 	/**  The job state word from the store, such as queued or restoring. */
-	state: string,
+	state: JobStateView,
 	/**  The failure text of a failed job, when the store holds one. */
 	error?: string | null,
 	/**  Seconds since the Unix epoch when the job row was created. */
 	createdAt: number,
 	/**  The triage verdict word from the stored row, when the job carries one. */
-	verdict?: string | null,
+	verdict?: VerdictView | null,
 	/**  The chunk budget text the pipeline recorded, when it holds one. */
 	settings?: string | null,
 	/**  The provenance value stamped into the output, when recorded. */
 	provenance?: string | null,
-};
-
-/**  One job row as the queue screen reads it. */
-export type JobView_Serialize = {
-	/**  The job row ID. A retry gets a new row and a new ID. */
-	id: number,
-	/**  The input path text. */
-	inputPath: string,
-	/**  The planned or written output path text, when the job has one. */
-	outputPath: string | null,
-	/**  Whether this job restores. */
-	restoreEnabled: boolean,
-	/**  The job state word from the store, such as queued or restoring. */
-	state: string,
-	/**  The failure text of a failed job, when the store holds one. */
-	error: string | null,
-	/**  Seconds since the Unix epoch when the job row was created. */
-	createdAt: number,
-	/**  The triage verdict word from the stored row, when the job carries one. */
-	verdict: string | null,
-	/**  The chunk budget text the pipeline recorded, when it holds one. */
-	settings: string | null,
-	/**  The provenance value stamped into the output, when recorded. */
-	provenance: string | null,
 };
 
 /**  The model file state: ready, missing, or wrong hash. */
@@ -669,10 +531,7 @@ export type ModelState =
 "wrong_hash";
 
 /**  The Apollo model file and its hash state. */
-export type ModelView = ModelView_Serialize | ModelView_Deserialize;
-
-/**  The Apollo model file and its hash state. */
-export type ModelView_Deserialize = {
+export type ModelView = {
 	/**  The hash state of the model file. */
 	state: ModelState,
 	/**  The model path text, when resolved. */
@@ -683,18 +542,6 @@ export type ModelView_Deserialize = {
 	actualSha256?: string | null,
 };
 
-/**  The Apollo model file and its hash state. */
-export type ModelView_Serialize = {
-	/**  The hash state of the model file. */
-	state: ModelState,
-	/**  The model path text, when resolved. */
-	path: string | null,
-	/**  The pinned SHA-256 hex from `models/apollo.onnx.sha256`. */
-	expectedSha256: string,
-	/**  The SHA-256 hex of the file, when it was hashed. */
-	actualSha256: string | null,
-};
-
 /**  The result of one output folder check. A failed check is a command error. */
 export type OutputFolderView = {
 	/**  The folder text the user picked. */
@@ -703,15 +550,21 @@ export type OutputFolderView = {
 	ok: boolean,
 };
 
-/**  One pipeline progress report as the queue screen reads it. */
-export type PipelineEventView = PipelineEventView_Serialize | PipelineEventView_Deserialize;
+/**  The output format word of the settings. */
+export type OutputFormatView = 
+/**  FLAC files. */
+"flac" | 
+/**  WAV files. */
+"wav" | 
+/**  Opus files. */
+"opus";
 
 /**  One pipeline progress report as the queue screen reads it. */
-export type PipelineEventView_Deserialize = {
+export type PipelineEventView = {
 	/**  The job row ID this report belongs to. */
 	jobId: number,
 	/**  The stage word, such as restoring or encoding. */
-	stage: string,
+	stage: EventStage,
 	/**  The zero-based chunk index, on restore reports only. */
 	chunk?: number | null,
 	/**  The chunk count of the channel, on restore reports only. */
@@ -722,24 +575,6 @@ export type PipelineEventView_Deserialize = {
 	etaSeconds?: number | null,
 	/**  A short message for the user, on stage changes and endings. */
 	message?: string | null,
-};
-
-/**  One pipeline progress report as the queue screen reads it. */
-export type PipelineEventView_Serialize = {
-	/**  The job row ID this report belongs to. */
-	jobId: number,
-	/**  The stage word, such as restoring or encoding. */
-	stage: string,
-	/**  The zero-based chunk index, on restore reports only. */
-	chunk: number | null,
-	/**  The chunk count of the channel, on restore reports only. */
-	chunks: number | null,
-	/**  The zero-based channel index, on restore reports only. */
-	channel: number | null,
-	/**  The measured ETA in seconds, when a measurement exists. */
-	etaSeconds: number | null,
-	/**  A short message for the user, on stage changes and endings. */
-	message: string | null,
 };
 
 /**  One planned output of a batch preview. */
@@ -768,10 +603,22 @@ export type RetryAck = {
 	oldJobId: number,
 };
 
+/**
+ *  Which kind of run one envelope belongs to. Every hub stamps its kind
+ *  on every envelope it sends, so the reducer never guesses a stream.
+ */
+export type RunKind = 
+/**  A triage scan. */
+"scan" | 
+/**  A job batch. */
+"batch" | 
+/**  A CUDA download. */
+"cuda";
+
 /**  A running worker the page can reattach to after a reload. */
 export type RunningView = {
 	/**  One of batch, scan, or cuda. */
-	kind: string,
+	kind: RunKind,
 	/**  The attempt ID of the running work. It rises within one process. */
 	attemptId: number,
 	/**  The last sequence number the bridge sent for this attempt. */
@@ -784,31 +631,23 @@ export type ScanAck = {
 	attemptId: number,
 };
 
-/**  One scan progress report. The core reports found counts, then done and total. */
-export type ScanProgressView = ScanProgressView_Serialize | ScanProgressView_Deserialize;
+/**  The kind word of one scan progress report. */
+export type ScanProgressKindView = 
+/**  The walk found more files. */
+"found" | 
+/**  The walk visits files. */
+"visiting";
 
 /**  One scan progress report. The core reports found counts, then done and total. */
-export type ScanProgressView_Deserialize = {
+export type ScanProgressView = {
 	/**  One of found or visiting. */
-	kind: string,
+	kind: ScanProgressKindView,
 	/**  The audio files found so far, on a found report. */
 	found?: number | null,
 	/**  The files visited so far, on a visiting report. */
 	done?: number | null,
 	/**  The files the walk found, on a visiting report. */
 	total?: number | null,
-};
-
-/**  One scan progress report. The core reports found counts, then done and total. */
-export type ScanProgressView_Serialize = {
-	/**  One of found or visiting. */
-	kind: string,
-	/**  The audio files found so far, on a found report. */
-	found: number | null,
-	/**  The files visited so far, on a visiting report. */
-	done: number | null,
-	/**  The files the walk found, on a visiting report. */
-	total: number | null,
 };
 
 /**  What one scan did, including every skip. */
@@ -837,42 +676,44 @@ export type ScanSkipView = {
 	notFound: boolean,
 };
 
-/**  The saved settings as the page reads them. Numbers and words only. */
-export type SettingsView = SettingsView_Serialize | SettingsView_Deserialize;
+/**
+ *  One settings write from the page. Every field is optional. Unknown
+ *  keys land in `extra` so the bridge can refuse them with a typed error.
+ */
+export type SettingsPatch = {
+	/**  The default output folder as text. */
+	outputFolder?: string | null,
+	/**  One of flac, wav, or opus. */
+	outputFormat?: string | null,
+	/**  Whether a new batch restores by default. */
+	restoreDefault?: boolean | null,
+	/**  One of auto, cpu, or gpu. */
+	device?: string | null,
+	/**  Whether the compare player matches volume by default. */
+	volumeMatching?: boolean | null,
+} & { [key in string]: Value };
 
 /**  The saved settings as the page reads them. Numbers and words only. */
-export type SettingsView_Deserialize = {
+export type SettingsView = {
 	/**  The default output folder as text, or null before the first run sets one. */
 	outputFolder?: string | null,
 	/**  One of flac, wav, or opus. The default is flac. */
-	outputFormat: string,
+	outputFormat: OutputFormatView,
 	/**  Whether a new batch restores by default. The default is true. */
 	restoreDefault: boolean,
 	/**  One of auto, cpu, or gpu. The default is auto. */
-	device: string,
+	device: DeviceSetting,
 	/**  Whether the compare player matches volume by default. The default is true. */
 	volumeMatching: boolean,
-};
-
-/**  The saved settings as the page reads them. Numbers and words only. */
-export type SettingsView_Serialize = {
-	/**  The default output folder as text, or null before the first run sets one. */
-	outputFolder: string | null,
-	/**  One of flac, wav, or opus. The default is flac. */
-	outputFormat: string,
-	/**  Whether a new batch restores by default. The default is true. */
-	restoreDefault: boolean,
-	/**  One of auto, cpu, or gpu. The default is auto. */
-	device: string,
-	/**  Whether the compare player matches volume by default. The default is true. */
-	volumeMatching: boolean,
+	/**
+	 *  Stored keys whose saved word was not valid. The view falls back to
+	 *  the default for each. The settings screen shows a repair hint.
+	 */
+	invalidKeys: string[],
 };
 
 /**  One triage row as the restore screen reads it. */
-export type TriageView = TriageView_Serialize | TriageView_Deserialize;
-
-/**  One triage row as the restore screen reads it. */
-export type TriageView_Deserialize = {
+export type TriageView = {
 	/**  The stored path text of the file. */
 	path: string,
 	/**  The file size in bytes. */
@@ -894,44 +735,38 @@ export type TriageView_Deserialize = {
 	/**  The measured spectral cutoff in hertz, when measured. */
 	spectralCutoffHz?: number | null,
 	/**  The verdict word. The page maps it to a plain label (task 24). */
-	verdict: string,
+	verdict: VerdictView,
 	/**  The unreadable reason, on an unreadable row only. */
 	reason?: string | null,
 	/**  Seconds since the Unix epoch when the row was scanned. */
 	scannedAt: number,
 };
 
-/**  One triage row as the restore screen reads it. */
-export type TriageView_Serialize = {
-	/**  The stored path text of the file. */
-	path: string,
-	/**  The file size in bytes. */
-	sizeBytes: number,
-	/**  The file modification time in nanoseconds since the Unix epoch. */
-	modifiedAt: number,
-	/**  The container word, when the probe read one. */
-	container: string | null,
-	/**  The codec word, when the probe read one. */
-	codec: string | null,
-	/**  The bitrate in kilobits per second, when known. */
-	bitrateKbps: number | null,
-	/**  The sample rate in hertz, when known. */
-	sampleRateHz: number | null,
-	/**  The bit depth, when known. */
-	bitDepth: number | null,
-	/**  The duration in seconds, when measured. */
-	durationSeconds: number | null,
-	/**  The measured spectral cutoff in hertz, when measured. */
-	spectralCutoffHz: number | null,
-	/**  The verdict word. The page maps it to a plain label (task 24). */
-	verdict: string,
-	/**  The unreadable reason, on an unreadable row only. */
-	reason: string | null,
-	/**  Seconds since the Unix epoch when the row was scanned. */
-	scannedAt: number,
-};
+/**  Why a CUDA setup run ended on the CPU. */
+export type UseCpuReasonView = 
+/**  The user declined the NVIDIA terms. */
+"declined" | 
+/**  No CUDA GPU responded. */
+"no_cuda_device" | 
+/**  The driver is older than the pinned build needs. */
+"driver_too_old" | 
+/**  The GPU compute capability is too old. */
+"unsupported_compute_capability";
 
 export type Value = null | boolean | number | string | Value[] | { [key in string]: Value };
+
+/**  The triage verdict word. Task 24 maps each word to a plain label. */
+export type VerdictView = 
+/**  Below the cutoff. Restore gains nothing. */
+"restore" | 
+/**  Near the cutoff. Restore gains little. */
+"low-benefit" | 
+/**  Above the cutoff. The source may already hold restored audio. */
+"suspect-lossless" | 
+/**  At the ceiling. Nothing to restore. */
+"lossless" | 
+/**  The probe could not read the file. */
+"unreadable";
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

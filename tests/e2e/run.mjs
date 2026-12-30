@@ -381,6 +381,15 @@ async function measureFocusRings(browser, suffix, measurements) {
     await browser.saveScreenshot(join(SHOT_DIR, `focus-button${fileSuffix}.png`));
 
     if (
+      !(await tabUntil(browser, () => document.activeElement?.id === "setting-output-format"))
+    ) {
+      throw new Error(`Could not reach Settings select with Tab (${suffix})`);
+    }
+    measurements.focusStyles[`${keyPrefix}select`] = await readFocusRing(browser);
+    assertFocusRing(`${suffix} select`, measurements.focusStyles[`${keyPrefix}select`]);
+    await browser.saveScreenshot(join(SHOT_DIR, `focus-select${fileSuffix}.png`));
+
+    if (
       !(await tabUntil(
         browser,
         () => document.activeElement?.getAttribute("role") === "switch",
@@ -392,6 +401,48 @@ async function measureFocusRings(browser, suffix, measurements) {
     assertFocusRing(`${suffix} switch`, measurements.focusStyles[`${keyPrefix}switch`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-switch${fileSuffix}.png`));
   }
+}
+
+async function captureTooltip(browser, width, height, fileName, measurements) {
+  await browser.setWindowSize(width, height);
+  await sleep(150);
+  await (await navButton(browser, "Settings")).click();
+  await sleep(150);
+  const trigger = await browser.$("button[aria-label='Help: Default output folder']");
+  await trigger.scrollIntoView();
+  await sleep(100);
+  await trigger.click();
+  await sleep(150);
+  const bounds = await browser.execute(() => {
+    const popup = document.getElementById("tip-output-folder");
+    if (!popup || popup.hidden) {
+      return null;
+    }
+    const r = popup.getBoundingClientRect();
+    return {
+      left: Number(r.left.toFixed(1)),
+      top: Number(r.top.toFixed(1)),
+      right: Number(r.right.toFixed(1)),
+      bottom: Number(r.bottom.toFixed(1)),
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+    };
+  });
+  if (
+    !bounds ||
+    bounds.left < 0 ||
+    bounds.top < 0 ||
+    bounds.right > bounds.innerWidth ||
+    bounds.bottom > bounds.innerHeight
+  ) {
+    throw new Error(`Tooltip clipped or closed in ${fileName}: ${JSON.stringify(bounds)}`);
+  }
+  const file = join(SHOT_DIR, fileName);
+  await browser.saveScreenshot(file);
+  measurements.tooltips = measurements.tooltips ?? [];
+  measurements.tooltips.push({ file, bounds });
+  await browser.keys(["Escape"]);
+  await sleep(100);
 }
 
 async function captureSuite(browser, themeLabel, measurements) {
@@ -659,8 +710,10 @@ async function run() {
     // 5. Real :focus-visible ring checks and screenshots in light theme via WebDriver Tab.
     await measureFocusRings(browser, "light", measurements);
 
-    // 6. Light-theme screenshots and contrast verification.
+    // 6. Light-theme screenshots, open tooltip, and contrast verification.
     await captureSuite(browser, "light", measurements);
+    await captureTooltip(browser, 1100, 720, "tooltip-light-1100x720.png", measurements);
+    await captureTooltip(browser, 400, 300, "tooltip-light-800x600-200pct.png", measurements);
     await browser.setWindowSize(1100, 720);
     await sleep(150);
     measurements.contrastSamples.light = await readContrastSample(browser);
@@ -697,6 +750,7 @@ async function run() {
         assertContrastSample("dark", darkSample);
         await measureFocusRings(browser, "dark", measurements);
         await captureSuite(browser, "dark", measurements);
+        await captureTooltip(browser, 1100, 720, "tooltip-dark-1100x720.png", measurements);
         darkActive = true;
         break;
       }
@@ -714,7 +768,15 @@ async function run() {
     if ((await browser.$$("#setting-output-format")).length > 0) {
       const select = await browser.$("#setting-output-format");
       await select.selectByAttribute("value", "opus");
-      await sleep(400);
+      await browser.waitUntil(
+        async () =>
+          (
+            await browser.$$(
+              "//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
+            )
+          ).length > 0,
+        { timeout: 10000, timeoutMsg: "Settings did not show Saved status after change" },
+      );
 
       await browser.deleteSession();
       browser = null;

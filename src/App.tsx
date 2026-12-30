@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 
-import type { AppStateView_Serialize, CommandError } from "./bindings";
-import { attachAll, loadAppState } from "./bridge/client";
+import type {
+  AppStateView,
+  CommandError,
+  SettingsPatch,
+  SettingsView,
+} from "./bindings";
+import { attachAll, commands, loadAppState } from "./bridge/client";
 import {
   applyEnvelope,
   applySnapshot,
@@ -9,6 +14,7 @@ import {
   type BridgeState,
 } from "./bridge/reducer";
 import { AppShell, type RouteId } from "./components/AppShell";
+import { SettingsScreen } from "./components/SettingsScreen";
 
 const ROUTE_LABELS: Record<RouteId, string> = {
   restore: "Restore",
@@ -61,14 +67,18 @@ function PlaceholderScreen({
   );
 }
 
-function renderScreen(route: RouteId) {
+function renderScreen(
+  route: RouteId,
+  appState: AppStateView | null,
+  onSaveSettings: (patch: SettingsPatch) => Promise<SettingsView>,
+) {
   switch (route) {
     case "restore":
       return (
         <PlaceholderScreen
           id="restore"
           title="Restore"
-          message="This screen is not ready yet. You will add folders, review file measurements, and start restore jobs here."
+          message="Not ready yet"
         />
       );
     case "queue":
@@ -76,7 +86,7 @@ function renderScreen(route: RouteId) {
         <PlaceholderScreen
           id="queue"
           title="Queue"
-          message="This screen is not ready yet. Running and waiting jobs, progress, and cancel controls will appear here."
+          message="Not ready yet"
         />
       );
     case "history":
@@ -84,15 +94,28 @@ function renderScreen(route: RouteId) {
         <PlaceholderScreen
           id="history"
           title="History"
-          message="This screen is not ready yet. Past restores and their details will appear here."
+          message="Not ready yet"
         />
       );
     case "settings":
+      if (appState === null) {
+        return (
+          <section className="screen" aria-labelledby="heading-settings">
+            <header className="screen-header">
+              <h1 id="heading-settings" className="screen-title" tabIndex={-1}>
+                Settings
+              </h1>
+            </header>
+            <p className="body-text">Loading</p>
+          </section>
+        );
+      }
       return (
-        <PlaceholderScreen
-          id="settings"
-          title="Settings"
-          message="This screen is not ready yet. Output, restore, and playback settings will appear here."
+        <SettingsScreen
+          settings={appState.settings}
+          device={appState.device}
+          model={appState.model}
+          onSave={onSaveSettings}
         />
       );
   }
@@ -102,7 +125,7 @@ function App() {
   const [route, setRoute] = useState<RouteId>(
     () => parseRoute(window.location.hash) ?? "restore",
   );
-  const [appState, setAppState] = useState<AppStateView_Serialize | null>(null);
+  const [appState, setAppState] = useState<AppStateView | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [, setBridge] = useState<BridgeState>(createBridgeState);
@@ -137,7 +160,7 @@ function App() {
         }
         setAppState(state);
         setBridge((prev) => applySnapshot(prev, state.processStartId));
-        if (state.running !== null) {
+        if (state.running.length > 0) {
           await attachAll((event) => {
             if (alive) {
               setBridge((prev) => applyEnvelope(prev, event));
@@ -166,6 +189,25 @@ function App() {
     setLoadAttempt((n) => n + 1);
   };
 
+  const handleSaveSettings = async (
+    patch: SettingsPatch,
+  ): Promise<SettingsView> => {
+    if (typeof patch.outputFolder === "string" && patch.outputFolder.length > 0) {
+      await commands.validateOutputFolder(patch.outputFolder);
+    }
+    const updated = await commands.setSettings(patch);
+    setAppState((prev) =>
+      prev === null
+        ? prev
+        : {
+            ...prev,
+            settings: updated,
+            device: { ...prev.device, configured: updated.device },
+          },
+    );
+    return updated;
+  };
+
   return (
     <AppShell route={route} onNavigate={handleNavigate}>
       {error !== null && appState === null ? (
@@ -191,7 +233,7 @@ function App() {
           </details>
         </section>
       ) : (
-        renderScreen(route)
+        renderScreen(route, appState, handleSaveSettings)
       )}
     </AppShell>
   );
