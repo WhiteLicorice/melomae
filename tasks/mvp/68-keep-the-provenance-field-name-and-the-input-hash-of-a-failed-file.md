@@ -1,13 +1,13 @@
 # 68 — Keep the provenance field name and the input hash of a failed file
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 2 — Metadata, triage, and provenance
 **Depends on:** 31
 **SRS:** §8
 **Stack:** §F, §G
 **Assigned to:** Agent
 **Started:** 2026-12-30. Base `4fa81a7003156aa3a672ff4e9f8fc43ac504aca9` on `lane/provenance`, a clean tree. Pull request 4 merged task 31 as its author wrote it. Review `R1-review.md` found the defects below. No shipped path reaches them yet, because task 17 makes the first call. Task 17 depends on this task.
-**Outcome:** Lane H implemented the fixes below and the fix round from review R10. The provenance integration tests pass 8 tests. The library tests pass 4 provenance tests, 56 decode tests, and 7 tag copy tests. Mutation M8 from `R1-review.md` now fails 3 tests. The store tests cover migration 3 and the hashless failed row. The red log is `.claygo/rep/68-red-2.txt`. The `pnpm verify` box stays open for the orchestrator gate.
+**Outcome:** Lane H implemented the fixes below and the fix round from review R10. The provenance integration tests pass 8 tests. The library tests pass 4 provenance tests, 56 decode tests, and 7 tag copy tests. Mutation M8 from `R1-review.md` now fails 3 tests. The store tests cover migration 3 and the hashless failed row. The red log is `.claygo/rep/68-red-2.txt`. Batch gate on 2026-12-31, on the RTX 3060 Laptop machine, in two runs. The steps of `pnpm verify` ran on `b50dca1`: every step passed except `cargo test`, which stopped at `store_recovery`, because two tests used schema version 3 as a future version. Commit `a0432ab` corrected these two tests. The test targets from `store_recovery` on then passed on `e77a60d`, which differs from `b50dca1` only in those tests and in ticket text. Counts: board 145 records, unittest 12 passed, Vitest 35 passed, cargo 477 passed, 0 failed, 10 ignored, pytest 65 passed.
 
 ## Goal
 
@@ -69,7 +69,7 @@ Keep the WAV provenance field under its exact name in every output. Keep the inp
 - [x] Migration 3 keeps every version 2 history row, value, and id. A `failed` row with no hash goes in and comes back. A restored row with no hash gets the typed `MissingInputHash` error.
 - [x] A FLAC or Opus output joins every case variant of the provenance field into one field. Values under one name keep their order. The names follow in the order in which they first appear. The new value comes last. A WAV output keeps the variants apart.
 - [x] A new database has the same `history` schema as a migrated one.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

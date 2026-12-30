@@ -7,6 +7,7 @@ Lessons and conventions of this repository that the code does not show. `AGENTS.
 - The gate is `pnpm verify`. It stops at the first failed step, so one early failure hides the state of every later step.
 - Set `UV_PYTHON=3.14`. CI also runs Python 3.14, through `actions/setup-python`. With Python 3.15, pytest cannot start, because the locked `onnxruntime` 1.30.0 has no wheel for it (task 64).
 - Remove `NODE_ENV` from the shell before Vitest. `NODE_ENV=production` fails with `React.act is not a function` (B-014).
+- `cargo test` stops at the first failed test target, and it skips every later target. After a failure, run the skipped targets with `--no-fail-fast` before you report a result.
 - `pnpm verify` runs Clippy without `--all-targets`, so a warning in a test passes the gate. Also run `cargo clippy --workspace --all-targets -- -D warnings`.
 - `node_modules` must be complete before the gate starts. If it is not, `tsc`, `eslint`, `vitest`, and `vite` fail in less than one second with `not recognized as an internal or external command`.
 
@@ -18,6 +19,7 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 | --- | --- | --- |
 | pytest in `tools/export/tests/test_parity.py` (torch) | about 21 GB of private memory (2026-12-30) | Run it alone. Start no build beside it. |
 | `restore_e2e`, the golden case with a 17 s chunk | 9.91 GB, which is 9.23 GiB (task 46) | One restore test binary at a time. |
+| The ignored GPU out-of-memory test in `inference_gpu` | 17.2 GB in 86 s (2026-12-31) | Run it alone on an idle machine. |
 | Other restore tests with a fixed 6 s chunk | about 4.5 GiB for each CLI (written as 4.50 GB in task 46) | One restore test binary at a time. |
 | A debug Cargo target folder | 7 to 12 GB of disk (2026-11-18) | One for each worktree. Delete it when the work merges. |
 
@@ -40,6 +42,7 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 
 - A restore test passes its own `--chunk-seconds`. A test that sizes its chunk from free memory gives a result that depends on the machine load (task 46).
 - A guard test proves its worth only when it fails with the defect in place. Record that red run.
+- A change to the database schema can break tests in other files. Run `store_recovery`, `store_regressions`, and `store_e2e` beside the unit tests of the store. A test for a newer schema takes its number from `Store::schema_version`, and never from a fixed number.
 
 ## Records
 

@@ -1,13 +1,13 @@
 # 38 — Settle the license terms of the CUDA download
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** 08
 **SRS:** §11
 **Stack:** §C, §J
 **Assigned to:** Owner
 **Started:** 2026-12-30, base `a31614c691b4584f54da9e4a29331d5272c44e7b`, branch `lane/cuda-download`, clean tree.
-**Outcome:** Scope steps 1, 2, 3, 5, 6, 7, and 8 are done. Step 4 is not done. The owner ruling on 2026-12-30 puts Decision 1 on hold in task 66. SRS §11.12 records Decisions 2 and 3 and states that Decision 1 is open in task 66. Task 37 and task 25 are amended. Task 66 and task 67 are filed. Tasks 27 and 28 now depend on task 66. The board validator passes. The `pnpm verify` box stays open for the orchestrator gate. The Linux provider list is inferred. No legal conclusion is stated in this record.
+**Outcome:** Scope steps 1, 2, 3, 5, 6, 7, and 8 are done. Step 4 is not done. The owner ruling on 2026-12-30 puts Decision 1 on hold in task 66. SRS §11.12 records Decisions 2 and 3 and states that Decision 1 is open in task 66. Task 37 and task 25 are amended. Task 66 and task 67 are filed. Tasks 27 and 28 now depend on task 66. The board validator passes. The Linux provider list is inferred. No legal conclusion is stated in this record. Batch gate on 2026-12-31, on the RTX 3060 Laptop machine, in two runs. The steps of `pnpm verify` ran on `b50dca1`: every step passed except `cargo test`, which stopped at `store_recovery`, because two tests used schema version 3 as a future version. Commit `a0432ab` corrected these two tests. The test targets from `store_recovery` on then passed on `e77a60d`, which differs from `b50dca1` only in those tests and in ticket text. Counts: board 145 records, unittest 12 passed, Vitest 35 passed, cargo 477 passed, 0 failed, 10 ignored, pytest 65 passed.
 
 ## Goal
 
@@ -91,4 +91,4 @@ The Microsoft GitHub repository returned 404 in task 62. A check on 2026-12-30 r
 - [ ] SRS §11.12 records Decisions 1 to 3 and the open risk. The owner ruling on 2026-12-30 changes this form. §11.12 records Decisions 2 and 3. Task 66 holds Decision 1 and the open risk.
 - [ ] `LICENSE-EXCEPTION` holds the §7 additional permission, and `README.md` names it. Scope step 4 is not done per the owner ruling on 2026-12-30.
 - [x] Task 37 and task 25 are amended to match Decision 2 and Decision 3.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
