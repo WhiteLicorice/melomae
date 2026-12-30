@@ -2,7 +2,9 @@
 //!
 //! [`triage_file`] reads one file, measures its spectral cutoff, and assigns one [`Verdict`].
 //! [`scan_roots`] walks files and folders and writes the results to the store. A rescan reads only
-//! the files whose size or modification time changed. On Windows each root takes its long path
+//! the files whose size or modification time changed, and the files whose stored row holds a
+//! different analysis version. `scan_roots` reports progress and honours a cancel flag. On
+//! Windows each root takes its long path
 //! form before the walk, so a short name and its long name are one folder. A scan removes a row
 //! only when it has proof that the file is gone, with one merge exception. A file found under two
 //! spellings of one path keeps exactly one row, and the other spelling goes in the same scan. A
@@ -21,7 +23,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use symphonia::core::codecs::audio::well_known::*;
 use symphonia::core::codecs::audio::{AudioCodecId, AudioCodecParameters};
@@ -30,10 +33,18 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::decode::decode_file;
+use crate::decode::{decode_file_with_cancel, DecodeErrorKind};
 use crate::store::{Store, StoreError, TriageItem, Verdict};
 
 pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
+
+/// The version of the triage analysis that produced a row.
+///
+/// Raise this number when a verdict threshold changes, when the cutoff code in `cutoff.rs`
+/// changes, or when a decoder change alters the decoded samples. A row with a different number
+/// reads again at the next scan, even when the file did not change. The test
+/// `the_pinned_signals_match_the_analysis_version` pins the number to three generated signals.
+pub const ANALYSIS_VERSION: i64 = 1;
 
 /// A lossy source whose cutoff is below this value gets `restore`. A lossy source at or above it
 /// gets `low-benefit` (SRS §4.3).
@@ -55,9 +66,83 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "wav", "aiff", "aif", "flac", "opus", "ogg", "webm",
 ];
 
+/// One progress report from a scan.
+///
+/// The walk reports [`ScanProgress::Found`] as it finds audio files. The visits then report
+/// [`ScanProgress::Visiting`] with the done count and the total. Reports come at the first
+/// item, then when 1024 items pass or 250 ms pass since the last report of that phase, and
+/// once at the end of each phase. A scan of 100000 short files sends about 100 reports per
+/// phase instead of 100000. The walk also ticks at the present count when 250 ms pass
+/// at an entry with no audio file, so a walk through audio-free folders never stands
+/// silent for its whole length. One long file still reports at its end. No report fires
+/// inside the triage of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanProgress {
+    /// The walk has found this many audio files so far.
+    Found(usize),
+    /// The visits have finished this many files of the total found.
+    Visiting {
+        /// The files visited so far.
+        done: usize,
+        /// The files the walk found.
+        total: usize,
+    },
+}
+
+/// The item count between progress reports after the first item.
+const PROGRESS_EVERY: usize = 1024;
+
+/// The time between progress reports after the first item.
+///
+/// The walk consults the timer at each entry it visits. The visits consult it at each
+/// file. One long file still reports at its end, because no report fires inside the
+/// triage of one file.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The walk timer and the last reported found count.
+struct ProgressState {
+    last_report: Instant,
+    last_found: Option<usize>,
+}
+
+impl ProgressState {
+    fn new() -> Self {
+        Self {
+            last_report: Instant::now(),
+            last_found: None,
+        }
+    }
+
+    /// Report the found count when the count rule or the time rule asks for it.
+    ///
+    /// `elapsed` stands in for the time since the last report, so a test drives the
+    /// decision with values and no clock.
+    fn maybe_report_found(
+        &mut self,
+        count: usize,
+        elapsed: Duration,
+        progress: &mut dyn FnMut(ScanProgress),
+    ) {
+        if progress_due(count, elapsed) {
+            progress(ScanProgress::Found(count));
+            self.last_found = Some(count);
+            self.last_report = Instant::now();
+        }
+    }
+}
+
+/// Whether a progress report is due at `count` items, `elapsed` after the last report.
+fn progress_due(count: usize, elapsed: Duration) -> bool {
+    count == 1
+        || (count > 0 && count.is_multiple_of(PROGRESS_EVERY))
+        || elapsed >= PROGRESS_INTERVAL
+}
+
 /// A failure from triage.
 #[derive(Debug)]
 pub enum TriageError {
+    /// The caller cancelled the scan in the middle of one file.
+    Cancelled,
     /// A store call failed.
     Store(StoreError),
     /// A file could not be read.
@@ -70,6 +155,7 @@ pub enum TriageError {
 impl fmt::Display for TriageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TriageError::Cancelled => write!(formatter, "scan cancelled"),
             TriageError::Store(error) => write!(formatter, "{error}"),
             TriageError::Io { path, source } => {
                 write!(formatter, "{}: {source}", path.display())
@@ -81,6 +167,7 @@ impl fmt::Display for TriageError {
 impl std::error::Error for TriageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            TriageError::Cancelled => None,
             TriageError::Store(error) => Some(error),
             TriageError::Io { source, .. } => Some(source),
         }
@@ -113,18 +200,42 @@ pub struct ScanSkip {
 pub struct ScanReport {
     /// The files read and triaged in this scan.
     pub scanned: usize,
-    /// The files whose size and modification time were unchanged, so they were not read.
+    /// The files whose size, modification time, and analysis version were unchanged, so they
+    /// were not read.
     pub skipped: usize,
     /// The stored rows removed because their file no longer exists.
     pub removed: usize,
     /// Of `scanned`, the files that did not decode or could not be read.
     pub unreadable: usize,
     /// The paths the walk could not open, with the reason. The scan continues past each one.
+    ///
+    /// The skips of a cancelled scan are not complete. A cancel caught in the candidate
+    /// pass or before the held writes returns before the root check, so a root that went
+    /// away can stand missing from this list. The next scan derives the skip again.
     pub skipped_paths: Vec<ScanSkip>,
+    /// Whether the caller cancelled the scan. A cancelled scan keeps each row it wrote and
+    /// deletes no row.
+    pub cancelled: bool,
 }
 
 /// Triage one file and return its row. The file is opened read-only.
 pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
+    triage_file_with(path, &AtomicBool::new(false), None)
+}
+
+/// Triage one file, unless `cancel` is set during the read.
+///
+/// The flag reaches the decode packet loop and the resample chunks. A set flag returns
+/// [`TriageError::Cancelled`] and no row. The cutoff measurement holds at most 128
+/// positions, so it needs no check of its own.
+fn triage_file_with(
+    path: &Path,
+    cancel: &AtomicBool,
+    reads: Option<&AtomicUsize>,
+) -> Result<TriageItem, TriageError> {
+    if let Some(reads) = reads {
+        reads.fetch_add(1, Ordering::Relaxed);
+    }
     let metadata = fs::metadata(path).map_err(|source| TriageError::Io {
         path: path.to_path_buf(),
         source,
@@ -136,8 +247,11 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 
     let source = probe_source(path);
 
-    Ok(match decode_file(path) {
+    Ok(match decode_file_with_cancel(path, cancel) {
         Ok(audio) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(TriageError::Cancelled);
+            }
             let spectral_cutoff_hz = measure_cutoff_hz(&audio);
             let duration_seconds = duration_seconds(&audio);
             TriageItem {
@@ -160,7 +274,11 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
                 ),
                 reason: None,
                 scanned_at,
+                analysis_version: ANALYSIS_VERSION,
             }
+        }
+        Err(error) if error.kind() == DecodeErrorKind::Cancelled => {
+            return Err(TriageError::Cancelled);
         }
         Err(error) => TriageItem {
             path: path_string,
@@ -176,15 +294,25 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
             verdict: Verdict::Unreadable,
             reason: Some(error.reason().to_string()),
             scanned_at,
+            analysis_version: ANALYSIS_VERSION,
         },
     })
 }
 
 /// Walk `roots` and triage every audio file into `store`.
 ///
+/// `progress` receives the walk count and then the visit count. `cancel` stops the scan at
+/// the next root, folder entry, file visit, candidate row, held write, decode packet, or
+/// resample chunk. A cancelled
+/// scan returns a [`ScanReport`] with `cancelled` set, not an error. It keeps each row it
+/// already wrote. It writes no held row and deletes no row, so the next scan finishes the
+/// work and skips each file with a current row. A panic in `progress` unwinds the scan. Each
+/// row written before the panic stands complete, and the next scan repairs the rest.
+///
 /// A root that is a file is triaged whatever its extension. A root that is a folder is searched
 /// recursively for [`AUDIO_EXTENSIONS`]. A file is read only when its size or modification time
-/// differs from the stored row. On Windows a root takes its long path form before the walk. A
+/// differs from the stored row, or when the stored row holds a different analysis version. On
+/// Windows a root takes its long path form before the walk. A
 /// stored row goes only when the scan has proof that its file is gone, except a duplicate spelling
 /// of a file that keeps one row. Rows under a root that gives `NotFound` stay, except the row at
 /// the root path itself. The scan visits the files and collects the rows that can go. It then asks
@@ -196,37 +324,65 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 /// no root can be opened. Known limit: a mount or share below a root that goes away during the
 /// visits can leave unreadable rows over good rows, and the next scan after it comes back repairs
 /// them.
-pub fn scan_roots(store: &Store, roots: &[PathBuf]) -> Result<ScanReport, TriageError> {
-    scan_roots_with(store, roots, visit)
+pub fn scan_roots(
+    store: &Store,
+    roots: &[PathBuf],
+    progress: &mut dyn FnMut(ScanProgress),
+    cancel: &AtomicBool,
+) -> Result<ScanReport, TriageError> {
+    scan_roots_with_hooks(
+        store,
+        roots,
+        |path, stored| visit_with_cancel(path, stored, cancel),
+        has_proof_gone,
+        progress,
+        cancel,
+        |item| store.upsert_triage_item(item),
+    )
 }
 
 /// The scan, with the per-path check supplied by the caller.
 ///
-/// The seam exists so a test can make one path vanish between the walk and the read. Nothing but
-/// [`scan_roots`] and the tests calls it.
+/// The seam exists so a test can make one path vanish between the walk and the read. The tests
+/// call it, with no progress reports and no cancel flag.
+#[cfg(test)]
 fn scan_roots_with(
     store: &Store,
     roots: &[PathBuf],
     visit: impl Fn(&Path, Option<&TriageItem>) -> Visit,
 ) -> Result<ScanReport, TriageError> {
-    scan_roots_with_hooks(store, roots, visit, has_proof_gone)
+    let never = AtomicBool::new(false);
+    let mut sink = |_: ScanProgress| {};
+    scan_roots_with_hooks(
+        store,
+        roots,
+        visit,
+        has_proof_gone,
+        &mut sink,
+        &never,
+        |item| store.upsert_triage_item(item),
+    )
 }
 
-/// The scan, with the proof question supplied by the caller.
+/// The scan, with the proof question and the held-row write supplied by the caller.
 ///
-/// The proof seam exists so a test can take a root away during the candidate pass. Nothing but
+/// The proof seam exists so a test can take a root away during the candidate pass. The write
+/// seam exists so a test can set the cancel flag inside a held write. Nothing but
 /// [`scan_roots_with`] and the tests calls it.
 fn scan_roots_with_hooks(
     store: &Store,
     roots: &[PathBuf],
     visit: impl Fn(&Path, Option<&TriageItem>) -> Visit,
     proof: impl Fn(&Path) -> bool,
+    progress: &mut dyn FnMut(ScanProgress),
+    cancel: &AtomicBool,
+    write_held: impl Fn(&TriageItem) -> Result<(), StoreError>,
 ) -> Result<ScanReport, TriageError> {
     // Each root takes its long path form before the walk. A short name and its long name then
     // collect the same file paths and share one row. A root that does not answer keeps its
     // spelling, so the walk reports it as a skip with the path the caller wrote.
     let roots: Vec<PathBuf> = roots.iter().map(|root| long_path_form(root)).collect();
-    let collected = collect_files(&roots)?;
+    let collected = collect_files(&roots, progress, cancel)?;
     let stored = store.triage_items()?;
     // One path key serves the stored lookup, `present`, and both prefix checks. On Windows the
     // key ignores case and separator style. On every platform it compares by component, so a key
@@ -240,21 +396,43 @@ fn scan_roots_with_hooks(
 
     let mut report = ScanReport {
         skipped_paths: collected.skipped,
+        cancelled: collected.cancelled,
         ..ScanReport::default()
     };
+    if collected.cancelled {
+        return Ok(report);
+    }
+    let total = collected.files.len();
     // `present` maps a path key to the one stored spelling that stays for it. A path the scan
     // read, found unchanged, or holds as unreadable has a winner. A path that returned `Gone`
     // has none, so the candidate pass below applies the proof rule to its row.
     let mut present: HashMap<Vec<String>, String> = HashMap::new();
     let mut visited: HashSet<Vec<String>> = HashSet::new();
     let mut held: Vec<TriageItem> = Vec::new();
+    let mut done = 0usize;
+    let mut last_report = Instant::now();
+    let mut last_done_reported = 0usize;
     for path in &collected.files {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let key = path_key(path);
         if !visited.insert(key.clone()) {
+            done += 1;
+            if progress_due(done, last_report.elapsed()) {
+                progress(ScanProgress::Visiting { done, total });
+                last_done_reported = done;
+                last_report = Instant::now();
+            }
             continue;
         }
         match visit(path, stored_by_path.get(&key).copied()) {
             Visit::Gone => {}
+            Visit::Cancelled => {
+                report.cancelled = true;
+                return Ok(report);
+            }
             Visit::Unchanged => {
                 let winner = stored_by_path
                     .get(&key)
@@ -272,14 +450,27 @@ fn scan_roots_with_hooks(
                     // candidate pass sees the file as present.
                     present.insert(key, item.path.clone());
                     held.push(*item);
-                    continue;
+                } else {
+                    let winner = item.path.clone();
+                    store.upsert_triage_item(&item)?;
+                    present.insert(key, winner);
+                    report.scanned += 1;
                 }
-                let winner = item.path.clone();
-                store.upsert_triage_item(&item)?;
-                present.insert(key, winner);
-                report.scanned += 1;
             }
         }
+        done += 1;
+        if progress_due(done, last_report.elapsed()) {
+            progress(ScanProgress::Visiting { done, total });
+            last_done_reported = done;
+            last_report = Instant::now();
+        }
+    }
+    if last_done_reported != total || total == 0 {
+        progress(ScanProgress::Visiting { done: total, total });
+    }
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
     }
 
     // A skip that is not `NotFound` holds back the rows at and under its path. The scan does not
@@ -305,6 +496,10 @@ fn scan_roots_with_hooks(
     let mut to_remove: Vec<String> = Vec::new();
     let mut duplicates: Vec<String> = Vec::new();
     for item in &stored {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let path = Path::new(&item.path);
         let key = path_key(path);
         if let Some(winner) = present.get(&key) {
@@ -334,6 +529,13 @@ fn scan_roots_with_hooks(
         if proof(path) {
             to_remove.push(item.path.clone());
         }
+    }
+
+    // A cancel that landed in the candidate pass stops here, before the root check and the
+    // held writes. The report counts hold only what the visits wrote.
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
     }
 
     // Ask each root once, after the candidate pass. This check is the last question before the
@@ -370,11 +572,15 @@ fn scan_roots_with_hooks(
     // a dead root survives, and a new path there gets no row. The skip for that root already
     // stands in the report. The counts move only for a row that was written.
     for item in held {
+        if cancel.load(Ordering::Relaxed) {
+            report.cancelled = true;
+            return Ok(report);
+        }
         let key = path_key(Path::new(&item.path));
         if dead_roots.iter().any(|root| key_starts_with(&key, root)) {
             continue;
         }
-        store.upsert_triage_item(&item)?;
+        write_held(&item)?;
         report.scanned += 1;
         report.unreadable += 1;
     }
@@ -397,6 +603,10 @@ fn scan_roots_with_hooks(
     }
     to_remove.extend(duplicates);
 
+    if cancel.load(Ordering::Relaxed) {
+        report.cancelled = true;
+        return Ok(report);
+    }
     store.delete_triage_items(&to_remove)?;
     report.removed = to_remove.len();
 
@@ -408,10 +618,13 @@ enum Visit {
     /// The path gave `NotFound` at the read. The removal pass still asks for proof before it
     /// drops the stored row, because a dangling link at the path is not proof either.
     Gone,
-    /// The size and modification time match the stored row, so the scan did not read the file.
+    /// The size and modification time match the stored row and its version is the current
+    /// version, so the scan did not read the file.
     Unchanged,
     /// The scan read the file, or tried to, and this is its row.
     Row(Box<TriageItem>),
+    /// The caller cancelled the scan in the middle of this file. No row stands for it.
+    Cancelled,
 }
 
 /// Check one collected path against its stored row, then triage it.
@@ -428,7 +641,27 @@ enum Visit {
 /// holds every unreadable row until the one root check after the candidate pass. That check is
 /// the last question before the store changes. A root at or above the path that no longer
 /// answers drops the held row, and the stored row under it survives.
+#[cfg(test)]
 fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
+    visit_counted(path, stored, &AtomicBool::new(false), None)
+}
+
+/// Check one collected path against its stored row, then triage it, unless `cancel` is set.
+fn visit_with_cancel(path: &Path, stored: Option<&TriageItem>, cancel: &AtomicBool) -> Visit {
+    visit_counted(path, stored, cancel, None)
+}
+
+/// Check one path, then triage it, unless `cancel` is set.
+///
+/// A `reads` counter counts each entry to the file read. The shortcut returns before the
+/// counter moves, so an unchanged file counts no read. A failed `metadata` call also counts
+/// no read, because no file opens on that path.
+fn visit_counted(
+    path: &Path,
+    stored: Option<&TriageItem>,
+    cancel: &AtomicBool,
+    reads: Option<&AtomicUsize>,
+) -> Visit {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
@@ -449,8 +682,11 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
 
     // An `unreadable` row never takes the shortcut. The file may be readable again with the same
     // size and time, so each scan reads it until a real verdict replaces the `unreadable` row.
+    // A row with a different analysis version never takes the shortcut either. The analysis may
+    // have changed under a file that did not change, and a newer version differs too.
     if let Some(existing) = stored {
         if existing.verdict != Verdict::Unreadable
+            && existing.analysis_version == ANALYSIS_VERSION
             && existing.size_bytes == size_bytes
             && existing.modified_at == modified_at
         {
@@ -458,7 +694,7 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
         }
     }
 
-    match triage_file(path) {
+    match triage_file_with(path, cancel, reads) {
         Ok(item) => {
             // A decode failure after the drive went away must not overwrite the good row. The
             // file holds no entry at this point, so it is gone, not unreadable.
@@ -467,13 +703,14 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
             }
             Visit::Row(Box::new(item))
         }
+        Err(TriageError::Cancelled) => Visit::Cancelled,
         Err(TriageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Visit::Gone
         }
         Err(error) => {
             let kind = match &error {
                 TriageError::Io { source, .. } => Some(source.kind()),
-                TriageError::Store(_) => None,
+                TriageError::Store(_) | TriageError::Cancelled => None,
             };
             if is_gone(kind, path_is_absent(path)) {
                 Visit::Gone
@@ -514,12 +751,14 @@ fn unreadable_row(
         verdict: Verdict::Unreadable,
         reason: Some(reason_text(&error)),
         scanned_at: now_unix(),
+        analysis_version: ANALYSIS_VERSION,
     }
 }
 
 /// The reason without the path, for a row that already names the path.
 fn reason_text(error: &TriageError) -> String {
     match error {
+        TriageError::Cancelled => "cancelled".to_string(),
         TriageError::Io { source, .. } => source.to_string(),
         TriageError::Store(error) => error.to_string(),
     }
@@ -820,32 +1059,60 @@ fn has_audio_extension(path: &Path) -> bool {
 struct Collected {
     files: Vec<PathBuf>,
     skipped: Vec<ScanSkip>,
+    /// Whether the caller cancelled the walk. The file list is partial then.
+    cancelled: bool,
 }
 
 /// Collect the files under `roots`, deduplicated and sorted.
 ///
 /// A root that cannot be opened is recorded in `skipped`, and the walk continues with the other
-/// roots. An error comes back only when no root can be opened.
-fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
+/// roots. An error comes back only when no root can be opened. A set `cancel` flag stops the
+/// walk at the next root or entry and marks the result cancelled. Progress reports the found
+/// count at the first file, then by count or elapsed time, and once at the end.
+fn collect_files(
+    roots: &[PathBuf],
+    progress: &mut dyn FnMut(ScanProgress),
+    cancel: &AtomicBool,
+) -> Result<Collected, TriageError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     let mut seen = HashSet::new();
     let mut opened = 0usize;
     let mut first_failure: Option<TriageError> = None;
+    let mut cancelled = false;
+    let mut state = ProgressState::new();
     for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_file() => {
                 opened += 1;
                 if seen.insert(root.clone()) {
                     files.push(root.clone());
+                    let elapsed = state.last_report.elapsed();
+                    state.maybe_report_found(files.len(), elapsed, progress);
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
-                match walk(root, &mut files, &mut seen, &mut skipped) {
+                match walk(
+                    root,
+                    &mut files,
+                    &mut seen,
+                    &mut skipped,
+                    progress,
+                    cancel,
+                    &mut state,
+                ) {
                     Ok(()) => opened += 1,
                     Err(error) => {
                         first_failure.get_or_insert(error);
                     }
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    break;
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -865,11 +1132,32 @@ fn collect_files(roots: &[PathBuf]) -> Result<Collected, TriageError> {
             }
         }
     }
+    if cancelled {
+        return Ok(Collected {
+            files,
+            skipped,
+            cancelled: true,
+        });
+    }
     if opened == 0 && !roots.is_empty() {
         return Err(first_failure.expect("an unopened root states its error"));
     }
     files.sort();
-    Ok(Collected { files, skipped })
+    if state.last_found != Some(files.len()) {
+        progress(ScanProgress::Found(files.len()));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Collected {
+            files,
+            skipped,
+            cancelled: true,
+        });
+    }
+    Ok(Collected {
+        files,
+        skipped,
+        cancelled: false,
+    })
 }
 
 /// Recursively collect the audio files under `dir`.
@@ -882,6 +1170,9 @@ fn walk(
     files: &mut Vec<PathBuf>,
     seen: &mut HashSet<PathBuf>,
     skipped: &mut Vec<ScanSkip>,
+    progress: &mut dyn FnMut(ScanProgress),
+    cancel: &AtomicBool,
+    state: &mut ProgressState,
 ) -> Result<(), TriageError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -900,6 +1191,9 @@ fn walk(
         }
     };
     for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(source) => {
@@ -927,11 +1221,13 @@ fn walk(
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
-                let _ = walk(&path, files, seen, skipped);
+                let _ = walk(&path, files, seen, skipped, progress, cancel, state);
             }
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
                     files.push(path);
+                    let elapsed = state.last_report.elapsed();
+                    state.maybe_report_found(files.len(), elapsed, progress);
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -979,6 +1275,8 @@ fn walk(
                     });
                     if seen.insert(path.clone()) {
                         files.push(path);
+                        let elapsed = state.last_report.elapsed();
+                        state.maybe_report_found(files.len(), elapsed, progress);
                     }
                 } else {
                     skipped.push(ScanSkip {
@@ -988,6 +1286,13 @@ fn walk(
                     });
                 }
             }
+        }
+        // One tick per entry visits the timer even when the entry held no audio file.
+        // The time rule alone gates this call, so the count rule cannot repeat the
+        // report a push just made at the same count.
+        let elapsed = state.last_report.elapsed();
+        if elapsed >= PROGRESS_INTERVAL {
+            state.maybe_report_found(files.len(), elapsed, progress);
         }
     }
     Ok(())
@@ -1169,7 +1474,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone(), other.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 4);
         let one = drive.join("one.wav");
         let two = drive.join("sub").join("two.wav");
@@ -1254,7 +1560,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone(), other.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let one = drive.join("one.wav");
         let one_before = store
@@ -1306,7 +1613,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let keep_before = store
             .triage_item(&keep.to_string_lossy())
@@ -1366,7 +1674,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1423,7 +1732,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let fresh = drive.join("new.wav");
         write_tone_wav(&fresh);
@@ -1478,7 +1788,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
 
         let second = scan_roots_with(&store, &roots, |path, stored| {
@@ -1517,7 +1828,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![first_root.clone(), second_root.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let first_before = store
             .triage_item(&first_target.to_string_lossy())
@@ -1581,7 +1893,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![target.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1634,7 +1947,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1695,7 +2009,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1744,7 +2059,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![drive.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the rows");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the rows");
         assert_eq!(first.scanned, 2);
         let one_before = store
             .triage_item(&one.to_string_lossy())
@@ -1770,6 +2086,9 @@ mod tests {
                 }
                 has_proof_gone(path)
             },
+            &mut |_| {},
+            &AtomicBool::new(false),
+            production_write(&store),
         )
         .expect("the second scan");
 
@@ -1812,7 +2131,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![target.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
         let before = store
             .triage_item(&target.to_string_lossy())
@@ -1864,6 +2184,969 @@ mod tests {
     }
 
     #[test]
+    fn a_second_scan_with_no_change_reads_no_file() {
+        let dir = temp_dir("versionsecondscan");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let reads = AtomicUsize::new(0);
+        let first = scan_roots_with(&store, &roots, |path, stored| {
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
+        })
+        .expect("the first scan");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            2,
+            "the first scan reads both files"
+        );
+        assert_eq!(first.scanned, 2);
+        for row in store.triage_items().expect("read the rows") {
+            assert_eq!(
+                row.analysis_version, ANALYSIS_VERSION,
+                "the first scan stamps the current version"
+            );
+        }
+
+        let reads = AtomicUsize::new(0);
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
+        })
+        .expect("the second scan");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            0,
+            "a scan with no change reads no file"
+        );
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.skipped, 2);
+        assert_eq!(second.removed, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_with_a_different_version_is_read_again() {
+        let dir = temp_dir("versionstale");
+        let file = dir.join("one.wav");
+        write_tone_wav(&file);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 1);
+        let current = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        for stale in [ANALYSIS_VERSION - 1, ANALYSIS_VERSION + 1] {
+            let mut old = current.clone();
+            old.analysis_version = stale;
+            store
+                .upsert_triage_item(&old)
+                .expect("store the row with a different version");
+
+            let reads = AtomicUsize::new(0);
+            let report = scan_roots_with(&store, &roots, |path, stored| {
+                visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
+            })
+            .expect("the rescan");
+            assert_eq!(
+                reads.load(AtomicOrdering::Relaxed),
+                1,
+                "version {stale} reads the file again"
+            );
+            assert_eq!(report.scanned, 1, "version {stale}");
+            assert_eq!(report.skipped, 0, "version {stale}");
+            let row = store
+                .triage_item(&file.to_string_lossy())
+                .expect("read the row")
+                .expect("the file has a row");
+            assert_eq!(
+                row.analysis_version, ANALYSIS_VERSION,
+                "version {stale} gets the current version"
+            );
+            assert_eq!(row.verdict, current.verdict, "version {stale}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_version_row_survives_when_its_root_goes_away_mid_scan() {
+        let dir = temp_dir("versiondeadroot");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        write_tone_wav(&target);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 1);
+        let mut old = store
+            .triage_item(&target.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        old.analysis_version = ANALYSIS_VERSION - 1;
+        store
+            .upsert_triage_item(&old)
+            .expect("store the row with the old version");
+        let moved = dir.join("a-drive-moved");
+
+        let second = scan_roots_with(&store, &roots, |path, stored| {
+            if path == target {
+                fs::rename(&drive, &moved).expect("take the root away mid scan");
+            }
+            visit(path, stored)
+        })
+        .expect("the second scan");
+
+        assert_eq!(
+            store
+                .triage_item(&target.to_string_lossy())
+                .expect("read the row"),
+            Some(old),
+            "an old row must not disappear only because its version is old"
+        );
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.scanned, 0);
+        assert_eq!(second.unreadable, 0);
+        assert_eq!(
+            second.skipped_paths.len(),
+            1,
+            "one skip reports the root: {:?}",
+            second.skipped_paths
+        );
+        assert_eq!(second.skipped_paths[0].path, drive);
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Deterministic white noise, amplitude plus or minus 0.3.
+    fn guard_noise(frames: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..frames)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (((state >> 40) as f32 / (1u32 << 24) as f32) - 0.5) * 0.6
+            })
+            .collect()
+    }
+
+    /// A generated signal at 48 kHz. `tau` is the spectral decay in Hz, and `None` is full band.
+    fn guard_signal(frames: usize, seed: u64, tau: Option<f64>) -> Vec<f32> {
+        use realfft::num_complex::Complex;
+        use realfft::RealFftPlanner;
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        let forward = planner.plan_fft_forward(frames);
+        let inverse = planner.plan_fft_inverse(frames);
+        let mut input = guard_noise(frames, seed);
+        let mut spectrum = vec![Complex::default(); frames / 2 + 1];
+        forward.process(&mut input, &mut spectrum).unwrap();
+        if let Some(tau) = tau {
+            for (bin, value) in spectrum.iter_mut().enumerate() {
+                let hz = bin as f64 * 48_000.0 / frames as f64;
+                *value *= (-hz / tau).exp() as f32;
+            }
+        }
+        let mut output = vec![0f32; frames];
+        inverse.process(&mut spectrum, &mut output).unwrap();
+        let peak = output
+            .iter()
+            .fold(0.0f32, |top, sample| top.max(sample.abs()));
+        if peak > 0.0 {
+            for sample in &mut output {
+                *sample *= 0.5 / peak;
+            }
+        }
+        output
+    }
+
+    /// Write mono float WAV at 48 kHz, so triage decodes and resamples the signal.
+    fn write_guard_wav(path: &Path, samples: &[f32]) {
+        let rate = 48_000u32;
+        let data_len = (samples.len() * 4) as u32;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(path, out).expect("write the pinned signal");
+    }
+
+    #[test]
+    fn the_pinned_signals_match_the_analysis_version() {
+        assert_eq!(
+            ANALYSIS_VERSION, 1,
+            "update the three pins in this test when the version number rises"
+        );
+        // Each verdict threshold stands one Hz on each side of its pinned value. The pinned
+        // values are the calibrated constants. A change to a value or to the branch in
+        // `verdict_for` fails here. Each message names the constant.
+        assert_eq!(
+            verdict_for(Some(false), Some(19_499.0)),
+            Verdict::Restore,
+            "HIGH_BITRATE_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(false), Some(19_500.0)),
+            Verdict::LowBenefit,
+            "HIGH_BITRATE_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(true), Some(19_499.0)),
+            Verdict::SuspectLossless,
+            "SUSPECT_LOSSLESS_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        assert_eq!(
+            verdict_for(Some(true), Some(19_500.0)),
+            Verdict::Lossless,
+            "SUSPECT_LOSSLESS_CUTOFF_HZ moved from 19500 Hz or its branch changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+        );
+        let dir = temp_dir("versionpins");
+        let cases: [(&str, Option<f64>, Verdict, f64); 3] = [
+            ("full.wav", None, Verdict::Lossless, 22_050.0),
+            (
+                "slope1500.wav",
+                Some(1_500.0),
+                Verdict::SuspectLossless,
+                13_312.9,
+            ),
+            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_622.1),
+        ];
+        for (name, tau, verdict, cutoff) in cases {
+            let path = dir.join(name);
+            write_guard_wav(&path, &guard_signal(48_000, 0x1234_5678, tau));
+            let item = triage_file(&path).expect("triage the pinned signal");
+            assert_eq!(
+                item.verdict, verdict,
+                "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+            );
+            let measured = item.spectral_cutoff_hz.expect("a cutoff");
+            // The window holds 8192 samples at 44.1 kHz, so one bin is 5.3833 Hz wide.
+            // The tolerance admits five bins of platform drift.
+            assert!(
+                (measured - cutoff).abs() < 27.0,
+                "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
+            );
+            assert_eq!(
+                item.analysis_version, ANALYSIS_VERSION,
+                "{name} row holds the current version"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_walk_timer_reports_the_present_count_when_the_interval_passes() {
+        use std::time::Duration;
+        let mut state = ProgressState::new();
+        let mut events = Vec::new();
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert!(
+            events.is_empty(),
+            "no report before the interval: {events:?}"
+        );
+        state.maybe_report_found(5, Duration::from_millis(249), &mut |event| {
+            events.push(event)
+        });
+        assert!(events.is_empty(), "no report at 249 ms: {events:?}");
+
+        // The count stands still while the walk visits entries with no audio. The time
+        // rule still reports the present count.
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(events, vec![ScanProgress::Found(5)]);
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert_eq!(events.len(), 1, "the timer resets at each report");
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(5), ScanProgress::Found(5)],
+            "the walk ticks again at the same count"
+        );
+    }
+
+    #[test]
+    fn the_walk_ticks_at_an_entry_with_no_audio_after_the_interval() {
+        let dir = temp_dir("walktick");
+        fs::create_dir(dir.join("empty-subfolder")).expect("make an empty subfolder");
+        fs::write(dir.join("note.txt"), b"not audio").expect("write a text file");
+        let mut state = ProgressState {
+            last_report: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("one second ago"),
+            last_found: None,
+        };
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skipped = Vec::new();
+        let mut events = Vec::new();
+
+        walk(
+            &dir,
+            &mut files,
+            &mut seen,
+            &mut skipped,
+            &mut |event| events.push(event),
+            &AtomicBool::new(false),
+            &mut state,
+        )
+        .expect("walk the folder");
+
+        assert!(files.is_empty(), "no audio file stands collected");
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(0)],
+            "the aged timer ticks at the first entry with no audio"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reports_by_count_or_elapsed_time() {
+        use std::time::Duration;
+        assert!(progress_due(1, Duration::ZERO));
+        assert!(!progress_due(0, Duration::ZERO));
+        assert!(!progress_due(2, Duration::ZERO));
+        assert!(!progress_due(2, Duration::from_millis(249)));
+        assert!(progress_due(2, Duration::from_millis(250)));
+        assert!(progress_due(3, Duration::from_secs(5)));
+        assert!(!progress_due(1023, Duration::ZERO));
+        assert!(progress_due(1024, Duration::ZERO));
+        assert!(!progress_due(1025, Duration::from_millis(249)));
+        assert!(progress_due(1025, Duration::from_millis(250)));
+        assert!(progress_due(2048, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_scan_of_slow_files_reports_between_the_first_and_the_last() {
+        let dir = temp_dir("progressslow");
+        for name in ["a.wav", "b.wav", "c.wav"] {
+            write_tone_wav(&dir.join(name));
+        }
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        // Each visit sleeps past the 250 ms interval. The sleep length does not depend on
+        // decode speed, so the middle report cannot lose a race on a fast machine.
+        let report = scan_roots_with_hooks(
+            &store,
+            &roots,
+            |path, stored| {
+                std::thread::sleep(Duration::from_millis(300));
+                visit(path, stored)
+            },
+            has_proof_gone,
+            &mut |event| events.borrow_mut().push(event),
+            &AtomicBool::new(false),
+            production_write(&store),
+        )
+        .expect("the scan");
+        assert_eq!(report.scanned, 3);
+
+        let visiting: Vec<(usize, usize)> = events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Visiting { done, total } => Some((*done, *total)),
+                ScanProgress::Found(_) => None,
+            })
+            .collect();
+        assert!(
+            visiting.contains(&(2, 3)),
+            "a report between the first and the last file: {visiting:?}"
+        );
+        assert_eq!(visiting.last(), Some(&(3, 3)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_reports_found_and_visiting_counts() {
+        let dir = temp_dir("progresscounts");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("three.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| events.borrow_mut().push(event),
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+
+        assert!(!report.cancelled);
+        assert_eq!(report.scanned, 3);
+        let events = events.borrow();
+        let found: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Found(found) => Some(*found),
+                ScanProgress::Visiting { .. } => None,
+            })
+            .collect();
+        assert_eq!(found, vec![1, 3], "walk events: {events:?}");
+        let visiting: Vec<(usize, usize)> = events
+            .iter()
+            .filter_map(|event| match event {
+                ScanProgress::Visiting { done, total } => Some((*done, *total)),
+                ScanProgress::Found(_) => None,
+            })
+            .collect();
+        assert_eq!(visiting, vec![(1, 3), (3, 3)], "visit events: {events:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_in_the_walk_writes_no_row() {
+        let dir = temp_dir("cancelwalk");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("sub").join("two.wav"));
+        write_tone_wav(&dir.join("three.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if event == ScanProgress::Found(1) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(
+            store.triage_items().expect("read the rows").is_empty(),
+            "no visit ran, so no row stands"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_before_the_first_file_writes_no_row() {
+        let dir = temp_dir("cancelbefore");
+        write_tone_wav(&dir.join("one.wav"));
+        write_tone_wav(&dir.join("two.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let report = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(true))
+            .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(store.triage_items().expect("read the rows").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_between_files_keeps_written_rows_and_the_next_scan_repairs() {
+        let dir = temp_dir("cancelbetween");
+        write_tone_wav(&dir.join("a.wav"));
+        write_tone_wav(&dir.join("b.wav"));
+        write_tone_wav(&dir.join("c.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if matches!(event, ScanProgress::Visiting { done: 1, .. }) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled);
+        assert_eq!(report.scanned, 1, "one file was read and written");
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.removed, 0);
+        assert!(
+            store
+                .triage_item(&dir.join("a.wav").to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the written row stands"
+        );
+        assert!(
+            store
+                .triage_item(&dir.join("b.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the next file was not read"
+        );
+
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert!(!repair.cancelled);
+        assert_eq!(repair.scanned, 2, "the next scan finishes the work");
+        assert_eq!(repair.skipped, 1, "the written file is skipped");
+        assert_eq!(store.triage_items().expect("read the rows").len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_file_deletes_no_row_and_writes_no_held_row() {
+        let dir = temp_dir("cancellast");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        let keep_before = store
+            .triage_item(&keep.to_string_lossy())
+            .expect("read the row")
+            .expect("the kept file has a row");
+        fs::remove_file(&gone).expect("delete one file for real");
+        let corrupt = dir.join("corrupt.wav");
+        fs::write(&corrupt, b"not an audio stream").expect("write a corrupt file");
+
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots(
+            &store,
+            &roots,
+            &mut |event| {
+                if matches!(event, ScanProgress::Visiting { done, total } if done == total) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed after the last file");
+        assert_eq!(second.removed, 0, "a cancelled scan deletes no row");
+        assert_eq!(second.scanned, 0, "the held row was not written");
+        assert_eq!(second.unreadable, 0);
+        assert_eq!(second.skipped, 1, "the kept file was unchanged");
+        assert_eq!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .map(|row| row.path),
+            Some(gone.to_string_lossy().into_owned()),
+            "the really deleted file keeps its row after a cancel"
+        );
+        assert!(
+            store
+                .triage_item(&corrupt.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the held unreadable row was not written"
+        );
+        assert_eq!(
+            store
+                .triage_item(&keep.to_string_lossy())
+                .expect("read the row"),
+            Some(keep_before)
+        );
+
+        let third = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert!(!third.cancelled);
+        assert_eq!(third.removed, 1, "the repair scan removes the deleted file");
+        let corrupt_row = store
+            .triage_item(&corrupt.to_string_lossy())
+            .expect("read the row")
+            .expect("the repair scan writes the held row");
+        assert_eq!(corrupt_row.verdict, Verdict::Unreadable);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_root_lost_mid_scan_with_a_cancel_keeps_every_row() {
+        let dir = temp_dir("cancelrootloss");
+        let drive = dir.join("a-drive");
+        let target = drive.join("target.wav");
+        let keep = drive.join("keep.wav");
+        let other = dir.join("b-drive");
+        let ok = other.join("ok.wav");
+        write_tone_wav(&target);
+        write_tone_wav(&keep);
+        write_tone_wav(&ok);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone(), other.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 3);
+        let before = store.triage_items().expect("read the rows");
+        let moved = dir.join("a-drive-moved");
+        let cancel = AtomicBool::new(false);
+
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            |path, stored| {
+                if path == target {
+                    fs::rename(&drive, &moved).expect("take the root away mid scan");
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                visit(path, stored)
+            },
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+            production_write(&store),
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled);
+        assert_eq!(second.removed, 0, "no row goes after a cancel");
+        assert_eq!(
+            store.triage_items().expect("read the rows"),
+            before,
+            "every row under the lost root and beside it stands"
+        );
+        assert!(
+            moved.join("target.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_progress_callback_leaves_a_repairable_store() {
+        let dir = temp_dir("cancelpanic");
+        write_tone_wav(&dir.join("a.wav"));
+        write_tone_wav(&dir.join("b.wav"));
+        write_tone_wav(&dir.join("c.wav"));
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_roots(
+                &store,
+                &roots,
+                &mut |event| {
+                    if matches!(event, ScanProgress::Visiting { done: 1, .. }) {
+                        panic!("the callback stops here");
+                    }
+                },
+                &AtomicBool::new(false),
+            )
+        }));
+        assert!(outcome.is_err(), "the panic unwinds the scan");
+
+        let first_row = store
+            .triage_item(&dir.join("a.wav").to_string_lossy())
+            .expect("read the row")
+            .expect("the written row stands complete");
+        assert_eq!(first_row.analysis_version, ANALYSIS_VERSION);
+        assert_ne!(first_row.verdict, Verdict::Unreadable);
+        assert!(
+            store
+                .triage_item(&dir.join("b.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the panic stopped the scan before this file"
+        );
+
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert_eq!(repair.scanned, 2);
+        assert_eq!(repair.skipped, 1);
+        assert_eq!(store.triage_items().expect("read the rows").len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_in_the_candidate_pass_deletes_no_row() {
+        let dir = temp_dir("cancelcandidate");
+        let keep = dir.join("keep.wav");
+        let gone1 = dir.join("gone1.wav");
+        let gone2 = dir.join("gone2.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone1);
+        write_tone_wav(&gone2);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 3);
+        fs::remove_file(&gone1).expect("delete the first file");
+        fs::remove_file(&gone2).expect("delete the second file");
+
+        use std::cell::Cell;
+        let proof_calls = Cell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            |path| {
+                proof_calls.set(proof_calls.get() + 1);
+                if path == gone1 {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                has_proof_gone(path)
+            },
+            &mut |_| {},
+            &cancel,
+            production_write(&store),
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed in the candidate pass");
+        assert_eq!(
+            proof_calls.get(),
+            1,
+            "the candidate check stops before the second proof call"
+        );
+        assert_eq!(second.removed, 0, "a cancelled scan deletes no row");
+        assert_eq!(second.unreadable, 0);
+        for gone in [&gone1, &gone2] {
+            assert!(
+                store
+                    .triage_item(&gone.to_string_lossy())
+                    .expect("read the row")
+                    .is_some(),
+                "the deleted file keeps its row"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_before_the_held_writes_writes_no_held_row() {
+        let dir = temp_dir("cancelbeforeheld");
+        let drive = dir.join("a-drive");
+        let keep = drive.join("keep.wav");
+        // The deleted file sorts last, so the candidate loop ends right after its proof.
+        // Only the before-held check can catch the flag it sets.
+        let gone = drive.join("z-gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![drive.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        fs::remove_file(&gone).expect("delete one file");
+        let corrupt = drive.join("corrupt.wav");
+        fs::write(&corrupt, b"not an audio stream").expect("write a corrupt file");
+        let moved = dir.join("a-drive-moved");
+
+        let cancel = AtomicBool::new(false);
+        let second = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            |path| {
+                if path == gone {
+                    fs::rename(&drive, &moved).expect("take the root away in the proof");
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                has_proof_gone(path)
+            },
+            &mut |_| {},
+            &cancel,
+            production_write(&store),
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(second.cancelled, "the cancel landed before the held writes");
+        assert_eq!(second.removed, 0);
+        assert_eq!(second.unreadable, 0, "no held row was written");
+        assert!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the deleted file keeps its row"
+        );
+        assert!(
+            store
+                .triage_item(&corrupt.to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the held row was not written"
+        );
+        assert!(
+            !second
+                .skipped_paths
+                .iter()
+                .any(|skip| path_key(&skip.path) == path_key(&drive)),
+            "the before-held check stops before the root check adds its skip"
+        );
+        assert!(
+            moved.join("corrupt.wav").exists(),
+            "the rename really happened"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The production held-row write, for the seam in tests that do not drive it.
+    fn production_write<'a>(
+        store: &'a Store,
+    ) -> impl Fn(&TriageItem) -> Result<(), crate::store::StoreError> + 'a {
+        move |item| store.upsert_triage_item(item)
+    }
+
+    #[test]
+    fn a_cancel_in_the_held_writes_stops_with_true_counts() {
+        let dir = temp_dir("cancelheldloop");
+        for name in ["c1.wav", "c2.wav", "c3.wav"] {
+            fs::write(dir.join(name), b"not audio").expect("write a corrupt file");
+        }
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        use std::cell::Cell;
+        let writes = Cell::new(0usize);
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+            |item| {
+                let result = store.upsert_triage_item(item);
+                if result.is_ok() {
+                    let count = writes.get() + 1;
+                    writes.set(count);
+                    if count == 2 {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                result
+            },
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled, "the cancel landed in the held writes");
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.unreadable, 2, "the count holds only written rows");
+        assert_eq!(writes.get(), 2);
+        for name in ["c1.wav", "c2.wav"] {
+            let row = store
+                .triage_item(&dir.join(name).to_string_lossy())
+                .expect("read the row")
+                .expect("a written held row stands");
+            assert_eq!(row.verdict, Verdict::Unreadable);
+        }
+        assert!(
+            store
+                .triage_item(&dir.join("c3.wav").to_string_lossy())
+                .expect("read the row")
+                .is_none(),
+            "the third held row was not written"
+        );
+
+        let repair = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the repair scan");
+        assert!(!repair.cancelled);
+        assert_eq!(repair.unreadable, 3, "the repair scan writes each held row");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_at_the_last_held_write_deletes_no_row() {
+        let dir = temp_dir("cancelbeforedelete");
+        let keep = dir.join("keep.wav");
+        let gone = dir.join("gone.wav");
+        write_tone_wav(&keep);
+        write_tone_wav(&gone);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan");
+        assert_eq!(first.scanned, 2);
+        fs::remove_file(&gone).expect("delete one file");
+        let corrupt_a = dir.join("a-corrupt.wav");
+        let corrupt_b = dir.join("b-corrupt.wav");
+        fs::write(&corrupt_a, b"not audio").expect("write a corrupt file");
+        fs::write(&corrupt_b, b"not audio").expect("write a corrupt file");
+
+        let cancel = AtomicBool::new(false);
+        let report = scan_roots_with_hooks(
+            &store,
+            &roots,
+            visit,
+            has_proof_gone,
+            &mut |_| {},
+            &cancel,
+            |item| {
+                let result = store.upsert_triage_item(item);
+                if result.is_ok() && item.path.contains("b-corrupt") {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                result
+            },
+        )
+        .expect("a cancelled scan returns a report");
+
+        assert!(report.cancelled, "the cancel landed at the last held write");
+        assert_eq!(report.removed, 0, "the delete never ran");
+        assert_eq!(report.unreadable, 2, "each held row stands written");
+        assert!(
+            store
+                .triage_item(&gone.to_string_lossy())
+                .expect("read the row")
+                .is_some(),
+            "the deleted file keeps its row"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn is_gone_decides_by_kind_or_absence() {
         use std::io::ErrorKind;
 
@@ -1884,7 +3167,8 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        let first = scan_roots(&store, &roots).expect("the first scan stores the row");
+        let first = scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
+            .expect("the first scan stores the row");
         assert_eq!(first.scanned, 1);
 
         // The walk still collects the file, but the read finds it gone. The seam removes the file

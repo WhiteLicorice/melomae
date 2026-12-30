@@ -12,6 +12,7 @@
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{DecodeError, DecodeErrorKind};
 
@@ -64,6 +65,7 @@ pub(crate) struct OpusTrim {
 }
 
 /// The result of scanning a Matroska/WebM stream.
+#[derive(Debug)]
 pub(crate) struct ScanOutcome {
     /// The Opus trim, when a matching Opus track was found.
     pub trim: Option<OpusTrim>,
@@ -82,10 +84,18 @@ pub(crate) fn opus_trim<R: Read + Seek>(
     reader: &mut R,
     track: u64,
     sample_rate: u32,
+    cancel: &AtomicBool,
 ) -> Result<ScanOutcome, DecodeError> {
     let mut scanner = Scanner::new(reader).map_err(|e| to_error(path, Fail::Io(e)))?;
-    scan(path, &mut scanner, track, sample_rate, MAX_BLOCK_TRIMS)
-        .map_err(|fail| to_error(path, fail))
+    scan(
+        path,
+        &mut scanner,
+        track,
+        sample_rate,
+        MAX_BLOCK_TRIMS,
+        cancel,
+    )
+    .map_err(|fail| to_error(path, fail))
 }
 
 /// The scanner carries the current byte position and the physical file length, so element bounds
@@ -209,6 +219,7 @@ enum Fail {
     Eof,
     Bad(&'static str),
     Io(io::Error),
+    Cancelled,
 }
 
 impl From<io::Error> for Fail {
@@ -230,6 +241,9 @@ fn to_error(path: &Path, fail: Fail) -> DecodeError {
         ),
         Fail::Bad(reason) => DecodeError::new(DecodeErrorKind::Malformed, path, reason),
         Fail::Io(error) => DecodeError::new(DecodeErrorKind::Io, path, error.to_string()),
+        Fail::Cancelled => {
+            DecodeError::new(DecodeErrorKind::Cancelled, path, "cancelled by the caller")
+        }
     }
 }
 
@@ -261,6 +275,7 @@ fn scan<R: Read + Seek>(
     track: u64,
     rate: u32,
     max_blocks: usize,
+    cancel: &AtomicBool,
 ) -> Result<ScanOutcome, Fail> {
     let mut magic = [0u8; 4];
     let read = scanner.read(&mut magic)?;
@@ -286,12 +301,15 @@ fn scan<R: Read + Seek>(
     // unread and a trailing fragment cannot hide behind an early stop.
     let mut parsed_segment = false;
     while let Some((id, _)) = read_id(scanner, scanner.file_len)? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let size = read_size(scanner, scanner.file_len)?;
         let body_start = scanner.pos;
         let body_end = scanner.bounded_end(body_start, size, scanner.file_len)?;
         if id == ID_SEGMENT && !parsed_segment {
             parsed_segment = true;
-            parse_segment(scanner, None, body_end, &mut state)?;
+            parse_segment(scanner, None, body_end, &mut state, cancel)?;
             continue;
         }
         skip(scanner, body_start, body_end)?;
@@ -322,8 +340,12 @@ fn parse_segment<R: Read + Seek>(
     ancestor_end: Option<u64>,
     own_end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let limit = scanner.limit(ancestor_end, own_end);
         if scanner.pos >= limit {
             return if scanner.pos == limit {
@@ -349,8 +371,8 @@ fn parse_segment<R: Read + Seek>(
         // at the Segment end at the latest.
         let child_ancestor = child_end.or(own_end);
         match id {
-            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state)?,
-            ID_CLUSTER => parse_cluster(scanner, child_ancestor, child_end, state)?,
+            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state, cancel)?,
+            ID_CLUSTER => parse_cluster(scanner, child_ancestor, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
     }
@@ -361,10 +383,14 @@ fn parse_tracks<R: Read + Seek>(
     ancestor_end: Option<u64>,
     own_end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = own_end.ok_or(Fail::Bad("the Tracks element has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -374,6 +400,7 @@ fn parse_tracks<R: Read + Seek>(
                 scanner,
                 child_end.ok_or(Fail::Bad("a track entry has no size"))?,
                 state,
+                cancel,
             )?;
         } else {
             skip(scanner, body_start, child_end)?;
@@ -386,12 +413,16 @@ fn parse_track_entry<R: Read + Seek>(
     scanner: &mut Scanner<R>,
     end: u64,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let mut number = None;
     let mut is_opus = false;
     let mut delay_ns = 0u64;
     let limit = scanner.limit(None, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -418,8 +449,12 @@ fn parse_cluster<R: Read + Seek>(
     ancestor_end: Option<u64>,
     own_end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let limit = scanner.limit(ancestor_end, own_end);
         if scanner.pos >= limit {
             return if scanner.pos == limit {
@@ -458,7 +493,7 @@ fn parse_cluster<R: Read + Seek>(
                 }
                 scanner.seek(end)?;
             }
-            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state)?,
+            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
     }
@@ -485,6 +520,7 @@ fn parse_block_group<R: Read + Seek>(
     ancestor_end: Option<u64>,
     end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = end.ok_or(Fail::Bad("a block group has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
@@ -492,6 +528,9 @@ fn parse_block_group<R: Read + Seek>(
     let mut frames = 1usize;
     let mut padding_ns = 0i64;
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -707,12 +746,101 @@ mod tests {
     /// Scan an in-memory byte stream.
     fn scan_bytes(data: &[u8], track: u64) -> Result<ScanOutcome, DecodeError> {
         let mut cursor = Cursor::new(data.to_vec());
-        opus_trim(Path::new("memory.webm"), &mut cursor, track, 48_000)
+        opus_trim(
+            Path::new("memory.webm"),
+            &mut cursor,
+            track,
+            48_000,
+            &AtomicBool::new(false),
+        )
     }
 
     /// Read a trim from an in-memory byte stream, discarding the scan outcome.
     fn read(data: &[u8], track: u64) -> Result<Option<OpusTrim>, DecodeError> {
         scan_bytes(data, track).map(|outcome| outcome.trim)
+    }
+
+    #[test]
+    fn a_cancelled_scan_returns_the_cancelled_error() {
+        let mut tracks = Vec::new();
+        tracks.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&element(ID_TRACKS, &tracks));
+        let mut data = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
+        data.extend_from_slice(&id(ID_SEGMENT));
+        data.extend_from_slice(&size_vint(segment.len()));
+        data.extend_from_slice(&segment);
+
+        let mut cursor = Cursor::new(data);
+        let error = opus_trim(
+            Path::new("memory.webm"),
+            &mut cursor,
+            1,
+            48_000,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the scan");
+        assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
+    }
+
+    fn scanner_state() -> State {
+        State {
+            track: 1,
+            rate: 48_000,
+            max_blocks: MAX_BLOCK_TRIMS,
+            found_track: false,
+            codec_delay_ns: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_tracks_loop_returns_the_cancelled_failure() {
+        let mut tracks_body = Vec::new();
+        tracks_body.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        let end = tracks_body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(tracks_body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_tracks(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the tracks loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_track_entry_loop_returns_the_cancelled_failure() {
+        let body = track_entry(1, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_track_entry(&mut scanner, end, &mut state, &AtomicBool::new(true))
+            .expect_err("a set flag cancels the track entry loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_block_group_loop_returns_the_cancelled_failure() {
+        let body = block_group(0x81, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_block_group(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the block group loop");
+        assert!(matches!(error, Fail::Cancelled));
     }
 
     /// Read a trim with an explicit block-table budget, so a test can reach the limit cheaply.
@@ -729,6 +857,7 @@ mod tests {
             track,
             48_000,
             max_blocks,
+            &AtomicBool::new(false),
         )
         .map(|outcome| outcome.trim)
         .map_err(|fail| to_error(Path::new("memory.webm"), fail))
@@ -1027,10 +1156,16 @@ mod tests {
             inner: Cursor::new(data.clone()),
             read: std::cell::Cell::new(0),
         };
-        let trim = opus_trim(Path::new("memory.webm"), &mut reader, 1, 48_000)
-            .expect("read the trim")
-            .trim
-            .expect("some trim");
+        let trim = opus_trim(
+            Path::new("memory.webm"),
+            &mut reader,
+            1,
+            48_000,
+            &AtomicBool::new(false),
+        )
+        .expect("read the trim")
+        .trim
+        .expect("some trim");
         assert_eq!(trim.blocks.len(), 1);
         assert!(
             reader.read.get() < 64 * 1024,
