@@ -501,6 +501,32 @@ mod publish_tests {
 
     #[cfg(windows)]
     #[test]
+    fn the_verbatim_form_matches_absolute_for_trailing_space_and_dot_names() {
+        // Windows decides these spellings. A folder name with a trailing
+        // space and a folder named `...` both stay as they are. The
+        // verbatim form must keep what `std::path::absolute` keeps.
+        let text = |wide: &[u16]| String::from_utf16_lossy(wide);
+        for spelled in [
+            r"C:\b\dir \x.flac",
+            r"C:\b\...\x.flac",
+            r"C:\b\realdir.\out.flac ",
+        ] {
+            let path = Path::new(spelled);
+            let absolute = std::path::absolute(path)
+                .expect("resolve the path")
+                .to_string_lossy()
+                .replace('/', "\\");
+            let expected = format!(r"\\?\{}", absolute);
+            assert_eq!(
+                text(&verbatim_wide(path)),
+                expected,
+                "the verbatim form matches absolute for {spelled}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn publish_through_a_dotdot_component() {
         let base = std::env::temp_dir().join(format!(
             "melomae-publish-dotdot-{}-{}",
@@ -699,17 +725,16 @@ enum NoReplace {
 /// A raw Win32 call refuses a path over the classic limit unless the
 /// program carries the long-path manifest entry, and Melomae has none.
 /// The verbatim form has no limit. It also turns off the normalization the
-/// Win32 layer usually does, so this form resolves dot components itself
-/// and trims trailing dots and spaces the way the standard library does
-/// when it opens a path.
+/// Win32 layer usually does, so the path is resolved first and the prefix
+/// is added after. Resolution is `std::path::absolute`, which asks
+/// Windows itself. Dot components resolve, and a folder name with a
+/// trailing space or a folder named `...` keeps the spelling Windows
+/// keeps. No segment rule of our own may second-guess that.
 ///
-/// A relative or rooted path first becomes absolute. The dot components
-/// then resolve by segments: `.` drops out, `..` pops one segment, and a
-/// segment of only dots and spaces drops out after its trailing dots and
-/// spaces trim away. Forward slashes become backslashes. A drive path
-/// gains the `\\?\` prefix. A UNC path `\\server\share` becomes
-/// `\\?\UNC\server\share`. A path that already carries the verbatim
-/// prefix, and a device path under `\\.\`, keeps its form untouched.
+/// Forward slashes become backslashes. A drive path gains the `\\?\`
+/// prefix. A UNC path `\\server\share` becomes `\\?\UNC\server\share`. A
+/// path that already carries the verbatim prefix, and a device path under
+/// `\\.\`, keeps its form untouched.
 #[cfg(windows)]
 fn verbatim_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -733,53 +758,14 @@ fn verbatim_wide(path: &Path) -> Vec<u16> {
         .encode_wide()
         .map(|unit| if unit == '/' as u16 { slash } else { unit })
         .collect();
-    let segments: Vec<&[u16]> = wide.split(|unit| *unit == slash).collect();
-    // The head segments carry the shape and never pop: the two leading
-    // empties of a UNC path plus its server and share, the drive letter,
-    // or the empty segment of a rooted path.
-    let head = if segments.len() > 3 && segments[0].is_empty() && segments[1].is_empty() {
-        4
-    } else if !segments.is_empty()
-        && (segments[0].is_empty() || (segments[0].len() == 2 && segments[0][1] == ':' as u16))
-    {
-        1
-    } else {
-        0
-    };
-    let mut stack: Vec<&[u16]> = segments[..head].to_vec();
-    for segment in &segments[head..] {
-        if segment.is_empty() || *segment == ['.' as u16] {
-            continue;
-        }
-        if *segment == ['.' as u16, '.' as u16] {
-            if stack.len() > head {
-                stack.pop();
-            }
-            continue;
-        }
-        let mut end = segment.len();
-        while end > 0 && (segment[end - 1] == '.' as u16 || segment[end - 1] == ' ' as u16) {
-            end -= 1;
-        }
-        if end > 0 {
-            stack.push(&segment[..end]);
-        }
-    }
-    let mut normalized: Vec<u16> = Vec::with_capacity(wide.len());
-    for (index, segment) in stack.iter().enumerate() {
-        if index > 0 {
-            normalized.push(slash);
-        }
-        normalized.extend_from_slice(segment);
-    }
 
     let mut out = vec![slash, slash, '?' as u16, slash];
-    if stack.len() >= 2 && stack[0].is_empty() && stack[1].is_empty() {
+    if wide.starts_with(&[slash, slash]) {
         // UNC: `\\server\share` becomes `\\?\UNC\server\share`.
         out.extend_from_slice(&['U' as u16, 'N' as u16, 'C' as u16, slash]);
-        out.extend_from_slice(&normalized[2..]);
+        out.extend_from_slice(&wide[2..]);
     } else {
-        out.extend_from_slice(&normalized);
+        out.extend_from_slice(&wide);
     }
     out
 }
