@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -103,6 +103,16 @@ FROM history;
 DROP TABLE history;
 
 ALTER TABLE history_new RENAME TO history;
+"#;
+
+/// Migration 4: `triage_items` gains `analysis_version`.
+///
+/// Each older row gets the default 0. Version 0 matches no analysis version, because the
+/// analysis versions start at 1. Each older row then reads again once at the next scan. No
+/// row goes in this migration, so a verdict stands until its replacement exists. A row from
+/// a newer analysis version also differs from the current version, so it reads again too.
+const MIGRATION_4: &str = r#"
+ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
 "#;
 
 /// The row identifier of a job.
@@ -284,12 +294,14 @@ pub struct Job {
 /// One triaged input file. The fields match the task 16 measurements.
 ///
 /// `modified_at` is nanoseconds since the Unix epoch (schema version 2). `scanned_at` is whole
-/// seconds.
+/// seconds. `analysis_version` is the analysis version that produced the row. Migration 4
+/// gives each older row the default 0, which matches no analysis version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriageItem {
     pub path: String,
     pub size_bytes: i64,
     pub modified_at: i64,
+    pub analysis_version: i64,
     pub container: Option<String>,
     pub codec: Option<String>,
     pub bitrate_kbps: Option<i64>,
@@ -500,8 +512,8 @@ impl Store {
             "INSERT INTO triage_items (
                  path, size_bytes, modified_at, container, codec, bitrate_kbps,
                  sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                 verdict, reason, scanned_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 verdict, reason, scanned_at, analysis_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(path) DO UPDATE SET
                  size_bytes = excluded.size_bytes,
                  modified_at = excluded.modified_at,
@@ -514,7 +526,8 @@ impl Store {
                  spectral_cutoff_hz = excluded.spectral_cutoff_hz,
                  verdict = excluded.verdict,
                  reason = excluded.reason,
-                 scanned_at = excluded.scanned_at",
+                 scanned_at = excluded.scanned_at,
+                 analysis_version = excluded.analysis_version",
             params![
                 item.path,
                 item.size_bytes,
@@ -529,6 +542,7 @@ impl Store {
                 item.verdict.as_str(),
                 item.reason,
                 item.scanned_at,
+                item.analysis_version,
             ],
         )?;
         Ok(())
@@ -539,7 +553,7 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT path, size_bytes, modified_at, container, codec, bitrate_kbps,
                     sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                    verdict, reason, scanned_at
+                    verdict, reason, scanned_at, analysis_version
              FROM triage_items WHERE path = ?1",
         )?;
         let mut rows = statement.query([path])?;
@@ -554,7 +568,7 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT path, size_bytes, modified_at, container, codec, bitrate_kbps,
                     sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                    verdict, reason, scanned_at
+                    verdict, reason, scanned_at, analysis_version
              FROM triage_items ORDER BY path",
         )?;
         let mut rows = statement.query([])?;
@@ -656,6 +670,12 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
         transaction.execute_batch("PRAGMA user_version = 3;")?;
         transaction.commit()?;
     }
+    if from < 4 {
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(MIGRATION_4)?;
+        transaction.execute_batch("PRAGMA user_version = 4;")?;
+        transaction.commit()?;
+    }
     Ok(())
 }
 
@@ -691,6 +711,7 @@ fn triage_item_from_row(row: &Row<'_>) -> Result<TriageItem, StoreError> {
         verdict: row.get::<_, String>(10)?.parse()?,
         reason: row.get(11)?,
         scanned_at: row.get(12)?,
+        analysis_version: row.get(13)?,
     })
 }
 

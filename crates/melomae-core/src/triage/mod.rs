@@ -2,7 +2,8 @@
 //!
 //! [`triage_file`] reads one file, measures its spectral cutoff, and assigns one [`Verdict`].
 //! [`scan_roots`] walks files and folders and writes the results to the store. A rescan reads only
-//! the files whose size or modification time changed. On Windows each root takes its long path
+//! the files whose size or modification time changed, and the files whose stored row holds a
+//! different analysis version. On Windows each root takes its long path
 //! form before the walk, so a short name and its long name are one folder. A scan removes a row
 //! only when it has proof that the file is gone, with one merge exception. A file found under two
 //! spellings of one path keeps exactly one row, and the other spelling goes in the same scan. A
@@ -34,6 +35,14 @@ use crate::decode::decode_file;
 use crate::store::{Store, StoreError, TriageItem, Verdict};
 
 pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
+
+/// The version of the triage analysis that produced a row.
+///
+/// Raise this number when a verdict threshold changes, when the cutoff code in `cutoff.rs`
+/// changes, or when a decoder change alters the decoded samples. A row with a different number
+/// reads again at the next scan, even when the file did not change. The test
+/// `the_pinned_signals_match_the_analysis_version` pins the number to three generated signals.
+pub const ANALYSIS_VERSION: i64 = 1;
 
 /// A lossy source whose cutoff is below this value gets `restore`. A lossy source at or above it
 /// gets `low-benefit` (SRS §4.3).
@@ -113,7 +122,8 @@ pub struct ScanSkip {
 pub struct ScanReport {
     /// The files read and triaged in this scan.
     pub scanned: usize,
-    /// The files whose size and modification time were unchanged, so they were not read.
+    /// The files whose size, modification time, and analysis version were unchanged, so they
+    /// were not read.
     pub skipped: usize,
     /// The stored rows removed because their file no longer exists.
     pub removed: usize,
@@ -160,6 +170,7 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
                 ),
                 reason: None,
                 scanned_at,
+                analysis_version: ANALYSIS_VERSION,
             }
         }
         Err(error) => TriageItem {
@@ -176,6 +187,7 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
             verdict: Verdict::Unreadable,
             reason: Some(error.reason().to_string()),
             scanned_at,
+            analysis_version: ANALYSIS_VERSION,
         },
     })
 }
@@ -184,7 +196,8 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 ///
 /// A root that is a file is triaged whatever its extension. A root that is a folder is searched
 /// recursively for [`AUDIO_EXTENSIONS`]. A file is read only when its size or modification time
-/// differs from the stored row. On Windows a root takes its long path form before the walk. A
+/// differs from the stored row, or when the stored row holds a different analysis version. On
+/// Windows a root takes its long path form before the walk. A
 /// stored row goes only when the scan has proof that its file is gone, except a duplicate spelling
 /// of a file that keeps one row. Rows under a root that gives `NotFound` stay, except the row at
 /// the root path itself. The scan visits the files and collects the rows that can go. It then asks
@@ -408,7 +421,8 @@ enum Visit {
     /// The path gave `NotFound` at the read. The removal pass still asks for proof before it
     /// drops the stored row, because a dangling link at the path is not proof either.
     Gone,
-    /// The size and modification time match the stored row, so the scan did not read the file.
+    /// The size and modification time match the stored row and its version is the current
+    /// version, so the scan did not read the file.
     Unchanged,
     /// The scan read the file, or tried to, and this is its row.
     Row(Box<TriageItem>),
@@ -449,8 +463,11 @@ fn visit(path: &Path, stored: Option<&TriageItem>) -> Visit {
 
     // An `unreadable` row never takes the shortcut. The file may be readable again with the same
     // size and time, so each scan reads it until a real verdict replaces the `unreadable` row.
+    // A row with a different analysis version never takes the shortcut either. The analysis may
+    // have changed under a file that did not change, and a newer version differs too.
     if let Some(existing) = stored {
         if existing.verdict != Verdict::Unreadable
+            && existing.analysis_version == ANALYSIS_VERSION
             && existing.size_bytes == size_bytes
             && existing.modified_at == modified_at
         {
@@ -514,6 +531,7 @@ fn unreadable_row(
         verdict: Verdict::Unreadable,
         reason: Some(reason_text(&error)),
         scanned_at: now_unix(),
+        analysis_version: ANALYSIS_VERSION,
     }
 }
 
@@ -2083,25 +2101,21 @@ mod tests {
                 "slope1500.wav",
                 Some(1_500.0),
                 Verdict::SuspectLossless,
-                13_816.0,
+                13_312.9,
             ),
-            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 20_264.0),
+            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_622.1),
         ];
         for (name, tau, verdict, cutoff) in cases {
             let path = dir.join(name);
             write_guard_wav(&path, &guard_signal(48_000, 0x1234_5678, tau));
             let item = triage_file(&path).expect("triage the pinned signal");
-            eprintln!(
-                "pin {name}: verdict={:?} cutoff={:?}",
-                item.verdict, item.spectral_cutoff_hz
-            );
             assert_eq!(
                 item.verdict, verdict,
                 "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             let measured = item.spectral_cutoff_hz.expect("a cutoff");
             assert!(
-                (measured - cutoff).abs() < 250.0,
+                (measured - cutoff).abs() < 11.0,
                 "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             assert_eq!(
