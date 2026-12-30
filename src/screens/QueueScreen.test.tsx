@@ -21,7 +21,6 @@ import { AppStateProvider } from "../bridge/AppStateProvider";
 import { QueueScreen } from "./QueueScreen";
 
 const invokeMock = vi.hoisted(() => vi.fn());
-const revealMock = vi.hoisted(() => vi.fn(async () => {}));
 const createdChannels = vi.hoisted(
   () => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>,
 );
@@ -34,10 +33,6 @@ vi.mock("@tauri-apps/api/core", () => ({
       createdChannels.push(this);
     }
   },
-}));
-
-vi.mock("@tauri-apps/plugin-opener", () => ({
-  revealItemInDir: revealMock,
 }));
 
 function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
@@ -185,6 +180,9 @@ function setupInvoke(opts: {
         ? opts.retryJob(Number(args?.jobId))
         : Promise.resolve({ attemptId: 99, oldJobId: Number(args?.jobId) });
     }
+    if (command === "reveal_job_output") {
+      return Promise.resolve(null);
+    }
     return Promise.reject(new Error(`Unexpected command: ${command}`));
   });
   return jobsRef;
@@ -206,7 +204,6 @@ describe("QueueScreen", () => {
 
   beforeEach(() => {
     invokeMock.mockReset();
-    revealMock.mockClear();
     createdChannels.length = 0;
     window.location.hash = "#/queue";
     // jsdom reports 0 for layout box dimensions; give the viewport and measured slots real sizes.
@@ -393,18 +390,13 @@ describe("QueueScreen", () => {
 
     act(() => {
       ch.onmessage?.(progressEvent(3, 3, 1, "restoring", { chunk: 1, chunks: 12, etaSeconds: 120 }));
-    });
-    // EventHub sends the fallback notice immediately without batching into the next chunk.
-    act(() => {
       ch.onmessage?.(
         progressEvent(3, 3, 2, "restoring", {
           message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU.",
         }),
       );
-    });
-    await waitFor(() => expect(screen.getByText("CPU instead of GPU")).toBeInTheDocument());
-    act(() => {
-      // Next CPU chunk must NOT erase the fallback chip, and ETA must jump up to CPU estimate.
+      // Even in the same React batch, sticky fallbackMessage preserves the fallback chip
+      // and the ETA jumps up to the CPU estimate.
       ch.onmessage?.(progressEvent(3, 3, 3, "restoring", { chunk: 0, chunks: 12, etaSeconds: 720 }));
     });
 
@@ -537,13 +529,17 @@ describe("QueueScreen", () => {
     act(() => {
       ch.onmessage?.(progressEvent(11, 11, 1, "restoring", { chunk: 1, chunks: 10 }));
     });
+    // Let AppStateProvider's rAF batch flush the incoming event at t=0.
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
     await act(async () => {
       vi.advanceTimersByTime(60_000);
     });
     expect(screen.queryByText(/No updates/i)).not.toBeInTheDocument();
 
     await act(async () => {
-      vi.advanceTimersByTime(125_000);
+      vi.advanceTimersByTime(140_000);
     });
     expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
     const reconnect = screen.getByRole("button", { name: "Reconnect" });
@@ -634,7 +630,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("opens file location only for paths held by the database job rows", async () => {
+  it("opens file location by sending only the job ID to reveal_job_output", async () => {
     setupInvoke({
       jobs: [
         makeJob({
@@ -654,7 +650,7 @@ describe("QueueScreen", () => {
     const openBtn = await screen.findByRole("button", { name: "Open location" });
     fireEvent.click(openBtn);
     await waitFor(() => {
-      expect(revealMock).toHaveBeenCalledWith("D:\\Out\\song.flac");
+      expect(invokeMock).toHaveBeenCalledWith("reveal_job_output", { jobId: 1 }, undefined);
     });
   });
 

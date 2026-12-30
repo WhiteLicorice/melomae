@@ -48,7 +48,12 @@ describe("App shell", () => {
 
   beforeEach(() => {
     invokeMock.mockReset();
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve(readyState);
+    });
     window.location.hash = "";
   });
 

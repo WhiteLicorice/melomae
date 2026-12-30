@@ -10,7 +10,7 @@ interface ActiveJobCardProps {
   isConnecting: boolean;
   onCancel: (jobId: number) => void;
   onReconnect: () => void;
-  onOpenLocation: (jobId: number, path: string) => void;
+  onOpenLocation: (jobId: number) => void;
   locationError: string | null;
 }
 
@@ -74,12 +74,8 @@ export function ActiveJobCard({
           <button
             type="button"
             className="btn"
-            disabled={!item.revealPath}
-            onClick={() => {
-              if (item.revealPath) {
-                onOpenLocation(item.id, item.revealPath);
-              }
-            }}
+            disabled={!item.hasOutput}
+            onClick={() => onOpenLocation(item.id)}
           >
             Open location
           </button>

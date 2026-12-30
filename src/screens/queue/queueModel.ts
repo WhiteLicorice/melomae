@@ -51,7 +51,7 @@ export interface QueueJobItem {
   id: number;
   inputPath: string;
   outputPath: string | null;
-  revealPath: string | null;
+  hasOutput: boolean;
   fileName: string;
   restoreEnabled: boolean;
   stageKey: JobStateView | EventStage;
@@ -80,11 +80,6 @@ export interface QueueJobItem {
   errorDetail: string | null;
   skipReason: string | null;
   isStalled: boolean;
-}
-
-export interface FallbackRecord {
-  attemptId: number;
-  reason: string;
 }
 
 export interface EtaRecord {
@@ -304,13 +299,11 @@ export function deriveQueueItems(params: {
   jobs: JobView[];
   triageByPath: Map<string, TriageView>;
   streams: Record<string, TrackedStream>;
-  fallbackNotices: Map<number, FallbackRecord>;
   etaByJob: Map<number, EtaRecord>;
   outcomesByJob: Map<number, JobOutcomeView>;
   appDevice: DeviceView | null;
   stalledJobIds: Set<number>;
-}): { items: QueueJobItem[]; counts: QueueCounts; knownDbPaths: Set<string> } {
-  const knownDbPaths = new Set<string>();
+}): { items: QueueJobItem[]; counts: QueueCounts } {
   const counts: QueueCounts = {
     active: 0,
     waiting: 0,
@@ -320,23 +313,12 @@ export function deriveQueueItems(params: {
   };
 
   const items: QueueJobItem[] = params.jobs.map((job) => {
-    if (job.inputPath) {
-      knownDbPaths.add(job.inputPath);
-    }
-    if (job.outputPath) {
-      knownDbPaths.add(job.outputPath);
-    }
-
     const stream = params.streams[`batch:${job.id}`];
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
     const triage = params.triageByPath.get(job.inputPath);
-    const fallbackRec = params.fallbackNotices.get(job.id);
     const fallbackDetail =
-      outcome?.fallbackReason ??
-      (fallbackRec && (!stream || fallbackRec.attemptId === stream.attemptId)
-        ? fallbackRec.reason
-        : null);
+      outcome?.fallbackReason ?? stream?.fallbackMessage ?? null;
 
     let effectiveStage: JobStateView | EventStage = job.state;
     if (outcome) {
@@ -390,18 +372,16 @@ export function deriveQueueItems(params: {
     const rawError =
       meta.bucket === "failed" ? (outcome?.error ?? job.error ?? null) : null;
 
-    const preferredReveal =
-      (meta.bucket === "done" && effectiveStage !== "skipped" && job.outputPath) ||
-      job.inputPath ||
-      null;
-    const revealPath =
-      preferredReveal && knownDbPaths.has(preferredReveal) ? preferredReveal : null;
+    const hasOutput =
+      meta.bucket === "done" &&
+      effectiveStage !== "skipped" &&
+      Boolean(job.outputPath);
 
     return {
       id: job.id,
       inputPath: job.inputPath,
       outputPath: job.outputPath ?? null,
-      revealPath,
+      hasOutput,
       fileName: fileNameFromPath(job.inputPath),
       restoreEnabled: job.restoreEnabled,
       stageKey: effectiveStage,
@@ -435,5 +415,5 @@ export function deriveQueueItems(params: {
     };
   });
 
-  return { items, counts, knownDbPaths };
+  return { items, counts };
 }

@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 import type { CommandError, JobOutcomeView, TriageView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
-import type { TrackedStream } from "../bridge/reducer";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
@@ -14,7 +12,6 @@ import {
   deriveQueueItems,
   smoothEta,
   type EtaRecord,
-  type FallbackRecord,
   type QueueBucket,
   type QueueCounts,
 } from "./queue/queueModel";
@@ -50,7 +47,10 @@ export function QueueScreen() {
     appState,
     bridge,
     jobs,
+    jobsLoaded,
+    jobsError,
     triageItems,
+    triageError,
     navigate,
     refreshJobs,
     refreshTriage,
@@ -65,16 +65,7 @@ export function QueueScreen() {
   const [announcement, setAnnouncement] = useState("");
   const [stalledJobIds, setStalledJobIds] = useState<Set<number>>(() => new Set());
 
-  // Coalesce incoming event streams to at most once per animation frame.
-  const [renderedStreams, setRenderedStreams] = useState<Record<string, TrackedStream>>(
-    bridge.streams,
-  );
-  const rafRef = useRef<number | null>(null);
-  const pendingStreamsRef = useRef<Record<string, TrackedStream>>(bridge.streams);
-
-  const fallbackNoticesRef = useRef<Map<number, FallbackRecord>>(new Map());
   const etaByJobRef = useRef<Map<number, EtaRecord>>(new Map());
-  const outcomesByJobRef = useRef<Map<number, JobOutcomeView>>(new Map());
   const lastEventAtRef = useRef<Map<number, number>>(new Map());
   const lastSeqSeenRef = useRef<Map<string, { attemptId: number; seq: number }>>(new Map());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
@@ -88,10 +79,9 @@ export function QueueScreen() {
     void refreshTriage().catch(() => {});
   }, [refreshJobs, refreshTriage]);
 
-  // Capture sticky fallback notices, smoothed ETAs, outcomes, and event timestamps
-  // before the next rAF flushes the visual snapshot.
+  // Capture smoothed ETAs, batch outcomes, and event timestamps from the
+  // frame-batched bridge streams provided by AppStateProvider.
   useEffect(() => {
-    pendingStreamsRef.current = bridge.streams;
     const now = Date.now();
 
     for (const [key, stream] of Object.entries(bridge.streams)) {
@@ -112,73 +102,31 @@ export function QueueScreen() {
       });
 
       const payload = stream.latest?.payload;
-      if (payload?.kind === "batchFinished") {
-        for (const outcome of payload.report.outcomes) {
-          outcomesByJobRef.current.set(outcome.jobId, outcome);
-        }
-        continue;
-      }
       if (payload?.kind === "batchProgress" && stream.jobId !== null) {
         const jobId = stream.jobId;
         lastEventAtRef.current.set(jobId, now);
         const event = payload.event;
-        const isFallback =
-          event.stage === "restoring" &&
-          typeof event.message === "string" &&
-          event.message.length > 0;
-        if (isFallback) {
-          fallbackNoticesRef.current.set(jobId, {
-            attemptId: stream.attemptId,
-            reason: event.message!,
-          });
-          etaByJobRef.current.set(jobId, {
-            attemptId: stream.attemptId,
-            smoothedSeconds: null,
-            hadFallback: true,
-          });
-        } else {
-          const prevEta = etaByJobRef.current.get(jobId);
-          const resetEta =
-            !prevEta ||
-            prevEta.attemptId !== stream.attemptId ||
-            (prevEta.hadFallback && prevEta.smoothedSeconds === null);
-          const nextSmoothed = smoothEta(
-            resetEta ? null : prevEta.smoothedSeconds,
-            event.etaSeconds,
-            resetEta,
-          );
-          etaByJobRef.current.set(jobId, {
-            attemptId: stream.attemptId,
-            smoothedSeconds: nextSmoothed,
-            hadFallback: Boolean(prevEta?.hadFallback && prevEta.attemptId === stream.attemptId),
-          });
-        }
+        const prevEta = etaByJobRef.current.get(jobId);
+        const hadFallback = Boolean(stream.fallbackMessage);
+        const justFellBack =
+          hadFallback && (!prevEta || !prevEta.hadFallback || prevEta.attemptId !== stream.attemptId);
+        const resetEta =
+          !prevEta ||
+          prevEta.attemptId !== stream.attemptId ||
+          justFellBack;
+        const nextSmoothed = smoothEta(
+          resetEta ? null : prevEta.smoothedSeconds,
+          event.etaSeconds,
+          resetEta,
+        );
+        etaByJobRef.current.set(jobId, {
+          attemptId: stream.attemptId,
+          smoothedSeconds: nextSmoothed,
+          hadFallback,
+        });
       }
-    }
-
-    if (rafRef.current === null) {
-      const schedule =
-        typeof window.requestAnimationFrame === "function"
-          ? window.requestAnimationFrame.bind(window)
-          : (cb: FrameRequestCallback) => window.setTimeout(() => cb(performance.now()), 0);
-      rafRef.current = schedule(() => {
-        rafRef.current = null;
-        setRenderedStreams(pendingStreamsRef.current);
-      });
     }
   }, [bridge.streams]);
-
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) {
-        if (typeof window.cancelAnimationFrame === "function") {
-          window.cancelAnimationFrame(rafRef.current);
-        } else {
-          window.clearTimeout(rafRef.current);
-        }
-      }
-    };
-  }, []);
 
   const triageByPath = useMemo(() => {
     const map = new Map<string, TriageView>();
@@ -188,19 +136,29 @@ export function QueueScreen() {
     return map;
   }, [triageItems]);
 
-  const { items, counts, knownDbPaths } = useMemo(
+  const outcomesByJob = useMemo(() => {
+    const map = new Map<number, JobOutcomeView>();
+    const finished = bridge.streams["batch:null"]?.latest?.payload;
+    if (finished?.kind === "batchFinished") {
+      for (const outcome of finished.report.outcomes) {
+        map.set(outcome.jobId, outcome);
+      }
+    }
+    return map;
+  }, [bridge.streams]);
+
+  const { items, counts } = useMemo(
     () =>
       deriveQueueItems({
         jobs,
         triageByPath,
-        streams: renderedStreams,
-        fallbackNotices: fallbackNoticesRef.current,
+        streams: bridge.streams,
         etaByJob: etaByJobRef.current,
-        outcomesByJob: outcomesByJobRef.current,
+        outcomesByJob,
         appDevice: appState?.device ?? null,
         stalledJobIds,
       }),
-    [jobs, triageByPath, renderedStreams, appState?.device, stalledJobIds],
+    [jobs, triageByPath, bridge.streams, outcomesByJob, appState?.device, stalledJobIds],
   );
 
   // Polite live region: announce stage changes once, never chunk counts.
@@ -273,7 +231,6 @@ export function QueueScreen() {
     [visibleItems, filter],
   );
 
-  // eslint-disable-next-line react-hooks/incompatible-library
   const virtualizer = useVirtualizer({
     count: listItems.length,
     getScrollElement: () => scrollEl,
@@ -368,36 +325,29 @@ export function QueueScreen() {
     }
   }, [activeIds, attachBatch]);
 
-  const handleOpenLocation = useCallback(
-    async (jobId: number, path: string) => {
-      if (!knownDbPaths.has(path)) {
-        setLocationErrors((prev) => ({
-          ...prev,
-          [jobId]: "File location is not stored in the job database.",
-        }));
-        return;
+  const handleOpenLocation = useCallback(async (jobId: number) => {
+    setLocationErrors((prev) => {
+      if (!(jobId in prev)) {
+        return prev;
       }
-      setLocationErrors((prev) => {
-        if (!(jobId in prev)) {
-          return prev;
-        }
-        const next = { ...prev };
-        delete next[jobId];
-        return next;
-      });
-      try {
-        await revealItemInDir(path);
-      } catch {
-        setLocationErrors((prev) => ({
-          ...prev,
-          [jobId]: "Could not open file location.",
-        }));
-      }
-    },
-    [knownDbPaths],
-  );
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+    try {
+      await commands.revealJobOutput(jobId);
+    } catch (caught: unknown) {
+      setLocationErrors((prev) => ({
+        ...prev,
+        [jobId]: isCommandError(caught)
+          ? caught.message
+          : "Could not open file location.",
+      }));
+    }
+  }, []);
 
   const hasCancellable = counts.active + counts.waiting > 0;
+  const visibleError = bannerError ?? jobsError ?? triageError;
 
   return (
     <section className="screen queue-screen" aria-labelledby="heading-queue">
@@ -442,17 +392,19 @@ export function QueueScreen() {
         {announcement}
       </div>
 
-      {bannerError ? (
+      {visibleError ? (
         <div className="panel error-banner" role="alert">
-          <p className="body-text">{bannerError.message}</p>
+          <p className="body-text">{visibleError.message}</p>
           <details className="disclosure">
             <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{bannerError.detail}</pre>
+            <pre className="detail-pre mono">{visibleError.detail}</pre>
           </details>
         </div>
       ) : null}
 
-      {items.length === 0 ? (
+      {!jobsLoaded && items.length === 0 ? (
+        <p className="body-text">Loading</p>
+      ) : items.length === 0 ? (
         <div className="panel queue-empty">
           <p className="body-text">No jobs</p>
           <div>
@@ -469,7 +421,7 @@ export function QueueScreen() {
       ) : (
         <>
           {activeItems.map((item) => {
-            const hasStream = Boolean(renderedStreams[`batch:${item.id}`]);
+            const hasStream = Boolean(bridge.streams[`batch:${item.id}`]);
             return (
               <ActiveJobCard
                 key={item.id}
@@ -477,7 +429,7 @@ export function QueueScreen() {
                 isConnecting={batchRunning && !hasStream}
                 onCancel={(id) => void handleCancelJob(id)}
                 onReconnect={() => void handleReconnect()}
-                onOpenLocation={(id, path) => void handleOpenLocation(id, path)}
+                onOpenLocation={(id) => void handleOpenLocation(id)}
                 locationError={locationErrors[item.id] ?? null}
               />
             );
@@ -508,7 +460,7 @@ export function QueueScreen() {
                         item={item}
                         onCancel={(id) => void handleCancelJob(id)}
                         onRetry={(id) => void handleRetry(id)}
-                        onOpenLocation={(id, path) => void handleOpenLocation(id, path)}
+                        onOpenLocation={(id) => void handleOpenLocation(id)}
                         locationError={locationErrors[item.id] ?? null}
                       />
                     </div>
