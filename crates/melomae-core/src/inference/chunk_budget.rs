@@ -209,20 +209,38 @@ fn largest_chunk_within_peak(
         .find(|chunk| reserve_bytes + peak_bytes(*chunk) <= budget_bytes)
 }
 
-/// The GPU peak baseline, in bytes (task 08 scope 5).
+/// The numerator of the share of free video memory in the GPU budget.
 ///
-/// Fitted on the shipping GPU path in task 08. Task 53 re-measured the peak
-/// through the shipping provider. The task 53 record holds the numbers and
-/// the log path in `.claygo/rep/53-peak-probe.log`. The line models the live
-/// peak of one padded chunk. The reserved peak through `nvidia-smi` measured
-/// higher in task 53. The half budget in [`choose_gpu_chunk`] absorbs the
-/// difference.
-pub const GPU_PEAK_BASE_BYTES: u64 = 268_435_456;
+/// The GPU budget is seven eighths of the free video memory. The desktop
+/// needs a margin. A run that fails costs a whole CPU restore. The CPU share
+/// stays at one [`BUDGET_DIVISOR`]th of the host memory.
+pub const GPU_BUDGET_NUMERATOR: u64 = 7;
 
-/// The GPU peak growth per padded channel-second, in bytes (task 08 scope 5).
+/// The denominator of the share of free video memory in the GPU budget.
+pub const GPU_BUDGET_DENOMINATOR: u64 = 8;
+
+/// The measured additional reserved video memory by chunk seconds, in bytes.
 ///
-/// Fitted in task 08 and re-measured in task 53. See [`GPU_PEAK_BASE_BYTES`].
-pub const GPU_PEAK_BYTES_PER_CHANNEL_SECOND: u64 = 402_653_184;
+/// Each value is the reserved peak on top of the state after the session
+/// load. Task 53 measured the values on an RTX 3060 Laptop GPU at compute
+/// capability 8.6 with driver 621.47 on the 60 s stereo fixture. The task 53
+/// record holds the points and the method. Step sizes can differ on another
+/// GPU or driver. A run that still fails falls back to the CPU with a notice
+/// (task 50).
+const GPU_PEAK_TABLE_BYTES: [(u64, u64); 5] = [
+    (4, 3_099_590_656),
+    (5, 4_177_526_784),
+    (6, 4_177_526_784),
+    (7, 5_247_074_304),
+    (8, 5_247_074_304),
+];
+
+/// The extrapolation growth per chunk second above 8 s, in bytes.
+///
+/// This value is an extrapolation. No run measured a chunk above 8 s for
+/// this table. It equals the largest measured step between two neighbor
+/// chunks in the table.
+pub const GPU_PEAK_EXTRAPOLATION_BYTES_PER_SECOND: u64 = 1_077_936_128;
 
 /// The chunk used when the VRAM cannot be queried (task 08 scope 5).
 ///
@@ -230,30 +248,42 @@ pub const GPU_PEAK_BYTES_PER_CHANNEL_SECOND: u64 = 402_653_184;
 /// chunk instead of sizing from the free VRAM.
 pub const GPU_FALLBACK_CHUNK_SECONDS: u64 = 6;
 
-/// The predicted peak VRAM of one padded chunk, in bytes.
+/// The predicted additional reserved video memory of one padded chunk, in bytes.
 ///
-/// The model is the same baseline plus a fixed cost per padded channel-second as
-/// the CPU line (task 08 scope 5), fitted on the measured GPU path.
+/// For 4 s to 8 s the value is the measured value of that chunk from
+/// [`GPU_PEAK_TABLE_BYTES`]. Below 4 s the value is the 4 s value. Above 8 s
+/// a line continues from the 8 s value with
+/// [`GPU_PEAK_EXTRAPOLATION_BYTES_PER_SECOND`] per added chunk second. That
+/// part is an extrapolation. The function never decreases as the chunk grows.
 pub fn predicted_gpu_peak_bytes(chunk_seconds: u64) -> u64 {
-    GPU_PEAK_BASE_BYTES + GPU_PEAK_BYTES_PER_CHANNEL_SECOND * (chunk_seconds + 2 * PAD_SECONDS)
+    if chunk_seconds <= 4 {
+        return GPU_PEAK_TABLE_BYTES[0].1;
+    }
+    if chunk_seconds <= 8 {
+        return GPU_PEAK_TABLE_BYTES[(chunk_seconds - 4) as usize].1;
+    }
+    let last = GPU_PEAK_TABLE_BYTES[GPU_PEAK_TABLE_BYTES.len() - 1].1;
+    last.saturating_add(GPU_PEAK_EXTRAPOLATION_BYTES_PER_SECOND.saturating_mul(chunk_seconds - 8))
 }
 
 /// Choose a GPU chunk from the VRAM the caller could read.
 ///
 /// `vram_bytes` is the free VRAM of the execution device, or `None` when the app
 /// cannot query it (task 08 scope 5). `host_available_bytes` is the free host
-/// memory at job start. Both budgets use the same [`BUDGET_DIVISOR`] as the
-/// CPU chooser.
+/// memory at job start. The host budget uses [`BUDGET_DIVISOR`]. The video
+/// memory budget uses [`GPU_BUDGET_NUMERATOR`] over
+/// [`GPU_BUDGET_DENOMINATOR`] of the free video memory.
 ///
 /// When `vram_bytes` is `Some`, the chooser picks the largest chunk whose
-/// predicted GPU peak fits half the VRAM and whose reserve plus predicted GPU
-/// peak fits half the host memory. The whole-file reserve lives in host RAM,
-/// so it does not charge the VRAM budget (task 53). When the reserve plus the
-/// minimum peak exceeds the host budget, the chooser returns
-/// [`InferenceError::InsufficientMemory`] with the host numbers (task 51).
-/// When the VRAM half budget cannot fit the minimum chunk and the host check
-/// passes at the minimum chunk, the chooser returns the minimum chunk. The
-/// provider then runs that chunk or reports out of memory.
+/// predicted GPU peak fits the video memory budget and whose reserve plus
+/// predicted GPU peak fits the host budget. The whole-file reserve lives in
+/// host RAM, so it does not charge the video memory budget (task 53). When
+/// the reserve plus the minimum peak exceeds the host budget, the chooser
+/// returns [`InferenceError::InsufficientMemory`] with the host numbers
+/// (task 51). When the video memory budget cannot fit the minimum chunk and
+/// the host check passes at the minimum chunk, the chooser returns the
+/// minimum chunk. The provider then runs that chunk or reports out of
+/// memory.
 ///
 /// When `vram_bytes` is `None`, the chooser returns the fixed
 /// [`GPU_FALLBACK_CHUNK_SECONDS`] chunk only when its reserve plus predicted
@@ -289,7 +319,8 @@ pub fn choose_gpu_chunk(
             kind: ChunkBudgetKind::VideoMemoryUnknown,
         });
     };
-    let budget_bytes = vram / BUDGET_DIVISOR;
+    let budget_bytes =
+        (vram as u128 * GPU_BUDGET_NUMERATOR as u128 / GPU_BUDGET_DENOMINATOR as u128) as u64;
     let host_peak_budget = host_budget_bytes.saturating_sub(reserve_bytes);
     let peak_budget = budget_bytes.min(host_peak_budget);
     let chunk_seconds = match largest_chunk_within_peak(peak_budget, 0, predicted_gpu_peak_bytes) {
@@ -592,13 +623,18 @@ mod tests {
     /// One mebibyte, as a binary multiple.
     const MIB: u64 = 1024 * 1024;
 
+    /// The video memory budget for a free value under the seven eighths share.
+    fn gpu_budget(vram: u64) -> u64 {
+        (vram as u128 * GPU_BUDGET_NUMERATOR as u128 / GPU_BUDGET_DENOMINATOR as u128) as u64
+    }
+
     #[test]
     fn gpu_peak_grows_per_padded_channel_second() {
         assert_eq!(
             predicted_gpu_peak_bytes(10) - predicted_gpu_peak_bytes(9),
-            GPU_PEAK_BYTES_PER_CHANNEL_SECOND
+            GPU_PEAK_EXTRAPOLATION_BYTES_PER_SECOND
         );
-        assert!(predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) >= GPU_PEAK_BASE_BYTES);
+        assert_eq!(predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS), 3_099_590_656);
     }
 
     #[test]
@@ -608,7 +644,7 @@ mod tests {
         let budget =
             choose_gpu_chunk(Some(vram), 64 * GIB, short).expect("the VRAM must fit a chunk");
         assert_eq!(budget.available_bytes, vram);
-        assert_eq!(budget.budget_bytes, vram / BUDGET_DIVISOR);
+        assert_eq!(budget.budget_bytes, gpu_budget(vram));
         assert_eq!(budget.reserve_bytes, file_reserve_bytes(short));
         assert_eq!(
             budget.predicted_peak_bytes,
@@ -648,13 +684,13 @@ mod tests {
         // give the minimum chunk instead of failing the GPU job. The provider
         // runs that chunk, or it reports out of memory and the caller falls
         // back to the CPU.
-        let just_below_floor = 2 * predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) - 1;
+        let just_below_floor = (predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) * 8).div_ceil(7) - 1;
         for vram in [256 * MIB, 2 * GIB, just_below_floor] {
             let budget = choose_gpu_chunk(Some(vram), 64 * GIB, short)
                 .expect("a small free value must still pick the minimum chunk");
             assert_eq!(budget.chunk_seconds, MIN_CHUNK_SECONDS, "vram {vram}");
             assert_eq!(budget.available_bytes, vram);
-            assert_eq!(budget.budget_bytes, vram / BUDGET_DIVISOR);
+            assert_eq!(budget.budget_bytes, gpu_budget(vram));
             assert_eq!(
                 budget.predicted_peak_bytes,
                 predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS)
@@ -668,14 +704,14 @@ mod tests {
         // only the predicted GPU peak against the free VRAM.
         let long = shape(600, 2);
         let vram = 6 * GIB;
-        let budget_bytes = vram / BUDGET_DIVISOR;
+        let budget_bytes = gpu_budget(vram);
         assert!(
-            file_reserve_bytes(long) + predicted_gpu_peak_bytes(5) > budget_bytes,
+            file_reserve_bytes(long) + predicted_gpu_peak_bytes(8) > budget_bytes,
             "the case must prove the old reserve charge breaks the fit"
         );
         let budget = choose_gpu_chunk(Some(vram), 64 * GIB, long)
             .expect("the GPU peak alone must fit the VRAM budget");
-        assert_eq!(budget.chunk_seconds, 5);
+        assert_eq!(budget.chunk_seconds, 8);
         assert_eq!(budget.reserve_bytes, file_reserve_bytes(long));
         assert!(budget.predicted_peak_bytes <= budget.budget_bytes);
     }
@@ -744,7 +780,7 @@ mod tests {
         // Both budgets bind at once. The host budget picks the smaller chunk
         // even when the VRAM budget would allow the largest chunk.
         let short = shape(60, 2);
-        let host = 5_800_000_000u64;
+        let host = 8_000_000_000u64;
         let budget = choose_gpu_chunk(Some(24 * GIB), host, short)
             .expect("the minimum chunk must fit both budgets");
         assert_eq!(budget.chunk_seconds, 4);
@@ -766,13 +802,13 @@ mod tests {
         assert_eq!(budget.host_budget_bytes, host / BUDGET_DIVISOR);
         assert_eq!(budget.host_available_bytes, host);
         let line = budget.to_string();
-        assert!(line.starts_with("chunk 5s:"), "{line}");
+        assert!(line.starts_with("chunk 8s:"), "{line}");
         for fragment in [
             format!(
                 "predicted video memory peak {} bytes",
                 budget.predicted_peak_bytes
             ),
-            format!("video memory budget {} bytes", vram / BUDGET_DIVISOR),
+            format!("video memory budget {} bytes", gpu_budget(vram)),
             format!("free video memory {} bytes", vram),
             format!("host total {} bytes", budget.total_bytes()),
             format!("host budget {} bytes", host / BUDGET_DIVISOR),
@@ -806,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_display_names_the_minimum_chunk_above_the_half_budget() {
+    fn gpu_display_names_the_minimum_chunk_above_the_budget() {
         let short = shape(60, 2);
         let host = 16 * GIB;
         let below = choose_gpu_chunk(Some(2 * GIB), host, short)
@@ -815,13 +851,71 @@ mod tests {
         assert!(line.starts_with("chunk 4s:"), "{line}");
         assert!(line.contains("minimum chunk"), "{line}");
 
-        // At exactly twice the minimum peak the budget fits the peak, so the
-        // line must not claim the above half case.
-        let exactly = 2 * predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS);
+        // At the free value whose budget just fits the minimum peak, the
+        // line must not claim the above budget case.
+        let exactly = (predicted_gpu_peak_bytes(MIN_CHUNK_SECONDS) * 8).div_ceil(7);
         let fits = choose_gpu_chunk(Some(exactly), host, short)
             .expect("the minimum chunk must fit at the exact budget");
         let line = fits.to_string();
         assert!(!line.contains("minimum chunk"), "{line}");
+    }
+
+    #[test]
+    fn gpu_peak_matches_the_measured_reserved_points() {
+        // Additional reserved bytes after the session load on the RTX 3060
+        // Laptop in task 53. The prediction for 4 s to 8 s is the measured
+        // value of that chunk.
+        let measured = [
+            (4u64, 3_099_590_656u64),
+            (5, 4_177_526_784),
+            (6, 4_177_526_784),
+            (7, 5_247_074_304),
+            (8, 5_247_074_304),
+        ];
+        for (chunk, bytes) in measured {
+            assert_eq!(
+                predicted_gpu_peak_bytes(chunk),
+                bytes,
+                "chunk {chunk}s must sit on the measured point"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_peak_never_decreases_and_extrapolates_above_8_seconds() {
+        let mut previous = predicted_gpu_peak_bytes(0);
+        for chunk in 1..=30u64 {
+            let current = predicted_gpu_peak_bytes(chunk);
+            assert!(
+                current >= previous,
+                "chunk {chunk}s must not drop below the previous chunk"
+            );
+            previous = current;
+        }
+        assert!(predicted_gpu_peak_bytes(9) > predicted_gpu_peak_bytes(8));
+        assert!(predicted_gpu_peak_bytes(10) > predicted_gpu_peak_bytes(9));
+    }
+
+    #[test]
+    fn gpu_chunk_picks_6_seconds_at_this_machines_free_value() {
+        // The free value the CLI queried on the RTX 3060 in task 53.
+        let budget = choose_gpu_chunk(Some(5_234_491_392), 64 * GIB, shape(60, 2))
+            .expect("the minimum chunk must be picked");
+        assert_eq!(budget.chunk_seconds, 6);
+    }
+
+    #[test]
+    fn gpu_chunk_boundary_neighbors_follow_the_seven_eighths_share() {
+        // Chunks 7 s and 8 s share one measured value, so the boundary with
+        // distinct neighbors sits between 8 s and the extrapolated 9 s.
+        let short = shape(60, 2);
+        let threshold = (predicted_gpu_peak_bytes(9) * 8).div_ceil(7);
+        let below = choose_gpu_chunk(Some(threshold - 1), 64 * GIB, short)
+            .expect("the chunk below the boundary must be picked");
+        assert_eq!(below.chunk_seconds, 8);
+        let at = choose_gpu_chunk(Some(threshold), 64 * GIB, short)
+            .expect("the chunk at the boundary must be picked");
+        assert_eq!(at.chunk_seconds, 9);
     }
 
     #[test]
