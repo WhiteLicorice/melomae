@@ -25,6 +25,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
 
 use crate::store::{Store, StoreError};
@@ -1115,6 +1116,7 @@ fn install_into_staging(
 /// `Retryable` carries the file length the attempt reached. A later
 /// attempt can resume from there. `Fatal` repeats will not fix. File
 /// errors and HTTP 4xx answers other than 429 and 416 are fatal.
+#[cfg(windows)]
 enum AttemptFail {
     Retryable(CudaDownloadError, u64),
     Fatal(CudaDownloadError),
@@ -1177,6 +1179,7 @@ fn download_archive(
 }
 
 /// Sleep in short slices. A cancel ends the wait at once.
+#[cfg(windows)]
 fn sleep_sliced(pause: std::time::Duration, cancel: &AtomicBool) -> Result<(), CudaDownloadError> {
     let deadline = std::time::Instant::now() + pause;
     loop {
@@ -1192,6 +1195,7 @@ fn sleep_sliced(pause: std::time::Duration, cancel: &AtomicBool) -> Result<(), C
 
 /// Parse a `Content-Range` header of the form `bytes <start>-<end>/<total>`.
 /// The pair is (start, total). A `*` total or a malformed value gives `None`.
+#[cfg(windows)]
 fn parse_content_range(header: &str) -> Option<(u64, u64)> {
     let range = header.trim().strip_prefix("bytes ")?.trim();
     let (first_last, total) = range.split_once('/')?;
@@ -1436,6 +1440,7 @@ fn file_len(path: &Path) -> u64 {
 }
 
 /// Hash a whole file. The cancel flag stops the read between chunks.
+#[cfg(windows)]
 fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String, CudaDownloadError> {
     let mut hasher = Sha256::new();
     hash_into(path, &mut hasher, cancel)?;
@@ -1443,6 +1448,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String, CudaDownloadErr
 }
 
 /// Hash the kept prefix of a partial archive into `hasher`.
+#[cfg(windows)]
 fn hash_prefix(
     path: &Path,
     hasher: &mut Sha256,
@@ -1452,6 +1458,7 @@ fn hash_prefix(
 }
 
 /// Stream a file into `hasher` in chunks.
+#[cfg(windows)]
 fn hash_into(
     path: &Path,
     hasher: &mut Sha256,
@@ -1525,6 +1532,7 @@ fn download_archive(
 }
 
 /// The hex form of a SHA-256 digest.
+#[cfg(windows)]
 fn hex_digest(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1831,6 +1839,7 @@ mod tests {
         assert_eq!(select_device(vec![]), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn content_range_parses_start_and_total() {
         assert_eq!(
