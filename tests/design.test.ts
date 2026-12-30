@@ -244,6 +244,22 @@ function requireTokenContrastRows(
   }
 }
 
+function requireProgressAccentContrast(tokens: Map<string, string>): void {
+  for (const theme of THEMES) {
+    const progress = tokens.get(`progress-fill-${theme}`);
+    const accent = tokens.get(`accent-${theme}`);
+    if (progress === undefined || accent === undefined) {
+      throw new Error(`progress-fill or accent has no ${theme} value.`);
+    }
+    const ratio = contrast(progress, accent);
+    if (ratio < 1.15) {
+      throw new Error(
+        `progress-fill in the ${theme} theme reaches ${ratio.toFixed(2)}:1 against accent. It needs at least 1.15:1.`,
+      );
+    }
+  }
+}
+
 function validateContrastPairs(pairs: ContrastPair[]): void {
   requirePinnedMinimums(pairs);
   requireRequiredPairs(pairs);
@@ -320,6 +336,10 @@ describe("DESIGN.md", () => {
         );
       }
     }
+  });
+
+  it("requires progress-fill to differ from accent by at least 1.15 in each theme", () => {
+    requireProgressAccentContrast(tokens);
   });
 
   it("defines the progress fill token for both themes", () => {
@@ -655,6 +675,30 @@ describe("weakened color token blocks", () => {
       "",
     ].join("\n");
     expect(() => readColorTokens(secondBlock)).toThrow(/exactly one colors/);
+  });
+
+  it("fails a progress fill near the accent by its own message", () => {
+    const nearAccent = readColorTokens(
+      inlineTokens([
+        '  accent-light: "#9A4708"',
+        '  accent-dark: "#E9A66B"',
+        '  progress-fill-light: "#9A4709"',
+        '  progress-fill-dark: "#E9A66B"',
+      ]),
+    );
+    expect(() => requireProgressAccentContrast(nearAccent)).toThrow(
+      /against accent/,
+    );
+
+    const candidateA = readColorTokens(
+      inlineTokens([
+        '  accent-light: "#9A4708"',
+        '  accent-dark: "#E9A66B"',
+        '  progress-fill-light: "#4A2C17"',
+        '  progress-fill-dark: "#E0BE8F"',
+      ]),
+    );
+    expect(() => requireProgressAccentContrast(candidateA)).not.toThrow();
   });
 
   it("fails a token with no contrast row by its own message", () => {
