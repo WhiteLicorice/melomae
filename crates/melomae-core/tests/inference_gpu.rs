@@ -17,15 +17,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use melomae_core::decode::decode_file;
 use melomae_core::inference::{
     gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device, restore_on_device,
-    BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreSettings,
-    SAMPLE_RATE,
+    BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
+    RestoreSettings, SAMPLE_RATE,
 };
 
 use common::max_abs_diff;
@@ -366,11 +366,85 @@ fn vram_total_mib() -> Option<u64> {
         .ok()
 }
 
+/// The peak working set of a process, in bytes.
+///
+/// This is `PeakWorkingSetSize`, the counter task 05 read in-process, read
+/// through `K32GetProcessMemoryInfo` on Windows. A failed read returns 0.
+#[cfg(windows)]
+fn process_peak_working_set_bytes(pid: u32) -> u64 {
+    use std::mem;
+
+    #[repr(C)]
+    #[allow(dead_code, non_snake_case)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        PageFaultCount: u32,
+        PeakWorkingSetSize: usize,
+        WorkingSetSize: usize,
+        QuotaPeakPagedPoolUsage: usize,
+        QuotaPagedPoolUsage: usize,
+        QuotaPeakNonPagedPoolUsage: usize,
+        QuotaNonPagedPoolUsage: usize,
+        PagefileUsage: usize,
+        PeakPagefileUsage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_VM_READ: u32 = 0x0010;
+
+    let handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    if handle.is_null() {
+        return 0;
+    }
+    let mut counters: ProcessMemoryCounters = unsafe { mem::zeroed() };
+    counters.cb = mem::size_of::<ProcessMemoryCounters>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        0
+    } else {
+        counters.PeakWorkingSetSize as u64
+    }
+}
+
+/// See the Windows branch. The peak resident set of the process, in bytes.
+#[cfg(not(windows))]
+fn process_peak_working_set_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            if let Ok(kib) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>() {
+                return kib * 1024;
+            }
+        }
+    }
+    0
+}
+
 /// Task 50: a GPU run that runs out of memory falls back to the CPU and reports it.
 ///
 /// One segment sizes past the free VRAM, so the single GPU inference fails with
 /// the allocation failure the task 50 probe measured on this card. The segment
-/// scales with the total VRAM. The CPU run uses 20 s chunks and must finish.
+/// scales with the total VRAM.
+///
+/// This test proves the classification and the fallback wiring on the real
+/// engine. The CPU session loads. Its memory suffices for 6 s chunks. The run
+/// makes progress. The cancel at the third CPU chunk ends the run early, so
+/// this test pays for a few CPU chunks and not the whole input. The CLI test
+/// `e2e_restore_device_gpu_falls_back_to_cpu` proves a complete CPU result
+/// with an output file after a fallback.
 #[test]
 fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
     let Some((runtime, cuda)) = gpu_context() else {
@@ -395,47 +469,52 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         cuda,
     };
     // The GPU run takes one long segment past the free VRAM. The CPU run takes
-    // 20 s chunks. A long CPU chunk keeps the pad overhead low, so the CPU
-    // proof finishes faster. The proof stays the same.
+    // 6 s chunks. Task 46 measured a 17 s chunk at 9.9 GB peak. The 6 s chunk
+    // inference peak sits far below the 17 s peak.
     let settings_for = |device: Device| {
         Ok(RestoreSettings {
             chunk_seconds: Some(match device {
                 Device::Gpu => seconds as f64 + 30.0,
-                _ => 20.0,
+                _ => 6.0,
             }),
             overlap_seconds: OVERLAP_SECONDS,
             chunk_pad_seconds: CHUNK_PAD_SECONDS,
         })
     };
     let notified: Mutex<Vec<InferenceError>> = Mutex::new(Vec::new());
-    let started = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let fallback_seen = Arc::new(AtomicBool::new(false));
+    let cpu_chunks = Arc::new(AtomicUsize::new(0));
+    let mut progress = |report: RestoreProgress| {
+        if fallback_seen.load(Ordering::Relaxed) {
+            cpu_chunks.fetch_add(1, Ordering::Relaxed);
+            if report.chunk == 2 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    };
 
     let report = restore_on_device(
         &opener,
         Device::Gpu,
         &input,
         &settings_for,
-        &mut |_| {},
+        &mut progress,
         &mut |fallback| {
-            println!(
-                "GPU attempt ended after {:.1}s. The CPU run starts now.",
-                started.elapsed().as_secs_f64()
-            );
+            fallback_seen.store(true, Ordering::Relaxed);
             notified
                 .lock()
                 .expect("the notified list")
                 .push(fallback.reason.clone());
         },
-        &AtomicBool::new(false),
+        &cancel,
     )
     .expect("the GPU out-of-memory failure must fall back to the CPU");
-    println!(
-        "total elapsed {:.1}s including the CPU run",
-        started.elapsed().as_secs_f64()
-    );
 
     assert_eq!(report.device, Device::Cpu, "the CPU must run the restore");
-    let fallback = report.fallback.expect("the fallback must be reported");
+    let fallback = report
+        .fallback
+        .expect("the fallback must stay in the report");
     assert!(
         matches!(fallback.reason, InferenceError::OutOfMemory(_)),
         "the forced allocation failure must classify as out of memory, got: {}",
@@ -446,17 +525,18 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         1,
         "the caller must be told once"
     );
-    match report.outcome {
-        RestoreOutcome::Complete(channels) => {
-            assert_eq!(channels.len(), input.len());
-            assert_eq!(channels[0].len(), input[0].len());
-            assert!(
-                channels[0].iter().all(|sample| sample.is_finite()),
-                "the CPU output must be finite"
-            );
-        }
-        RestoreOutcome::Cancelled => panic!("the run must not cancel"),
-    }
+    let ran_chunks = cpu_chunks.load(Ordering::Relaxed);
+    assert!(
+        ran_chunks >= 2,
+        "at least two CPU chunks must run after the fallback, ran {ran_chunks}"
+    );
+    assert_eq!(
+        report.outcome,
+        RestoreOutcome::Cancelled,
+        "the cancel at the third CPU chunk must end the run as a cancel"
+    );
+    let peak = process_peak_working_set_bytes(std::process::id());
+    println!("test process peak working set: {peak} bytes");
 }
 
 /// Load a backend and return its error. The Ok value has no Debug form.
