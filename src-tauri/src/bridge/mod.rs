@@ -2240,4 +2240,77 @@ mod tests {
             .expect("existing output reveals");
         assert_eq!(*seen.lock().expect("seen lock"), vec![existing]);
     }
+
+    #[test]
+    fn retry_of_a_job_that_cannot_retry_fails_as_the_command_result() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("retry-refused");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let done_id = service.list_jobs().expect("jobs list")[0].id;
+        let error = service
+            .retry_job(done_id, Arc::new(CollectSink::default()))
+            .expect_err("done retry refused");
+        assert_eq!(error.code, ErrorCode::JobNotRetryable);
+
+        let queued_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let error = service
+            .retry_job(queued_id, Arc::new(CollectSink::default()))
+            .expect_err("queued retry refused");
+        assert_eq!(error.code, ErrorCode::JobNotRetryable);
+
+        let song = input_dir.join("song.wav");
+        let (failed_no_output_id, failed_with_output_id) = {
+            let store = service.store.lock().expect("store lock");
+            let ids = store
+                .insert_jobs(&[
+                    (
+                        song.to_string_lossy().into_owned(),
+                        false,
+                        None,
+                        None,
+                    ),
+                    (
+                        song.to_string_lossy().into_owned(),
+                        false,
+                        Some(output_dir.join("song.flac").to_string_lossy().into_owned()),
+                        None,
+                    ),
+                ])
+                .expect("jobs insert");
+            for id in &ids {
+                store
+                    .transition_job(*id, JobState::Failed)
+                    .expect("job fails");
+            }
+            (ids[0], ids[1])
+        };
+        let error = service
+            .retry_job(failed_no_output_id, Arc::new(CollectSink::default()))
+            .expect_err("failed without output refused");
+        assert_eq!(error.code, ErrorCode::PlanInvalid);
+
+        let ack = service
+            .retry_job_with_opener(
+                failed_with_output_id,
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect("failed job with output retries");
+        assert_eq!(ack.old_job_id, failed_with_output_id);
+    }
 }
