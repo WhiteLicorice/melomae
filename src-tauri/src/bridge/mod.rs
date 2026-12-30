@@ -1061,8 +1061,25 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidPath);
         let error = parse_bridge_path("a\u{0}b.wav").expect_err("NUL path must fail");
         assert_eq!(error.code, ErrorCode::InvalidPath);
-        let ok = parse_bridge_path("some/dir/song.wav").expect("normal path parses");
-        assert_eq!(ok, PathBuf::from("some/dir/song.wav"));
+        let absolute = std::env::current_dir()
+            .expect("current dir")
+            .join("some")
+            .join("song.wav");
+        let ok = parse_bridge_path(&absolute.to_string_lossy()).expect("absolute path parses");
+        assert_eq!(ok, absolute);
+    }
+
+    #[test]
+    fn bridge_paths_reject_relative_text() {
+        for text in ["some/dir/song.wav", "song.wav", "C:foo.wav", "\\foo.wav"] {
+            let error = parse_bridge_path(text).expect_err("relative path must fail");
+            assert_eq!(error.code, ErrorCode::InvalidPath, "text: {text}");
+            assert!(
+                error.detail.contains("not absolute"),
+                "detail names the problem: {}",
+                error.detail
+            );
+        }
     }
 
     #[test]
