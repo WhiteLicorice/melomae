@@ -529,7 +529,7 @@ fn plan_for(base_url: &str, archives: &[(String, Vec<u8>)]) -> DownloadPlan {
         archives: archives
             .iter()
             .map(|(name, body)| PinnedArchive {
-                component: "test".to_string(),
+                component: name.trim_end_matches(".zip").to_string(),
                 file_name: name.clone(),
                 url: format!("{base_url}/{name}"),
                 sha256: sha256_hex(body),
@@ -937,16 +937,36 @@ fn agreements_name_each_nvidia_agreement_with_a_link() {
     );
     for agreement in list {
         assert!(
-            agreement.url.contains("developer.download.nvidia.com"),
-            "agreement links must name the manifest text: {}",
-            agreement.url
-        );
-        assert!(
-            agreement.agreement.contains("2024") || agreement.agreement.contains("2022"),
+            agreement.agreement.contains("2024") || agreement.agreement.contains("2025"),
             "the agreement name must show its date: {}",
             agreement.agreement
         );
     }
+    let eula_page = "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html";
+    for part in ["Runtime", "cuBLAS", "cuFFT", "cuDNN"] {
+        let entry = list
+            .iter()
+            .find(|a| a.component.contains(part))
+            .unwrap_or_else(|| panic!("no agreement for {part}"));
+        assert_eq!(
+            entry.url, eula_page,
+            "the {part} link must open the 12.9.1 page"
+        );
+        assert!(
+            entry.agreement.contains("January 7, 2025"),
+            "the {part} name must show the page date: {}",
+            entry.agreement
+        );
+    }
+    let curand = list
+        .iter()
+        .find(|a| a.component.contains("cuRAND"))
+        .expect("the cuRAND agreement");
+    assert_eq!(
+        curand.url,
+        "https://developer.download.nvidia.com/compute/cuda/redist/libcurand/LICENSE.txt",
+        "the cuRAND link keeps the manifest text"
+    );
 }
 
 /// Run `ensure` on a thread that sets the cancel flag after a delay.
@@ -1729,6 +1749,68 @@ fn traversing_tag_and_file_names_are_rejected() {
         assert!(!cache_dir.exists(), "no cache folder may be created");
     }
     assert_eq!(server.hits(), 0, "no request may be made");
+}
+
+#[test]
+fn archive_license_texts_stay_beside_the_libraries() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("kept-licenses");
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the install must succeed");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    let root = tag_dir(cache.path());
+    assert_eq!(
+        fs::read(root.join("licenses/cudart-LICENSE.txt")).expect("the cudart license"),
+        b"fake cuda license"
+    );
+    assert_eq!(
+        fs::read(root.join("licenses/cudnn-LICENSE.txt")).expect("the cudnn license"),
+        b"fake cudnn license"
+    );
+    assert_eq!(
+        fs::read(root.join("LICENSE")).expect("the root license"),
+        b"MIT License"
+    );
+}
+
+#[test]
+fn archive_without_a_license_file_is_an_extraction_error() {
+    let zip = zip_stored(&[
+        ("runtimes/win-x64/native/onnxruntime.dll", b"fake runtime"),
+        (
+            "runtimes/win-x64/native/onnxruntime_providers_cuda.dll",
+            b"fake provider",
+        ),
+    ]);
+    let archives = vec![("nolicense.zip".to_string(), zip)];
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("no-license");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("an archive without a license file must fail extraction");
+    assert!(
+        matches!(error, CudaDownloadError::Extract(ref m) if m.contains("license")),
+        "{error}"
+    );
+    assert_no_partial_set(cache.path());
 }
 
 /// Write the first `prefix` bytes of an archive into the downloads folder.

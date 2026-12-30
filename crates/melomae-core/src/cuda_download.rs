@@ -300,28 +300,43 @@ pub struct CudaAgreement {
 
 /// The NVIDIA agreements that the consent screen names.
 ///
-/// One entry per pinned NVIDIA archive. Each link is the `LICENSE.txt`
-/// that the redist manifest names for that archive. Each name shows the
-/// date of the linked text, read on 2026-12-30. The archive-internal
-/// license texts carry January 12, 2025 for cudart, cuBLAS, and cuFFT.
-/// The manifest texts linked here read January 12, 2024. Task 37 and
-/// task 38 record that difference. No license text is stored here.
+/// One entry per pinned NVIDIA archive. The links open these texts,
+/// read on 2026-12-30:
+///
+/// - cudart, cuBLAS, and cuFFT link the CUDA 12.9.1 EULA page of the
+///   release that the pins name. It reads "Last updated: January 7,
+///   2025". Their archives hold a license text of January 12, 2025.
+///   The older redist `LICENSE.txt` files of January 12, 2024 do not
+///   match the archive texts.
+/// - cuRAND links the redist `LICENSE.txt` named by the manifest. Its
+///   text equals the archive text after line-end normalization. Both
+///   read January 12, 2024.
+/// - cuDNN links the same 12.9.1 page. Its redist text differs from
+///   the archive text after line-end normalization. The texts share
+///   305 lines. The difference is quote glyphs only. The archive text
+///   reads v. February 22, 2022.
+///
+/// The exact license text of each archive also stays beside the
+/// installed libraries, at `licenses/<component>-LICENSE.txt`. No
+/// license text is stored in this module. This doc states facts about
+/// the texts. It states no legal conclusion.
 pub fn agreements() -> &'static [CudaAgreement] {
+    const EULA_12_9_1: &str = "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html";
     &[
         CudaAgreement {
             component: "CUDA Runtime 12.9.79 (cudart)",
-            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
-            url: "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/LICENSE.txt",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+            url: EULA_12_9_1,
         },
         CudaAgreement {
             component: "CUDA cuBLAS 12.9.1.4",
-            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
-            url: "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/LICENSE.txt",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+            url: EULA_12_9_1,
         },
         CudaAgreement {
             component: "CUDA cuFFT 11.4.1.4",
-            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 12, 2024)",
-            url: "https://developer.download.nvidia.com/compute/cuda/redist/libcufft/LICENSE.txt",
+            agreement: "NVIDIA Software License Agreement and CUDA Supplement (Last updated: January 7, 2025)",
+            url: EULA_12_9_1,
         },
         CudaAgreement {
             component: "CUDA cuRAND 10.3.10.19",
@@ -330,8 +345,8 @@ pub fn agreements() -> &'static [CudaAgreement] {
         },
         CudaAgreement {
             component: "cuDNN 9.27.0.42 (cuda12)",
-            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement (v. February 22, 2022)",
-            url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+            agreement: "NVIDIA Software Development Kit License Agreement and cuDNN Supplement (linked page Last updated: January 7, 2025)",
+            url: EULA_12_9_1,
         },
     ]
 }
@@ -349,8 +364,9 @@ pub struct PinnedArchive {
     pub sha256: String,
     /// The expected archive size in bytes.
     pub size: u64,
-    /// The bytes this archive extracts into the library folder. The
+    /// The bytes this archive extracts into the install folder. The
     /// values in [`default_plan`] are measured from the pinned archives.
+    /// They count the libraries and the kept license file.
     pub extracted_size: u64,
 }
 
@@ -393,7 +409,7 @@ pub fn default_plan() -> DownloadPlan {
             "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip",
             "179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8",
             3_521_238,
-            583_680,
+            647_202,
         ),
         (
             "CUDA cuBLAS 12.9.1.4",
@@ -401,7 +417,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip",
             "d534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed",
             549_755_186,
-            771_523_072,
+            771_590_948,
         ),
         (
             "CUDA cuFFT 11.4.1.4",
@@ -409,7 +425,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcufft/windows-x86_64/libcufft-windows-x86_64-11.4.1.4-archive.zip",
             "f26f80bb9abff3269c548e1559e8c2b4ba58ccb8acc6095bbc6404fc962d4b80",
             198_361_265,
-            287_300_096,
+            287_367_972,
         ),
         (
             "CUDA cuRAND 10.3.10.19",
@@ -417,7 +433,7 @@ pub fn default_plan() -> DownloadPlan {
             "libcurand/windows-x86_64/libcurand-windows-x86_64-10.3.10.19-archive.zip",
             "d0411f0b8c07e90d0fb6e01bfa7a54c9cb80f2ddf67e4ded2d96a50e19aadad6",
             67_904_600,
-            79_197_696,
+            79_279_017,
         ),
         (
             "cuDNN 9.27.0.42 (cuda12)",
@@ -425,7 +441,7 @@ pub fn default_plan() -> DownloadPlan {
             "cudnn/windows-x86_64/cudnn-windows-x86_64-9.27.0.42_cuda12-archive.zip",
             "93949680d6499ad0f17fc1abb131825c9dd41b460844513f608e840e0c8ce72b",
             1_924_314_965,
-            1_148_562_016,
+            1_148_591_590,
         ),
     ];
     DownloadPlan {
@@ -1078,6 +1094,7 @@ fn install_into_staging(
             &downloads.join(&archive.file_name),
             &content,
             &lib_dir,
+            &archive.component,
             cancel,
         )?;
     }
@@ -1565,12 +1582,16 @@ fn is_installed(tag_dir: &Path, plan: &DownloadPlan) -> bool {
 /// `lib`, `bin`, or `native` folder lands in `lib_dir` by its bare file
 /// name. A member under `runtimes/<rid>/` lands only for this platform
 /// (`win-x64` on Windows). A package-root `LICENSE` or
-/// `ThirdPartyNotices.txt` lands in the install root. Every other member
-/// is skipped. A member with an unsafe path fails the extraction.
+/// `ThirdPartyNotices.txt` lands in the install root. The first nested
+/// license file lands unchanged at `licenses/<component>-LICENSE.txt`,
+/// beside the installed libraries. An archive with no license file at
+/// all fails the extraction. Every other member is skipped. A member
+/// with an unsafe path fails the extraction.
 fn extract_archive(
     archive_path: &Path,
     content_dir: &Path,
     lib_dir: &Path,
+    component: &str,
     cancel: &AtomicBool,
 ) -> Result<(), CudaDownloadError> {
     check_cancel(cancel)?;
@@ -1580,6 +1601,8 @@ fn extract_archive(
             archive_path.display()
         ))
     })?;
+    let mut found_license = false;
+    let mut kept_nested_license = false;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
         CudaDownloadError::Extract(format!(
             "could not read {} as a zip archive: {error}",
@@ -1621,9 +1644,24 @@ fn extract_archive(
         let parents = &parts[..parts.len() - 1];
         let lower_name = file_name.to_lowercase();
         let lower_parents: Vec<String> = parents.iter().map(|p| p.to_lowercase()).collect();
-        if parts.len() == 1 && (lower_name == "license" || lower_name == "thirdpartynotices.txt") {
+        let is_license_name = lower_name == "license" || lower_name == "license.txt";
+        if parts.len() == 1 && (is_license_name || lower_name == "thirdpartynotices.txt") {
+            if is_license_name {
+                found_license = true;
+            }
             let target = content_dir.join(&file_name);
             copy_with_cancel(&mut member, &mut std::fs::File::create(&target)?, cancel)?;
+            continue;
+        }
+        if parts.len() >= 2 && is_license_name {
+            found_license = true;
+            if !kept_nested_license {
+                let licenses_dir = content_dir.join("licenses");
+                fs::create_dir_all(&licenses_dir)?;
+                let target = licenses_dir.join(format!("{}-LICENSE.txt", license_slug(component)));
+                copy_with_cancel(&mut member, &mut std::fs::File::create(&target)?, cancel)?;
+                kept_nested_license = true;
+            }
             continue;
         }
         if !lower_name.ends_with(".dll") {
@@ -1644,7 +1682,28 @@ fn extract_archive(
         let target = lib_dir.join(&file_name);
         copy_with_cancel(&mut member, &mut std::fs::File::create(&target)?, cancel)?;
     }
+    if !found_license {
+        return Err(CudaDownloadError::Extract(format!(
+            "the archive {} holds no license file",
+            archive_path.display()
+        )));
+    }
     Ok(())
+}
+
+/// A file-name-safe form of a component name for a kept license file.
+/// Each character outside `[A-Za-z0-9._-]` becomes a hyphen.
+fn license_slug(component: &str) -> String {
+    component
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 /// Copy a member to its file in chunks. The cancel flag stops the copy
