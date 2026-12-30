@@ -42,10 +42,14 @@ INPUT_SHA256 = "3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771
 ARTIFACT = HERE / "artifacts" / "apollo.onnx"
 
 
-def load_segment(seconds: float) -> torch.Tensor:
+def check_input_hash() -> None:
     actual = sha256_file(WAV)
     if actual != INPUT_SHA256:
         raise ValueError(f"the input does not match its SHA-256: {WAV} has {actual}")
+
+
+def load_segment(seconds: float) -> torch.Tensor:
+    check_input_hash()
     audio, _ = sf.read(str(WAV), dtype="float32", always_2d=True)
     count = int(round(seconds * SAMPLE_RATE))
     segment = audio[:count].T
@@ -224,6 +228,9 @@ def main() -> int:
         print(json.dumps(run_ort_once(arguments.peak_seconds, arguments.peak_channels)))
         return 0
 
+    # The input check comes first. A wrong input must stop here, before
+    # the checkpoint lookup can download anything.
+    check_input_hash()
     checkpoint = ensure_checkpoint()
     if checkpoint is None:
         print("No verified checkpoint.", file=sys.stderr)
