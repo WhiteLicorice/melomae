@@ -30,6 +30,9 @@ pub mod chunk_budget;
 mod device;
 mod onnx;
 
+#[cfg(test)]
+mod chunk_tests;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -51,7 +54,7 @@ pub const MODEL_INPUT: &str = "audio";
 /// The model output tensor name, from the task 01 export.
 pub const MODEL_OUTPUT: &str = "audio_out";
 
-/// Chunk durations in samples, from [`resolve_chunking`].
+/// Chunk durations in samples, from [`chunk_sizes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkSizes {
     /// The length of one chunk, in samples.
@@ -64,8 +67,7 @@ pub struct ChunkSizes {
 
 /// The chunk settings of one restore, in seconds.
 ///
-/// [`Default`] matches the stock `inference.py` defaults: overlap one second,
-/// no padding, and no chunking.
+/// [`Default`] uses overlap one second, no padding, and no chunking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoreSettings {
     /// The chunk duration in seconds. `None` disables chunking.
@@ -88,8 +90,8 @@ impl Default for RestoreSettings {
 
 impl RestoreSettings {
     /// Resolve the settings to samples and validate them.
-    pub fn resolve_chunking(&self) -> Result<Option<ChunkSizes>, InferenceError> {
-        resolve_chunking(
+    pub fn chunk_sizes(&self) -> Result<Option<ChunkSizes>, InferenceError> {
+        chunk_sizes(
             self.chunk_seconds,
             self.overlap_seconds,
             self.chunk_pad_seconds,
@@ -273,9 +275,8 @@ pub trait RestoreBackend {
 
 /// Convert optional chunk seconds to samples, and validate the settings.
 ///
-/// This is a port of `resolve_chunking` (`inference.py:86-104`). `None` means
-/// chunking is disabled and the whole file runs in one model call.
-pub fn resolve_chunking(
+/// `None` means chunking is disabled and the whole file runs in one model call.
+pub fn chunk_sizes(
     chunk_seconds: Option<f64>,
     overlap_seconds: f64,
     chunk_pad_seconds: f64,
@@ -299,8 +300,7 @@ pub fn resolve_chunking(
         ));
     }
 
-    // Python's `round` is round-half-to-even, so use `round_ties_even` to keep
-    // the sample counts identical to the stock script.
+    // Round half to even so that half sample durations take the even count.
     let chunk = (chunk_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
     let overlap = (overlap_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
     let pad = (chunk_pad_seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize;
@@ -322,9 +322,7 @@ pub fn resolve_chunking(
 }
 
 /// The chunk starts that cover the signal with no redundant final chunk.
-///
-/// This is a port of `chunk_starts` (`inference.py:118-124`).
-pub fn chunk_starts(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
+pub fn chunk_offsets(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
     let hop = chunk.saturating_sub(overlap);
     let mut starts = vec![0usize];
     while starts[starts.len() - 1] + chunk < total {
@@ -335,9 +333,8 @@ pub fn chunk_starts(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
 
 /// The linear edge weights of one chunk, for normalized overlap-add.
 ///
-/// This is a port of `crossfade_weights` (`inference.py:127-137`). A fade is a
-/// linear ramp from 0 to 1 over the overlap, matching `torch.linspace(0, 1, n)`.
-pub fn crossfade_weights(length: usize, overlap: usize, fade_in: bool, fade_out: bool) -> Vec<f32> {
+/// A fade is a linear ramp from 0 to 1 over the overlap.
+pub fn blend_weights(length: usize, overlap: usize, fade_in: bool, fade_out: bool) -> Vec<f32> {
     let mut weights = vec![1.0f32; length];
     let fade = overlap.min(length);
     if fade > 0 {
@@ -366,7 +363,6 @@ fn linspace(length: usize) -> Vec<f32> {
 
 /// Run the chunked restore for one channel.
 ///
-/// This is a port of `run_model` (`inference.py:140-221`) with batch size one.
 /// It returns `None` when the caller cancelled.
 fn run_channel<M: Model>(
     model: &mut M,
@@ -437,7 +433,7 @@ fn run_chunked<M: Model>(
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     let total = samples.len();
-    let starts = chunk_starts(total, sizes.chunk, sizes.overlap);
+    let starts = chunk_offsets(total, sizes.chunk, sizes.overlap);
     let chunks = starts.len();
     let padded_chunk = sizes.chunk + 2 * sizes.pad;
 
@@ -479,7 +475,7 @@ fn run_chunked<M: Model>(
         let valid_start = start - padded_start;
         let chunk_output = &output[valid_start..valid_start + valid];
         check_finite(chunk_output, start, channel)?;
-        let weights = crossfade_weights(valid, sizes.overlap, index > 0, index < chunks - 1);
+        let weights = blend_weights(valid, sizes.overlap, index > 0, index < chunks - 1);
         for offset in 0..valid {
             output_sum[start + offset] += chunk_output[offset] * weights[offset];
             weight_sum[start + offset] += weights[offset];
@@ -522,7 +518,7 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
         progress: &mut dyn FnMut(RestoreProgress),
         cancel: &AtomicBool,
     ) -> Result<RestoreOutcome, InferenceError> {
-        let chunk = settings.resolve_chunking()?;
+        let chunk = settings.chunk_sizes()?;
         let mut model = self
             .model
             .lock()
@@ -789,12 +785,12 @@ mod tests {
     /// A model that records the length of every input it sees.
     struct RecordingModel {
         identity: IdentityModel,
-        lengths: Vec<usize>,
+        lengths: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
     }
 
     impl Model for RecordingModel {
         fn infer(&mut self, samples: &[f32]) -> Result<Vec<f32>, InferenceError> {
-            self.lengths.push(samples.len());
+            self.lengths.lock().unwrap().push(samples.len());
             self.identity.infer(samples)
         }
     }
@@ -877,8 +873,8 @@ mod tests {
 
     #[test]
     fn padding_wider_than_the_hop_reproduces_the_input() {
-        // Regression: `padded_start` must clamp at the file start when the pad
-        // exceeds the hop. The port of `inference.py` does that.
+        // Regression: the segment start must clamp at the file start when
+        // the pad exceeds the step.
         let samples = ramp(80_000);
         let backend = ChunkedInference::new(IdentityModel);
         let outcome = restore_one(
@@ -986,24 +982,27 @@ mod tests {
     #[test]
     fn an_input_no_longer_than_one_chunk_takes_the_full_file_path() {
         let samples = ramp(800);
-        let mut model = RecordingModel {
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
             identity: IdentityModel,
-            lengths: Vec::new(),
-        };
-        let sizes = resolve_chunking(Some(1000.0 / f64::from(SAMPLE_RATE)), 0.0, 0.0)
-            .expect("valid settings")
-            .expect("chunking is on");
-        let result = run_channel(
-            &mut model,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
             &samples,
-            Some(sizes),
-            0,
-            &mut |_, _| {},
+            &settings(1000, 0, 0),
             &AtomicBool::new(false),
-        )
-        .expect("the run must succeed");
-        assert_eq!(model.lengths, vec![800], "one call with the whole file");
-        assert_eq!(result, Some(samples));
+            &mut |_| {},
+        );
+        assert_eq!(
+            *lengths.lock().unwrap(),
+            vec![800],
+            "one call with the whole file"
+        );
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_eq!(channels, vec![samples]),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
@@ -1012,30 +1011,27 @@ mod tests {
         // chunk is 1200, longer than the file, so the last segment must stop at
         // the file end instead of padding with silence.
         let samples = ramp(1_000);
-        let mut model = RecordingModel {
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
             identity: IdentityModel,
-            lengths: Vec::new(),
-        };
-        let sizes = settings(600, 100, 300)
-            .resolve_chunking()
-            .expect("valid settings")
-            .expect("chunking is on");
-        let result = run_channel(
-            &mut model,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
             &samples,
-            Some(sizes),
-            0,
-            &mut |_, _| {},
+            &settings(600, 100, 300),
             &AtomicBool::new(false),
-        )
-        .expect("the run must succeed");
+            &mut |_| {},
+        );
         assert_eq!(
-            model.lengths,
+            *lengths.lock().unwrap(),
             vec![1_000, 1_000],
             "no segment may run past the file end"
         );
-        let restored = result.expect("the run must return a channel");
-        assert_close(&restored, &samples, 1e-6);
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
@@ -1047,30 +1043,27 @@ mod tests {
         // first and last segments keep the full padded length, so this case
         // isolates the clamp on the chunk before the last.
         let samples = ramp(850);
-        let mut model = RecordingModel {
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
             identity: IdentityModel,
-            lengths: Vec::new(),
-        };
-        let sizes = settings(400, 100, 200)
-            .resolve_chunking()
-            .expect("valid settings")
-            .expect("chunking is on");
-        let result = run_channel(
-            &mut model,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
             &samples,
-            Some(sizes),
-            0,
-            &mut |_, _| {},
+            &settings(400, 100, 200),
             &AtomicBool::new(false),
-        )
-        .expect("the run must succeed");
+            &mut |_| {},
+        );
         assert_eq!(
-            model.lengths,
+            *lengths.lock().unwrap(),
             vec![800, 750, 800],
             "the segment of the chunk before the last must stop at the file end"
         );
-        let restored = result.expect("the run must return a channel");
-        assert_close(&restored, &samples, 1e-6);
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
@@ -1080,30 +1073,27 @@ mod tests {
         // valid samples. Its segment is those 500 samples. No zero fill may
         // extend it to the 600 sample chunk length.
         let samples = ramp(1_000);
-        let mut model = RecordingModel {
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
             identity: IdentityModel,
-            lengths: Vec::new(),
-        };
-        let sizes = settings(600, 100, 0)
-            .resolve_chunking()
-            .expect("valid settings")
-            .expect("chunking is on");
-        let result = run_channel(
-            &mut model,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
             &samples,
-            Some(sizes),
-            0,
-            &mut |_, _| {},
+            &settings(600, 100, 0),
             &AtomicBool::new(false),
-        )
-        .expect("the run must succeed");
+            &mut |_| {},
+        );
         assert_eq!(
-            model.lengths,
+            *lengths.lock().unwrap(),
             vec![600, 500],
             "with no pad the last segment must stop at the file end"
         );
-        let restored = result.expect("the run must return a channel");
-        assert_close(&restored, &samples, 1e-6);
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
@@ -1231,30 +1221,30 @@ mod tests {
     }
 
     #[test]
-    fn chunk_starts_cover_the_signal_without_a_redundant_final_chunk() {
+    fn chunk_offsets_cover_the_signal_without_a_redundant_final_chunk() {
         // 18 s at 44.1 kHz with six second chunks and one second of overlap.
         let total = 793_800;
-        let starts = chunk_starts(total, 264_600, 44_100);
+        let starts = chunk_offsets(total, 264_600, 44_100);
         assert_eq!(starts, vec![0, 220_500, 441_000, 661_500]);
         assert!(starts[starts.len() - 1] + 264_600 >= total);
         assert!(starts[starts.len() - 2] + 264_600 < total);
 
         // An input that fits in one chunk starts at zero only.
-        assert_eq!(chunk_starts(1_000, 2_000, 100), vec![0]);
+        assert_eq!(chunk_offsets(1_000, 2_000, 100), vec![0]);
     }
 
     #[test]
-    fn crossfade_weights_are_linear_ramps_at_the_edges() {
+    fn blend_weights_are_linear_ramps_at_the_edges() {
         let fade = 4;
-        let head = crossfade_weights(10, fade, true, false);
-        let tail = crossfade_weights(10, fade, false, true);
+        let head = blend_weights(10, fade, true, false);
+        let tail = blend_weights(10, fade, false, true);
         assert_eq!(&head[..fade], &[0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
         assert_eq!(&head[fade..], &[1.0; 6]);
         assert_eq!(&tail[..10 - fade], &[1.0; 6]);
         assert_eq!(&tail[10 - fade..], &[1.0, 2.0 / 3.0, 1.0 / 3.0, 0.0]);
         // Adjacent chunks place `ramp[t]` against `ramp[fade - 1 - t]`, and the
         // pair sums to one at every overlap position.
-        let ramp = linspace(fade);
+        let ramp = blend_weights(fade, fade, true, false);
         for index in 0..fade {
             assert!((ramp[index] + ramp[fade - 1 - index] - 1.0).abs() < 1e-6);
         }
@@ -1272,7 +1262,7 @@ mod tests {
             (Some(1.0), 0.6, 0.0, "half the chunk"),
         ];
         for (chunk_seconds, overlap_seconds, pad_seconds, message) in cases {
-            let error = resolve_chunking(chunk_seconds, overlap_seconds, pad_seconds)
+            let error = chunk_sizes(chunk_seconds, overlap_seconds, pad_seconds)
                 .expect_err("the settings must fail");
             assert!(
                 error.to_string().contains(message),
@@ -1281,10 +1271,10 @@ mod tests {
         }
         // A chunk shorter than one sample fails after the conversion.
         let error =
-            resolve_chunking(Some(0.4 / rate), 0.0, 0.0).expect_err("a sub-sample chunk must fail");
+            chunk_sizes(Some(0.4 / rate), 0.0, 0.0).expect_err("a sub-sample chunk must fail");
         assert!(error.to_string().contains("shorter than one sample"));
         // No chunking is valid.
-        assert_eq!(resolve_chunking(None, 1.0, 1.0).unwrap(), None);
+        assert_eq!(chunk_sizes(None, 1.0, 1.0).unwrap(), None);
     }
 
     /// A model that sets a shared cancel flag on its chosen call.
