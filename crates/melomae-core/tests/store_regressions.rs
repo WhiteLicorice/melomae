@@ -159,25 +159,17 @@ fn store_a_second_open_keeps_live_jobs() {
 
 #[test]
 fn store_a_newer_schema_is_rejected_without_a_write() {
-    // The newer version derives from the supported one. This test hard-coded
-    // version 3 over a supported version 2, and migration 3 ended that.
-    let supported = {
-        let fresh = TempDb::new("future-schema-supported");
-        Store::open(fresh.path()).unwrap().schema_version().unwrap()
-    };
-    let newer = supported + 1;
     let db = TempDb::new("future-schema");
-    let id = {
+    let (id, newer) = {
         let store = Store::open(db.path()).unwrap();
         store.set_setting("output_dir", "/music").unwrap();
         let id = store.insert_job("/music/a.mp3", true).unwrap();
         store.transition_job(id, JobState::Restoring).unwrap();
-        id
+        (id, store.schema_version().unwrap() + 1)
     };
 
     let raw = Connection::open(db.path()).unwrap();
-    raw.execute_batch(&format!("PRAGMA user_version = {newer};"))
-        .unwrap();
+    raw.pragma_update(None, "user_version", newer).unwrap();
 
     assert!(
         Store::open(db.path()).is_err(),
