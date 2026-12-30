@@ -119,25 +119,44 @@ pub fn runtime_library_name() -> &'static str {
 /// The model path beside the executable. A debug build reads the
 /// `MELOMAE_MODEL` override first. A release build ignores the variable.
 pub fn resolve_model_path(exe_dir: &Path) -> PathBuf {
-    #[cfg(debug_assertions)]
-    if let Ok(value) = std::env::var("MELOMAE_MODEL") {
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
+    model_path_with_override(exe_dir, env_override("MELOMAE_MODEL").as_deref())
+}
+
+/// The model path for one override value. Tests pass the value as an
+/// argument. No test changes the process environment.
+fn model_path_with_override(exe_dir: &Path, override_path: Option<&Path>) -> PathBuf {
+    match override_path {
+        Some(path) => path.to_path_buf(),
+        None => exe_dir.join("apollo.onnx"),
     }
-    exe_dir.join("apollo.onnx")
 }
 
 /// The runtime path beside the executable. A debug build reads the
 /// `MELOMAE_ONNXRUNTIME` override first. A release build ignores it.
 pub fn resolve_runtime_path(exe_dir: &Path) -> PathBuf {
+    runtime_path_with_override(exe_dir, env_override("MELOMAE_ONNXRUNTIME").as_deref())
+}
+
+/// The runtime path for one override value.
+fn runtime_path_with_override(exe_dir: &Path, override_path: Option<&Path>) -> PathBuf {
+    match override_path {
+        Some(path) => path.to_path_buf(),
+        None => exe_dir.join(runtime_library_name()),
+    }
+}
+
+fn env_override(name: &str) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Ok(value) = std::env::var("MELOMAE_ONNXRUNTIME") {
-        if !value.is_empty() {
-            return PathBuf::from(value);
+    {
+        if let Ok(value) = std::env::var(name) {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
         }
     }
-    exe_dir.join(runtime_library_name())
+    #[cfg(not(debug_assertions))]
+    let _ = name;
+    None
 }
 
 /// Pick the runtime library for a new batch. A finished CUDA install in

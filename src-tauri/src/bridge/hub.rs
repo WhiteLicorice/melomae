@@ -52,6 +52,7 @@ impl EventSink for CollectSink {
 pub struct EventHub {
     attempt_id: i64,
     run_kind: RunKind,
+    throttle_window: Duration,
     seq: AtomicI64,
     sinks: Mutex<Vec<Arc<dyn EventSink>>>,
     latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
@@ -63,9 +64,16 @@ pub struct EventHub {
 impl EventHub {
     /// A hub for one attempt with no sink yet.
     pub fn new(attempt_id: i64, run_kind: RunKind) -> Self {
+        Self::new_with_window(attempt_id, run_kind, Duration::from_millis(100))
+    }
+
+    /// A hub with a caller throttle window. Tests use a wide window so
+    /// no wall clock decides an assertion.
+    pub fn new_with_window(attempt_id: i64, run_kind: RunKind, throttle_window: Duration) -> Self {
         Self {
             attempt_id,
             run_kind,
+            throttle_window,
             seq: AtomicI64::new(0),
             sinks: Mutex::new(Vec::new()),
             latest: Mutex::new(HashMap::new()),
@@ -135,7 +143,7 @@ impl EventHub {
                 .unwrap_or_else(|p| p.into_inner());
             last_at
                 .get(&key)
-                .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(100))
+                .is_some_and(|t| now.duration_since(*t) < self.throttle_window)
                 && last_stage.get(&key) == Some(&stage)
         };
         if throttled {
