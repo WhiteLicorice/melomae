@@ -326,6 +326,17 @@ pub fn decode_file_native(path: &Path) -> Result<AudioBuffer, DecodeError> {
     decode_native_with_cancel(path, &AtomicBool::new(false))
 }
 
+/// Decode a file at its native rate, unless `cancel` is set between packets.
+///
+/// The triage scan uses this path. It measures at the native rate. The restore
+/// path keeps [`decode_file_with_cancel`], which sends Apollo 44.1 kHz.
+pub fn decode_file_native_with_cancel(
+    path: impl AsRef<Path>,
+    cancel: &AtomicBool,
+) -> Result<AudioBuffer, DecodeError> {
+    decode_native_with_cancel(path.as_ref(), cancel)
+}
+
 /// The count of real resamples on this thread. Test seam for the triage scan test.
 #[cfg(test)]
 pub(crate) fn resample_calls_for_test() -> usize {

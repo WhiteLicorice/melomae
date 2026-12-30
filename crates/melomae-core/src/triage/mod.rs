@@ -33,7 +33,7 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::decode::{decode_file_with_cancel, DecodeErrorKind};
+use crate::decode::{decode_file_native_with_cancel, DecodeErrorKind};
 use crate::store::{Store, StoreError, TriageItem, Verdict};
 
 pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
@@ -44,7 +44,7 @@ pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
 /// changes, or when a decoder change alters the decoded samples. A row with a different number
 /// reads again at the next scan, even when the file did not change. The test
 /// `the_pinned_signals_match_the_analysis_version` pins the number to three generated signals.
-pub const ANALYSIS_VERSION: i64 = 1;
+pub const ANALYSIS_VERSION: i64 = 2;
 
 /// A lossy source whose cutoff is below this value gets `restore`. A lossy source at or above it
 /// gets `low-benefit` (SRS §4.3).
@@ -225,9 +225,10 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 
 /// Triage one file, unless `cancel` is set during the read.
 ///
-/// The flag reaches the decode packet loop and the resample chunks. A set flag returns
-/// [`TriageError::Cancelled`] and no row. The cutoff measurement holds at most 128
-/// positions, so it needs no check of its own.
+/// The file decodes at its native rate. The scan resamples nothing. The flag
+/// reaches the decode packet loops. A set flag returns [`TriageError::Cancelled`]
+/// and no row. The cutoff measurement holds at most 128 positions, so it needs no
+/// check of its own.
 fn triage_file_with(
     path: &Path,
     cancel: &AtomicBool,
@@ -247,7 +248,7 @@ fn triage_file_with(
 
     let source = probe_source(path);
 
-    Ok(match decode_file_with_cancel(path, cancel) {
+    Ok(match decode_file_native_with_cancel(path, cancel) {
         Ok(audio) => {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TriageError::Cancelled);
@@ -261,10 +262,10 @@ fn triage_file_with(
                 container: source.as_ref().and_then(|s| s.container.clone()),
                 codec: source.as_ref().and_then(|s| s.codec.clone()),
                 bitrate_kbps: bitrate_kbps(size_bytes, duration_seconds),
-                sample_rate_hz: source
-                    .as_ref()
-                    .and_then(|s| s.sample_rate_hz)
-                    .or_else(|| Some(i64::from(audio.sample_rate()))),
+                // The decoded rate wins over the probe rate. A container can
+                // signal a rate the decoder does not produce, such as a
+                // 96 kHz AAC track that the probe reads at 48 kHz.
+                sample_rate_hz: Some(i64::from(audio.sample_rate())),
                 bit_depth: source.as_ref().and_then(|s| s.bit_depth),
                 duration_seconds,
                 spectral_cutoff_hz: Some(spectral_cutoff_hz),
@@ -302,8 +303,8 @@ fn triage_file_with(
 /// Walk `roots` and triage every audio file into `store`.
 ///
 /// `progress` receives the walk count and then the visit count. `cancel` stops the scan at
-/// the next root, folder entry, file visit, candidate row, held write, decode packet, or
-/// resample chunk. A cancelled
+/// the next root, folder entry, file visit, candidate row, held write, or
+/// decode packet. A cancelled
 /// scan returns a [`ScanReport`] with `cancelled` set, not an error. It keeps each row it
 /// already wrote. It writes no held row and deletes no row, so the next scan finishes the
 /// work and skips each file with a current row. A panic in `progress` unwinds the scan. Each
@@ -2282,8 +2283,8 @@ mod tests {
         // 48001 frames make the native duration differ from the resampled duration.
         write_guard_wav(&path, &guard_noise(48_001, 0x5eed_0001));
         let before = crate::decode::resample_calls_for_test();
-        let item = triage_file_with(&path, &AtomicBool::new(false), None)
-            .expect("triage the 48 kHz file");
+        let item =
+            triage_file_with(&path, &AtomicBool::new(false), None).expect("triage the 48 kHz file");
         assert_eq!(
             crate::decode::resample_calls_for_test(),
             before,
@@ -2309,8 +2310,8 @@ mod tests {
         let dir = temp_dir("nativecancel");
         let path = dir.join("noise48.wav");
         write_guard_wav(&path, &guard_noise(48_000, 0x5eed_0002));
-        let error = triage_file_with(&path, &AtomicBool::new(true), None)
-            .expect_err("a cancelled scan");
+        let error =
+            triage_file_with(&path, &AtomicBool::new(true), None).expect_err("a cancelled scan");
         assert!(matches!(error, TriageError::Cancelled), "got {error}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2323,8 +2324,7 @@ mod tests {
         write_tone_wav(&file);
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
-        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false))
-            .expect("the first scan");
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).expect("the first scan");
         let mut old = store
             .triage_item(&file.to_string_lossy())
             .expect("read the row")
@@ -2450,7 +2450,7 @@ mod tests {
         output
     }
 
-    /// Write mono float WAV at 48 kHz, so triage decodes and resamples the signal.
+    /// Write mono float WAV at 48 kHz, so triage measures it at its native rate.
     fn write_guard_wav(path: &Path, samples: &[f32]) {
         let rate = 48_000u32;
         let data_len = (samples.len() * 4) as u32;
@@ -2476,7 +2476,7 @@ mod tests {
     #[test]
     fn the_pinned_signals_match_the_analysis_version() {
         assert_eq!(
-            ANALYSIS_VERSION, 1,
+            ANALYSIS_VERSION, 2,
             "update the three pins in this test when the version number rises"
         );
         // Each verdict threshold stands one Hz on each side of its pinned value. The pinned
@@ -2509,9 +2509,9 @@ mod tests {
                 "slope1500.wav",
                 Some(1_500.0),
                 Verdict::SuspectLossless,
-                13_312.9,
+                13_546.9,
             ),
-            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_622.1),
+            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_787.1),
         ];
         for (name, tau, verdict, cutoff) in cases {
             let path = dir.join(name);
@@ -2522,10 +2522,10 @@ mod tests {
                 "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             let measured = item.spectral_cutoff_hz.expect("a cutoff");
-            // The window holds 8192 samples at 44.1 kHz, so one bin is 5.3833 Hz wide.
+            // The window holds 8192 samples at the native 48 kHz, so one bin is 5.8594 Hz wide.
             // The tolerance admits five bins of platform drift.
             assert!(
-                (measured - cutoff).abs() < 27.0,
+                (measured - cutoff).abs() < 30.0,
                 "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             assert_eq!(
