@@ -1767,6 +1767,74 @@ fn traversing_tag_and_file_names_are_rejected() {
 }
 
 #[test]
+fn trash_sweep_keeps_a_prefix_colliding_tag_sibling() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("trash-prefix");
+    let own_trash = cache.path().join(".trash-test-v1-111-222-3");
+    let colliding = cache.path().join(".trash-test-v1-cuda12-999-1-0");
+    let digit_colliding = cache.path().join(".trash-test-v1-999-111-1-0");
+    for (dir, bytes) in [
+        (&own_trash, b"own trash".as_slice()),
+        (&colliding, b"other tag trash".as_slice()),
+        (&digit_colliding, b"digit tag trash".as_slice()),
+    ] {
+        fs::create_dir_all(dir).expect("seed the trash sibling");
+        fs::write(dir.join("keep.txt"), bytes).expect("seed the trash file");
+    }
+    let cancel = AtomicBool::new(false);
+    let outcome = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the install must succeed");
+    assert!(matches!(outcome, EnsureOutcome::Ready { .. }));
+    assert!(!own_trash.exists(), "the own trash sibling sweeps");
+    assert_eq!(
+        fs::read(colliding.join("keep.txt")).expect("the colliding sibling stays"),
+        b"other tag trash",
+        "a tag that extends this tag keeps its trash sibling"
+    );
+    assert_eq!(
+        fs::read(digit_colliding.join("keep.txt")).expect("the digit sibling stays"),
+        b"digit tag trash",
+        "a numeric extension of this tag keeps its trash sibling"
+    );
+}
+
+#[test]
+fn mixed_scheme_plan_is_rejected_before_any_request() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let mut plan = plan_for(&server.base_url, &archives);
+    plan.archives[0].url = "https://127.0.0.1:9/x.zip".to_string();
+    plan.stall_limit = std::time::Duration::from_secs(2);
+    let cache = TempCache::new("mixed-scheme");
+    let cache_dir = cache.path().join("not-created");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        &cache_dir,
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("a plan that mixes http and https must be rejected");
+    assert!(
+        matches!(error, CudaDownloadError::Download(ref m) if m.contains("mixed")),
+        "the error must name the mixed plan: {error}"
+    );
+    assert_eq!(server.hits(), 0, "no request may be made");
+    assert!(!cache_dir.exists(), "no cache folder may be created");
+}
+
+#[test]
 fn archive_license_texts_stay_beside_the_libraries() {
     let archives = synthetic_archives();
     let server = full_server(&archives);
