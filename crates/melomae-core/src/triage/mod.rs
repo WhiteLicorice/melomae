@@ -2059,17 +2059,17 @@ mod tests {
         let store = Store::open(dir.join("rows.db")).expect("open the store");
         let roots = vec![dir.clone()];
 
-        use std::cell::Cell;
-        let reads = Cell::new(0usize);
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let reads = AtomicUsize::new(0);
         let first = scan_roots_with(&store, &roots, |path, stored| {
-            let outcome = visit(path, stored);
-            if matches!(&outcome, Visit::Row(_)) {
-                reads.set(reads.get() + 1);
-            }
-            outcome
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
         })
         .expect("the first scan");
-        assert_eq!(reads.get(), 2, "the first scan reads both files");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            2,
+            "the first scan reads both files"
+        );
         assert_eq!(first.scanned, 2);
         for row in store.triage_items().expect("read the rows") {
             assert_eq!(
@@ -2078,16 +2078,16 @@ mod tests {
             );
         }
 
-        let reads = Cell::new(0usize);
+        let reads = AtomicUsize::new(0);
         let second = scan_roots_with(&store, &roots, |path, stored| {
-            let outcome = visit(path, stored);
-            if matches!(&outcome, Visit::Row(_)) {
-                reads.set(reads.get() + 1);
-            }
-            outcome
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
         })
         .expect("the second scan");
-        assert_eq!(reads.get(), 0, "a scan with no change reads no file");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            0,
+            "a scan with no change reads no file"
+        );
         assert_eq!(second.scanned, 0);
         assert_eq!(second.skipped, 2);
         assert_eq!(second.removed, 0);
@@ -2110,7 +2110,7 @@ mod tests {
             .expect("read the row")
             .expect("the file has a row");
 
-        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         for stale in [ANALYSIS_VERSION - 1, ANALYSIS_VERSION + 1] {
             let mut old = current.clone();
             old.analysis_version = stale;
@@ -2118,16 +2118,16 @@ mod tests {
                 .upsert_triage_item(&old)
                 .expect("store the row with a different version");
 
-            let reads = Cell::new(0usize);
+            let reads = AtomicUsize::new(0);
             let report = scan_roots_with(&store, &roots, |path, stored| {
-                let outcome = visit(path, stored);
-                if matches!(&outcome, Visit::Row(_)) {
-                    reads.set(reads.get() + 1);
-                }
-                outcome
+                visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
             })
             .expect("the rescan");
-            assert_eq!(reads.get(), 1, "version {stale} reads the file again");
+            assert_eq!(
+                reads.load(AtomicOrdering::Relaxed),
+                1,
+                "version {stale} reads the file again"
+            );
             assert_eq!(report.scanned, 1, "version {stale}");
             assert_eq!(report.skipped, 0, "version {stale}");
             let row = store
