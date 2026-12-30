@@ -745,6 +745,13 @@ fn triage_scan_keeps_rows_under_a_folder_it_cannot_stat() {
             .is_some(),
         "the row under the audio-named subfolder stays"
     );
+    assert!(
+        store
+            .triage_item(&dir.path().join("locked").join("pack.mp3").to_string_lossy())
+            .unwrap()
+            .is_none(),
+        "a folder gets no triage row of its own"
+    );
 }
 
 /// A file root that was deleted is a deletion, not a folder that could not be opened.
@@ -783,5 +790,251 @@ fn triage_scan_removes_the_row_of_a_deleted_file_root() {
     assert!(
         store.triage_item(&ok.to_string_lossy()).unwrap().is_some(),
         "the readable file keeps its row"
+    );
+}
+
+// --- Fix round 1 (review R4): a row goes only with proof that the file is gone ----------
+
+/// Rows under a folder root that gives `NotFound` stay.
+///
+/// A missing folder root looks the same as an unplugged drive. The scan records the skip, but it
+/// holds back every row strictly under the root. Only a row at the root path itself can go.
+#[test]
+fn triage_scan_keeps_rows_under_a_missing_folder_root() {
+    let dir = TempDir::new("melomae-triage-missing-root");
+    write_fixture(&dir, "music/song.wav", 44_100, 0.4);
+    write_fixture(&dir, "other/ok.wav", 44_100, 0.4);
+    let music = dir.join("music");
+    let other = dir.join("other");
+    let song = music.join("song.wav");
+
+    let db = TempDb::new("missing-root");
+    let store = Store::open(db.path()).unwrap();
+    let first = scan_roots(&store, &[music.clone(), other.clone()]).expect("the first scan");
+    assert_eq!(first.scanned, 2);
+
+    fs::rename(&music, dir.join("music-moved")).unwrap();
+    assert_eq!(
+        fs::metadata(&music).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound,
+        "the moved root gives NotFound"
+    );
+
+    let second =
+        scan_roots(&store, &[music.clone(), other.clone()]).expect("one readable root is enough");
+    assert_eq!(
+        second.removed, 0,
+        "a missing folder root is not proof that the files under it are gone"
+    );
+    assert!(
+        second
+            .skipped_paths
+            .iter()
+            .any(|skip| skip.path == music && skip.not_found),
+        "the missing root is still reported as a skip: {:?}",
+        second.skipped_paths
+    );
+    assert!(
+        store
+            .triage_item(&song.to_string_lossy())
+            .unwrap()
+            .is_some(),
+        "the row under the missing root stays"
+    );
+}
+
+/// Rows under a drive root that gives `NotFound` stay.
+#[cfg(windows)]
+#[test]
+fn triage_scan_keeps_rows_under_a_missing_drive_root() {
+    use melomae_core::store::TriageItem;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = TempDir::new("melomae-triage-missing-drive");
+    write_fixture(&dir, "ok.wav", 44_100, 0.4);
+
+    let mut drive = None;
+    for letter in ['Q', 'R', 'W', 'X', 'Y', 'Z', 'P', 'O', 'N', 'M'] {
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if let Err(error) = fs::metadata(&root) {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                drive = Some(root);
+                break;
+            }
+        }
+    }
+    let Some(drive) = drive else {
+        eprintln!("skip: no unused drive letter on this machine");
+        return;
+    };
+
+    let db = TempDb::new("missing-drive");
+    let store = Store::open(db.path()).unwrap();
+    let fake_path = format!("{}music\\song.wav", drive.display());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    store
+        .upsert_triage_item(&TriageItem {
+            path: fake_path.clone(),
+            size_bytes: 1000,
+            modified_at: 1,
+            container: Some("wav".into()),
+            codec: Some("pcm".into()),
+            bitrate_kbps: Some(100),
+            sample_rate_hz: Some(44_100),
+            bit_depth: Some(16),
+            duration_seconds: Some(1.0),
+            spectral_cutoff_hz: Some(20_000.0),
+            verdict: Verdict::Restore,
+            reason: None,
+            scanned_at: now,
+        })
+        .unwrap();
+
+    let report = scan_roots(&store, &[dir.path().to_path_buf(), drive])
+        .expect("one readable root is enough");
+    assert_eq!(
+        report.removed, 0,
+        "a missing drive root deletes no row under it"
+    );
+    assert!(
+        store.triage_item(&fake_path).unwrap().is_some(),
+        "the row under the missing drive stays"
+    );
+}
+
+/// A stored row of a non-audio file root stays on a folder scan, and goes once the file is gone.
+#[test]
+fn triage_scan_keeps_a_non_audio_file_root_row_on_a_folder_scan() {
+    let dir = TempDir::new("melomae-triage-nonaudio");
+    let note = dir.join("notes.txt");
+    fs::write(&note, b"not audio").unwrap();
+
+    let db = TempDb::new("nonaudio");
+    let store = Store::open(db.path()).unwrap();
+
+    let first = scan_roots(&store, std::slice::from_ref(&note)).expect("the file root scan");
+    assert_eq!(
+        first.scanned, 1,
+        "a file root is triaged whatever its extension"
+    );
+    assert!(store
+        .triage_item(&note.to_string_lossy())
+        .unwrap()
+        .is_some());
+
+    let second = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the folder scan");
+    assert_eq!(
+        second.removed, 0,
+        "the walk did not collect the file only because of its extension"
+    );
+    assert!(
+        store
+            .triage_item(&note.to_string_lossy())
+            .unwrap()
+            .is_some(),
+        "the row of the existing non-audio file stays"
+    );
+
+    fs::remove_file(&note).unwrap();
+    let third = scan_roots(&store, &[dir.path().to_path_buf()]).expect("the scan after deletion");
+    assert_eq!(
+        third.removed, 1,
+        "the deleted file has proof, so its row goes"
+    );
+    assert!(store
+        .triage_item(&note.to_string_lossy())
+        .unwrap()
+        .is_none());
+}
+
+/// A root written in another case is the same folder on Windows. One row per file stays.
+#[cfg(windows)]
+#[test]
+fn triage_scan_treats_a_case_differing_root_as_the_same_folder() {
+    let dir = TempDir::new("melomae-triage-pathcase");
+    write_fixture(&dir, "song.wav", 44_100, 0.4);
+    write_fixture(&dir, "locked/hidden.wav", 44_100, 0.4);
+
+    let db = TempDb::new("pathcase");
+    let store = Store::open(db.path()).unwrap();
+    let original = dir.path().to_path_buf();
+    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    assert_eq!(first.scanned, 2);
+
+    let upper = PathBuf::from(original.to_string_lossy().to_uppercase());
+    let second = scan_roots(&store, &[upper]).expect("the upper-case root scan");
+    assert_eq!(
+        second.skipped, 2,
+        "an unchanged file keeps its row under any case"
+    );
+    assert_eq!(second.removed, 0);
+    assert_eq!(
+        store.triage_items().unwrap().len(),
+        2,
+        "exactly one row stays for each file"
+    );
+}
+
+/// A root written with forward slashes is the same folder on Windows.
+#[cfg(windows)]
+#[test]
+fn triage_scan_treats_a_separator_differing_root_as_the_same_folder() {
+    let dir = TempDir::new("melomae-triage-pathsep");
+    write_fixture(&dir, "song.wav", 44_100, 0.4);
+    write_fixture(&dir, "locked/hidden.wav", 44_100, 0.4);
+
+    let db = TempDb::new("pathsep");
+    let store = Store::open(db.path()).unwrap();
+    let original = dir.path().to_path_buf();
+    let first = scan_roots(&store, std::slice::from_ref(&original)).expect("the first scan");
+    assert_eq!(first.scanned, 2);
+
+    let slashes = PathBuf::from(original.to_string_lossy().replace('\\', "/"));
+    let second = scan_roots(&store, &[slashes]).expect("the slash root scan");
+    assert_eq!(second.skipped, 2, "unchanged files are not read again");
+    assert_eq!(second.removed, 0);
+    assert_eq!(store.triage_items().unwrap().len(), 2);
+}
+
+/// A dangling link is reported as a skip, and its stored row stays.
+#[cfg(unix)]
+#[test]
+fn triage_scan_reports_a_dangling_link_and_keeps_its_row() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("melomae-triage-dangling");
+    write_fixture(&dir, "real.wav", 44_100, 0.4);
+    let real = dir.join("real.wav");
+
+    let db = TempDb::new("dangling");
+    let store = Store::open(db.path()).unwrap();
+    let roots = [dir.path().to_path_buf()];
+    let first = scan_roots(&store, &roots).expect("the first scan");
+    assert_eq!(first.scanned, 1);
+
+    fs::remove_file(&real).unwrap();
+    symlink(dir.join("missing.wav"), &real).unwrap();
+    let second = scan_roots(&store, &roots).expect("the second scan");
+    assert_eq!(
+        second.removed, 0,
+        "a dangling link is not proof that the file is gone"
+    );
+    assert!(
+        second
+            .skipped_paths
+            .iter()
+            .any(|skip| skip.path == real && !skip.not_found),
+        "the dangling link is reported: {:?}",
+        second.skipped_paths
+    );
+    assert!(
+        store
+            .triage_item(&real.to_string_lossy())
+            .unwrap()
+            .is_some(),
+        "the row at the dangling link stays"
     );
 }
