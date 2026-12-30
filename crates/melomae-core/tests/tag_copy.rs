@@ -29,7 +29,7 @@ use lofty::TextEncoding;
 
 use melomae_core::decode::decode_file;
 use melomae_core::encode::{encode, OutputFormat};
-use melomae_core::tag_copy::{read_tags, TagSet};
+use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
 use crate::tag_fixtures::{
     expected_manifest, native_keys, native_manifest, native_pairs, source_kind, NativeKind, Source,
@@ -3043,4 +3043,197 @@ fn case_and_invalid_custom_names_are_kept_or_reported() {
             );
         }
     }
+}
+
+/// Ticket 43 fix: write one tagged file with the pinned ffmpeg. The title is a
+/// standard field. The custom field crosses in formats that hold it.
+fn ffmpeg_tagged(dir: &setup::TempDir, name: &str, codec_args: &[&str]) -> std::path::PathBuf {
+    let out = dir.join(name);
+    let output = std::process::Command::new(setup::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+        ])
+        .args([
+            "-metadata",
+            "title=ProbeTitle",
+            "-metadata",
+            "MYCUSTOM=probevalue",
+        ])
+        .args(codec_args)
+        .arg(&out)
+        .output()
+        .expect("run the pinned ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out
+}
+
+/// The standard text values of a tag set.
+fn standard_texts(tags: &TagSet) -> Vec<String> {
+    tags.standard()
+        .iter()
+        .filter_map(|item| item.value().text().map(str::to_string))
+        .collect()
+}
+
+/// Ticket 43 fix: a tagged AIFF file named `.aif` gives its tags.
+/// The extension list in the CLI dropped this name before the fix.
+#[test]
+fn read_tags_uses_content_for_a_tagged_aiff_named_aif() {
+    let dir = setup::TempDir::new("melomae-tag-aif");
+    let source = ffmpeg_tagged(&dir, "tone.aif", &["-c:a", "pcm_s16be"]);
+    let tags = read_tags(&source).unwrap_or_else(|error| panic!("read the AIFF: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the AIFF title must be read, got {:?}",
+        standard_texts(&tags)
+    );
+}
+
+/// Ticket 43 fix: a tagged M4A file named `.mp4` and `.m4b` gives its tags.
+#[test]
+fn read_tags_uses_content_for_a_tagged_m4a_named_mp4_and_m4b() {
+    let dir = setup::TempDir::new("melomae-tag-mp4name");
+    let source = ffmpeg_tagged(&dir, "tone.m4a", &["-c:a", "aac", "-b:a", "192k"]);
+    for name in ["tone-as.mp4", "tone-as.m4b"] {
+        let renamed = dir.join(name);
+        std::fs::copy(&source, &renamed).expect("copy the M4A");
+        let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read {name}: {error}"));
+        assert!(
+            standard_texts(&tags)
+                .iter()
+                .any(|text| text == "ProbeTitle"),
+            "{name}: the title must be read, got {:?}",
+            standard_texts(&tags)
+        );
+    }
+}
+
+/// Ticket 43 fix: a tagged Ogg file named `.oga` gives its tags.
+#[test]
+fn read_tags_uses_content_for_a_tagged_ogg_named_oga() {
+    let dir = setup::TempDir::new("melomae-tag-oga");
+    let source = ffmpeg_tagged(&dir, "tone.oga", &["-c:a", "libvorbis", "-q:a", "6"]);
+    let tags = read_tags(&source).unwrap_or_else(|error| panic!("read the OGA: {error}"));
+    assert!(
+        standard_texts(&tags)
+            .iter()
+            .any(|text| text == "ProbeTitle"),
+        "the Ogg title must be read, got {:?}",
+        standard_texts(&tags)
+    );
+    let custom: Vec<&str> = tags
+        .custom()
+        .iter()
+        .filter(|field| field.name() == "MYCUSTOM")
+        .flat_map(|field| field.values().iter().map(String::as_str))
+        .collect();
+    assert_eq!(custom, vec!["probevalue"], "the custom field must be read");
+}
+
+/// Ticket 43 fix: a tagged FLAC file with a wrong extension gives its tags.
+/// Content decides, not the file name.
+#[test]
+fn read_tags_uses_content_for_a_tagged_flac_with_a_wrong_extension() {
+    let dir = setup::TempDir::new("melomae-tag-flacname");
+    let source = ffmpeg_tagged(&dir, "tone.flac", &["-c:a", "flac"]);
+    for name in ["tone-as.mp3", "tone-as.bin"] {
+        let renamed = dir.join(name);
+        std::fs::copy(&source, &renamed).expect("copy the FLAC");
+        let tags = read_tags(&renamed).unwrap_or_else(|error| panic!("read {name}: {error}"));
+        assert!(
+            standard_texts(&tags)
+                .iter()
+                .any(|text| text == "ProbeTitle"),
+            "{name}: the title must be read, got {:?}",
+            standard_texts(&tags)
+        );
+        let custom: Vec<&str> = tags
+            .custom()
+            .iter()
+            .filter(|field| field.name() == "MYCUSTOM")
+            .flat_map(|field| field.values().iter().map(String::as_str))
+            .collect();
+        assert_eq!(
+            custom,
+            vec!["probevalue"],
+            "{name}: the custom field must be read"
+        );
+    }
+}
+
+/// Ticket 43 fix: write a WAV that decodes but whose ID3 chunk no tag reader
+/// can parse. The chunk holds an ID3v2 header with an invalid version.
+fn wav_with_unreadable_tags(path: &Path) {
+    let plain = path.with_extension("plain.wav");
+    common::write_wav_f32(&plain, 44_100, &[common::sine(44_100, 220.0, 0.4, 44_100)]);
+    let wav = std::fs::read(&plain).expect("read the plain WAV");
+    assert!(
+        wav.starts_with(b"RIFF"),
+        "the plain WAV must start with RIFF"
+    );
+
+    let mut id3 = Vec::new();
+    id3.extend_from_slice(b"ID3");
+    id3.extend_from_slice(&[0xff, 0xff, 0x00]);
+    id3.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+
+    let mut corrupt = Vec::new();
+    corrupt.extend_from_slice(&wav[..12]);
+    corrupt.extend_from_slice(b"ID3 ");
+    corrupt.extend_from_slice(&(id3.len() as u32).to_le_bytes());
+    corrupt.extend_from_slice(&id3);
+    if id3.len() % 2 == 1 {
+        corrupt.push(0);
+    }
+    corrupt.extend_from_slice(&wav[12..]);
+    let riff_size = (corrupt.len() - 8) as u32;
+    corrupt[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    std::fs::write(path, &corrupt).expect("write the WAV with unreadable tags");
+}
+
+/// Ticket 43 fix: a damaged tag in a known container fails under an unlisted
+/// extension too. Content still names the container.
+#[test]
+fn read_tags_rejects_a_damaged_tag_under_an_unlisted_extension() {
+    let dir = setup::TempDir::new("melomae-tag-damaged-bin");
+    let source = dir.join("corrupt.bin");
+    wav_with_unreadable_tags(&source);
+    let error = read_tags(&source).expect_err("a damaged tag must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::Unreadable,
+        "a damaged tag in a known container must be Unreadable: {error}"
+    );
+    assert!(
+        error.to_string().contains("corrupt.bin"),
+        "the error must name the file: {error}"
+    );
+}
+
+/// Ticket 43 fix: a WebM file has no tag reader in this stack.
+/// The read must fail as a distinct case, not as damaged tags.
+#[test]
+fn read_tags_reports_no_reader_for_a_webm_file() {
+    let dir = setup::TempDir::new("melomae-tag-webm");
+    let source = ffmpeg_tagged(&dir, "tone.webm", &["-c:a", "libopus", "-b:a", "256k"]);
+    let error = read_tags(&source).expect_err("a WebM read must fail");
+    assert_eq!(
+        error.kind(),
+        TagErrorKind::NoReader,
+        "a container with no reader must be NoReader: {error}"
+    );
+    assert!(
+        error.to_string().contains("tone.webm"),
+        "the error must name the file: {error}"
+    );
 }

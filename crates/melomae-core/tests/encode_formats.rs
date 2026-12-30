@@ -517,7 +517,7 @@ fn e2e_encode_without_cancel_publishes_the_target() {
 
 /// Ticket 43: a cancel with tags publishes nothing and leaves no file.
 #[test]
-fn e2e_encode_with_tags_and_cancel_publishes_nothing() {
+fn e2e_encode_with_a_cancel_flag_and_tags_publishes_nothing() {
     let dir = TempDir::new("melomae-encode-tags-cancel");
     let source = AudioBuffer::new(44_100, stereo_tone(44_100, 4_096));
     let cancel = AtomicBool::new(true);

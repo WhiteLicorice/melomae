@@ -27,7 +27,7 @@ use melomae_core::inference::{
     BackendOpener, Device as CoreDevice, Fallback, InferenceError, RestoreBackend, RestoreOutcome,
     RestoreProgress, RestoreSettings,
 };
-use melomae_core::tag_copy::{read_tags, TagSet};
+use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
 /// The output format of a restore (SRS §7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -500,26 +500,24 @@ fn stage_error(message: String) -> Failure {
 
 /// The tags of the source file.
 ///
-/// A container that carries tags gives a typed failure when the reader cannot
-/// read them. The run writes no output in that case. A container with no tag
-/// reader in this stack holds no tags to copy. It gives an empty set, so the
-/// restore still runs. WebM is that container today.
+/// The core reader decides by the content of the file. A known container with
+/// unreadable tags gives a typed failure. The run writes no output in that
+/// case. A container with no reader in this stack, such as WebM, gives an
+/// empty set. The restore still runs. One stderr line says that the tags were
+/// not copied, so the loss is not silent.
 fn source_tags(input: &Path) -> Result<TagSet, String> {
-    if !carries_tags(input) {
-        return Ok(TagSet::default());
+    match read_tags(input) {
+        Ok(tags) => Ok(tags),
+        Err(error) if error.kind() == TagErrorKind::NoReader => {
+            eprintln!(
+                "melomae-cli: the tags of {} were not copied, because no tag reader in this \
+                 stack supports its container",
+                input.display()
+            );
+            Ok(TagSet::default())
+        }
+        Err(error) => Err(format!("read the tags: {error}")),
     }
-    read_tags(input).map_err(|error| format!("read the tags: {error}"))
-}
-
-/// Whether the file name names a container that carries tags this stack reads.
-fn carries_tags(input: &Path) -> bool {
-    let extension = input
-        .extension()
-        .map(|extension| extension.to_string_lossy().to_lowercase());
-    matches!(
-        extension.as_deref(),
-        Some("mp3" | "wav" | "flac" | "ogg" | "opus" | "m4a" | "aac" | "aiff")
-    )
 }
 
 /// Reject an output the CLI must not write, before any input is read or model is loaded.

@@ -21,6 +21,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use lofty::picture::PictureType;
 use lofty::tag::ItemKey;
+use melomae_core::decode::decode_file;
 use melomae_core::tag_copy::{read_tags, TagSet};
 
 use common::{sine, write_wav_f32};
@@ -258,6 +259,69 @@ fn e2e_restore_with_unreadable_tags_fails_without_output() {
     assert!(
         stderr.contains("tags") && stderr.contains("corrupt.wav"),
         "the message must name the tags and the file: {stderr}"
+    );
+    assert!(!output.exists(), "a failed tag read must write no output");
+}
+
+/// Ticket 43 fix: a WebM source has no tag reader in this stack. The restore
+/// still runs. One stderr line says that its tags were not copied.
+#[test]
+fn e2e_restore_webm_runs_and_reports_the_tags_it_did_not_copy() {
+    require_lfs(&model_path());
+    let _engine = engine_lock();
+    let fixtures = setup::Fixtures::build();
+    let source = fixtures.path("opus_48000.webm");
+    let dir = TempDir::new("melomae-cli-tags-webm");
+    let output = dir.join("restored.flac");
+
+    let result = run_restore(&source, &output, "flac");
+    assert_success(&result);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("were not copied") && stderr.contains("opus_48000.webm"),
+        "the run must report the tags it did not copy: {stderr}"
+    );
+    let decoded = decode_file(&output).expect("decode the restored WebM output");
+    assert_eq!(decoded.sample_rate(), 44_100);
+    assert!(decoded.frames() > 0, "the output must hold audio");
+}
+
+/// Ticket 43 fix: a damaged tag in a known container fails before the model
+/// loads, even under an unlisted extension. The model path holds a dummy
+/// file, so this test never loads Apollo. A pass proves the stop came first.
+#[test]
+fn e2e_restore_with_damaged_tags_under_an_unlisted_extension_fails_before_the_model() {
+    let dir = TempDir::new("melomae-cli-tags-damaged-bin");
+    let input = dir.join("corrupt.bin");
+    write_wav_with_unreadable_tags(&input);
+    let output = dir.join("restored.flac");
+    let dummy = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+
+    let result = Command::new(cli())
+        .arg("restore")
+        .arg(&input)
+        .arg(&output)
+        .args(["--format", "flac", "--device", "cpu"])
+        .args(["--chunk-seconds", TEST_CHUNK_SECONDS])
+        .arg("--model")
+        .arg(&dummy)
+        .arg("--onnxruntime")
+        .arg(&dummy)
+        .output()
+        .expect("run the CLI");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "damaged tags must fail the run: {stderr}"
+    );
+    assert!(
+        stderr.contains("read the tags") && stderr.contains("corrupt.bin"),
+        "the message must name the tags and the file: {stderr}"
+    );
+    assert!(
+        !stderr.contains("chunk budget"),
+        "the run must stop before the model stage: {stderr}"
     );
     assert!(!output.exists(), "a failed tag read must write no output");
 }

@@ -11,10 +11,15 @@
 //! the target format cannot hold is never dropped in silence: [`TagSet::unsupported_for`] names it.
 //! [`write_losses`] compares the source with a read-back of the written file, so a value a writer
 //! drops is named too, even when no rule predicted the loss.
+//!
+//! [`read_tags`] determines the container from the content of the file, not from its name.
+//! A container with no reader in this stack fails as [`TagErrorKind::NoReader`].
+//! A known container with unreadable tags fails as [`TagErrorKind::Unreadable`].
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use lofty::config::{ParseOptions, WriteOptions};
@@ -130,13 +135,25 @@ impl TagSet {
     }
 }
 
+/// The class of a tag failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagErrorKind {
+    /// The container is known to this stack. Its tags could not be read.
+    Unreadable,
+    /// The container has no tag reader in this stack.
+    NoReader,
+}
+
 /// An error from reading or writing tags.
 ///
 /// The error always names the file and states the reason, so a caller can report both.
+/// [`TagError::kind`] tells a caller apart a known container with unreadable tags from a
+/// container with no reader in this stack.
 #[derive(Debug)]
 pub struct TagError {
     path: PathBuf,
     reason: String,
+    kind: TagErrorKind,
 }
 
 impl TagError {
@@ -144,7 +161,21 @@ impl TagError {
         Self {
             path: path.to_path_buf(),
             reason: reason.into(),
+            kind: TagErrorKind::Unreadable,
         }
+    }
+
+    fn no_reader(path: &Path, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            reason: reason.into(),
+            kind: TagErrorKind::NoReader,
+        }
+    }
+
+    /// The class of failure.
+    pub fn kind(&self) -> TagErrorKind {
+        self.kind
     }
 
     /// The file that could not be read or written.
@@ -486,6 +517,11 @@ fn is_valid_vorbis_key(key: &str) -> bool {
 }
 
 /// Read every tag and picture from a file.
+///
+/// The container comes from the content of the file, not from its name.
+/// A container with no reader in this stack, such as WebM, fails as
+/// [`TagErrorKind::NoReader`]. A known container with unreadable tags fails
+/// as [`TagErrorKind::Unreadable`].
 pub fn read_tags(path: &Path) -> Result<TagSet, TagError> {
     read_tags_inner(path, None)
 }
@@ -508,6 +544,29 @@ fn file_type_for(format: OutputFormat) -> FileType {
     }
 }
 
+/// Read a tagged file by the content of the file, not by its name.
+///
+/// The probe determines the container from the first bytes of the file.
+/// No determined type means no reader in this stack holds the container.
+/// That case fails as [`TagErrorKind::NoReader`]. A determined type with a
+/// failed parse fails as [`TagErrorKind::Unreadable`].
+fn read_by_content(path: &Path) -> Result<lofty::file::TaggedFile, TagError> {
+    let file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    let probe = lofty::probe::Probe::new(BufReader::new(file));
+    let probe = probe
+        .guess_file_type()
+        .map_err(|error| TagError::new(path, error.to_string()))?;
+    if probe.file_type().is_none() {
+        return Err(TagError::no_reader(
+            path,
+            "no tag reader in this stack supports the container",
+        ));
+    }
+    probe
+        .read()
+        .map_err(|error| TagError::new(path, error.to_string()))
+}
+
 /// Read every tag and picture from a file, with an optional file type when the extension is not
 /// enough.
 fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagError> {
@@ -515,9 +574,7 @@ fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagE
         Some(file_type) => lofty::probe::Probe::open(path)
             .and_then(|probe| probe.set_file_type(file_type).read())
             .map_err(|error| TagError::new(path, error.to_string()))?,
-        None => {
-            lofty::read_from_path(path).map_err(|error| TagError::new(path, error.to_string()))?
-        }
+        None => read_by_content(path)?,
     };
     let file_type = tagged.file_type();
 
