@@ -31,21 +31,25 @@ const APP_BINARY = process.env.E2E_APP_BINARY
     );
 
 const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
-const TAURI_DRIVER = join(
-  repoRoot,
-  ".cache",
-  "tauri-driver",
-  "2.2.0",
-  "bin",
-  process.platform === "win32" ? "tauri-driver.exe" : "tauri-driver",
-);
-const NATIVE_DRIVER = join(
-  repoRoot,
-  ".cache",
-  "msedgedriver",
-  PINNED_EDGE_DRIVER_VERSION,
-  "msedgedriver.exe",
-);
+const TAURI_DRIVER =
+  process.env.E2E_TAURI_DRIVER ??
+  join(
+    repoRoot,
+    ".cache",
+    "tauri-driver",
+    "2.2.0",
+    "bin",
+    process.platform === "win32" ? "tauri-driver.exe" : "tauri-driver",
+  );
+const NATIVE_DRIVER =
+  process.env.E2E_NATIVE_DRIVER ??
+  join(
+    repoRoot,
+    ".cache",
+    "msedgedriver",
+    PINNED_EDGE_DRIVER_VERSION,
+    "msedgedriver.exe",
+  );
 
 const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
 const SHOT_DIR = process.env.E2E_SHOT_DIR
@@ -249,36 +253,40 @@ async function saveShot(browser, fileName, measurements) {
   return layout;
 }
 
-async function seedMockRows(browser, rows, options = {}) {
-  await browser.execute(
-    (payload) => {
-      window.__MELOMAE_MOCK_TRIAGE__ = payload.rows;
-      window.__MELOMAE_MOCK_SCAN__ = payload.scan ?? null;
-    },
-    { rows, scan: options.scan ?? null },
-  );
-}
-
-/**
- * Intercept ONLY list_triage_items when window.__MELOMAE_MOCK_TRIAGE__ is set
- * for visual stress tests (5,000 rows, long names, running scan state).
- * The real bridge scan/batch run happens BEFORE installing this hook.
- */
-async function installVisualHook(browser) {
-  await browser.execute(() => {
-    const orig = window.__TAURI_INTERNALS__.invoke;
-    window.__ORIG_INVOKE__ = orig;
-    window.__TAURI_INTERNALS__.invoke = function (cmd, args, options) {
-      if (cmd === "list_triage_items" && Array.isArray(window.__MELOMAE_MOCK_TRIAGE__)) {
-        return Promise.resolve(window.__MELOMAE_MOCK_TRIAGE__);
-      }
-      if (cmd === "start_scan" && window.__MELOMAE_MOCK_SCAN__) {
-        window.__LAST_SCAN_CHANNEL__ = args?.onEvent ?? null;
-        return Promise.resolve({ attemptId: 99 });
-      }
-      return orig.call(this, cmd, args, options);
-    };
+function seedFiveThousandInSqlite(dbPath) {
+  const py = `
+import sqlite3, sys
+db = sys.argv[1]
+long_name = "07 Symphony No. 9 in D Minor, Op. 125 (Choral) - IV. Presto - Allegro Assai - Very Long Unbroken Filename Segment_Without_Spaces_To_Verify_Ellipsis_And_Zero_Overflow.mp3"
+rows = []
+for i in range(5000):
+    m = i % 5
+    verdict = ("restore", "low-benefit", "suspect-lossless", "lossless", "unreadable")[m]
+    path = f"D:\\\\Library\\\\{long_name}" if i == 0 else f"D:\\\\Library\\\\Disc {i // 20 + 1}\\\\track-{i:04d}.mp3"
+    container = "flac" if verdict in ("lossless", "suspect-lossless") else ("mp3" if verdict != "unreadable" else None)
+    codec = container
+    bitrate = None if verdict == "unreadable" else (128 if verdict == "restore" else (320 if verdict == "low-benefit" else 880))
+    cutoff = None if verdict == "unreadable" else (15800.0 if verdict == "restore" else (20015.0 if verdict == "low-benefit" else (16350.0 if verdict == "suspect-lossless" else 22050.0)))
+    reason = "Invalid frame header at byte 0" if verdict == "unreadable" else None
+    rows.append((path, 3000000, 1700000000, container, codec, bitrate, 44100, None, float(180 + (i % 120)), cutoff, verdict, reason, 1700000100, 1))
+conn = sqlite3.connect(db, timeout=15)
+conn.execute("DELETE FROM triage_items")
+conn.executemany(
+    "INSERT INTO triage_items (path, size_bytes, modified_at, container, codec, bitrate_kbps, sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz, verdict, reason, scanned_at, analysis_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    rows,
+)
+conn.commit()
+print(conn.execute("SELECT COUNT(*) FROM triage_items").fetchone()[0])
+conn.close()
+`;
+  const result = spawnSync("python", ["-c", py, dbPath], {
+    encoding: "utf8",
+    windowsHide: true,
   });
+  if (result.status !== 0) {
+    throw new Error(`Failed to seed 5,000 triage rows in SQLite: ${result.stderr}`);
+  }
+  return Number(result.stdout.trim());
 }
 
 async function run() {
@@ -348,6 +356,15 @@ async function run() {
     await browser.setWindowSize(1100, 720);
     await sleep(200);
     await saveShot(browser, "empty-light-1100x720.png", measurements);
+    // Simulated drag-over state (WebDriver cannot trigger native OS drag-enter).
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.add("restore-drop-zone-active");
+    });
+    await sleep(120);
+    await saveShot(browser, "empty-drag-over-light-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.remove("restore-drop-zone-active");
+    });
     await browser.setWindowSize(800, 600);
     await sleep(150);
     await saveShot(browser, "empty-light-800x600.png", measurements);
@@ -359,6 +376,14 @@ async function run() {
     await browser.setWindowSize(1100, 720);
     await sleep(200);
     await saveShot(browser, "empty-dark-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.add("restore-drop-zone-active");
+    });
+    await sleep(120);
+    await saveShot(browser, "empty-drag-over-dark-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.remove("restore-drop-zone-active");
+    });
     await browser.setWindowSize(800, 600);
     await sleep(150);
     await saveShot(browser, "empty-dark-800x600.png", measurements);
@@ -370,34 +395,38 @@ async function run() {
     // === 2. REAL bridge scan of real fixtures ===
     await browser.setWindowSize(1100, 720);
     await sleep(150);
-    const scanResult = await browser.executeAsync((roots, outDir, done) => {
+    const scanResult = await browser.execute(async (roots, outDir) => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
       const transformCb = window.__TAURI_INTERNALS__.transformCallback;
       const events = [];
-      const onEvent = transformCb((event) => {
-        events.push(event);
-        if (
-          event?.payload?.kind === "scanFinished" ||
-          event?.payload?.kind === "failed"
-        ) {
-          invoke("list_triage_items")
-            .then((items) => done({ ok: true, events, items }))
-            .catch((err) => done({ ok: false, error: String(err) }));
-        }
+      return await new Promise((resolveDone) => {
+        const onEvent = transformCb((raw) => {
+          const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+          if (!event || typeof event !== "object") return;
+          events.push(event);
+          if (
+            event?.payload?.kind === "scanFinished" ||
+            event?.payload?.kind === "failed"
+          ) {
+            invoke("list_triage_items")
+              .then((items) => resolveDone({ ok: true, events, items }))
+              .catch((err) => resolveDone({ ok: false, error: String(err) }));
+          }
+        });
+        invoke("validate_output_folder", { path: outDir })
+          .then(() =>
+            invoke("set_settings", {
+              patch: { outputFolder: outDir, outputFormat: "flac" },
+            }),
+          )
+          .then(() =>
+            invoke("start_scan", {
+              roots,
+              onEvent: `__CHANNEL__:${onEvent}`,
+            }),
+          )
+          .catch((err) => resolveDone({ ok: false, error: JSON.stringify(err) }));
       });
-      invoke("validate_output_folder", { path: outDir })
-        .then(() =>
-          invoke("set_settings", {
-            patch: { outputFolder: outDir, outputFormat: "flac" },
-          }),
-        )
-        .then(() =>
-          invoke("start_scan", {
-            roots,
-            onEvent: { __TAURI_CHANNEL__: onEvent },
-          }),
-        )
-        .catch((err) => done({ ok: false, error: JSON.stringify(err) }));
     }, [inputDir], outputDir);
 
     if (!scanResult.ok) {
@@ -457,6 +486,10 @@ async function run() {
     }
     await saveShot(browser, "legend-light-1100x720.png", measurements);
     await browser.keys(["Escape"]);
+    await browser.execute(() => {
+      document.activeElement?.blur?.();
+    });
+    await (await browser.$("#heading-restore")).moveTo();
     await sleep(100);
 
     await browser.setWindowSize(800, 600);
@@ -507,6 +540,10 @@ async function run() {
     }
     await saveShot(browser, "legend-dark-400x300.png", measurements);
     await browser.keys(["Escape"]);
+    await browser.execute(() => {
+      document.activeElement?.blur?.();
+    });
+    await (await browser.$("#heading-restore")).moveTo();
     await setDarkMode(browser, false);
 
     // === 3. REAL batch Start via UI button (restore switch off -> fast real encode + tags!) ===
@@ -522,7 +559,9 @@ async function run() {
       async () => (await browser.$("#heading-queue")).isExisting(),
       { timeout: 10000, timeoutMsg: "Clicking Start did not navigate to Queue" },
     );
-    await sleep(2500);
+    await sleep(350);
+    await saveShot(browser, "batch-started-light-1100x720.png", measurements);
+    await sleep(2150);
     const outputFiles = listFilesRecursive(outputDir);
     const dbJobs = await browser.execute(() =>
       window.__TAURI_INTERNALS__.invoke("list_jobs"),
@@ -534,63 +573,21 @@ async function run() {
       outputFiles: outputFiles.map((f) => f.path.slice(outputDir.length)),
     };
 
-    // === 4. Visual stress tests: 5,000 rows, very long name, all 5 verdicts ===
-    await (await browser.$("//nav[@aria-label='Primary']//button[normalize-space(.)='Restore']")).click();
-    await sleep(200);
-    await installVisualHook(browser);
-
-    const longName =
-      "07 Symphony No. 9 in D Minor, Op. 125 (Choral) - IV. Presto - Allegro Assai - Very Long Unbroken Filename Segment_Without_Spaces_To_Verify_Ellipsis_And_Zero_Overflow.mp3";
-    const fiveThousand = Array.from({ length: 5000 }, (_, i) => {
-      const verdict =
-        i % 5 === 0
-          ? "restore"
-          : i % 5 === 1
-            ? "low-benefit"
-            : i % 5 === 2
-              ? "suspect-lossless"
-              : i % 5 === 3
-                ? "lossless"
-                : "unreadable";
-      return {
-        path: i === 0 ? `D:\\Library\\${longName}` : `D:\\Library\\Disc ${Math.floor(i / 20) + 1}\\track-${String(i).padStart(4, "0")}.mp3`,
-        sizeBytes: 3_000_000,
-        modifiedAt: 1_700_000_000,
-        container: verdict === "lossless" || verdict === "suspect-lossless" ? "flac" : "mp3",
-        codec: verdict === "unreadable" ? null : verdict === "lossless" || verdict === "suspect-lossless" ? "flac" : "mp3",
-        bitrateKbps: verdict === "unreadable" ? null : verdict === "restore" ? 128 : verdict === "low-benefit" ? 320 : 880,
-        sampleRateHz: 44100,
-        bitDepth: null,
-        durationSeconds: 180 + (i % 120),
-        spectralCutoffHz:
-          verdict === "unreadable"
-            ? null
-            : verdict === "restore"
-              ? 15800
-              : verdict === "low-benefit"
-                ? 20015
-                : verdict === "suspect-lossless"
-                  ? 16350
-                  : 22050,
-        verdict,
-        reason: verdict === "unreadable" ? "Invalid frame header at byte 0" : null,
-        scannedAt: 1_700_000_100,
-      };
-    });
-
-    await seedMockRows(browser, fiveThousand);
-    await browser.execute(() => {
-      // Trigger refresh by clicking Restore nav? Reload triage via refresh hook:
-      window.location.hash = "#/queue";
-    });
-    await sleep(100);
+    // === 4. Stress test: 5,000 real SQLite rows, very long name, all 5 verdicts ===
+    const seededCount = seedFiveThousandInSqlite(join(E2E_DATA_DIR, "melomae.db"));
+    measurements.seededSqliteRows = seededCount;
     await browser.execute(() => {
       window.location.hash = "#/restore";
     });
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-restore")).isExisting(),
+      { timeout: 15000 },
+    );
     await browser.waitUntil(
       async () =>
         (await browser.execute(() => document.querySelector(".restore-grid")?.getAttribute("aria-rowcount"))) === "5001",
-      { timeout: 10000, timeoutMsg: "5,000-row virtualized grid did not mount" },
+      { timeout: 15000, timeoutMsg: "5,000-row virtualized grid did not mount from SQLite" },
     );
     await browser.setWindowSize(1100, 720);
     await sleep(200);
@@ -630,18 +627,8 @@ async function run() {
     const tableTopBefore = await browser.execute(
       () => document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
     );
-    await browser.execute(() => {
-      window.__MELOMAE_MOCK_SCAN__ = true;
-      window.__TEST_SCAN_EMIT__ = null;
-      const orig = window.__TAURI_INTERNALS__.transformCallback;
-      window.__TAURI_INTERNALS__.transformCallback = (cb, once) => {
-        window.__TEST_SCAN_EMIT__ = cb;
-        return orig(cb, once);
-      };
-    });
-    // Trigger running scan state using real WebView2 message through the React screen?
-    // Reload with the visual hook installed inside addInitScript? Instead, measure the slot
-    // by toggling active class AND verifying computed geometry in both states.
+    // Measure the fixed-height scan slot by toggling its active class in both themes
+    // (the 4-file real fixture scan finishes faster than WebDriver captures a frame).
     const scanSlotMetrics = await browser.execute(() => {
       const slot = document.querySelector(".restore-scan-slot");
       if (!slot) return null;
