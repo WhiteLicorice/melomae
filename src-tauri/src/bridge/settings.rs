@@ -91,10 +91,7 @@ impl BridgeService {
     /// Write settings from the typed patch. Unknown keys captured in
     /// `extra` fail with `invalid_settings` before any write. The typed
     /// fields then go through the same validation as the map form.
-    pub fn set_settings_patch(
-        &self,
-        patch: &SettingsPatch,
-    ) -> Result<SettingsView, CommandError> {
+    pub fn set_settings_patch(&self, patch: &SettingsPatch) -> Result<SettingsView, CommandError> {
         let mut map = serde_json::Map::new();
         if let Some(value) = &patch.output_folder {
             map.insert(

@@ -623,8 +623,7 @@ impl BridgeService {
     pub fn get_app_state(&self) -> Result<AppStateView, CommandError> {
         let _ = self.ensure_recovery();
         let recovery = self.recovery_gate.peek().and_then(|result| result.ok());
-        let recovery_pending =
-            self.recovery_gate.is_stale() || !self.recovery_gate.is_done();
+        let recovery_pending = self.recovery_gate.is_stale() || !self.recovery_gate.is_done();
         let settings = self.get_settings()?;
         let pending_jobs: Vec<JobView> = self
             .list_jobs()?
@@ -1052,12 +1051,30 @@ mod tests {
             ])
             .expect("preview answers with per-file errors");
         assert_eq!(preview.planned.len(), 1);
-        assert_eq!(preview.planned[0].input_path, present.to_string_lossy().into_owned());
+        assert_eq!(
+            preview.planned[0].input_path,
+            present.to_string_lossy().into_owned()
+        );
         assert_eq!(preview.errors.len(), 2);
-        assert!(preview.errors.iter().all(|e| e.code == ErrorCode::InvalidPath));
-        assert!(preview.errors[0].detail.contains("ghost1.wav"), "detail: {}", preview.errors[0].detail);
-        assert!(preview.errors[1].detail.contains("ghost2.wav"), "detail: {}", preview.errors[1].detail);
-        assert_eq!(service.list_jobs().expect("jobs read").len(), 0, "preview writes no rows");
+        assert!(preview
+            .errors
+            .iter()
+            .all(|e| e.code == ErrorCode::InvalidPath));
+        assert!(
+            preview.errors[0].detail.contains("ghost1.wav"),
+            "detail: {}",
+            preview.errors[0].detail
+        );
+        assert!(
+            preview.errors[1].detail.contains("ghost2.wav"),
+            "detail: {}",
+            preview.errors[1].detail
+        );
+        assert_eq!(
+            service.list_jobs().expect("jobs read").len(),
+            0,
+            "preview writes no rows"
+        );
 
         let sink = Arc::new(CollectSink::default());
         service
@@ -1081,7 +1098,8 @@ mod tests {
             .find(|outcome| outcome.input_path.ends_with("song.wav"))
             .expect("present file outcome");
         assert_eq!(
-            present_outcome.result, JobResultView::Restored,
+            present_outcome.result,
+            JobResultView::Restored,
             "present outcome error: {:?}",
             present_outcome.error
         );
@@ -1091,7 +1109,8 @@ mod tests {
             .find(|outcome| outcome.input_path.ends_with("ghost1.wav"))
             .expect("missing file outcome");
         assert_eq!(
-            missing_outcome.result, JobResultView::Failed,
+            missing_outcome.result,
+            JobResultView::Failed,
             "missing outcome error: {:?}",
             missing_outcome.error
         );
@@ -1183,7 +1202,11 @@ mod tests {
         let jobs = service.list_jobs().expect("jobs read");
         assert_eq!(jobs.len(), 1);
         let panicked_job_id = jobs[0].id;
-        assert_eq!(jobs[0].state, JobStateView::Restoring, "panic leaves the row active");
+        assert_eq!(
+            jobs[0].state,
+            JobStateView::Restoring,
+            "panic leaves the row active"
+        );
 
         let state = service.get_app_state().expect("state after panic");
         assert!(!state.recovery_pending, "state read runs pending recovery");
@@ -1331,9 +1354,17 @@ mod tests {
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         for chunk in 0..5 {
-            hub.emit(Some(9), EventStage::Restoring, progress_payload(chunk, EventStage::Restoring));
+            hub.emit(
+                Some(9),
+                EventStage::Restoring,
+                progress_payload(chunk, EventStage::Restoring),
+            );
         }
-        hub.emit(Some(9), EventStage::Encoding, progress_payload(5, EventStage::Encoding));
+        hub.emit(
+            Some(9),
+            EventStage::Encoding,
+            progress_payload(5, EventStage::Encoding),
+        );
         let events = sink.events();
         let chunks: Vec<Option<usize>> = events
             .iter()
@@ -1360,7 +1391,9 @@ mod tests {
             !replayed.is_empty(),
             "attach replays the latest event of each stage"
         );
-        assert!(replayed.iter().any(|event| event.stage == EventStage::Encoding));
+        assert!(replayed
+            .iter()
+            .any(|event| event.stage == EventStage::Encoding));
     }
 
     #[test]
@@ -1577,7 +1610,11 @@ mod tests {
             during.expect_err("recovery waits for the batch").code,
             ErrorCode::Internal
         );
-        assert_eq!(runs.load(Ordering::Relaxed), 1, "no second recovery during the batch");
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            1,
+            "no second recovery during the batch"
+        );
         let state = service.get_app_state().expect("state reads during batch");
         assert!(state.recovery_pending);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
@@ -1590,7 +1627,9 @@ mod tests {
                 .map(|slot| slot.is_none())
                 .unwrap_or(false)
         });
-        service.ensure_recovery().expect("recovery runs after the batch");
+        service
+            .ensure_recovery()
+            .expect("recovery runs after the batch");
         assert_eq!(runs.load(Ordering::Relaxed), 2);
     }
 
@@ -1618,14 +1657,19 @@ mod tests {
             .expect("recovery seam is held");
 
         let started = Instant::now();
-        let view = service.get_settings().expect("settings read during recovery");
+        let view = service
+            .get_settings()
+            .expect("settings read during recovery");
         assert_eq!(view.output_format, OutputFormatView::Flac);
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "settings must not wait for recovery"
         );
         let _ = release_tx.send(());
-        recovery_thread.join().expect("recovery thread").expect("recovery finishes");
+        recovery_thread
+            .join()
+            .expect("recovery thread")
+            .expect("recovery finishes");
     }
 
     #[test]
@@ -1633,7 +1677,11 @@ mod tests {
         let hub = EventHub::new(3, RunKind::Batch);
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
-        hub.emit(Some(9), EventStage::Restoring, progress_payload(0, EventStage::Restoring));
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(0, EventStage::Restoring),
+        );
         let message_payload = match progress_payload(1, EventStage::Restoring) {
             BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
                 event: PipelineEventView {
@@ -1644,8 +1692,16 @@ mod tests {
             other => other,
         };
         hub.emit(Some(9), EventStage::Restoring, message_payload);
-        hub.emit(Some(9), EventStage::Restoring, progress_payload(2, EventStage::Restoring));
-        hub.emit(Some(9), EventStage::Restoring, progress_payload(3, EventStage::Restoring));
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(2, EventStage::Restoring),
+        );
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(3, EventStage::Restoring),
+        );
         hub.flush_all();
         let events = sink.events();
         let chunks: Vec<Option<usize>> = events
@@ -1655,7 +1711,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(chunks, vec![Some(0), Some(1), Some(3)], "message event must not be replaced");
+        assert_eq!(
+            chunks,
+            vec![Some(0), Some(1), Some(3)],
+            "message event must not be replaced"
+        );
         assert!(
             events.iter().any(|event| matches!(
                 &event.payload,
@@ -1673,8 +1733,7 @@ mod tests {
 
     impl EventSink for GatingSink {
         fn send(&self, event: Envelope) {
-            let finished =
-                matches!(&event.payload, BridgeEventPayload::BatchFinished { .. });
+            let finished = matches!(&event.payload, BridgeEventPayload::BatchFinished { .. });
             self.inner.send(event);
             if finished {
                 let _ = self.entered.send(());
@@ -1742,11 +1801,19 @@ mod tests {
                 .iter()
                 .any(|event| matches!(&event.payload, BridgeEventPayload::BatchFinished { .. }))
         });
-        wait_for("second batch finished", || finished_batch(&second_sink).is_some());
+        wait_for("second batch finished", || {
+            finished_batch(&second_sink).is_some()
+        });
 
         let late_sink = Arc::new(CollectSink::default());
-        let late = service.attach_batch(late_sink.clone()).expect("late attach answers");
-        assert_eq!(late, Some(ack2.attempt_id), "attach after the end replays the last run");
+        let late = service
+            .attach_batch(late_sink.clone())
+            .expect("late attach answers");
+        assert_eq!(
+            late,
+            Some(ack2.attempt_id),
+            "attach after the end replays the last run"
+        );
         assert!(
             late_sink
                 .events()
@@ -1889,7 +1956,9 @@ mod tests {
         let service = service_in(&work);
         {
             let store = service.store.lock().expect("store lock");
-            store.set_setting("output_format", "mp3").expect("seed bad format");
+            store
+                .set_setting("output_format", "mp3")
+                .expect("seed bad format");
             store.set_setting("device", "tpu").expect("seed bad device");
             store
                 .set_setting("restore_default", "maybe")
@@ -1915,21 +1984,29 @@ mod tests {
     fn typed_settings_patch_rejects_unknown_keys_and_applies_known_ones() {
         let work = TempWorkspace::new("typed-patch");
         let service = service_in(&work);
-        let patch: SettingsPatch =
-            serde_json::from_value(serde_json::json!({ "bogus_key": 1 }))
-                .expect("patch parses with the unknown key captured");
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({ "bogus_key": 1 }))
+            .expect("patch parses with the unknown key captured");
         let error = service
             .set_settings_patch(&patch)
             .expect_err("unknown key must fail");
         assert_eq!(error.code, ErrorCode::InvalidSettings);
-        assert!(error.detail.contains("bogus_key"), "detail: {}", error.detail);
-        assert_eq!(service.get_settings().expect("settings read").output_format, OutputFormatView::Flac);
+        assert!(
+            error.detail.contains("bogus_key"),
+            "detail: {}",
+            error.detail
+        );
+        assert_eq!(
+            service.get_settings().expect("settings read").output_format,
+            OutputFormatView::Flac
+        );
 
         let patch: SettingsPatch = serde_json::from_value(
             serde_json::json!({ "outputFormat": "wav", "restoreDefault": false }),
         )
         .expect("known patch parses");
-        let view = service.set_settings_patch(&patch).expect("known keys apply");
+        let view = service
+            .set_settings_patch(&patch)
+            .expect("known keys apply");
         assert_eq!(view.output_format, OutputFormatView::Wav);
         assert!(!view.restore_default);
     }

@@ -299,10 +299,8 @@ impl RecoveryGate {
                     let result = runner();
                     {
                         let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let stale_after = matches!(
-                            &*done,
-                            RecoveryGateState::Running { stale_after: true }
-                        );
+                        let stale_after =
+                            matches!(&*done, RecoveryGateState::Running { stale_after: true });
                         *done = RecoveryGateState::Done(result.clone(), stale_after);
                     }
                     self.inner.settled.notify_all();

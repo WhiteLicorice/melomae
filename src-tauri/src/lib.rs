@@ -47,9 +47,7 @@ where
 {
     tauri::async_runtime::spawn_blocking(work)
         .await
-        .map_err(|error| {
-            CommandError::new(ErrorCode::Internal, format!("task failed: {error}"))
-        })?
+        .map_err(|error| CommandError::new(ErrorCode::Internal, format!("task failed: {error}")))?
 }
 
 /// Read the full app state. The first read runs recovery and hashes the
@@ -219,7 +217,10 @@ async fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, Command
 
 /// Record the CUDA consent choice. Decline means the CPU.
 #[tauri::command]
-async fn set_cuda_consent(state: State<'_, AppBridge>, accepted: bool) -> Result<CudaView, CommandError> {
+async fn set_cuda_consent(
+    state: State<'_, AppBridge>,
+    accepted: bool,
+) -> Result<CudaView, CommandError> {
     let service = state.0.clone();
     blocking(move || service.set_cuda_consent(accepted)).await
 }

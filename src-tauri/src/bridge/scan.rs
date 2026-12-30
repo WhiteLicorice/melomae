@@ -115,8 +115,7 @@ impl BridgeService {
     pub fn attach_scan(&self, sink: Arc<dyn EventSink>) -> Result<Option<i64>, CommandError> {
         let running = {
             let slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
-            slot.as_ref()
-                .map(|run| (run.attempt_id, run.hub.clone()))
+            slot.as_ref().map(|run| (run.attempt_id, run.hub.clone()))
         };
         let (attempt_id, hub) = match running {
             Some(found) => found,
