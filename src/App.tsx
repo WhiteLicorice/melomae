@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import "./App.css";
-import type { AppStateView_Serialize, CommandError } from "./bindings";
+import type { AppStateView, CommandError } from "./bindings";
 import { attachAll, loadAppState } from "./bridge/client";
 import {
   applyEnvelope,
@@ -20,7 +20,7 @@ function isCommandError(value: unknown): value is CommandError {
   );
 }
 
-function modelLine(state: AppStateView_Serialize): string {
+function modelLine(state: AppStateView): string {
   if (state.model.state === "ready") {
     return "Model ready";
   }
@@ -31,7 +31,7 @@ function modelLine(state: AppStateView_Serialize): string {
 }
 
 function App() {
-  const [appState, setAppState] = useState<AppStateView_Serialize | null>(null);
+  const [appState, setAppState] = useState<AppStateView | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
   const [, setBridge] = useState<BridgeState>(createBridgeState);
 
@@ -44,7 +44,7 @@ function App() {
         }
         setAppState(state);
         setBridge((prev) => applySnapshot(prev, state.processStartId));
-        if (state.running !== null) {
+        if (state.running.length > 0) {
           await attachAll((event) => {
             if (alive) {
               setBridge((prev) => applyEnvelope(prev, event));
@@ -79,8 +79,8 @@ function App() {
           <p>{modelLine(appState)}</p>
           <p>Device: {appState.device.configured}</p>
           <p>Output format: {appState.settings.outputFormat}</p>
-          {appState.running !== null ? (
-            <p>{appState.running.kind} running</p>
+          {appState.running.length > 0 ? (
+            <p>{appState.running.map((run) => run.kind).join(", ")} running</p>
           ) : null}
         </div>
       ) : (

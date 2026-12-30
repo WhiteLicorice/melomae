@@ -1,22 +1,22 @@
-import type {
-  BridgeEventPayload_Serialize,
-  Envelope_Serialize,
-} from "../bindings";
+import type { BridgeEventPayload, Envelope } from "../bindings";
 
 /**
  * One tracked event stream. Attempt IDs are numbers that rise within one
  * process, and the reducer needs that order. An event with an older
  * attempt ID than the current one is dropped. An event whose sequence
  * number is not newer than the last applied one is dropped too. A new
- * attempt starts a fresh sequence, so its first event is always accepted.
+ * attempt starts a fresh sequence and a fresh stage map, so its first
+ * event is always accepted. The envelope run kind picks the stream:
+ * scan and cuda each have one stream, batch events key by job ID, and
+ * whole-batch events (the finished report, a failed run) key by null.
  */
 export interface TrackedStream {
   key: string;
   jobId: number | null;
   attemptId: number;
   lastSeq: number;
-  latest: Envelope_Serialize | null;
-  latestByStage: Record<string, Envelope_Serialize>;
+  latest: Envelope | null;
+  latestByStage: Record<string, Envelope>;
 }
 
 export interface BridgeState {
@@ -28,27 +28,15 @@ export function createBridgeState(): BridgeState {
   return { processStartId: null, streams: {} };
 }
 
-function streamKey(
-  state: BridgeState,
-  event: Envelope_Serialize,
-): string {
-  const kind: BridgeEventPayload_Serialize["kind"] = event.payload.kind;
-  if (kind === "failed") {
-    const match = Object.values(state.streams).find(
-      (stream) => stream.attemptId === event.attemptId,
-    );
-    if (match) {
-      return match.key;
-    }
-    return `batch:${event.jobId ?? "null"}`;
+function streamKey(event: Envelope): string {
+  switch (event.runKind) {
+    case "scan":
+      return "scan";
+    case "cuda":
+      return "cuda";
+    case "batch":
+      return `batch:${event.jobId ?? "null"}`;
   }
-  if (kind === "scanProgress" || kind === "scanFinished") {
-    return "scan";
-  }
-  if (kind === "cudaProgress" || kind === "cudaFinished") {
-    return "cuda";
-  }
-  return `batch:${event.jobId ?? "null"}`;
 }
 
 /**
@@ -57,9 +45,9 @@ function streamKey(
  */
 export function applyEnvelope(
   state: BridgeState,
-  event: Envelope_Serialize,
+  event: Envelope,
 ): BridgeState {
-  const key = streamKey(state, event);
+  const key = streamKey(event);
   const tracked = state.streams[key];
   if (tracked) {
     if (event.attemptId < tracked.attemptId) {
@@ -69,14 +57,15 @@ export function applyEnvelope(
       return state;
     }
   }
+  const freshAttempt = !tracked || event.attemptId > tracked.attemptId;
   const next: TrackedStream = {
     key,
-    jobId: event.jobId,
+    jobId: event.jobId ?? null,
     attemptId: event.attemptId,
     lastSeq: event.seq,
     latest: event,
     latestByStage: {
-      ...(tracked?.latestByStage ?? {}),
+      ...(freshAttempt ? {} : tracked.latestByStage),
       [event.stage]: event,
     },
   };
@@ -103,3 +92,5 @@ export function applySnapshot(
   }
   return { processStartId, streams: {} };
 }
+
+export type { BridgeEventPayload, Envelope };

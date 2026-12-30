@@ -12,8 +12,9 @@ use melomae_core::cuda_download::{
 
 use super::hub::EventHub;
 use super::types::{
-    BridgeEventPayload, CommandError, CudaAck, CudaAgreementView, CudaView, DownloadProgressView,
-    EnsureOutcomeView, ErrorCode,
+    BridgeEventPayload, CommandError, ConsentView, CudaAck, CudaAgreementView, CudaView,
+    DownloadProgressView, DownloadStageView, EnsureKindView, EnsureOutcomeView, ErrorCode,
+    EventStage, RunKind, UseCpuReasonView,
 };
 use super::{
     display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, EventSink,
@@ -23,9 +24,9 @@ use super::{
 fn download_progress_view(progress: DownloadProgress) -> DownloadProgressView {
     DownloadProgressView {
         stage: match progress.stage {
-            ProgressStage::Downloading => "downloading".to_string(),
-            ProgressStage::Verifying => "verifying".to_string(),
-            ProgressStage::Extracting => "extracting".to_string(),
+            ProgressStage::Downloading => DownloadStageView::Downloading,
+            ProgressStage::Verifying => DownloadStageView::Verifying,
+            ProgressStage::Extracting => DownloadStageView::Extracting,
         },
         archive_index: progress.archive_index,
         archive_count: progress.archive_count,
@@ -37,19 +38,19 @@ fn download_progress_view(progress: DownloadProgress) -> DownloadProgressView {
 fn ensure_outcome_view(outcome: &EnsureOutcome) -> EnsureOutcomeView {
     match outcome {
         EnsureOutcome::Ready { lib_dir } => EnsureOutcomeView {
-            kind: "ready".to_string(),
+            kind: EnsureKindView::Ready,
             lib_dir: Some(display_path(lib_dir)),
             reason: None,
         },
         EnsureOutcome::UseCpu { reason } => EnsureOutcomeView {
-            kind: "use_cpu".to_string(),
+            kind: EnsureKindView::UseCpu,
             lib_dir: None,
             reason: Some(match reason {
-                UseCpuReason::Declined => "declined".to_string(),
-                UseCpuReason::NoCudaDevice => "no_cuda_device".to_string(),
-                UseCpuReason::DriverTooOld { .. } => "driver_too_old".to_string(),
+                UseCpuReason::Declined => UseCpuReasonView::Declined,
+                UseCpuReason::NoCudaDevice => UseCpuReasonView::NoCudaDevice,
+                UseCpuReason::DriverTooOld { .. } => UseCpuReasonView::DriverTooOld,
                 UseCpuReason::UnsupportedComputeCapability { .. } => {
-                    "unsupported_compute_capability".to_string()
+                    UseCpuReasonView::UnsupportedComputeCapability
                 }
             }),
         },
@@ -85,9 +86,9 @@ impl BridgeService {
         let lib_dir = self.installed_cuda_lib_dir();
         Ok(CudaView {
             consent: match consent {
-                CudaConsent::NotAsked => "not_asked".to_string(),
-                CudaConsent::Accepted => "accepted".to_string(),
-                CudaConsent::Declined => "declined".to_string(),
+                CudaConsent::NotAsked => ConsentView::NotAsked,
+                CudaConsent::Accepted => ConsentView::Accepted,
+                CudaConsent::Declined => ConsentView::Declined,
             },
             agreements: cuda_agreements()
                 .iter()
@@ -161,7 +162,7 @@ impl BridgeService {
             ));
         }
         let attempt_id = self.mint_attempt();
-        let hub = Arc::new(EventHub::new(attempt_id));
+        let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
         hub.add_sink(sink);
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -249,7 +250,7 @@ fn run_cuda_worker(
             &mut |progress| {
                 hub.emit(
                     None,
-                    "downloading",
+                    EventStage::Downloading,
                     BridgeEventPayload::CudaProgress {
                         progress: download_progress_view(progress),
                     },
@@ -259,19 +260,19 @@ fn run_cuda_worker(
     }));
     let (stage, payload) = match outcome {
         Ok(Ok(outcome)) => (
-            "finished",
+            EventStage::Finished,
             BridgeEventPayload::CudaFinished {
                 outcome: ensure_outcome_view(&outcome),
             },
         ),
         Ok(Err(error)) => (
-            "failed",
+            EventStage::Failed,
             BridgeEventPayload::Failed {
                 error: cuda_error(error),
             },
         ),
         Err(panic) => (
-            "failed",
+            EventStage::Failed,
             BridgeEventPayload::Failed {
                 error: worker_failed_error(panic),
             },

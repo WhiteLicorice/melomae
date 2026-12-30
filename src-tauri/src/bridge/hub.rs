@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::types::{BridgeEventPayload, CommandError, Envelope, RecoveryView};
+use super::types::{BridgeEventPayload, CommandError, Envelope, EventStage, RecoveryView, RunKind};
 
 /// Receives bridge events. Production wraps a Tauri Channel. Tests collect.
 pub trait EventSink: Send + Sync {
@@ -51,19 +51,21 @@ impl EventSink for CollectSink {
 /// builds a queue.
 pub struct EventHub {
     attempt_id: i64,
+    run_kind: RunKind,
     seq: AtomicI64,
     sinks: Mutex<Vec<Arc<dyn EventSink>>>,
-    latest: Mutex<HashMap<(Option<i64>, String), Envelope>>,
+    latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
     last_progress_at: Mutex<HashMap<i64, Instant>>,
-    last_progress_stage: Mutex<HashMap<i64, String>>,
+    last_progress_stage: Mutex<HashMap<i64, EventStage>>,
     held: Mutex<HashMap<i64, Envelope>>,
 }
 
 impl EventHub {
     /// A hub for one attempt with no sink yet.
-    pub fn new(attempt_id: i64) -> Self {
+    pub fn new(attempt_id: i64, run_kind: RunKind) -> Self {
         Self {
             attempt_id,
+            run_kind,
             seq: AtomicI64::new(0),
             sinks: Mutex::new(Vec::new()),
             latest: Mutex::new(HashMap::new()),
@@ -104,7 +106,7 @@ impl EventHub {
 
     /// Emit one event under the rate bound. Terminal events flush held
     /// progress first.
-    pub fn emit(&self, job_id: Option<i64>, stage: &str, payload: BridgeEventPayload) {
+    pub fn emit(&self, job_id: Option<i64>, stage: EventStage, payload: BridgeEventPayload) {
         let is_progress = matches!(
             payload,
             BridgeEventPayload::BatchProgress { .. }
@@ -134,14 +136,15 @@ impl EventHub {
             last_at
                 .get(&key)
                 .is_some_and(|t| now.duration_since(*t) < Duration::from_millis(100))
-                && last_stage.get(&key).map(|s| s.as_str()) == Some(stage)
+                && last_stage.get(&key) == Some(&stage)
         };
         if throttled {
             let held = Envelope {
                 job_id,
+                run_kind: self.run_kind,
                 attempt_id: self.attempt_id,
                 seq: 0,
-                stage: stage.to_string(),
+                stage,
                 payload,
             };
             self.held
@@ -159,7 +162,7 @@ impl EventHub {
         self.last_progress_stage
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(key, stage.to_string());
+            .insert(key, stage);
     }
 
     /// Send every held progress event, oldest stage first. Held events get
@@ -184,23 +187,24 @@ impl EventHub {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
         if let Some(event) = held {
-            self.send_now(event.job_id, &event.stage.clone(), event.payload);
+            self.send_now(event.job_id, event.stage, event.payload);
         }
     }
 
-    fn send_now(&self, job_id: Option<i64>, stage: &str, payload: BridgeEventPayload) {
+    fn send_now(&self, job_id: Option<i64>, stage: EventStage, payload: BridgeEventPayload) {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let event = Envelope {
             job_id,
+            run_kind: self.run_kind,
             attempt_id: self.attempt_id,
             seq,
-            stage: stage.to_string(),
+            stage,
             payload,
         };
         self.latest
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert((job_id, stage.to_string()), event.clone());
+            .insert((job_id, stage), event.clone());
         let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for sink in sinks {
             sink.send(event.clone());

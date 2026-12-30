@@ -168,6 +168,211 @@ impl std::fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+/// Which kind of run one envelope belongs to. Every hub stamps its kind
+/// on every envelope it sends, so the reducer never guesses a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    /// A triage scan.
+    Scan,
+    /// A job batch.
+    Batch,
+    /// A CUDA download.
+    Cuda,
+}
+
+/// The stage word of one event. Pipeline stages and run endings share
+/// this one type. Terminal events use finished or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum EventStage {
+    /// Reading the source file.
+    Decoding,
+    /// Running the Apollo model.
+    Restoring,
+    /// Writing the output file.
+    Encoding,
+    /// Copying tags.
+    Tagging,
+    /// The job ended well.
+    Done,
+    /// The job or run failed.
+    Failed,
+    /// The job or run was cancelled.
+    Cancelled,
+    /// The job skipped.
+    Skipped,
+    /// The run ended. The payload carries the report or the outcome.
+    Finished,
+    /// The scan walks folders.
+    Scanning,
+    /// The CUDA download runs.
+    Downloading,
+}
+
+impl EventStage {
+    /// The snake_case word of this stage, for hub keys.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EventStage::Decoding => "decoding",
+            EventStage::Restoring => "restoring",
+            EventStage::Encoding => "encoding",
+            EventStage::Tagging => "tagging",
+            EventStage::Done => "done",
+            EventStage::Failed => "failed",
+            EventStage::Cancelled => "cancelled",
+            EventStage::Skipped => "skipped",
+            EventStage::Finished => "finished",
+            EventStage::Scanning => "scanning",
+            EventStage::Downloading => "downloading",
+        }
+    }
+}
+
+/// The output format word of the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormatView {
+    /// FLAC files.
+    Flac,
+    /// WAV files.
+    Wav,
+    /// Opus files.
+    Opus,
+}
+
+/// The configured device word. Auto picks the GPU when one can start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceSetting {
+    /// GPU when available, else CPU.
+    Auto,
+    /// CPU only.
+    Cpu,
+    /// GPU with CPU fallback per file.
+    Gpu,
+}
+
+/// The triage verdict word. Task 24 maps each word to a plain label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerdictView {
+    /// Below the cutoff. Restore gains nothing.
+    Restore,
+    /// Near the cutoff. Restore gains little.
+    LowBenefit,
+    /// Above the cutoff. The source may already hold restored audio.
+    SuspectLossless,
+    /// At the ceiling. Nothing to restore.
+    Lossless,
+    /// The probe could not read the file.
+    Unreadable,
+}
+
+/// The job state word of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStateView {
+    /// Waiting to run.
+    Queued,
+    /// The restore runs.
+    Restoring,
+    /// The encode runs.
+    Encoding,
+    /// Tags copy.
+    Tagging,
+    /// Ended well.
+    Done,
+    /// Ended with a failure.
+    Failed,
+    /// Cancelled by the user.
+    Cancelled,
+}
+
+/// The ending word of one history row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryResultView {
+    /// The output file was written.
+    Restored,
+    /// The job skipped by rule.
+    Skipped,
+    /// The job failed.
+    Failed,
+}
+
+/// The ending word of one job outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum JobResultView {
+    /// The output file was written.
+    Restored,
+    /// The job skipped by rule.
+    Skipped,
+    /// The job failed.
+    Failed,
+    /// The user cancelled the job.
+    Cancelled,
+}
+
+/// The CUDA consent word of the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentView {
+    /// No answer recorded yet.
+    NotAsked,
+    /// The user accepted the NVIDIA terms.
+    Accepted,
+    /// The user declined. The CPU runs and nothing downloads.
+    Declined,
+}
+
+/// The ending kind of one CUDA setup run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum EnsureKindView {
+    /// Libraries are installed.
+    Ready,
+    /// Jobs run on the CPU.
+    UseCpu,
+}
+
+/// Why a CUDA setup run ended on the CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum UseCpuReasonView {
+    /// The user declined the NVIDIA terms.
+    Declined,
+    /// No CUDA GPU responded.
+    NoCudaDevice,
+    /// The driver is older than the pinned build needs.
+    DriverTooOld,
+    /// The GPU compute capability is too old.
+    UnsupportedComputeCapability,
+}
+
+/// The stage word of one download progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadStageView {
+    /// Bytes arrive.
+    Downloading,
+    /// Hashes check.
+    Verifying,
+    /// Archives unpack.
+    Extracting,
+}
+
+/// The kind word of one scan progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanProgressKindView {
+    /// The walk found more files.
+    Found,
+    /// The walk visits files.
+    Visiting,
+}
+
 /// One settings write from the page. Every field is optional. Unknown
 /// keys land in `extra` so the bridge can refuse them with a typed error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -195,11 +400,11 @@ pub struct SettingsView {
     /// The default output folder as text, or null before the first run sets one.
     pub output_folder: Option<String>,
     /// One of flac, wav, or opus. The default is flac.
-    pub output_format: String,
+    pub output_format: OutputFormatView,
     /// Whether a new batch restores by default. The default is true.
     pub restore_default: bool,
     /// One of auto, cpu, or gpu. The default is auto.
-    pub device: String,
+    pub device: DeviceSetting,
     /// Whether the compare player matches volume by default. The default is true.
     pub volume_matching: bool,
     /// Stored keys whose saved word was not valid. The view falls back to
@@ -230,13 +435,13 @@ pub struct JobView {
     /// Whether this job restores.
     pub restore_enabled: bool,
     /// The job state word from the store, such as queued or restoring.
-    pub state: String,
+    pub state: JobStateView,
     /// The failure text of a failed job, when the store holds one.
     pub error: Option<String>,
     /// Seconds since the Unix epoch when the job row was created.
     pub created_at: i64,
     /// The triage verdict word from the stored row, when the job carries one.
-    pub verdict: Option<String>,
+    pub verdict: Option<VerdictView>,
     /// The chunk budget text the pipeline recorded, when it holds one.
     pub settings: Option<String>,
     /// The provenance value stamped into the output, when recorded.
@@ -268,7 +473,7 @@ pub struct TriageView {
     /// The measured spectral cutoff in hertz, when measured.
     pub spectral_cutoff_hz: Option<f64>,
     /// The verdict word. The page maps it to a plain label (task 24).
-    pub verdict: String,
+    pub verdict: VerdictView,
     /// The unreadable reason, on an unreadable row only.
     pub reason: Option<String>,
     /// Seconds since the Unix epoch when the row was scanned.
@@ -286,13 +491,13 @@ pub struct HistoryView {
     /// The output path text, when the job has one.
     pub output_path: Option<String>,
     /// The verdict word from the job, when it carries one.
-    pub verdict: Option<String>,
+    pub verdict: Option<VerdictView>,
     /// The settings text the pipeline recorded.
     pub settings: Option<String>,
     /// The provenance value of the output.
     pub provenance: Option<String>,
     /// One of restored, skipped, or failed.
-    pub result: String,
+    pub result: HistoryResultView,
     /// Seconds since the Unix epoch when the row was recorded.
     pub recorded_at: i64,
 }
@@ -379,7 +584,7 @@ pub struct CudaAck {
 #[serde(rename_all = "camelCase")]
 pub struct DeviceView {
     /// One of auto, cpu, or gpu, from the settings.
-    pub configured: String,
+    pub configured: DeviceSetting,
     /// True when the runtime in use reports a CUDA provider.
     pub gpu_available: bool,
 }
@@ -427,7 +632,7 @@ pub struct CudaAgreementView {
 #[serde(rename_all = "camelCase")]
 pub struct CudaView {
     /// One of not_asked, accepted, or declined.
-    pub consent: String,
+    pub consent: ConsentView,
     /// The agreement names and links of the pinned download.
     pub agreements: Vec<CudaAgreementView>,
     /// True when a finished library set sits in the cache.
@@ -453,7 +658,7 @@ pub struct RecoveryView {
 #[serde(rename_all = "camelCase")]
 pub struct RunningView {
     /// One of batch, scan, or cuda.
-    pub kind: String,
+    pub kind: RunKind,
     /// The attempt ID of the running work. It rises within one process.
     pub attempt_id: i64,
     /// The last sequence number the bridge sent for this attempt.
@@ -475,7 +680,7 @@ pub struct AppStateView {
     /// Jobs in the queued state, in insertion order.
     pub pending_jobs: Vec<JobView>,
     /// The running worker, when one runs.
-    pub running: Option<RunningView>,
+    pub running: Vec<RunningView>,
     /// The saved settings with defaults filled in.
     pub settings: SettingsView,
     /// The configured device and the GPU provider state.
@@ -492,7 +697,7 @@ pub struct PipelineEventView {
     /// The job row ID this report belongs to.
     pub job_id: i64,
     /// The stage word, such as restoring or encoding.
-    pub stage: String,
+    pub stage: EventStage,
     /// The zero-based chunk index, on restore reports only.
     pub chunk: Option<usize>,
     /// The chunk count of the channel, on restore reports only.
@@ -516,7 +721,7 @@ pub struct JobOutcomeView {
     /// The planned output path text, when the job has one.
     pub output_path: Option<String>,
     /// One of restored, skipped, failed, or cancelled.
-    pub result: String,
+    pub result: JobResultView,
     /// The failure text, on a failed job. This is detail text, not the message.
     pub error: Option<String>,
     /// Why the job skipped, when it skipped.
@@ -526,7 +731,7 @@ pub struct JobOutcomeView {
     /// Samples the integer format clamped.
     pub clamped: usize,
     /// The device word that ran the restore, after any fallback.
-    pub device: Option<String>,
+    pub device: Option<DeviceSetting>,
     /// The GPU failure text, when the restore fell back to the CPU.
     pub fallback_reason: Option<String>,
     /// A tag copy warning, when the source held one.
@@ -549,7 +754,7 @@ pub struct BatchReportView {
 #[serde(rename_all = "camelCase")]
 pub struct ScanProgressView {
     /// One of found or visiting.
-    pub kind: String,
+    pub kind: ScanProgressKindView,
     /// The audio files found so far, on a found report.
     pub found: Option<usize>,
     /// The files visited so far, on a visiting report.
@@ -593,7 +798,7 @@ pub struct ScanReportView {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgressView {
     /// One of downloading, verifying, or extracting.
-    pub stage: String,
+    pub stage: DownloadStageView,
     /// The one-based archive index in the plan.
     pub archive_index: usize,
     /// The number of archives in the plan.
@@ -609,11 +814,11 @@ pub struct DownloadProgressView {
 #[serde(rename_all = "camelCase")]
 pub struct EnsureOutcomeView {
     /// One of ready or use_cpu.
-    pub kind: String,
+    pub kind: EnsureKindView,
     /// The library folder text, on a ready outcome.
     pub lib_dir: Option<String>,
     /// Why the job runs on the CPU, on a use_cpu outcome.
-    pub reason: Option<String>,
+    pub reason: Option<UseCpuReasonView>,
 }
 
 /// The payload of one progress envelope. The `kind` tag picks the variant.
@@ -671,12 +876,14 @@ pub enum BridgeEventPayload {
 pub struct Envelope {
     /// The job row ID, or null for a scan or a download.
     pub job_id: Option<i64>,
+    /// Which kind of run sent this event: scan, batch, or cuda.
+    pub run_kind: RunKind,
     /// The attempt ID. Numbers rise within one process.
     pub attempt_id: i64,
     /// The sequence number within this attempt. It only rises.
     pub seq: i64,
     /// The stage word of this event, such as restoring or finished.
-    pub stage: String,
+    pub stage: EventStage,
     /// The typed payload of this event.
     pub payload: BridgeEventPayload,
 }

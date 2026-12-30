@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { Envelope_Serialize } from "../bindings";
+import type { Envelope } from "../bindings";
 import {
   applyEnvelope,
   applySnapshot,
   createBridgeState,
 } from "./reducer";
 
-type TestEnvelope = Envelope_Serialize;
+type TestEnvelope = Envelope;
 
 function batchEvent(
   jobId: number,

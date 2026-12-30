@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use melomae_core::decode::hash_file;
 use melomae_core::inference::{BackendOpener, OnnxOpener};
 use melomae_core::pipeline::{recover_and_clean, BatchHandle, PipelineItem};
-use melomae_core::store::{Job, JobState, Store, StoreError, TriageItem, Verdict};
+use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, TriageItem, Verdict};
 
 /// Parse one path text from the page. Empty text and NUL bytes fail for
 /// that file. The bridge never lossy-converts a path into another path.
@@ -213,10 +213,10 @@ fn job_view(job: &Job) -> JobView {
         input_path: job.input_path.clone(),
         output_path: job.output_path.clone(),
         restore_enabled: job.restore_enabled,
-        state: job.state.as_str().to_string(),
+        state: job_state_view(job.state),
         error: job.error.clone(),
         created_at: job.created_at,
-        verdict: job.verdict.map(|v| v.as_str().to_string()),
+        verdict: job.verdict.map(verdict_view),
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
     }
@@ -234,14 +234,40 @@ fn triage_view(item: &TriageItem) -> TriageView {
         bit_depth: item.bit_depth,
         duration_seconds: item.duration_seconds,
         spectral_cutoff_hz: item.spectral_cutoff_hz,
-        verdict: item.verdict.as_str().to_string(),
+        verdict: verdict_view(item.verdict),
         reason: item.reason.clone(),
         scanned_at: item.scanned_at,
     }
 }
 
-fn verdict_word(verdict: Verdict) -> &'static str {
-    verdict.as_str()
+fn verdict_view(verdict: Verdict) -> VerdictView {
+    match verdict {
+        Verdict::Restore => VerdictView::Restore,
+        Verdict::LowBenefit => VerdictView::LowBenefit,
+        Verdict::SuspectLossless => VerdictView::SuspectLossless,
+        Verdict::Lossless => VerdictView::Lossless,
+        Verdict::Unreadable => VerdictView::Unreadable,
+    }
+}
+
+fn job_state_view(state: JobState) -> JobStateView {
+    match state {
+        JobState::Queued => JobStateView::Queued,
+        JobState::Restoring => JobStateView::Restoring,
+        JobState::Encoding => JobStateView::Encoding,
+        JobState::Tagging => JobStateView::Tagging,
+        JobState::Done => JobStateView::Done,
+        JobState::Failed => JobStateView::Failed,
+        JobState::Cancelled => JobStateView::Cancelled,
+    }
+}
+
+fn history_result_view(result: HistoryResult) -> HistoryResultView {
+    match result {
+        HistoryResult::Restored => HistoryResultView::Restored,
+        HistoryResult::Skipped => HistoryResultView::Skipped,
+        HistoryResult::Failed => HistoryResultView::Failed,
+    }
 }
 fn mint_process_start_id() -> i64 {
     let nanos = SystemTime::now()
@@ -406,10 +432,10 @@ impl BridgeService {
                 input_path: row.input_path.clone(),
                 input_sha256: row.input_sha256.clone(),
                 output_path: row.output_path.clone(),
-                verdict: row.verdict.map(verdict_word).map(str::to_string),
+                verdict: row.verdict.map(verdict_view),
                 settings: row.settings.clone(),
                 provenance: row.provenance.clone(),
-                result: row.result.as_str().to_string(),
+                result: history_result_view(row.result),
                 recorded_at: row.recorded_at,
             })
             .collect();
@@ -544,15 +570,16 @@ impl BridgeService {
         self.recover_with(&store, false)
     }
 
-    fn running_view(&self) -> Option<RunningView> {
+    fn running_views(&self) -> Vec<RunningView> {
+        let mut running = Vec::new();
         if let Some(slot) = self
             .batch_slot
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            return Some(RunningView {
-                kind: "batch".to_string(),
+            running.push(RunningView {
+                kind: RunKind::Batch,
                 attempt_id: slot.attempt_id,
                 last_seq: slot.hub.last_seq(),
             });
@@ -563,8 +590,8 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            return Some(RunningView {
-                kind: "scan".to_string(),
+            running.push(RunningView {
+                kind: RunKind::Scan,
                 attempt_id: slot.attempt_id,
                 last_seq: slot.hub.last_seq(),
             });
@@ -575,13 +602,13 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
         {
-            return Some(RunningView {
-                kind: "cuda".to_string(),
+            running.push(RunningView {
+                kind: RunKind::Cuda,
                 attempt_id: slot.attempt_id,
                 last_seq: slot.hub.last_seq(),
             });
         }
-        None
+        running
     }
 
     /// The full state for a page load or a reload. Pending recovery runs
@@ -597,17 +624,17 @@ impl BridgeService {
         let pending_jobs: Vec<JobView> = self
             .list_jobs()?
             .into_iter()
-            .filter(|job| job.state == JobState::Queued.as_str())
+            .filter(|job| job.state == JobStateView::Queued)
             .collect();
         Ok(AppStateView {
             process_start_id: self.process_start_id,
             recovery,
             recovery_pending,
             pending_jobs,
-            running: self.running_view(),
+            running: self.running_views(),
             device: DeviceView {
                 gpu_available: self.gpu_available(),
-                configured: settings.device.clone(),
+                configured: settings.device,
             },
             model: self.model_state(),
             settings,
@@ -845,9 +872,9 @@ mod tests {
         let view = service
             .set_settings(good.as_object().expect("object"))
             .expect("good patch applies");
-        assert_eq!(view.output_format, "wav");
+        assert_eq!(view.output_format, OutputFormatView::Wav);
         assert!(!view.restore_default);
-        assert_eq!(view.device, "auto");
+        assert_eq!(view.device, DeviceSetting::Auto);
         assert!(view.volume_matching);
         assert_eq!(view.output_folder, None);
     }
@@ -862,7 +889,7 @@ mod tests {
             .expect("patch applies");
         let second = service_in(&work);
         let view = second.get_settings().expect("settings read");
-        assert_eq!(view.device, "cpu");
+        assert_eq!(view.device, DeviceSetting::Cpu);
         assert!(!view.volume_matching);
     }
 
@@ -932,8 +959,8 @@ mod tests {
         let page2 = service.list_history(2, 2).expect("second page");
         assert_eq!(page2.rows.len(), 1);
         assert_eq!(page2.rows[0].input_path, "in1.wav");
-        assert_eq!(page2.rows[0].result, "restored");
-        assert_eq!(page2.rows[0].verdict.as_deref(), Some("restore"));
+        assert_eq!(page2.rows[0].result, HistoryResultView::Restored);
+        assert_eq!(page2.rows[0].verdict, Some(VerdictView::Restore));
     }
 
     #[test]
@@ -1049,7 +1076,7 @@ mod tests {
             .find(|outcome| outcome.input_path.ends_with("song.wav"))
             .expect("present file outcome");
         assert_eq!(
-            present_outcome.result, "restored",
+            present_outcome.result, JobResultView::Restored,
             "present outcome error: {:?}",
             present_outcome.error
         );
@@ -1059,7 +1086,7 @@ mod tests {
             .find(|outcome| outcome.input_path.ends_with("ghost1.wav"))
             .expect("missing file outcome");
         assert_eq!(
-            missing_outcome.result, "failed",
+            missing_outcome.result, JobResultView::Failed,
             "missing outcome error: {:?}",
             missing_outcome.error
         );
@@ -1124,7 +1151,7 @@ mod tests {
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].result, "restored");
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
         assert!(report.store_failure.is_none());
     }
 
@@ -1151,7 +1178,7 @@ mod tests {
         let jobs = service.list_jobs().expect("jobs read");
         assert_eq!(jobs.len(), 1);
         let panicked_job_id = jobs[0].id;
-        assert_eq!(jobs[0].state, "restoring", "panic leaves the row active");
+        assert_eq!(jobs[0].state, JobStateView::Restoring, "panic leaves the row active");
 
         let state = service.get_app_state().expect("state after panic");
         assert!(!state.recovery_pending, "state read runs pending recovery");
@@ -1178,7 +1205,7 @@ mod tests {
             .iter()
             .find(|job| job.id == panicked_job_id)
             .expect("old row kept");
-        assert_eq!(old.state, "queued");
+        assert_eq!(old.state, JobStateView::Queued);
     }
 
     #[test]
@@ -1212,7 +1239,7 @@ mod tests {
         let folder = work.dir("music");
         {
             let mut slot = service.scan_slot.lock().expect("scan slot");
-            let hub = Arc::new(EventHub::new(99));
+            let hub = Arc::new(EventHub::new(99, RunKind::Scan));
             *slot = Some(RunningScan {
                 hub,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -1241,7 +1268,7 @@ mod tests {
         let sink = Arc::new(CollectSink::default());
 
         let state = service.get_cuda_state().expect("cuda state");
-        assert_eq!(state.consent, "not_asked");
+        assert_eq!(state.consent, ConsentView::NotAsked);
         assert!(!state.agreements.is_empty());
         assert!(state
             .agreements
@@ -1254,14 +1281,14 @@ mod tests {
         assert_eq!(error.code, ErrorCode::CudaConsentRequired);
 
         let declined = service.set_cuda_consent(false).expect("decline records");
-        assert_eq!(declined.consent, "declined");
+        assert_eq!(declined.consent, ConsentView::Declined);
         let error = service
             .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
             .expect_err("declined download must fail");
         assert_eq!(error.code, ErrorCode::CudaConsentRequired);
 
         let accepted = service.set_cuda_consent(true).expect("accept records");
-        assert_eq!(accepted.consent, "accepted");
+        assert_eq!(accepted.consent, ConsentView::Accepted);
         service
             .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
             .expect("download starts after acceptance");
@@ -1275,15 +1302,15 @@ mod tests {
             _ => None,
         });
         let outcome = outcome.expect("cuda outcome");
-        assert_eq!(outcome.kind, "use_cpu");
-        assert_eq!(outcome.reason.as_deref(), Some("no_cuda_device"));
+        assert_eq!(outcome.kind, EnsureKindView::UseCpu);
+        assert_eq!(outcome.reason, Some(UseCpuReasonView::NoCudaDevice));
     }
 
-    fn progress_payload(chunk: usize, stage: &str) -> BridgeEventPayload {
+    fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {
                 job_id: 9,
-                stage: stage.to_string(),
+                stage,
                 chunk: Some(chunk),
                 chunks: Some(10),
                 channel: Some(0),
@@ -1295,13 +1322,13 @@ mod tests {
 
     #[test]
     fn coalescer_holds_progress_and_flushes_the_last_one_on_a_stage_change() {
-        let hub = EventHub::new(3);
+        let hub = EventHub::new(3, RunKind::Batch);
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         for chunk in 0..5 {
-            hub.emit(Some(9), "restoring", progress_payload(chunk, "restoring"));
+            hub.emit(Some(9), EventStage::Restoring, progress_payload(chunk, EventStage::Restoring));
         }
-        hub.emit(Some(9), "encoding", progress_payload(5, "encoding"));
+        hub.emit(Some(9), EventStage::Encoding, progress_payload(5, EventStage::Encoding));
         let events = sink.events();
         let chunks: Vec<Option<usize>> = events
             .iter()
@@ -1328,7 +1355,7 @@ mod tests {
             !replayed.is_empty(),
             "attach replays the latest event of each stage"
         );
-        assert!(replayed.iter().any(|event| event.stage == "encoding"));
+        assert!(replayed.iter().any(|event| event.stage == EventStage::Encoding));
     }
 
     #[test]
@@ -1571,7 +1598,7 @@ mod tests {
 
         let started = Instant::now();
         let view = service.get_settings().expect("settings read during recovery");
-        assert_eq!(view.output_format, "flac");
+        assert_eq!(view.output_format, OutputFormatView::Flac);
         assert!(
             started.elapsed() < Duration::from_millis(200),
             "settings must not wait for recovery"
@@ -1582,11 +1609,11 @@ mod tests {
 
     #[test]
     fn message_progress_bypasses_the_rate_limit() {
-        let hub = EventHub::new(3);
+        let hub = EventHub::new(3, RunKind::Batch);
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
-        hub.emit(Some(9), "restoring", progress_payload(0, "restoring"));
-        let message_payload = match progress_payload(1, "restoring") {
+        hub.emit(Some(9), EventStage::Restoring, progress_payload(0, EventStage::Restoring));
+        let message_payload = match progress_payload(1, EventStage::Restoring) {
             BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
                 event: PipelineEventView {
                     message: Some("the GPU restore failed. Falling back to the CPU.".to_string()),
@@ -1595,9 +1622,9 @@ mod tests {
             },
             other => other,
         };
-        hub.emit(Some(9), "restoring", message_payload);
-        hub.emit(Some(9), "restoring", progress_payload(2, "restoring"));
-        hub.emit(Some(9), "restoring", progress_payload(3, "restoring"));
+        hub.emit(Some(9), EventStage::Restoring, message_payload);
+        hub.emit(Some(9), EventStage::Restoring, progress_payload(2, EventStage::Restoring));
+        hub.emit(Some(9), EventStage::Restoring, progress_payload(3, EventStage::Restoring));
         hub.flush_all();
         let events = sink.events();
         let chunks: Vec<Option<usize>> = events
@@ -1769,7 +1796,7 @@ mod tests {
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
         assert_eq!(report.outcomes.len(), 1);
-        assert_eq!(report.outcomes[0].result, "restored");
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
     }
 
     fn insert_queued_job(
@@ -1818,7 +1845,7 @@ mod tests {
         let report = finished_batch(&sink).expect("finished report");
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].job_id, job_id);
-        assert_eq!(report.outcomes[0].result, "restored");
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
     }
 
     #[test]
@@ -1848,8 +1875,8 @@ mod tests {
                 .expect("seed bad flag");
         }
         let view = service.get_settings().expect("bad stored words still read");
-        assert_eq!(view.output_format, "flac");
-        assert_eq!(view.device, "auto");
+        assert_eq!(view.output_format, OutputFormatView::Flac);
+        assert_eq!(view.device, DeviceSetting::Auto);
         assert!(view.restore_default);
         assert_eq!(
             view.invalid_keys,
@@ -1875,14 +1902,14 @@ mod tests {
             .expect_err("unknown key must fail");
         assert_eq!(error.code, ErrorCode::InvalidSettings);
         assert!(error.detail.contains("bogus_key"), "detail: {}", error.detail);
-        assert_eq!(service.get_settings().expect("settings read").output_format, "flac");
+        assert_eq!(service.get_settings().expect("settings read").output_format, OutputFormatView::Flac);
 
         let patch: SettingsPatch = serde_json::from_value(
             serde_json::json!({ "outputFormat": "wav", "restoreDefault": false }),
         )
         .expect("known patch parses");
         let view = service.set_settings_patch(&patch).expect("known keys apply");
-        assert_eq!(view.output_format, "wav");
+        assert_eq!(view.output_format, OutputFormatView::Wav);
         assert!(!view.restore_default);
     }
 
@@ -1921,7 +1948,7 @@ mod tests {
             EventStage::Downloading,
             BridgeEventPayload::CudaProgress {
                 progress: DownloadProgressView {
-                    stage: "downloading".to_string(),
+                    stage: DownloadStageView::Downloading,
                     archive_index: 1,
                     archive_count: 1,
                     bytes_done: 0,

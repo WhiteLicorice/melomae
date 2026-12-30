@@ -1,6 +1,9 @@
 //! Settings read, write, and validation (ticket 18).
 
-use super::types::{CommandError, ErrorCode, OutputFolderView, SettingsPatch, SettingsView};
+use super::types::{
+    CommandError, DeviceSetting, ErrorCode, OutputFolderView, OutputFormatView, SettingsPatch,
+    SettingsView,
+};
 use super::{check_output_folder, parse_bridge_path, BridgeService};
 
 const SETTING_OUTPUT_FOLDER: &str = "output_folder";
@@ -52,21 +55,25 @@ impl BridgeService {
         let mut invalid_keys: Vec<String> = Vec::new();
         let output_folder = values[0].clone().filter(|text| !text.is_empty());
         let output_format = match values[1].as_deref() {
-            None => "flac".to_string(),
-            Some(word @ ("flac" | "wav" | "opus")) => word.to_string(),
+            None => OutputFormatView::Flac,
+            Some("wav") => OutputFormatView::Wav,
+            Some("opus") => OutputFormatView::Opus,
+            Some("flac") => OutputFormatView::Flac,
             Some(_) => {
                 invalid_keys.push(SETTING_OUTPUT_FORMAT.to_string());
-                "flac".to_string()
+                OutputFormatView::Flac
             }
         };
         let restore_default =
             parse_stored_flag(&values[2], SETTING_RESTORE_DEFAULT, true, &mut invalid_keys);
         let device = match values[3].as_deref() {
-            None => "auto".to_string(),
-            Some(word @ ("auto" | "cpu" | "gpu")) => word.to_string(),
+            None => DeviceSetting::Auto,
+            Some("cpu") => DeviceSetting::Cpu,
+            Some("gpu") => DeviceSetting::Gpu,
+            Some("auto") => DeviceSetting::Auto,
             Some(_) => {
                 invalid_keys.push(SETTING_DEVICE.to_string());
-                "auto".to_string()
+                DeviceSetting::Auto
             }
         };
         let volume_matching =

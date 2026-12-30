@@ -258,6 +258,7 @@ async fn attach_cuda_download(
 pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
     tauri_specta::Builder::<R>::new()
         .dangerously_cast_bigints_to_number()
+        .disable_serde_phases()
         .commands(tauri_specta::collect_commands![
             get_app_state,
             list_jobs,
@@ -394,9 +395,9 @@ mod tests {
             invoke_request("get_settings", serde_json::Value::Null),
             Ok(bridge::SettingsView {
                 output_folder: None,
-                output_format: "flac".to_string(),
+                output_format: bridge::OutputFormatView::Flac,
                 restore_default: true,
-                device: "auto".to_string(),
+                device: bridge::DeviceSetting::Auto,
                 volume_matching: true,
                 invalid_keys: Vec::new(),
             }),

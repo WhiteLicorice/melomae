@@ -9,8 +9,8 @@ use melomae_core::triage::{scan_roots, ScanProgress, ScanReport, TriageError};
 
 use super::hub::EventHub;
 use super::types::{
-    BridgeEventPayload, CommandError, ErrorCode, ScanAck, ScanProgressView, ScanReportView,
-    ScanSkipView,
+    BridgeEventPayload, CommandError, ErrorCode, EventStage, RunKind, ScanAck,
+    ScanProgressKindView, ScanProgressView, ScanReportView, ScanSkipView,
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BridgeService, EventSink,
@@ -20,13 +20,13 @@ use super::{
 fn scan_progress_view(progress: ScanProgress) -> ScanProgressView {
     match progress {
         ScanProgress::Found(found) => ScanProgressView {
-            kind: "found".to_string(),
+            kind: ScanProgressKindView::Found,
             found: Some(found),
             done: None,
             total: None,
         },
         ScanProgress::Visiting { done, total } => ScanProgressView {
-            kind: "visiting".to_string(),
+            kind: ScanProgressKindView::Visiting,
             found: None,
             done: Some(done),
             total: Some(total),
@@ -71,7 +71,7 @@ impl BridgeService {
             ));
         }
         let attempt_id = self.mint_attempt();
-        let hub = Arc::new(EventHub::new(attempt_id));
+        let hub = Arc::new(EventHub::new(attempt_id, RunKind::Scan));
         hub.add_sink(sink);
         let cancel = Arc::new(AtomicBool::new(false));
         {
@@ -165,7 +165,7 @@ fn run_scan_worker(
             &mut |progress| {
                 hub.emit(
                     None,
-                    "scanning",
+                    EventStage::Scanning,
                     BridgeEventPayload::ScanProgress {
                         progress: scan_progress_view(progress),
                     },
@@ -176,13 +176,13 @@ fn run_scan_worker(
     }));
     let (stage, payload) = match outcome {
         Ok(Ok(report)) => (
-            "finished",
+            EventStage::Finished,
             BridgeEventPayload::ScanFinished {
                 report: scan_report_view(report),
             },
         ),
         Ok(Err(TriageError::Cancelled)) => (
-            "failed",
+            EventStage::Failed,
             BridgeEventPayload::Failed {
                 error: CommandError::new(ErrorCode::Cancelled, "scan cancelled"),
             },
@@ -194,14 +194,14 @@ fn run_scan_worker(
                 ErrorCode::ScanFailed
             };
             (
-                "failed",
+                EventStage::Failed,
                 BridgeEventPayload::Failed {
                     error: CommandError::new(code, error.to_string()),
                 },
             )
         }
         Err(panic) => (
-            "failed",
+            EventStage::Failed,
             BridgeEventPayload::Failed {
                 error: worker_failed_error(panic),
             },

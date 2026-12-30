@@ -14,30 +14,39 @@ use melomae_core::store::{JobState, Store};
 use super::hub::EventHub;
 use super::types::{
     BatchAck, BatchItemInput, BatchPreviewView, BatchReportView, BridgeEventPayload, CommandError,
-    ErrorCode, JobOutcomeView, PipelineEventView, PlannedView, RetryAck,
+    DeviceSetting, ErrorCode, EventStage, JobOutcomeView, JobResultView, OutputFormatView,
+    PipelineEventView, PlannedView, RetryAck, RunKind,
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
     EventSink, RunningBatch,
 };
 
-fn stage_str(stage: Stage) -> &'static str {
+fn stage_view(stage: Stage) -> EventStage {
     match stage {
-        Stage::Decoding => "decoding",
-        Stage::Restoring => "restoring",
-        Stage::Encoding => "encoding",
-        Stage::Tagging => "tagging",
-        Stage::Done => "done",
-        Stage::Failed => "failed",
-        Stage::Cancelled => "cancelled",
-        Stage::Skipped => "skipped",
+        Stage::Decoding => EventStage::Decoding,
+        Stage::Restoring => EventStage::Restoring,
+        Stage::Encoding => EventStage::Encoding,
+        Stage::Tagging => EventStage::Tagging,
+        Stage::Done => EventStage::Done,
+        Stage::Failed => EventStage::Failed,
+        Stage::Cancelled => EventStage::Cancelled,
+        Stage::Skipped => EventStage::Skipped,
+    }
+}
+
+fn device_setting_view(device: Device) -> DeviceSetting {
+    match device {
+        Device::Auto => DeviceSetting::Auto,
+        Device::Cpu => DeviceSetting::Cpu,
+        Device::Gpu => DeviceSetting::Gpu,
     }
 }
 
 fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
     PipelineEventView {
         job_id: event.job_id,
-        stage: stage_str(event.stage).to_string(),
+        stage: stage_view(event.stage),
         chunk: event.progress.map(|p| p.chunk),
         chunks: event.progress.map(|p| p.chunks),
         channel: event.progress.map(|p| p.channel),
@@ -57,16 +66,16 @@ pub fn batch_report_view(report: BatchReport) -> BatchReportView {
             input_path: display_path(&outcome.input_path),
             output_path: outcome.output_path.as_deref().map(display_path),
             result: match outcome.result {
-                JobResult::Restored => "restored".to_string(),
-                JobResult::Skipped => "skipped".to_string(),
-                JobResult::Failed => "failed".to_string(),
-                JobResult::Cancelled => "cancelled".to_string(),
+                JobResult::Restored => JobResultView::Restored,
+                JobResult::Skipped => JobResultView::Skipped,
+                JobResult::Failed => JobResultView::Failed,
+                JobResult::Cancelled => JobResultView::Cancelled,
             },
             error: outcome.error.clone(),
             skip_reason: outcome.skip_reason.clone(),
             unsupported_fields: outcome.unsupported_fields.clone(),
             clamped: outcome.clamped,
-            device: outcome.device.map(|d| d.label().to_string()),
+            device: outcome.device.map(device_setting_view),
             fallback_reason: outcome.fallback_reason.clone(),
             tag_warning: outcome.tag_warning.clone(),
         })
@@ -136,15 +145,15 @@ impl BridgeService {
                 self.exe_dir.clone()
             }
         };
-        let format = match settings.output_format.as_str() {
-            "wav" => OutputFormat::Wav,
-            "opus" => OutputFormat::Opus,
-            _ => OutputFormat::Flac,
+        let format = match settings.output_format {
+            OutputFormatView::Wav => OutputFormat::Wav,
+            OutputFormatView::Opus => OutputFormat::Opus,
+            OutputFormatView::Flac => OutputFormat::Flac,
         };
-        let device = match settings.device.as_str() {
-            "cpu" => Device::Cpu,
-            "gpu" => Device::Gpu,
-            _ => Device::Auto,
+        let device = match settings.device {
+            DeviceSetting::Cpu => Device::Cpu,
+            DeviceSetting::Gpu => Device::Gpu,
+            DeviceSetting::Auto => Device::Auto,
         };
         Ok(PipelineConfig {
             output_root,
@@ -210,10 +219,10 @@ impl BridgeService {
                 errors,
             });
         }
-        let format = match settings.output_format.as_str() {
-            "wav" => OutputFormat::Wav,
-            "opus" => OutputFormat::Opus,
-            _ => OutputFormat::Flac,
+        let format = match settings.output_format {
+            OutputFormatView::Wav => OutputFormat::Wav,
+            OutputFormatView::Opus => OutputFormat::Opus,
+            OutputFormatView::Flac => OutputFormat::Flac,
         };
         match plan_batch(&prepared, &output_root, format) {
             Ok(planned) => Ok(BatchPreviewView {
@@ -299,7 +308,7 @@ impl BridgeService {
             BatchKind::Start(self.prepare_batch_items(&items)?.0)
         };
         let attempt_id = self.mint_attempt();
-        let hub = Arc::new(EventHub::new(attempt_id));
+        let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
         {
@@ -495,7 +504,7 @@ fn run_batch_worker(
         service_in.recover_with(&store, true)?;
         let hub = hub_in.clone();
         let mut events = |event: PipelineEvent| {
-            let stage = stage_str(event.stage);
+            let stage = stage_view(event.stage);
             hub.emit(
                 Some(event.job_id),
                 stage,
@@ -533,16 +542,16 @@ fn run_batch_worker(
     }));
     let (stage, payload) = match outcome {
         Ok(Ok(report)) => (
-            "finished",
+            EventStage::Finished,
             BridgeEventPayload::BatchFinished {
                 report: batch_report_view(report),
             },
         ),
-        Ok(Err(error)) => ("failed", BridgeEventPayload::Failed { error }),
+        Ok(Err(error)) => (EventStage::Failed, BridgeEventPayload::Failed { error }),
         Err(panic) => {
             service.recovery_gate.mark_stale();
             (
-                "failed",
+                EventStage::Failed,
                 BridgeEventPayload::Failed {
                     error: worker_failed_error(panic),
                 },

@@ -17,7 +17,7 @@ const readyState = {
   recovery: null,
   recoveryPending: false,
   pendingJobs: [],
-  running: null,
+  running: [],
   settings: {
     outputFolder: null,
     outputFormat: "flac",
