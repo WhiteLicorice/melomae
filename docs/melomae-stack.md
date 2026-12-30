@@ -36,7 +36,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 - The model is channel-independent. `apollo.py:251-253,292,296` fold channels into the batch. The engine runs one channel at a time to halve peak memory. Ticket 01 confirms this numerically (`docs/evidence/01-onnx-spike.md`).
 - Known limitation, accepted by the owner on 2026-09-25: the output is bit-exact on one machine with one thread count, but not across machines. ONNX Runtime CPU output moves by up to 3.4e-5 with the intra-op thread count, which is set to the physical core count. It can also move with the CPU instruction set (inferred). GPU output differs from CPU by up to 7.2e-4 (§K). Tests compare with a tolerance, never a byte hash.
 - ONNX Runtime peak memory is about 0.36 GB plus 0.58 GB per channel-second (ticket 01). This is about 2.2 times the torch figure in §K.
-- The chunking algorithm is a port of `C:\Lab\Apollo\inference.py:86-221`: padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add.
+- The chunking algorithm uses padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add. `docs/chunked-inference.md` defines the behavior. Task 67 replaced the earlier ported chunking code with an independent implementation (SRS §11.11).
 - The pipeline calls restore through a file-level `RestoreBackend` trait (task 04). It takes one file's 44.1 kHz float channels, the settings, a progress callback, and a cancel flag. It returns the restored channels. The local ONNX Runtime engine is the only implementation. Chunking stays inside it. The MVP has no network backend (SRS §2.4). Backlog B-012 holds the hosted option.
 - GPU: ticket 08 picks the execution provider for each OS. Candidates: DirectML (in maintenance mode, WinML is its successor), CUDA, and WinML. `restore_on_device` retries a GPU run once on the CPU after ProviderStart, Run, OutOfMemory, NonFinite, or a host memory refusal (InsufficientMemory) at the settings stage. A double failure returns `BothFailed` with both reasons.
 - Fallback: if spike 01 returns NO-GO, a Python sidecar (standalone Python plus a CPU torch wheel) replaces ONNX Runtime. A board amendment must define it first.
@@ -134,7 +134,7 @@ Facts checked in the Apollo clone:
 - The local `LICENSE` is CC BY-SA 4.0. The Hugging Face card (`Apollo/README.md`) says `license: cc-by-sa-4.0`.
 - The model math matches upstream `e84bcac`. The only local change (`32a2d35`) removes a `print`.
 - The Apple M3 CPU figure in `MACOS_ARM64.md:82` (316 s for 6 s) does not reproduce on this x86 machine.
-- A pre-existing flaw: the owner's old script `inference2.py:87-133` joins 10 s segments with no crossfade and no edge padding. Each chunk keeps its degraded start edge, and the last segment is padded with silence. Melomae ports upstream's padded algorithm instead.
+- A pre-existing flaw: the owner's old script `inference2.py:87-133` joins 10 s segments with no crossfade and no edge padding. Each chunk keeps its degraded start edge, and the last segment is padded with silence. Melomae formerly ported upstream's padded algorithm instead. Task 67 replaced that code with an independent implementation (§11.11).
 
 The dev machine's toolchain on 2026-09-24: rustc and cargo 1.95.0 (MSVC), Visual Studio 2022 Community with VC tools, Node 24.9.0 through nvm-windows, npm 11.6.0, uv 0.12.11, Python 3.14.7, conda 26.7.1, gh 2.97.0, WSL2 Ubuntu, and Docker 29.8.0.
 

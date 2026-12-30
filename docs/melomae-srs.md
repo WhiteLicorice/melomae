@@ -110,7 +110,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 ## §11 — Licensing, attribution, and risk
 
 1. **Melomae code is licensed GPL-3.0-only.** The owner decided this on 2026-10-11. It replaces GPL-3.0-or-later.
-   - The app contains code translated from CC BY-SA 4.0 sources (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
+   - The repository contains adapted code from CC BY-SA 4.0 sources in `tools/export/real_dsp.py` (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
    - One license for all Melomae code keeps the project simple.
    - Git history shows the owner as the only human author. The owner can relicense alone today.
    - Accepted cost: the code has no automatic path to a later GPL version. A later relicense needs the consent of every copyright holder at that time.
@@ -141,7 +141,15 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - Whether restored audio is Adapted Material (§1(a)) is not settled. The backend credits Apollo and obeys §11.4.
     - If the backend sends the model to clients, §3(a) and §3(b) apply. The backend then must not encrypt the model.
     - CC BY-SA 4.0 §2(b)(2) grants no patent or trademark rights.
-11. **Independent chunking code.** Task 67 replaced the chunk settings conversion, the chunk starts, the blend weights, and the per channel restore logic in `crates/melomae-core/src/inference/mod.rs` with an independent implementation. The change date is 2026-12-31. The specification is `SPEC.md` at the repository root. The implementing agent is `melomae-impl67`. That agent worked in a folder without the earlier functions and without their history. Earlier versions in the Git history keep their attribution. `tools/export/real_dsp.py` keeps its attribution and stays as it is.
+11. **Ported Apollo code.** The owner decided this on 2026-10-11.
+    - `crates/melomae-core/src/inference/mod.rs` translated `resolve_chunking`, `chunk_starts`, `crossfade_weights`, and `run_model` from upstream `inference.py` into Rust. Upstream contributors other than the Apollo authors wrote these functions (Part 1 table).
+    - `tools/export/real_dsp.py` computes the same mathematics as `Apollo.spec_band_split`, `Apollo.feature_extractor`, and `Apollo.forward` (`tools/export/vendor/look2hear/models/apollo.py:250-299`), in the same order. It copies no upstream text. The owner treats it as adapted, so that no argument is needed.
+    - The upstream repository is CC BY-SA 4.0. CC BY-SA 4.0 §1(a) names translation as a form of adaptation.
+    - Before task 67, both files used GPL-3.0-only as the Adapter's License (§3(b)(1)). Both files carried the §3(a) attribution.
+    - Before 2026-10-11, both files carried GPL-3.0-or-later and had no attribution. `mod.rs` named only a local path. Under §6(a), a breach can end the rights. Under §6(b)(1), the rights come back if the breach is cured within 30 days of its discovery. The owner discovered it on 2026-10-11. **Cure deadline: 2026-11-10.** This applies only if the files are Adapted Material.
+    - Optional: the owner can ask the upstream copyright holders for other terms (§6(c)). For `inference.py`, those holders include Djshinshin and zbitouzakaria, as well as JusperLee.
+
+    Task 67 replaced the chunk settings conversion, the chunk starts, the blend weights, and the per channel restore logic in `crates/melomae-core/src/inference/mod.rs` with an independent implementation on 2026-12-31. The specification is `docs/chunked-inference.md`. The implementing agent is `melomae-impl67`. That agent worked in a folder without the earlier functions and without their history. Earlier versions in the Git history keep their attribution. `tools/export/real_dsp.py` did not change in task 67 and keeps its attribution.
 
 ## §12 — Quality targets
 

@@ -4,6 +4,9 @@
 //! It runs the model on one channel at a time in chunks.
 //! It pads each chunk, discards the pad, and blends overlaps.
 //! [`RestoreBackend`] is the file level entry the pipeline calls.
+//! The exported model graph holds the STFT and the iSTFT.
+//! This module therefore holds no DSP code.
+//! [`OnnxBackend`] is the only production implementation of [`RestoreBackend`].
 //!
 //! The engine loads ONNX Runtime at run time from a library path the caller
 //! gives. [`init_runtime`] does that once per process, so the engine keeps the
