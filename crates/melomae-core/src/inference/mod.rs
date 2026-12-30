@@ -159,7 +159,7 @@ pub enum InferenceError {
     Runtime(String),
     /// The requested execution provider is not present or failed to start.
     ProviderStart(String),
-    /// The execution provider ran out of memory.
+    /// A run ran out of memory.
     OutOfMemory(String),
 }
 
@@ -197,9 +197,7 @@ impl std::fmt::Display for InferenceError {
             Self::ProviderStart(reason) => {
                 write!(f, "the GPU execution provider failed to start: {reason}")
             }
-            Self::OutOfMemory(reason) => {
-                write!(f, "the GPU execution provider ran out of memory: {reason}")
-            }
+            Self::OutOfMemory(reason) => write!(f, "out of memory: {reason}"),
         }
     }
 }
@@ -935,10 +933,7 @@ mod tests {
             "the inference run failed: CUDNN_STATUS_SUBLIBRARY_LOADING_FAILED"
         );
         let memory = InferenceError::OutOfMemory("CUDA out of memory".to_string());
-        assert_eq!(
-            memory.to_string(),
-            "the GPU execution provider ran out of memory: CUDA out of memory"
-        );
+        assert_eq!(memory.to_string(), "out of memory: CUDA out of memory");
     }
 
     #[test]

@@ -104,7 +104,9 @@ impl OnnxModel {
         if !options.memory_pattern {
             builder = builder.with_memory_pattern(false).map_err(model_error)?;
         }
-        let session = builder.commit_from_file(path).map_err(model_error)?;
+        let session = builder
+            .commit_from_file(path)
+            .map_err(|error| classify_load_error(device, error.code(), error.message()))?;
         Ok(Self { session })
     }
 }
@@ -236,7 +238,9 @@ impl Model for OnnxModel {
         let output = outputs.get(MODEL_OUTPUT).ok_or_else(|| {
             InferenceError::Model(format!("the model has no output named {MODEL_OUTPUT}"))
         })?;
-        let (shape, data) = output.try_extract_tensor::<f32>().map_err(model_error)?;
+        let (shape, data) = output
+            .try_extract_tensor::<f32>()
+            .map_err(|error| classify_run_error(error.code(), error.message()))?;
         let dims: Vec<i64> = shape.iter().copied().collect();
         if dims != expected {
             return Err(InferenceError::Model(format!(
@@ -262,18 +266,57 @@ fn model_error(error: impl std::fmt::Display) -> InferenceError {
 /// fall back to the CPU after a GPU attempt, and neither loops after a CPU
 /// attempt.
 fn classify_run_error(code: ort::error::ErrorCode, message: &str) -> InferenceError {
-    let allocation_failed = message
-        .to_ascii_lowercase()
-        .contains("failed to allocate memory");
-    let failure_code = matches!(
-        code,
-        ort::error::ErrorCode::GenericFailure | ort::error::ErrorCode::ExecutionProviderFailure
-    );
-    if allocation_failed && failure_code {
+    if allocation_failed(message) && failure_code(code) {
         InferenceError::OutOfMemory(message.to_owned())
     } else {
         InferenceError::Run(message.to_owned())
     }
+}
+
+/// Classify a session load failure for the CPU fallback (task 50 follow-up).
+///
+/// A CPU or Auto load keeps [`InferenceError::Model`]. A GPU load with a file
+/// code keeps `Model` too, so a missing or damaged model file fails once with
+/// the model message and never retries with a GPU message. A GPU allocation
+/// failure becomes [`InferenceError::OutOfMemory`]. Every other GPU load
+/// failure becomes [`InferenceError::ProviderStart`], because the GPU session
+/// failed to start.
+fn classify_load_error(
+    device: Device,
+    code: ort::error::ErrorCode,
+    message: &str,
+) -> InferenceError {
+    if device != Device::Gpu {
+        return InferenceError::Model(message.to_owned());
+    }
+    if matches!(
+        code,
+        ort::error::ErrorCode::NoSuchFile
+            | ort::error::ErrorCode::NoModel
+            | ort::error::ErrorCode::InvalidProtobuf
+            | ort::error::ErrorCode::InvalidGraph
+    ) {
+        return InferenceError::Model(message.to_owned());
+    }
+    if allocation_failed(message) && failure_code(code) {
+        return InferenceError::OutOfMemory(message.to_owned());
+    }
+    InferenceError::ProviderStart(message.to_owned())
+}
+
+/// Whether the message carries the measured BFC arena allocation text.
+fn allocation_failed(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("failed to allocate memory")
+}
+
+/// Whether the code can carry a provider allocation or execution failure.
+fn failure_code(code: ort::error::ErrorCode) -> bool {
+    matches!(
+        code,
+        ort::error::ErrorCode::GenericFailure | ort::error::ErrorCode::ExecutionProviderFailure
+    )
 }
 
 #[cfg(test)]
@@ -350,5 +393,70 @@ mod tests {
     fn an_allocation_text_under_an_unrelated_code_stays_a_run_error() {
         let error = classify_run_error(ort::error::ErrorCode::InvalidArgument, CUDA_OOM_MESSAGE);
         assert!(matches!(error, InferenceError::Run(_)), "got: {error}");
+    }
+
+    #[test]
+    fn a_gpu_load_allocation_failure_is_out_of_memory() {
+        let error = classify_load_error(
+            Device::Gpu,
+            ort::error::ErrorCode::GenericFailure,
+            CUDA_OOM_MESSAGE,
+        );
+        assert!(
+            matches!(error, InferenceError::OutOfMemory(_)),
+            "got: {error}"
+        );
+        assert!(error.falls_back_to_cpu());
+    }
+
+    #[test]
+    fn a_gpu_load_provider_failure_falls_back_to_the_cpu() {
+        let error = classify_load_error(
+            Device::Gpu,
+            ort::error::ErrorCode::ExecutionProviderFailure,
+            "CUDA error: invalid device function",
+        );
+        assert!(
+            matches!(error, InferenceError::ProviderStart(_)),
+            "got: {error}"
+        );
+        assert!(error.falls_back_to_cpu());
+    }
+
+    #[test]
+    fn a_gpu_load_file_failure_stays_a_model_error() {
+        for code in [
+            ort::error::ErrorCode::NoSuchFile,
+            ort::error::ErrorCode::NoModel,
+            ort::error::ErrorCode::InvalidProtobuf,
+            ort::error::ErrorCode::InvalidGraph,
+        ] {
+            let error = classify_load_error(Device::Gpu, code, "the model file is bad");
+            assert!(
+                matches!(error, InferenceError::Model(_)),
+                "code {code:?} must stay a model error, got: {error}"
+            );
+            assert!(
+                !error.falls_back_to_cpu(),
+                "code {code:?} must not fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cpu_load_failure_stays_a_model_error() {
+        for device in [Device::Cpu, Device::Auto] {
+            for code in [
+                ort::error::ErrorCode::GenericFailure,
+                ort::error::ErrorCode::ExecutionProviderFailure,
+            ] {
+                let error = classify_load_error(device, code, CUDA_OOM_MESSAGE);
+                assert!(
+                    matches!(error, InferenceError::Model(_)),
+                    "device {device} code {code:?} must stay a model error, got: {error}"
+                );
+                assert!(!error.falls_back_to_cpu());
+            }
+        }
     }
 }

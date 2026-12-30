@@ -370,7 +370,7 @@ fn vram_total_mib() -> Option<u64> {
 ///
 /// One segment sizes past the free VRAM, so the single GPU inference fails with
 /// the allocation failure the task 50 probe measured on this card. The segment
-/// scales with the total VRAM. The CPU run uses small chunks and must finish.
+/// scales with the total VRAM. The CPU run uses 20 s chunks and must finish.
 #[test]
 fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
     let Some((runtime, cuda)) = gpu_context() else {
@@ -394,17 +394,21 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         model,
         cuda,
     };
+    // The GPU run takes one long segment past the free VRAM. The CPU run takes
+    // 20 s chunks. A long CPU chunk keeps the pad overhead low, so the CPU
+    // proof finishes faster. The proof stays the same.
     let settings_for = |device: Device| {
         Ok(RestoreSettings {
             chunk_seconds: Some(match device {
                 Device::Gpu => seconds as f64 + 30.0,
-                _ => 6.0,
+                _ => 20.0,
             }),
             overlap_seconds: OVERLAP_SECONDS,
             chunk_pad_seconds: CHUNK_PAD_SECONDS,
         })
     };
     let notified: Mutex<Vec<InferenceError>> = Mutex::new(Vec::new());
+    let started = Instant::now();
 
     let report = restore_on_device(
         &opener,
@@ -413,6 +417,10 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         &settings_for,
         &mut |_| {},
         &mut |fallback| {
+            println!(
+                "GPU attempt ended after {:.1}s. The CPU run starts now.",
+                started.elapsed().as_secs_f64()
+            );
             notified
                 .lock()
                 .expect("the notified list")
@@ -421,6 +429,10 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         &AtomicBool::new(false),
     )
     .expect("the GPU out-of-memory failure must fall back to the CPU");
+    println!(
+        "total elapsed {:.1}s including the CPU run",
+        started.elapsed().as_secs_f64()
+    );
 
     assert_eq!(report.device, Device::Cpu, "the CPU must run the restore");
     let fallback = report.fallback.expect("the fallback must be reported");
@@ -445,6 +457,71 @@ fn gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it() {
         }
         RestoreOutcome::Cancelled => panic!("the run must not cancel"),
     }
+}
+
+/// Load a backend and return its error. The Ok value has no Debug form.
+fn load_error(runtime: &Path, model: &Path, device: Device, cuda: Option<&Path>) -> InferenceError {
+    match load_onnx_backend_on_device(runtime, model, device, cuda) {
+        Ok(_) => panic!("the load must fail for {}", model.display()),
+        Err(error) => error,
+    }
+}
+
+/// Task 50 follow-up: a damaged model file stays a model error on the GPU
+/// path and on the CPU path. It must not fall back with a GPU message.
+#[test]
+fn a_damaged_model_file_stays_a_model_error_on_gpu_and_cpu() {
+    let Some((runtime, cuda)) = gpu_context() else {
+        eprintln!("skipping: no NVIDIA GPU was found on this machine");
+        return;
+    };
+    let damaged =
+        env::temp_dir().join(format!("melomae-damaged-model-{}.onnx", std::process::id()));
+    fs::write(&damaged, b"not an onnx model").expect("write the damaged model file");
+
+    let gpu_error = load_error(&runtime, &damaged, Device::Gpu, Some(&cuda));
+    assert!(
+        matches!(gpu_error, InferenceError::Model(_)),
+        "a damaged model on the GPU path must stay a model error, got: {gpu_error}"
+    );
+    assert!(!gpu_error.falls_back_to_cpu());
+    assert!(
+        gpu_error.to_string().contains("the model failed"),
+        "the message must name the model, got: {gpu_error}"
+    );
+
+    let cpu_error = load_error(&runtime, &damaged, Device::Cpu, Some(&cuda));
+    assert!(
+        matches!(cpu_error, InferenceError::Model(_)),
+        "a damaged model on the CPU path must stay a model error, got: {cpu_error}"
+    );
+    assert!(!cpu_error.falls_back_to_cpu());
+
+    let _ = fs::remove_file(&damaged);
+}
+
+/// Task 50 follow-up: a missing model file stays a model error on the GPU
+/// path. It must not fall back with a GPU message.
+#[test]
+fn a_missing_model_file_stays_a_model_error_on_the_gpu() {
+    let Some((runtime, cuda)) = gpu_context() else {
+        eprintln!("skipping: no NVIDIA GPU was found on this machine");
+        return;
+    };
+    let missing =
+        env::temp_dir().join(format!("melomae-missing-model-{}.onnx", std::process::id()));
+    let _ = fs::remove_file(&missing);
+
+    let gpu_error = load_error(&runtime, &missing, Device::Gpu, Some(&cuda));
+    assert!(
+        matches!(gpu_error, InferenceError::Model(_)),
+        "a missing model on the GPU path must stay a model error, got: {gpu_error}"
+    );
+    assert!(!gpu_error.falls_back_to_cpu());
+    assert!(
+        gpu_error.to_string().contains("the model failed"),
+        "the message must name the model, got: {gpu_error}"
+    );
 }
 
 /// The peak and final VRAM in use, in MiB, through `nvidia-smi`.
