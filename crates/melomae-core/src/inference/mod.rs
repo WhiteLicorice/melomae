@@ -78,7 +78,8 @@ impl Default for RestoreSettings {
 impl RestoreSettings {
     /// Resolve these settings to sample counts.
     ///
-    /// Returns `None` when chunking is off, which callers treat as one whole-file model call per channel.
+    /// Returns `None` when chunking is off, which callers treat as one
+    /// whole-file model call per channel.
     pub fn chunk_sizes(&self) -> Result<Option<ChunkSizes>, InferenceError> {
         chunk_sizes(
             self.chunk_seconds,
@@ -111,7 +112,7 @@ pub enum RestoreOutcome {
 /// An error from settings validation, the model, or the overlap-add.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferenceError {
-    /// The chunk settings are invalid. The message matches the stock script.
+    /// The chunk settings are invalid.
     Settings(String),
     /// The model output is shorter than the segment it was given.
     ShortOutput {
@@ -264,7 +265,13 @@ pub trait RestoreBackend {
 
 /// Convert chunk durations in seconds to sample counts at the sample rate.
 ///
-/// A missing chunk duration disables chunking and skips validation of the other durations, so a caller can preset overlap and pad without effect. Counts round to the nearest sample with ties to even, which makes counts built as samples divided by the sample rate round-trip exactly. A chunk that rounds to zero samples is rejected because windows could never advance, and overlap above half the chunk is rejected because one sample would then join more than two windows.
+/// A missing chunk duration disables chunking and skips validation of the
+/// other durations, so a caller can preset overlap and pad without effect.
+/// Counts round to the nearest sample with ties to even, which makes
+/// counts built as samples divided by the sample rate round-trip exactly.
+/// A chunk that rounds to zero samples is rejected because windows could
+/// never advance, and overlap above half the chunk is rejected because
+/// one sample would then join more than two windows.
 pub fn chunk_sizes(
     chunk_seconds: Option<f64>,
     overlap_seconds: f64,
@@ -312,14 +319,19 @@ pub fn chunk_sizes(
 
 /// Convert seconds to samples, rounding ties to even.
 ///
-/// The cast to `usize` saturates, so a huge finite duration yields the largest count instead of wrapping.
+/// The cast to `usize` saturates, so a huge finite duration yields the
+/// largest count instead of wrapping.
 fn samples_from_seconds(seconds: f64) -> usize {
     (seconds * f64::from(SAMPLE_RATE)).round_ties_even() as usize
 }
 
 /// Return the start sample of every chunk in a channel of `total` samples.
 ///
-/// Starts step by `chunk - overlap` and stop at the first start whose chunk reaches the channel end, so the final chunk covers the tail with no redundant window after it. A channel that fits in one chunk returns `[0]`. If the channel is longer than a chunk and overlap reaches the chunk length, the step cannot advance and the call panics.
+/// Starts step by `chunk - overlap` and stop at the first start whose
+/// chunk reaches the channel end, so the final chunk covers the tail
+/// with no redundant window after it. A channel that fits in one chunk
+/// returns `[0]`. If the channel is longer than a chunk and overlap
+/// reaches the chunk length, the step cannot advance and the call panics.
 pub fn chunk_offsets(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
     if total <= chunk {
         return vec![0];
@@ -339,7 +351,11 @@ pub fn chunk_offsets(total: usize, chunk: usize, overlap: usize) -> Vec<usize> {
 
 /// Return blend weights for `length` kept samples.
 ///
-/// In an overlap the tail of one chunk and the head of the next use complementary ramps that sum to one, so the crossfade holds the level steady across the join. When the kept length is shorter than both fades together, the fade out values win in the shared region. Length zero returns no weights.
+/// In an overlap the tail of one chunk and the head of the next use
+/// complementary ramps that sum to one, so the crossfade holds the level
+/// steady across the join. When the kept length is shorter than both
+/// fades together, the fade out values win in the shared region. Length
+/// zero returns no weights.
 pub fn blend_weights(length: usize, overlap: usize, fade_in: bool, fade_out: bool) -> Vec<f32> {
     if length == 0 {
         return Vec::new();
@@ -390,7 +406,10 @@ impl<M: Model> ChunkedInference<M> {
 impl<M: Model> RestoreBackend for ChunkedInference<M> {
     /// Restore all channels in the input order.
     ///
-    /// Settings resolve before the cancel flag is read, so invalid settings fail even when the caller preset a cancel.
+    /// Settings resolve first, and a poisoned model lock fails next as a
+    /// typed model error. Both outcomes win over a cancel flag that the
+    /// caller already set. The flag is read again after the last channel,
+    /// so a cancel also covers a call with no channels.
     fn restore(
         &self,
         channels: &[Vec<f32>],
@@ -399,10 +418,14 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
         cancel: &AtomicBool,
     ) -> Result<RestoreOutcome, InferenceError> {
         let sizes = settings.chunk_sizes()?;
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(RestoreOutcome::Cancelled);
-        }
-        let mut model = self.model.lock().expect("the model lock was poisoned");
+        let mut model = match self.model.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(InferenceError::Model(
+                    "the model lock was poisoned".to_string(),
+                ));
+            }
+        };
         let mut restored: Vec<Vec<f32>> = Vec::with_capacity(channels.len());
         for (channel, input) in channels.iter().enumerate() {
             match restore_channel(&mut *model, input, channel, sizes, progress, cancel)? {
@@ -410,13 +433,19 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
                 None => return Ok(RestoreOutcome::Cancelled),
             }
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(RestoreOutcome::Cancelled);
+        }
         Ok(RestoreOutcome::Complete(restored))
     }
 }
 
 /// One chunk together with the segment sent to the model for it.
 ///
-/// The segment extends the chunk by the pad on each side the file can supply, and only the keep range enters the output. The discarded pad pushes the model output errors near a segment edge away from the kept audio.
+/// The segment extends the chunk by the pad on each side the file can
+/// supply, and only the keep range enters the output. The discarded pad
+/// pushes the model output errors near a segment edge away from the
+/// kept audio.
 struct Window {
     segment_start: usize,
     segment_end: usize,
@@ -428,7 +457,12 @@ struct Window {
 
 /// Plan every window of one channel.
 ///
-/// Segments extend the chunk by the pad where the file has audio. With a pad, the last window moves its segment start left so the segment ends at the file end at full padded length with real channel audio. Inventing silence past the last sample would recreate a degraded segment edge at the file tail, the very artifact the pad keeps away from kept audio.
+/// Segments extend the chunk by the pad where the file has audio. With
+/// a pad, the last window moves its segment start left so the segment
+/// ends at the file end at full padded length with real channel audio.
+/// Inventing silence past the last sample would recreate a degraded
+/// segment edge at the file tail, the very artifact the pad keeps away
+/// from kept audio.
 fn windows_for(length: usize, sizes: ChunkSizes) -> Vec<Window> {
     let starts = chunk_offsets(length, sizes.chunk, sizes.overlap);
     let padded = sizes.chunk.saturating_add(sizes.pad.saturating_mul(2));
@@ -458,7 +492,9 @@ fn windows_for(length: usize, sizes: ChunkSizes) -> Vec<Window> {
 
 /// Restore one channel on the path that chunk sizes select for its length.
 ///
-/// Only a channel longer than one chunk needs windows. Everything else takes the whole file path, including an empty channel. `None` signals a cancel to the caller.
+/// Only a channel longer than one chunk needs windows. Everything else
+/// takes the whole file path, including an empty channel. `None`
+/// signals a cancel to the caller.
 fn restore_channel<M: Model>(
     model: &mut M,
     input: &[f32],
@@ -477,7 +513,9 @@ fn restore_channel<M: Model>(
 
 /// Restore one channel with one model call on the full channel.
 ///
-/// The model may return extra samples past the channel end, and this path keeps them. Finiteness therefore covers the whole returned buffer, extra tail included.
+/// The model may return extra samples past the channel end, and this
+/// path keeps them. Finiteness therefore covers the whole returned
+/// buffer, extra tail included.
 fn restore_whole_file<M: Model>(
     model: &mut M,
     input: &[f32],
@@ -513,7 +551,12 @@ fn restore_whole_file<M: Model>(
 
 /// Restore one channel window by window, keeping only each chunk part.
 ///
-/// Windows add weight times sample into shared accumulators, and dividing each output sample by its weight sum makes the level continuous at the joins. Without that division a sample whose fades sum below one would come out quieter than its neighbors. A sample no window covers has weight sum zero and fails instead of passing out as silence.
+/// Windows add weight times sample into shared accumulators, and
+/// dividing each output sample by its weight sum makes the level
+/// continuous at the joins. Without that division a sample whose fades
+/// sum below one would come out quieter than its neighbors. A sample
+/// no window covers has weight sum zero and fails instead of passing
+/// out as silence.
 fn restore_chunked<M: Model>(
     model: &mut M,
     input: &[f32],

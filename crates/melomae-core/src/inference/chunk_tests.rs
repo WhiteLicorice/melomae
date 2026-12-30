@@ -787,3 +787,141 @@ fn settings_error_does_not_fall_back_to_cpu() {
 fn chunk_offsets_zero_step_panics() {
     chunk_offsets(10_000, 1_000, 1_000);
 }
+
+struct PanicOnceModel {
+    panicked: bool,
+}
+
+impl Model for PanicOnceModel {
+    fn infer(&mut self, samples: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        if !self.panicked {
+            self.panicked = true;
+            panic!("the model panicked on purpose");
+        }
+        Ok(samples.to_vec())
+    }
+}
+
+#[test]
+fn restore_poisoned_lock_returns_model_error() {
+    let backend = ChunkedInference::new(PanicOnceModel { panicked: false });
+    let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = backend.restore(
+            &[ramp(1000)],
+            &RestoreSettings::default(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        );
+    }));
+    assert!(first.is_err(), "the first restore must panic in the model");
+    for cancel in [false, true] {
+        let error = backend
+            .restore(
+                &[ramp(1000)],
+                &RestoreSettings::default(),
+                &mut |_| {},
+                &AtomicBool::new(cancel),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            InferenceError::Model("the model lock was poisoned".to_string())
+        );
+    }
+}
+
+#[test]
+fn restore_zero_channels_with_preset_cancel_is_cancelled() {
+    let backend = ChunkedInference::new(IdentityModel);
+    let outcome = backend
+        .restore(
+            &[],
+            &RestoreSettings::default(),
+            &mut |_| {},
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+    assert_eq!(outcome, RestoreOutcome::Cancelled);
+}
+
+struct ErrCancellingModel {
+    cancel: Arc<AtomicBool>,
+}
+
+impl Model for ErrCancellingModel {
+    fn infer(&mut self, _samples: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        self.cancel.store(true, Ordering::Relaxed);
+        Err(InferenceError::Model("boom".to_string()))
+    }
+}
+
+struct ShortNaNModel;
+
+impl Model for ShortNaNModel {
+    fn infer(&mut self, samples: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        let mut output = samples[..samples.len() - 1].to_vec();
+        if let Some(first) = output.first_mut() {
+            *first = f32::NAN;
+        }
+        Ok(output)
+    }
+}
+
+#[test]
+fn restore_model_error_wins_over_cancel_in_same_call() {
+    for settings in [settings_samples(600, 100, 0), RestoreSettings::default()] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let backend = ChunkedInference::new(ErrCancellingModel {
+            cancel: Arc::clone(&cancel),
+        });
+        let error = backend
+            .restore(&[ramp(1000)], &settings, &mut |_| {}, &cancel)
+            .unwrap_err();
+        assert_eq!(error, InferenceError::Model("boom".to_string()));
+    }
+}
+
+#[test]
+fn restore_short_output_wins_over_non_finite() {
+    let backend = ChunkedInference::new(ShortNaNModel);
+    let error = backend
+        .restore(
+            &[ramp(1000)],
+            &settings_samples(600, 100, 0),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        InferenceError::ShortOutput {
+            expected: 600,
+            got: 599
+        }
+    );
+    let backend = ChunkedInference::new(ShortNaNModel);
+    let error = backend
+        .restore(
+            &[ramp(1000)],
+            &RestoreSettings::default(),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        InferenceError::ShortOutput {
+            expected: 1000,
+            got: 999
+        }
+    );
+}
+
+#[test]
+fn chunk_sizes_shorter_than_one_sample_wins_over_half() {
+    let rate = f64::from(SAMPLE_RATE);
+    expect_settings_phrase(
+        chunk_sizes(Some(0.4 / rate), 10.0 / rate, 0.0),
+        "shorter than one sample",
+    );
+}
