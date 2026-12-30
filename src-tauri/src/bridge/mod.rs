@@ -841,6 +841,54 @@ mod tests {
         }
     }
 
+    /// A backend that holds the batch inside the restore until the
+    /// test releases it. No wall clock decides any assertion.
+    struct BlockingBackend {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl RestoreBackend for BlockingBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            progress(RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            });
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(RestoreOutcome::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct BlockingOpener {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for BlockingOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(BlockingBackend {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))
+        }
+    }
+
     struct PanicBackend;
 
     impl RestoreBackend for PanicBackend {
@@ -1202,16 +1250,20 @@ mod tests {
         set_output_folder(&service, &output_dir);
         let sink = Arc::new(CollectSink::default());
         let input_path = input_dir.join("song.wav");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         let ack = service
             .start_batch_with_opener(
                 vec![batch_item(&input_dir, &input_path)],
-                Arc::new(SlowOpener {
-                    delay: Duration::from_millis(1500),
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
                 }),
                 sink.clone(),
             )
             .expect("batch starts");
         assert!(ack.attempt_id >= 1);
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
 
         let second = service.start_batch_with_opener(
             vec![batch_item(&input_dir, &input_path)],
@@ -1225,16 +1277,17 @@ mod tests {
             ErrorCode::BatchAlreadyRunning
         );
 
+        // The batch stays held while this write runs. A write that
+        // waited for the batch could not answer here at all.
         let patch = serde_json::json!({ "output_format": "wav" });
-        let started = Instant::now();
         service
             .set_settings(patch.as_object().expect("object"))
             .expect("settings write during batch");
-        let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(100),
-            "settings write took {elapsed:?}"
+            entered.load(Ordering::SeqCst) && !release.load(Ordering::SeqCst),
+            "settings answered while the batch was held"
         );
+        release.store(true, Ordering::SeqCst);
 
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
@@ -1507,7 +1560,7 @@ mod tests {
 
     #[test]
     fn coalescer_holds_progress_and_flushes_the_last_one_on_a_stage_change() {
-        let hub = EventHub::new(3, RunKind::Batch);
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         for chunk in 0..5 {
@@ -1598,16 +1651,27 @@ mod tests {
         );
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    fn model_override_from_the_environment_works_in_debug_builds() {
-        let work = TempWorkspace::new("env-model");
-        let overridden = work.root.join("custom-model.onnx");
-        fs::write(&overridden, b"fake").expect("write fake model");
-        std::env::set_var("MELOMAE_MODEL", &overridden);
-        let resolved = resolve_model_path(&work.dir("exe"));
-        std::env::remove_var("MELOMAE_MODEL");
-        assert_eq!(resolved, overridden);
+    fn model_and_runtime_overrides_come_from_the_argument() {
+        let exe_dir = PathBuf::from("exe");
+        let custom_model = PathBuf::from("custom").join("model.onnx");
+        assert_eq!(
+            model_path_with_override(&exe_dir, Some(&custom_model)),
+            custom_model
+        );
+        assert_eq!(
+            model_path_with_override(&exe_dir, None),
+            exe_dir.join("apollo.onnx")
+        );
+        let custom_runtime = PathBuf::from("custom").join("runtime.dll");
+        assert_eq!(
+            runtime_path_with_override(&exe_dir, Some(&custom_runtime)),
+            custom_runtime
+        );
+        assert_eq!(
+            runtime_path_with_override(&exe_dir, None),
+            exe_dir.join(runtime_library_name())
+        );
     }
 
     #[cfg(any(windows, unix))]
@@ -1743,30 +1807,25 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
 
         let sink = Arc::new(CollectSink::default());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         service
             .start_batch_with_opener(
                 vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
-                Arc::new(SlowOpener {
-                    delay: Duration::from_millis(900),
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
                 }),
                 sink.clone(),
             )
             .expect("batch starts");
-        wait_for("first batch progress event", || {
-            sink.events()
-                .iter()
-                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchProgress { .. }))
-        });
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
         // A panic would mark recovery stale here. Force that state while
         // the batch runs, then read the app state. Recovery must not run
-        // beside the live batch.
+        // beside the live batch. The batch stays held until the release
+        // below, so no clock decides this test.
         service.recovery_gate.mark_stale();
-        let started = Instant::now();
         let during = service.ensure_recovery();
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "state read must not wait for a second recovery"
-        );
         assert_eq!(
             during.expect_err("recovery waits for the batch").code,
             ErrorCode::Internal
@@ -1779,6 +1838,7 @@ mod tests {
         let state = service.get_app_state().expect("state reads during batch");
         assert!(state.recovery_pending);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+        release.store(true, Ordering::SeqCst);
 
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         wait_for("batch slot cleared", || {
@@ -1817,15 +1877,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("recovery seam is held");
 
-        let started = Instant::now();
+        // Recovery stays held on its channel. This read returns only
+        // because it never waits for recovery.
         let view = service
             .get_settings()
             .expect("settings read during recovery");
         assert_eq!(view.output_format, OutputFormatView::Flac);
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "settings must not wait for recovery"
-        );
         let _ = release_tx.send(());
         recovery_thread
             .join()
@@ -1835,7 +1892,7 @@ mod tests {
 
     #[test]
     fn message_progress_bypasses_the_rate_limit() {
-        let hub = EventHub::new(3, RunKind::Batch);
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         hub.emit(

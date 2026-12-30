@@ -593,7 +593,7 @@ mod tests {
             let _ = done_tx.send(value);
         });
         let value = done_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(20))
             .expect("get_settings answers while recovery is held");
         assert_eq!(value["outputFormat"], "flac");
         let _ = release_tx.send(());
