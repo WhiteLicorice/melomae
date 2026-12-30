@@ -36,6 +36,8 @@ license review is a separate MVP task. Gate `pnpm verify` at `eeade99` (rebased 
 exit 0 — board 122 records, tasks unittest 12 passed, Vitest 1 passed, cargo test 291 passed / 5
 ignored (35 suites), pytest 45 passed.
 
+**Correction (ticket 54, lane N, 2026-12-31).** The Rust engine CUDA RTF 0.5785 and peak VRAM 5124 MiB quoted above keep no log. The 6 s CLI RTF 0.883 came from a debug era run. Release numbers now stand in their place. Measured on an NVIDIA GeForce RTX 3060 Laptop GPU at compute capability 8.6 with driver 621.47. The release test binary printed GPU against CPU max abs 4.910529e-4 and 5.491078e-4 with RMSE 5.707183e-5 and 5.674876e-5. It printed GPU against golden max abs 5.943924e-4 and 6.750226e-4 with RMSE 6.199955e-5 and 6.015545e-5. All values meet SRS §12.1. The release CLI with `--device gpu` gave median RTF 0.5183 on the 6 s fixture (walls 3.406 s cold, 3.110 s, 2.938 s). It gave median RTF 0.2805 on the four-minute file (walls 67.266 s, 67.328 s, 67.359 s). The chooser picked chunk 6 s in each run. Logs are in `.claygo/rep/N/measure-raw.log` and `.claygo/rep/N/measure-state.jsonl` and `.claygo/rep/N/window-a-terminal.log` and `.claygo/rep/N/step1a-terminal.log`. Binaries sit in `.claygo/rep/N/bin/`.
+
 ## Goal
 
 Use a GPU when one works, and fall back to CPU automatically when it does not.
