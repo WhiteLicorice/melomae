@@ -4,7 +4,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 
 **Version rule.** Every version in this document was current on 2026-09-24. Confirm the current version from its primary registry before you install it. Record the version you install in the task `Outcome`.
 
-**Apollo source.** The owner's clone is `C:\Lab\Apollo`. It is read-only. Do not write to it. When you run Python from it, set `PYTHONDONTWRITEBYTECODE=1`.
+**Apollo source.** The owner's clone at `C:\Lab\Apollo` is gone. The owner deleted it on 2026-12-31. No tool uses that folder. The committed `tools/parity/golden.wav` stays the reference. It came from the stock `inference.py` at upstream commit `e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6` (`tools/export/vendor/PROVENANCE.md`).
 
 ## §A — Shell
 
@@ -107,7 +107,7 @@ Ticket 18 adds `pnpm bindings:check`.
 
 ## §K — Evidence and baselines
 
-Measured on 2026-09-24 on the owner's machine. All runs used `C:\Lab\Apollo\asserts\input_wav.wav`, which is stereo, 44.1 kHz, and 6 s long, with SHA-256 `3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771`. The runs computed in memory and wrote no files.
+Measured on 2026-09-24 on the owner's machine. All runs used the 6 s input then at `C:\Lab\Apollo\asserts\input_wav.wav`. The copy now stands in the repository as `tools/parity/input_wav.wav`. It is stereo, 44.1 kHz, and 6 s long, with SHA-256 `3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771`. The runs computed in memory and wrote no files.
 
 | Item | Value |
 |---|---|
