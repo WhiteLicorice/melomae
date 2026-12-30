@@ -1038,3 +1038,80 @@ fn triage_scan_reports_a_dangling_link_and_keeps_its_row() {
         "the row at the dangling link stays"
     );
 }
+
+// --- Fix round 2 (review R8): a root that goes away during the scan, and the 8.3 short name ---
+
+/// The 8.3 short name of `path`, from `GetShortPathNameW`.
+///
+/// The test cannot run on a volume with 8.3 names turned off. That case stops the test with a
+/// message that says so, instead of passing in silence.
+#[cfg(windows)]
+fn short_name_form(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetShortPathNameW(path: *const u16, buffer: *mut u16, buffer_len: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buffer = vec![0u16; 1024];
+    let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+    assert!(
+        len > 0 && (len as usize) < buffer.len(),
+        "cannot run here: GetShortPathNameW gave no short name for {}",
+        path.display()
+    );
+    buffer.truncate(len as usize);
+    let short = PathBuf::from(String::from_utf16(&buffer).expect("the short name is valid UTF-16"));
+    assert_ne!(
+        short,
+        path,
+        "cannot run here: this volume gave no 8.3 short name for {} (8.3 names may be off)",
+        path.display()
+    );
+    assert!(
+        short.to_string_lossy().contains('~'),
+        "the short name form must hold a tilde: {}",
+        short.display()
+    );
+    short
+}
+
+/// A root spelled with its 8.3 short name is the same folder as the long name.
+///
+/// The first scan stores one row under the long name. The second scan uses the short root. It
+/// must find the row unchanged, decode nothing, and leave exactly one row.
+#[cfg(windows)]
+#[test]
+fn triage_scan_treats_a_short_name_root_as_the_same_folder() {
+    let dir = TempDir::new("melomae-triage-shortname");
+    write_fixture(&dir, "long folder name/song.wav", 44_100, 0.4);
+    let long_root = dir.join("long folder name");
+    let short_root = short_name_form(&long_root);
+
+    let db = TempDb::new("shortname");
+    let store = Store::open(db.path()).unwrap();
+    let first = scan_roots(&store, std::slice::from_ref(&long_root)).expect("the first scan");
+    assert_eq!(first.scanned, 1);
+
+    let second = scan_roots(&store, &[short_root]).expect("the second scan");
+    assert_eq!(
+        second.scanned, 0,
+        "the short-name root must not decode again"
+    );
+    assert_eq!(
+        second.skipped, 1,
+        "the file is unchanged under the short root"
+    );
+    assert_eq!(second.removed, 0);
+    let rows = store.triage_items().unwrap();
+    assert_eq!(rows.len(), 1, "one file holds exactly one row: {rows:?}");
+    assert_eq!(
+        rows[0].path,
+        long_root.join("song.wav").to_string_lossy().into_owned()
+    );
+}

@@ -526,6 +526,25 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the triage results for `paths` in one transaction.
+    ///
+    /// One transaction holds the whole batch. A failure on any path fails the batch and leaves
+    /// every row in place. A path with no row is not an error. An empty list does nothing.
+    pub fn delete_triage_items(&self, paths: &[String]) -> Result<(), StoreError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        {
+            let mut statement = transaction.prepare("DELETE FROM triage_items WHERE path = ?1")?;
+            for path in paths {
+                statement.execute([path.as_str()])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// Appends one history row and returns its id.
     pub fn insert_history(&self, row: &HistoryRow) -> Result<i64, StoreError> {
         self.connection.execute(
@@ -899,6 +918,72 @@ mod tests {
         store.upsert_triage_item(&resized).unwrap();
         assert_eq!(store.triage_item("/music/a.mp3").unwrap(), Some(resized));
         assert_eq!(store.triage_item("/music/missing.mp3").unwrap(), None);
+    }
+
+    #[test]
+    fn delete_triage_items_removes_every_row_or_none() {
+        let db = TempDb::new("batchdelete");
+        let store = Store::open(db.path()).unwrap();
+        let make_item = |path: &str| TriageItem {
+            path: path.to_string(),
+            size_bytes: 10,
+            modified_at: 1_700_000_000,
+            container: Some("MP3".to_string()),
+            codec: Some("mp3".to_string()),
+            bitrate_kbps: Some(128),
+            sample_rate_hz: Some(44_100),
+            bit_depth: None,
+            duration_seconds: Some(10.0),
+            spectral_cutoff_hz: Some(16_000.0),
+            verdict: Verdict::Restore,
+            reason: None,
+            scanned_at: 1_700_000_100,
+        };
+        let paths: Vec<String> = ["/music/a.mp3", "/music/b.mp3", "/music/c.mp3"]
+            .iter()
+            .map(|path| path.to_string())
+            .collect();
+        for path in &paths {
+            store.upsert_triage_item(&make_item(path)).unwrap();
+        }
+
+        store
+            .delete_triage_items(&[])
+            .expect("an empty batch is not an error");
+
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_middle_delete BEFORE DELETE ON triage_items \
+                 WHEN OLD.path = '/music/b.mp3' \
+                 BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+            )
+            .unwrap();
+        assert!(
+            store.delete_triage_items(&paths).is_err(),
+            "a failure in the middle fails the batch"
+        );
+        for path in &paths {
+            assert!(
+                store.triage_item(path).unwrap().is_some(),
+                "the failed batch leaves {path} in place"
+            );
+        }
+
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_middle_delete;")
+            .unwrap();
+        store.delete_triage_items(&paths).unwrap();
+        for path in &paths {
+            assert!(
+                store.triage_item(path).unwrap().is_none(),
+                "the batch removes {path}"
+            );
+        }
+        store
+            .delete_triage_items(&paths)
+            .expect("a batch of absent paths is not an error");
     }
 }
 
