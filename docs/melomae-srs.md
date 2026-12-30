@@ -43,7 +43,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
    - `unreadable`: the file does not decode. The verdict shows the reason.
 4. Measured fixtures set the thresholds. Task 16 records them. The verdicts are estimates, and the app says so.
 5. The triage screen selects `restore`, `suspect-lossless`, and `low-benefit` files by default. The verdict is an estimate, so the user decides whether a `low-benefit` file gains from restore. Restore would only add generated content to audio that lost nothing, so `lossless` files start cleared. The user can select or clear any file.
-6. Triage runs offline. A rescan reads only the files whose size or modification time changed.
+6. Triage runs offline. A rescan reads only the files whose size or modification time changed. A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change.
 7. Triage never changes an input file.
 
 ## §5 — Metadata preservation
@@ -86,7 +86,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC and Opus.
 6. The provenance value is one line of space-separated `key=value` pairs: `melomae` (the app version), `model` (`apollo`, or `none` when restore is off), `sha256` (the model checkpoint hash), `device`, `chunk` (chunk, overlap, and pad seconds, as `20/1/1`), and `date` (UTC, ISO 8601).
 7. Provenance never replaces or edits another field. When the source already has `MELOMAE_PROVENANCE` values from earlier restores, Melomae keeps them and adds the new value.
-8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result.
+8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
 
 ## §9 — Batch jobs
 
@@ -151,6 +151,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 12. **The CUDA download terms.** The owner ruled on 2026-12-30 to build the download by Decision 2 of task 38. Decision 3 follows from Decision 2. Decision 1 stays open in task 66.
     - The app downloads each component from its original source. It downloads the NVIDIA archives from `developer.download.nvidia.com`. The CUDA manifest is `redistrib_12.9.1.json` (release date 2025-06-05). The cuDNN manifest is `redistrib_9.27.0.json` (release date 2026-09-29). The app uses the `cuda12` cuDNN variant. It matches the CUDA 12 build of ONNX Runtime 1.31.1.
     - The app downloads the ONNX Runtime GPU build `microsoft.ml.onnxruntime.gpu.windows.1.31.1.nupkg` from Microsoft's `onnxruntime-cuda-12` Azure Artifacts feed. Task 62 records that the Microsoft GitHub repository returned 404. A check on 2026-12-30 returned 200 for the repository and for the `v1.31.1` `gpu_cuda12` asset. The pin stays on the Azure feed. That feed is the source that `tools/fetch_cuda.py` pins, with the same SHA-256. Task 63 proved that its provider imports the CUDA 12 libraries.
+    - The Linux download plan stays open in B-071. The current Linux route is a folder that the developer supplies.
     - Melomae does not host or mirror any NVIDIA file.
     - Before the first download, the app shows one screen. The screen names each NVIDIA agreement and links to it. The user accepts or declines. The app records the choice. It does not ask again. On decline, the app downloads nothing. The job runs on the CPU.
     - Melomae does not distribute the NVIDIA files. `THIRD_PARTY_NOTICES.md` does not list them. §11.6 covers bundled components only. The attribution screen (task 25) names each downloaded NVIDIA component. It links its agreement. It shows them only when the user accepted the download.
