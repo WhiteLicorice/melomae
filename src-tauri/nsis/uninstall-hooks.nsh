@@ -22,8 +22,6 @@
 ; holds our own files, so removal through it is correct.
 
 Var MelomaeKeepFiles
-Var MelomaeWorkDepth
-Var MelomaeRmdirDepth
 Var MelomaeLowerOut
 
 Function un.MelomaeLower
@@ -121,46 +119,38 @@ FunctionEnd
 
 Function un.MelomaeDeleteTree
   ; $R0 holds the exact folder. The caller checked it is no link.
-  StrCpy $MelomaeWorkDepth "0"
-  StrCpy $MelomaeRmdirDepth "0"
-  Push $R0
-  IntOp $MelomaeWorkDepth $MelomaeWorkDepth + 1
-  ${While} $MelomaeWorkDepth > 0
-    Pop $R0
-    IntOp $MelomaeWorkDepth $MelomaeWorkDepth - 1
-    ClearErrors
-    FindFirst $R1 $R2 "$R0\*.*"
-    ${IfNot} ${Errors}
-      ${Do}
-        ${If} $R2 != "."
-        ${AndIf} $R2 != ".."
-          System::Call 'kernel32::GetFileAttributesW(w "$R0\$R2") i .r3'
-          ${If} $R3 <> -1
-            IntOp $R4 $R3 & 1024
-            ${If} $R4 = 0
-              IntOp $R4 $R3 & 16
-              ${If} $R4 <> 0
-                Push "$R0\$R2"
-                IntOp $MelomaeWorkDepth $MelomaeWorkDepth + 1
-              ${Else}
-                Delete "$R0\$R2"
-              ${EndIf}
+  ; Recursion deletes children before their folder. The path and
+  ; the find handle stay on the stack across each recursive call.
+  ClearErrors
+  FindFirst $R1 $R2 "$R0\*.*"
+  ${IfNot} ${Errors}
+    ${Do}
+      ${If} $R2 != "."
+      ${AndIf} $R2 != ".."
+        System::Call 'kernel32::GetFileAttributesW(w "$R0\$R2") i .r3'
+        ${If} $3 <> -1
+          IntOp $4 $3 & 1024
+          ${If} $4 = 0
+            IntOp $4 $3 & 16
+            ${If} $4 <> 0
+              Push $R0
+              Push $R1
+              StrCpy $R0 "$R0\$R2"
+              Call un.MelomaeDeleteTree
+              Pop $R1
+              Pop $R0
+            ${Else}
+              Delete "$R0\$R2"
             ${EndIf}
           ${EndIf}
         ${EndIf}
-        ClearErrors
-        FindNext $R1 $R2
-      ${LoopUntil} ${Errors}
-      FindClose $R1
-    ${EndIf}
-    Push $R0
-    IntOp $MelomaeRmdirDepth $MelomaeRmdirDepth + 1
-  ${EndWhile}
-  ${While} $MelomaeRmdirDepth > 0
-    Pop $R0
-    IntOp $MelomaeRmdirDepth $MelomaeRmdirDepth - 1
-    RMDir "$R0"
-  ${EndWhile}
+      ${EndIf}
+      ClearErrors
+      FindNext $R1 $R2
+    ${LoopUntil} ${Errors}
+    FindClose $R1
+  ${EndIf}
+  RMDir "$R0"
 FunctionEnd
 
 !macro MelomaeRemoveExactFolder path
