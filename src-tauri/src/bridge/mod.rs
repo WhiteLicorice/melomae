@@ -1693,6 +1693,166 @@ mod tests {
     }
 
     #[test]
+    fn output_folder_save_refuses_a_bad_folder_and_keeps_the_last_good_value() {
+        let work = TempWorkspace::new("outfolder-save-bad");
+        let service = service_in(&work);
+        let good = work.dir("good");
+        let good_text = good.to_string_lossy().into_owned();
+        let patch = serde_json::json!({ "output_folder": good_text.clone() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("the good folder saves");
+        assert_eq!(
+            service.get_settings().expect("settings read").output_folder,
+            Some(good_text.clone())
+        );
+
+        let missing = work.root.join("missing");
+        let missing_text = missing.to_string_lossy().into_owned();
+        let patch = serde_json::json!({
+            "output_folder": missing_text.clone(),
+            "device": "cpu",
+        });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("a missing folder refuses the save");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("does not exist"), "{}", error.detail);
+        assert!(error.detail.contains(&missing_text), "{}", error.detail);
+        let settings = service.get_settings().expect("settings read");
+        assert_eq!(settings.output_folder, Some(good_text));
+        assert_eq!(
+            settings.device,
+            DeviceSetting::Auto,
+            "no key of the refused patch is written"
+        );
+
+        let file = work.root.join("a-file.txt");
+        fs::write(&file, b"x").expect("write file");
+        let patch = serde_json::json!({ "output_folder": file.to_string_lossy() });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("a file path refuses the save");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("not a folder"), "{}", error.detail);
+        assert_eq!(
+            service.get_settings().expect("settings read").output_folder,
+            Some(good.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn output_folder_save_still_clears_with_an_empty_value() {
+        let work = TempWorkspace::new("outfolder-save-clear");
+        let service = service_in(&work);
+        set_output_folder(&service, &work.dir("out"));
+        let patch = serde_json::json!({ "output_folder": "" });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("an empty value clears");
+        assert_eq!(
+            service.get_settings().expect("settings read").output_folder,
+            None
+        );
+    }
+
+    #[test]
+    fn output_folder_status_reads_the_stored_folder_without_a_save() {
+        let work = TempWorkspace::new("outfolder-status");
+        let service = service_in(&work);
+        assert_eq!(
+            service.output_folder_status().expect("status answers"),
+            None,
+            "no stored folder reads as null"
+        );
+        let folder = work.dir("out");
+        set_output_folder(&service, &folder);
+        let view = service
+            .output_folder_status()
+            .expect("status answers")
+            .expect("a stored folder has a status");
+        assert!(view.ok, "{}", view.message);
+        assert_eq!(view.path, folder.to_string_lossy());
+
+        fs::remove_dir_all(&folder).expect("delete the stored folder");
+        let view = service
+            .output_folder_status()
+            .expect("status answers after the delete")
+            .expect("a stored folder has a status");
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::Missing));
+        assert!(view.message.contains("does not exist"), "{}", view.message);
+    }
+
+    #[test]
+    fn output_folder_status_names_a_stored_text_that_is_no_path() {
+        let work = TempWorkspace::new("outfolder-status-bad-text");
+        let service = service_in(&work);
+        service
+            .store_retry(|store| store.set_setting("output_folder", "relative/out"))
+            .expect("seed stored text");
+        let view = service
+            .output_folder_status()
+            .expect("status answers typed")
+            .expect("a stored text has a status");
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::Missing));
+        assert_eq!(view.path, "relative/out");
+        assert!(
+            view.message.contains("not a valid folder path"),
+            "{}",
+            view.message
+        );
+    }
+
+    #[test]
+    fn output_folder_first_run_save_uses_the_same_check() {
+        let work = TempWorkspace::new("outfolder-first-run");
+        let service = service_in(&work);
+        let missing = work.root.join("missing");
+        let patch = serde_json::json!({ "output_folder": missing.to_string_lossy() });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("the first run refuses a missing folder too");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert_eq!(
+            service.get_settings().expect("settings read").output_folder,
+            None
+        );
+        let folder = work.dir("out");
+        set_output_folder(&service, &folder);
+        let view = service
+            .complete_setup_step(SetupStep::OutputFolder)
+            .expect("the step completes after a good save");
+        assert!(view.completed_steps.contains(&SetupStep::OutputFolder));
+    }
+
+    #[test]
+    fn batch_start_refuses_a_folder_that_went_away_and_creates_no_job() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("batch-folder-gone");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        fs::remove_dir_all(&output_dir).expect("delete the stored folder");
+        let mut item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let error = service
+            .start_batch(vec![item], Arc::new(CollectSink::default()))
+            .expect_err("the batch start refuses the gone folder");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("does not exist"), "{}", error.detail);
+        assert!(
+            error.detail.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.detail
+        );
+        assert_eq!(
+            service.list_jobs().expect("jobs list").len(),
+            0,
+            "no job may be created"
+        );
+    }
+
+    #[test]
     fn output_folder_checks_at_the_same_time_do_not_disturb_each_other() {
         let work = TempWorkspace::new("outfolder-concurrent");
         let folder = work.dir("out");

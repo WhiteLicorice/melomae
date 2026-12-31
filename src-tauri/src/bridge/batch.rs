@@ -18,8 +18,8 @@ use super::types::{
     PipelineEventView, PlannedView, RetryAck, RunKind,
 };
 use super::{
-    display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
-    ClaimKind, EventSink, RunningBatch,
+    check_output_folder, display_path, parse_bridge_path, spawn_named, worker_failed_error,
+    BatchKind, BridgeService, ClaimKind, EventSink, RunningBatch,
 };
 
 /// The most batch items one start or preview accepts. A real music
@@ -171,7 +171,17 @@ impl BridgeService {
     fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
         let settings = self.get_settings()?;
         let output_root = match &settings.output_folder {
-            Some(text) => parse_bridge_path(text)?,
+            Some(text) => {
+                let path = parse_bridge_path(text)?;
+                if require_output {
+                    let view = check_output_folder(&path);
+                    if !view.ok {
+                        let reason = view.reason.expect("a failed check carries its reason");
+                        return Err(CommandError::new(reason.error_code(), view.message));
+                    }
+                }
+                path
+            }
             None => {
                 if require_output {
                     return Err(CommandError::new(

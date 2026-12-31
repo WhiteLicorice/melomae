@@ -151,6 +151,16 @@ async fn validate_output_folder(
     blocking(move || service.validate_output_folder(&path)).await
 }
 
+/// Check the stored output folder again. Null means no folder is
+/// stored. The page reads this at launch, with no new save.
+#[tauri::command]
+async fn get_output_folder_status(
+    state: State<'_, AppBridge>,
+) -> Result<Option<OutputFolderView>, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.output_folder_status()).await
+}
+
 /// Start a triage scan on a worker thread. Progress arrives on the Channel.
 #[tauri::command]
 async fn start_scan(
@@ -501,6 +511,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             get_settings,
             set_settings,
             validate_output_folder,
+            get_output_folder_status,
             start_scan,
             cancel_scan,
             attach_scan,
