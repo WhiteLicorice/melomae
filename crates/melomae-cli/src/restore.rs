@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use clap::{Args, ValueEnum};
 use melomae_core::decode::{decode_file_with_sha256_cancel, AudioBuffer};
-use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
+use melomae_core::encode::{encode_with_bitrate, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape, MAX_CHUNK_SECONDS,
     MIN_CHUNK_SECONDS,
@@ -41,7 +41,12 @@ pub enum Format {
     Flac,
     /// WAV, 32-bit float, 44.1 kHz.
     Wav,
-    /// Opus in Ogg, 48 kHz, 256 kb/s VBR.
+    /// MP3, 44.1 kHz constant bitrate.
+    Mp3,
+    /// Ogg Vorbis, 44.1 kHz variable bitrate.
+    #[value(alias = "vorbis")]
+    Ogg,
+    /// Opus in Ogg, 48 kHz variable bitrate.
     Opus,
 }
 
@@ -51,16 +56,53 @@ impl Format {
         match self {
             Self::Flac => EncodeFormat::Flac,
             Self::Wav => EncodeFormat::Wav,
+            Self::Mp3 => EncodeFormat::Mp3,
+            Self::Ogg => EncodeFormat::Vorbis,
             Self::Opus => EncodeFormat::Opus,
         }
     }
 
     /// The lower-case name for a message.
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Flac => "flac",
             Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Ogg => "ogg",
             Self::Opus => "opus",
+        }
+    }
+}
+
+/// The bitrate choice of a lossy output (SRS §7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum BitrateChoice {
+    /// 128 kb/s (about 128 kb/s for variable-bitrate Ogg Vorbis).
+    #[value(name = "128")]
+    Kbps128,
+    /// 192 kb/s (about 192 kb/s for variable-bitrate Ogg Vorbis).
+    #[value(name = "192")]
+    Kbps192,
+    /// 256 kb/s (about 256 kb/s for variable-bitrate Ogg Vorbis).
+    #[value(name = "256")]
+    Kbps256,
+    /// 320 kb/s (about 320 kb/s for variable-bitrate Ogg Vorbis).
+    #[value(name = "320")]
+    Kbps320,
+    /// 500 kb/s. Ogg Vorbis only, about 500 kb/s.
+    #[value(name = "500")]
+    Kbps500,
+}
+
+impl BitrateChoice {
+    /// The core bitrate choice.
+    pub(crate) fn as_core(self) -> melomae_core::encode::Bitrate {
+        match self {
+            Self::Kbps128 => melomae_core::encode::Bitrate::Kbps128,
+            Self::Kbps192 => melomae_core::encode::Bitrate::Kbps192,
+            Self::Kbps256 => melomae_core::encode::Bitrate::Kbps256,
+            Self::Kbps320 => melomae_core::encode::Bitrate::Kbps320,
+            Self::Kbps500 => melomae_core::encode::Bitrate::Kbps500,
         }
     }
 }
@@ -110,6 +152,11 @@ pub struct RestoreArgs {
     /// The output format.
     #[arg(long, value_enum, default_value = "flac")]
     pub format: Format,
+    /// The bitrate in kb/s for MP3, Ogg Vorbis, or Opus. Defaults to 320 for MP3 and Ogg, and to
+    /// 256 for Opus. Ogg Vorbis is variable bitrate, so its choices are about 128, 192, 256, 320,
+    /// or 500 kb/s.
+    #[arg(long, value_enum, value_name = "KBPS")]
+    pub bitrate: Option<BitrateChoice>,
     /// The execution device.
     #[arg(long, value_enum, default_value = "auto")]
     pub device: Device,
@@ -125,6 +172,18 @@ pub struct RestoreArgs {
     /// `libonnxruntime.so` on Linux, beside the executable.
     #[arg(long, value_name = "PATH")]
     pub onnxruntime: Option<PathBuf>,
+}
+
+impl RestoreArgs {
+    /// Resolve the bitrate choice for the output format.
+    ///
+    /// `None` selects the format default: 320 kb/s for MP3 and Ogg Vorbis, and 256 kb/s for Opus.
+    /// FLAC and WAV refuse a choice. MP3 and Opus refuse 500 kb/s with a clear text.
+    pub(crate) fn resolve_bitrate(&self) -> Result<Option<melomae_core::encode::Bitrate>, String> {
+        self.format
+            .as_encode()
+            .resolve_bitrate(self.bitrate.map(BitrateChoice::as_core))
+    }
 }
 
 /// The one cancel flag of the process. The ctrl-c handler sets it, and the engine stops
@@ -183,6 +242,9 @@ enum Failure {
 fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     // Install the handler first, so a cancel is honored during the decode and the model load too.
     install_cancel_handler().map_err(Failure::Message)?;
+
+    // Reject a bitrate the format does not take before any input is read or the model is loaded.
+    let bitrate = args.resolve_bitrate().map_err(Failure::Message)?;
 
     // Reject an output the CLI must not write before any input is read or model is loaded.
     preflight_output(&args.input, &args.output).map_err(Failure::Message)?;
@@ -334,10 +396,11 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         RestoreOutcome::Complete(restored) => AudioBuffer::new(audio.sample_rate(), restored),
     };
 
-    let (result, unsupported) = encode(
+    let (result, unsupported) = encode_with_bitrate(
         &restored,
         &args.output,
         args.format.as_encode(),
+        bitrate,
         Some(&tags),
         Some(&CANCELLED),
     )

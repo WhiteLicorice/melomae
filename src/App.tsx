@@ -127,6 +127,7 @@ function AppContent() {
       <FirstRunScreen
         initialStep={initialStep}
         initialOutputFolder={appState.settings.outputFolder ?? ""}
+        initialOutputFormat={appState.settings.outputFormat}
         initialBenchmark={setup?.benchmark ?? null}
         completeStep={completeSetupStep}
         validateOutputFolder={(path) => commands.validateOutputFolder(path)}

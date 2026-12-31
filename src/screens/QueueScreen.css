@@ -246,8 +246,8 @@
 
 .queue-row {
   display: grid;
-  grid-template-columns: minmax(110px, 1fr) 104px 164px 140px 216px;
-  grid-template-areas: "name status device verdict actions";
+  grid-template-columns: minmax(110px, 1fr) 104px 164px 140px 60px 216px;
+  grid-template-areas: "name status device verdict format actions";
   grid-template-rows: auto;
   align-items: center;
   column-gap: var(--space-xs);
@@ -261,9 +261,9 @@
 
 .queue-row-multiline {
   grid-template-areas:
-    "name status device verdict actions"
-    "message message message message message"
-    "details details details details details";
+    "name status device verdict format actions"
+    "message message message message message message"
+    "details details details details details details";
   grid-template-rows: auto auto auto;
 }
 
@@ -317,6 +317,11 @@
 
 .queue-row-col-verdict {
   grid-area: verdict;
+}
+
+.queue-row-col-format {
+  grid-area: format;
+  white-space: nowrap;
 }
 
 .queue-verdict-chip {
@@ -400,6 +405,15 @@
   .queue-chip-group {
     order: 3;
     flex: 1 0 100%;
+  }
+}
+
+@media (forced-colors: active) {
+  .queue-filter-chip-active {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
   }
 }
 

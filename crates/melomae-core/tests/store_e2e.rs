@@ -63,6 +63,7 @@ fn e2e_store_persists_a_job_settings_and_history_across_a_reopen() {
         recorded_at: 1_700_000_000,
         restore_ran: Some(true),
         device: Some(HistoryDevice::Cpu),
+        bitrate_kbps: None,
     };
 
     let job_id;

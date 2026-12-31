@@ -524,7 +524,7 @@ async function measureSettingsHitAreas(browser, measurements) {
     }
     const undersized = items.filter((c) => c.height < 43.5);
     const boxControls = items.filter((c) =>
-      ["setting-output-folder", "Save folder", "FLAC", "WAV", "Opus", "Auto", "CPU", "GPU"].includes(
+      ["setting-output-folder", "Save folder", "FLAC", "MP3", "Ogg", "Opus", "WAV", "Auto", "CPU", "GPU"].includes(
         c.label,
       ),
     );
@@ -615,6 +615,8 @@ async function captureSuite(browser, themeLabel, measurements) {
         return {
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
+          documentScrollHeight: document.documentElement.scrollHeight,
+          documentClientHeight: document.documentElement.clientHeight,
           mainScrollHeight: main ? main.scrollHeight : null,
           mainClientHeight: main ? main.clientHeight : null,
           hasVerticalScroll: main ? main.scrollHeight > main.clientHeight : false,
@@ -626,6 +628,11 @@ async function captureSuite(browser, themeLabel, measurements) {
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
           `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      if (layout.documentScrollHeight > layout.documentClientHeight) {
+        throw new Error(
+          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight}`,
         );
       }
       if (route === "Settings" && size.name === "1100x720" && layout.hasVerticalScroll) {
@@ -726,6 +733,24 @@ async function startSession() {
   });
 }
 
+async function markSetupComplete(browser) {
+  await browser.waitUntil(
+    async () =>
+      browser.execute(() => typeof window.__TAURI_INTERNALS__?.invoke === "function"),
+    { timeout: 15000, timeoutMsg: "Tauri invoke did not initialize" },
+  );
+  await browser.execute(async () => {
+    for (const step of ["caveat", "outputFolder", "benchmark"]) {
+      await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
+    }
+  });
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000, timeoutMsg: "Primary nav did not render four destinations" },
+  );
+}
+
 async function run() {
   assertE2eBinary(APP_BINARY);
 
@@ -777,11 +802,7 @@ async function run() {
 
     const e2eDbPath = join(E2E_DATA_DIR, "melomae.db");
     await waitForFile(e2eDbPath);
-
-    await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000, timeoutMsg: "Primary nav did not render four destinations" },
-    );
+    await markSetupComplete(browser);
 
     // 1. Measure text alignment of "Melomae" vs each rail item.
     await browser.setWindowSize(1100, 720);
@@ -954,10 +975,10 @@ async function run() {
         async () =>
           (
             await browser.$$(
-              "//header//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
+              "//div[@id='setting-output-format']/ancestor::div[contains(@class,'setting-row')][1]//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
             )
           ).length > 0,
-        { timeout: 10000, timeoutMsg: "Settings did not show Saved status in header after change" },
+        { timeout: 10000, timeoutMsg: "Settings did not show Saved status in the format row after change" },
       );
 
       await browser.deleteSession();
@@ -998,6 +1019,45 @@ async function run() {
         );
       }
     }
+
+    // 9. Settings document height and width on every format and size.
+    const settingsFormatScroll = [];
+    for (const format of ["FLAC", "MP3", "Ogg", "Opus", "WAV"]) {
+      const radio = await browser.$(
+        `//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='${format}']`,
+      );
+      await radio.click();
+      await browser.waitUntil(
+        async () => (await radio.getAttribute("aria-checked")) === "true",
+        { timeout: 5000, timeoutMsg: `Settings did not select ${format}` },
+      );
+      await sleep(180);
+      for (const size of SIZES) {
+        await browser.setWindowSize(size.width, size.height);
+        await sleep(180);
+        const layout = await browser.execute(() => {
+          const doc = document.documentElement;
+          return {
+            scrollHeight: doc.scrollHeight,
+            clientHeight: doc.clientHeight,
+            scrollWidth: doc.scrollWidth,
+            clientWidth: doc.clientWidth,
+          };
+        });
+        settingsFormatScroll.push({ format, size: size.name, ...layout });
+        if (layout.scrollHeight > layout.clientHeight) {
+          throw new Error(
+            `Document scrolls on Settings ${format} (${size.name}): scrollHeight=${layout.scrollHeight} > clientHeight=${layout.clientHeight}`,
+          );
+        }
+        if (layout.scrollWidth > layout.clientWidth) {
+          throw new Error(
+            `Horizontal overflow on Settings ${format} (${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+          );
+        }
+      }
+    }
+    measurements.settingsFormatScroll = settingsFormatScroll;
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {

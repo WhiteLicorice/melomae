@@ -3,6 +3,7 @@ import { useRef, type KeyboardEvent } from "react";
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
+  ariaLabel?: string;
   disabled?: boolean;
 }
 
@@ -116,6 +117,7 @@ export function SegmentedControl<T extends string>({
             }}
             type="button"
             role="radio"
+            aria-label={option.ariaLabel}
             aria-checked={selected}
             disabled={optionDisabled}
             aria-disabled={busy && !optionDisabled ? "true" : undefined}

@@ -57,7 +57,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 4. Melomae copies every embedded picture with its picture type and description. A front cover stays a front cover.
 5. Melomae never drops a field silently. When the target format can't hold a field, the job report lists it.
 6. Melomae uses no online metadata service. It does not add, correct, or look up tags.
-7. FLAC and Opus outputs use Vorbis comments. WAV output uses ID3.
+7. FLAC, Ogg Vorbis, and Opus outputs use Vorbis comments. WAV and MP3 outputs use ID3v2.4.
 
 ## §6 — Restore
 
@@ -76,9 +76,12 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 
 1. FLAC, 24-bit, 44.1 kHz. This is the default.
 2. WAV, 32-bit float, 44.1 kHz.
-3. Opus in Ogg, 48 kHz, 256 kb/s VBR.
-4. For an integer format, samples outside ±1.0 are clamped. The job reports how many samples were clamped.
-5. Melomae writes each output to a temporary file first. It moves the file into place only when the file is complete.
+3. MP3, 44.1 kHz, constant bitrate, with the LAME Xing/Info tag for exact length. Joint stereo for stereo and mono for mono.
+4. Ogg Vorbis, 44.1 kHz, variable bitrate.
+5. Opus in Ogg, 48 kHz, variable bitrate.
+6. MP3 and Opus take 128, 192, 256, and 320 kb/s. Ogg Vorbis is variable bitrate and takes quality presets of about 128, 192, 256, 320, and 500 kb/s. FLAC and WAV have no bitrate choice. The defaults are 320 kb/s for MP3 and Ogg Vorbis, and 256 kb/s for Opus. Melomae remembers the choice of each lossy format. A job keeps the format and bitrate that it started with through a stop, resume, or retry.
+7. For an integer format (FLAC and MP3), samples outside ±1.0 are clamped. The job reports how many samples were clamped. WAV, Ogg Vorbis, and Opus store floating-point samples and keep their range.
+8. Melomae writes each output to a temporary file first. It moves the file into place only when the file is complete.
 
 ## §8 — Output layout and provenance
 
@@ -86,7 +89,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 2. The output keeps the input file name. Only the extension changes to match the output format.
 3. When an output already exists, Melomae skips the file. The job report says so.
 4. Melomae never writes to, moves, or deletes an input file.
-5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC and Opus.
+5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and MP3 and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC, Ogg Vorbis, and Opus.
 6. The provenance value is one line of space-separated `key=value` pairs: `melomae` (the app version), `model` (`apollo`, or `none` when restore is off), `sha256` (the model checkpoint hash), `device`, `chunk` (chunk, overlap, and pad seconds, as `20/1/1`), and `date` (UTC, ISO 8601).
 7. Provenance never replaces or edits another field. When the source already has `MELOMAE_PROVENANCE` values from earlier restores, Melomae keeps them and adds the new value.
 8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.

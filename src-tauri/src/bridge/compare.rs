@@ -1889,6 +1889,9 @@ impl BridgeService {
         let patch = SettingsPatch {
             output_folder: None,
             output_format: None,
+            mp3_bitrate: None,
+            ogg_bitrate: None,
+            opus_bitrate: None,
             restore_default: None,
             device: None,
             volume_matching: Some(on),
@@ -2241,6 +2244,7 @@ pub(crate) mod test_support {
                     } else {
                         None
                     },
+                    bitrate_kbps: None,
                 };
                 store.finish_job(id, Some(&row), JobState::Done, None, None)?;
                 Ok(id)
@@ -2551,6 +2555,7 @@ mod tests {
             recorded_at: 1_700_000_000,
             restore_ran: Some(true),
             device: None,
+            bitrate_kbps: None,
         };
         let skipped_id = seed_history_row(&service, &skipped);
         let error = service

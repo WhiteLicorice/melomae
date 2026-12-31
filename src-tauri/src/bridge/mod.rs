@@ -377,10 +377,13 @@ fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryVie
 }
 
 fn job_view(job: &Job) -> JobView {
+    let output_format = self::history::output_format_of(job.output_path.as_deref());
     JobView {
         id: job.id,
         input_path: job.input_path.clone(),
         output_path: job.output_path.clone(),
+        output_format,
+        bitrate_kbps: self::history::bitrate_for_format(output_format, job.bitrate_kbps),
         restore_enabled: job.restore_enabled,
         state: job_state_view(job.state),
         error: job.error.clone(),
@@ -1540,7 +1543,7 @@ mod tests {
             "message must not be raw serde text"
         );
 
-        let bad_format = serde_json::json!({ "output_format": "mp3" });
+        let bad_format = serde_json::json!({ "output_format": "m4a" });
         let error = service
             .set_settings(bad_format.as_object().expect("object"))
             .expect_err("bad format must fail");
@@ -1566,6 +1569,82 @@ mod tests {
         assert_eq!(view.device, DeviceSetting::Auto);
         assert!(view.volume_matching);
         assert_eq!(view.output_folder, None);
+    }
+
+    #[test]
+    fn ticket76_settings_accept_mp3_and_ogg_formats() {
+        let work = TempWorkspace::new("ticket76-formats");
+        let service = service_in(&work);
+        for word in ["mp3", "ogg"] {
+            let patch = serde_json::json!({ "output_format": word });
+            let view = service
+                .set_settings(patch.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{word} must be accepted: {error:?}"));
+            assert_eq!(view.output_format.as_str(), word);
+        }
+    }
+
+    #[test]
+    fn ticket76_settings_remember_bitrate_per_format_and_refuse_500() {
+        let work = TempWorkspace::new("ticket76-bitrate");
+        let service = service_in(&work);
+        for (key, word, expected) in [
+            ("mp3_bitrate", "mp3_bitrate", 192_u32),
+            ("ogg_bitrate", "ogg_bitrate", 500_u32),
+            ("opus_bitrate", "opus_bitrate", 128_u32),
+        ] {
+            let patch = serde_json::json!({ word: expected });
+            service
+                .set_settings(patch.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{word} must be accepted: {error:?}"));
+            let stored = {
+                let store = service.store.lock().expect("store lock");
+                store.setting(key).expect("read the stored setting")
+            };
+            assert_eq!(stored.as_deref(), Some(expected.to_string().as_str()));
+        }
+        for (key, name) in [("mp3_bitrate", "MP3"), ("opus_bitrate", "Opus")] {
+            let patch = serde_json::json!({ key: 500 });
+            let error = service
+                .set_settings(patch.as_object().expect("object"))
+                .expect_err("500 must be refused");
+            assert_eq!(error.code, ErrorCode::InvalidSettings);
+            assert!(error.message.contains("500"), "{}", error.message);
+            assert!(error.message.contains(name), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn ticket76_old_opus_setting_reads_256_and_defaults_are_per_format() {
+        let work = TempWorkspace::new("ticket76-defaults");
+        let service = service_in(&work);
+        {
+            let store = service.store.lock().expect("store lock");
+            store
+                .set_setting("output_format", "opus")
+                .expect("seed opus");
+        }
+        let view = serde_json::to_value(service.get_settings().expect("settings read"))
+            .expect("serialize the settings view");
+        assert_eq!(view["opusBitrate"], 256, "{view}");
+        assert_eq!(view["mp3Bitrate"], 320, "{view}");
+        assert_eq!(view["oggBitrate"], 320, "{view}");
+    }
+
+    #[test]
+    fn ticket76_typed_settings_patch_carries_the_bitrate_fields() {
+        let work = TempWorkspace::new("ticket76-typed-bitrate");
+        let service = service_in(&work);
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({ "oggBitrate": 500 }))
+            .expect("the typed patch carries oggBitrate");
+        let view = service
+            .set_settings_patch(&patch)
+            .expect("the patch applies");
+        let value = serde_json::to_value(&view).expect("serialize the view");
+        assert_eq!(value["oggBitrate"], 500, "{value}");
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "mp3Bitrate": "high" }));
+        assert!(bad.is_err(), "a word is not a bitrate number");
     }
 
     #[test]
@@ -3018,6 +3097,7 @@ mod tests {
                         recorded_at: 100 + index,
                         restore_ran: None,
                         device: None,
+                        bitrate_kbps: None,
                     })
                     .expect("history row inserts");
             }
@@ -3107,6 +3187,300 @@ mod tests {
             .prepare_batch_items(&[unscanned])
             .expect_err("a file with no row is refused");
         assert_eq!(error.code, ErrorCode::NotScanned);
+    }
+
+    #[test]
+    fn ticket76_bridge_refuses_the_input_folder_for_song_mp3_before_start() {
+        for name in ["song.mp3", "Song.MP3"] {
+            let work = TempWorkspace::new("ticket76-same-folder");
+            let service = service_in(&work);
+            let folder = work.dir("music");
+            let input = folder.join(name);
+            fs::write(&input, b"input mp3 bytes").expect("write the input");
+            let before_bytes = fs::read(&input).expect("read input");
+            let before_time = fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime");
+
+            let patch = serde_json::json!({
+                "output_folder": folder.to_string_lossy().into_owned(),
+                "output_format": "mp3",
+            });
+            service
+                .set_settings(patch.as_object().expect("object"))
+                .expect("settings save");
+            let item = batch_item(&service, &folder, &input);
+
+            let preview = service
+                .preview_batch(std::slice::from_ref(&item))
+                .expect("preview answers");
+            assert!(
+                preview.errors.iter().any(|error| {
+                    error.code == ErrorCode::PlanInvalid
+                        && error.detail.contains("is the input folder")
+                        && error
+                            .detail
+                            .contains("Choose an output folder outside the input folder.")
+                }),
+                "{name}: preview must show the refusal before start: {:?}",
+                preview.errors
+            );
+
+            let sink = Arc::new(CollectSink::default());
+            let mut offline = item.clone();
+            offline.restore_enabled = false;
+            let _ack = service
+                .start_batch_with_opener(
+                    vec![offline],
+                    Arc::new(SlowOpener {
+                        delay: Duration::from_millis(1),
+                    }),
+                    sink.clone(),
+                )
+                .expect("the batch starts and the worker refuses the plan");
+            wait_for("batch plan refusal", || {
+                sink.events().iter().any(|event| {
+                    matches!(&event.payload, BridgeEventPayload::Failed { error }
+                        if error.code == ErrorCode::PlanInvalid
+                            && error.detail.contains("is the input folder"))
+                })
+            });
+            assert!(
+                service.list_jobs().expect("jobs read").is_empty(),
+                "{name}: no job row is written for a refused plan"
+            );
+            assert_eq!(fs::read(&input).expect("input bytes stay"), before_bytes);
+            assert_eq!(
+                fs::metadata(&input)
+                    .and_then(|meta| meta.modified())
+                    .expect("input mtime after"),
+                before_time,
+                "{name}: the input time stays"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket76_bridge_single_file_root_never_plans_the_input_as_output() {
+        let work = TempWorkspace::new("ticket76-single-file-root");
+        let service = service_in(&work);
+        let folder = work.dir("music");
+        let input = folder.join("song.mp3");
+        fs::write(&input, b"input mp3 bytes").expect("write the input");
+        let before_bytes = fs::read(&input).expect("read input");
+        let before_time = fs::metadata(&input)
+            .and_then(|meta| meta.modified())
+            .expect("input mtime");
+        let patch = serde_json::json!({
+            "output_folder": folder.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let item = batch_item(&service, &input, &input);
+        let preview = service.preview_batch(&[item]).expect("preview answers");
+        assert!(
+            preview.errors.iter().any(|error| {
+                error.code == ErrorCode::PlanInvalid
+                    && error.detail.contains("is the input file")
+                    && error
+                        .detail
+                        .contains("Melomae never writes to an input file.")
+            }),
+            "single file root must be refused: {:?}",
+            preview.errors
+        );
+        assert_eq!(fs::read(&input).expect("input stays"), before_bytes);
+        assert_eq!(
+            fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime after"),
+            before_time
+        );
+
+        // On Windows Song.MP3 with MP3 chosen keeps the same casefolded name as Song.mp3.
+        #[cfg(windows)]
+        {
+            let upper = folder.join("Song.MP3");
+            fs::write(&upper, b"upper input").expect("write the upper input");
+            let upper_before = fs::read(&upper).expect("read upper input");
+            let upper_time = fs::metadata(&upper)
+                .and_then(|meta| meta.modified())
+                .expect("upper mtime");
+            let upper_item = batch_item(&service, &upper, &upper);
+            let preview = service
+                .preview_batch(&[upper_item])
+                .expect("preview answers");
+            assert!(
+                preview.errors.iter().any(|error| {
+                    error.code == ErrorCode::PlanInvalid
+                        && error.detail.contains("is the input file")
+                }),
+                "Song.MP3 must not plan Song.mp3: {:?}",
+                preview.errors
+            );
+            assert_eq!(fs::read(&upper).expect("upper stays"), upper_before);
+            assert_eq!(
+                fs::metadata(&upper)
+                    .and_then(|meta| meta.modified())
+                    .expect("upper mtime after"),
+                upper_time
+            );
+        }
+    }
+
+    #[test]
+    fn ticket76_bridge_hard_link_output_is_skipped_and_input_keeps_bytes_and_time() {
+        let work = TempWorkspace::new("ticket76-hard-link");
+        let service = service_in(&work);
+        let input_dir = work.dir("in");
+        let output_dir = work.dir("out");
+        let input = input_dir.join("song.mp3");
+        fs::copy(fixture_wav(), &input).expect("copy the fixture");
+        let linked = output_dir.join("song.mp3");
+        fs::hard_link(&input, &linked).expect("hard link at output");
+        let before_bytes = fs::read(&input).expect("read input");
+        let before_time = fs::metadata(&input)
+            .and_then(|meta| meta.modified())
+            .expect("input mtime");
+        let patch = serde_json::json!({
+            "output_folder": output_dir.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let mut item = batch_item(&service, &input_dir, &input);
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("hard link skip finished", || {
+            finished_batch(&sink).is_some()
+        });
+        let report = finished_batch(&sink).expect("report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Skipped);
+        assert_eq!(
+            report.outcomes[0].skip_reason.as_deref(),
+            Some("exists already")
+        );
+        assert_eq!(fs::read(&input).expect("input bytes"), before_bytes);
+        assert_eq!(fs::read(&linked).expect("linked bytes"), before_bytes);
+        assert_eq!(
+            fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime after"),
+            before_time
+        );
+    }
+
+    #[test]
+    fn ticket76_bridge_same_named_mp3_and_flac_both_plan_to_mp3_and_keep_their_inputs() {
+        let work = TempWorkspace::new("ticket76-a-mp3-a-flac");
+        let service = service_in(&work);
+        let input_dir = work.dir("in");
+        let output_dir = work.dir("out");
+        let flac = input_dir.join("a.flac");
+        let mp3 = input_dir.join("a.mp3");
+        let fixture = fixture_wav();
+        let audio = melomae_core::decode::decode_file(&fixture).expect("decode fixture");
+        let (_, _) = melomae_core::encode::encode(
+            &audio,
+            &flac,
+            melomae_core::encode::OutputFormat::Flac,
+            None,
+            None,
+        )
+        .expect("encode flac input");
+        let (result, _) = melomae_core::encode::encode(
+            &audio,
+            &mp3,
+            melomae_core::encode::OutputFormat::Mp3,
+            None,
+            None,
+        )
+        .expect("encode mp3 input");
+        assert!(matches!(
+            result,
+            melomae_core::encode::EncodeResult::Complete(_)
+        ));
+        let flac_bytes = fs::read(&flac).expect("read flac input");
+        let mp3_bytes = fs::read(&mp3).expect("read mp3 input");
+        let flac_time = fs::metadata(&flac)
+            .and_then(|meta| meta.modified())
+            .expect("flac mtime");
+        let mp3_time = fs::metadata(&mp3)
+            .and_then(|meta| meta.modified())
+            .expect("mp3 mtime");
+        let patch = serde_json::json!({
+            "output_folder": output_dir.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let mut flac_item = batch_item(&service, &input_dir, &flac);
+        flac_item.restore_enabled = false;
+        let mut mp3_item = batch_item(&service, &input_dir, &mp3);
+        mp3_item.restore_enabled = false;
+
+        let preview = service
+            .preview_batch(&[mp3_item.clone(), flac_item.clone()])
+            .expect("preview answers");
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        let planned: Vec<String> = preview
+            .planned
+            .iter()
+            .map(|plan| plan.output_path.clone())
+            .collect();
+        let expected = output_dir.join("a.mp3").to_string_lossy().into_owned();
+        assert_eq!(planned, vec![expected.clone(), expected]);
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![mp3_item, flac_item], sink.clone())
+            .expect("batch starts");
+        wait_for("same-name batch finished", || {
+            finished_batch(&sink).is_some()
+        });
+        let report = finished_batch(&sink).expect("report");
+        assert_eq!(report.outcomes.len(), 2);
+        let results: Vec<JobResultView> = report
+            .outcomes
+            .iter()
+            .map(|outcome| outcome.result)
+            .collect();
+        assert_eq!(
+            results,
+            vec![JobResultView::Restored, JobResultView::Skipped],
+            "{report:?}"
+        );
+        assert!(report.outcomes[1]
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("same output name as")));
+        assert_eq!(fs::read(&flac).expect("flac input stays"), flac_bytes);
+        assert_eq!(fs::read(&mp3).expect("mp3 input stays"), mp3_bytes);
+        assert_eq!(
+            fs::metadata(&flac)
+                .and_then(|meta| meta.modified())
+                .expect("flac mtime after"),
+            flac_time
+        );
+        assert_eq!(
+            fs::metadata(&mp3)
+                .and_then(|meta| meta.modified())
+                .expect("mp3 mtime after"),
+            mp3_time
+        );
+        let decoded = melomae_core::decode::decode_file(output_dir.join("a.mp3"))
+            .expect("the output decodes");
+        assert_eq!(decoded.frames(), audio.frames());
     }
 
     #[test]
@@ -3257,6 +3631,76 @@ mod tests {
         assert_eq!(report.outcomes.len(), 1);
         assert_eq!(report.outcomes[0].result, JobResultView::Restored);
         assert!(report.store_failure.is_none());
+    }
+
+    #[test]
+    fn ticket76_a_settings_change_while_a_batch_runs_leaves_its_jobs_alone() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("settings-during-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&service, &input_dir, &input_path)],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
+
+        let before = service.list_jobs().expect("jobs read");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(before[0].bitrate_kbps, None);
+        let planned_output = before[0]
+            .output_path
+            .clone()
+            .expect("the planned FLAC output");
+        assert!(planned_output.ends_with("song.flac"), "{planned_output}");
+
+        let patch = serde_json::json!({ "output_format": "mp3", "mp3_bitrate": 192 });
+        let settings = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings write during batch");
+        assert_eq!(settings.output_format, OutputFormatView::Mp3);
+        assert_eq!(settings.mp3_bitrate, 192);
+
+        // The running batch keeps its own format and bitrate.
+        let during = service.list_jobs().expect("jobs read while held");
+        assert_eq!(
+            during[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
+        assert_eq!(during[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(during[0].bitrate_kbps, None);
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+
+        let after = service.list_jobs().expect("jobs read after finish");
+        assert_eq!(
+            after[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
+        assert_eq!(after[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(after[0].bitrate_kbps, None);
+        let history = service.list_history(10, 0).expect("history read");
+        assert_eq!(history.total, 1);
+        assert_eq!(
+            history.rows[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
+        assert!(output_dir.join("song.flac").exists());
+        assert!(!output_dir.join("song.mp3").exists());
     }
 
     #[test]
@@ -5159,7 +5603,7 @@ mod tests {
         {
             let store = service.store.lock().expect("store lock");
             store
-                .set_setting("output_format", "mp3")
+                .set_setting("output_format", "m4a")
                 .expect("seed bad format");
             store.set_setting("device", "tpu").expect("seed bad device");
             store
@@ -5215,7 +5659,7 @@ mod tests {
         // A wrong word fails the typed parse itself. The page provider
         // maps that framework error to a user message (R33 F3 ruling).
         let bad: Result<SettingsPatch, _> =
-            serde_json::from_value(serde_json::json!({ "outputFormat": "mp3" }));
+            serde_json::from_value(serde_json::json!({ "outputFormat": "m4a" }));
         assert!(bad.is_err(), "wrong format word must not parse");
         let bad: Result<SettingsPatch, _> =
             serde_json::from_value(serde_json::json!({ "device": "tpu" }));

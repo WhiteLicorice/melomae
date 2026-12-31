@@ -43,6 +43,11 @@ pub(crate) fn resample_calls_for_test() -> usize {
     RESAMPLE_CALLS.with(|calls| calls.get())
 }
 
+/// The exact output frame count for one resample: the ceiling of frames times the rate ratio.
+fn expected_output_len(frames: usize, from_rate: u32, to_rate: u32) -> usize {
+    ((frames as u128 * u128::from(to_rate)).div_ceil(u128::from(from_rate))) as usize
+}
+
 /// Resample planar channels from `from_rate` to `to_rate`.
 ///
 /// The output is aligned to the input timeline, so output frame `n` holds the input at time
@@ -93,7 +98,7 @@ pub(crate) fn planar_with_cancel(
         .expect("the input planes match the channel and frame counts");
     let needed_len = resampler.process_all_needed_output_len(frames);
     let mut output = InterleavedOwned::<f32>::new(0.0, channels, needed_len);
-    let expected_output_len = (ratio * frames as f64).ceil() as usize;
+    let expected_output_len = expected_output_len(frames, from_rate, to_rate);
 
     let mut indexing = Indexing {
         input_offset: 0,
@@ -368,9 +373,7 @@ mod tests {
                             planar_with_cancel(&input, from_rate, to_rate, &AtomicBool::new(false))
                                 .expect("a clear flag resamples");
 
-                        let expected_frames = (f64::from(to_rate) / f64::from(from_rate)
-                            * frames as f64)
-                            .ceil() as usize;
+                        let expected_frames = expected_output_len(frames, from_rate, to_rate);
                         assert_eq!(
                             actual.len(),
                             channels,
@@ -414,6 +417,43 @@ mod tests {
                 .map(|k| kernel(k as f64 - delay))
                 .sum();
             assert!((sum - 1.0).abs() < 1e-3, "delay {delay}: sum {sum}");
+        }
+    }
+
+    #[test]
+    fn expected_output_len_is_exact_for_the_opus_rate_pair_and_long_clips() {
+        let exact = |frames: usize, from: u32, to: u32| -> usize {
+            ((frames as u128 * to as u128).div_ceil(from as u128)) as usize
+        };
+        let wrong_44_to_48 = (1usize..=500_000)
+            .filter(|&frames| {
+                expected_output_len(frames, 44_100, 48_000) != exact(frames, 44_100, 48_000)
+            })
+            .count();
+        let wrong_48_to_44 = (1usize..=500_000)
+            .filter(|&frames| {
+                expected_output_len(frames, 48_000, 44_100) != exact(frames, 48_000, 44_100)
+            })
+            .count();
+        assert_eq!(wrong_44_to_48, 0, "44.1 kHz to 48 kHz wrong lengths");
+        assert_eq!(wrong_48_to_44, 0, "48 kHz to 44.1 kHz wrong lengths");
+
+        for (frames, from, to, want) in [
+            (1usize, 44_100u32, 48_000u32, 2usize),
+            (1, 48_000, 44_100, 1),
+            (1_151, 44_100, 48_000, 1_253),
+            (44_100, 44_100, 48_000, 48_000),
+            (88_200, 44_100, 48_000, 96_000),
+            (52_920_000, 44_100, 48_000, 57_600_000),
+            (48_000, 48_000, 44_100, 44_100),
+            (96_000, 48_000, 44_100, 88_200),
+        ] {
+            assert_eq!(
+                expected_output_len(frames, from, to),
+                want,
+                "{frames} frames at {from} -> {to}"
+            );
+            assert_eq!(want, exact(frames, from, to));
         }
     }
 }

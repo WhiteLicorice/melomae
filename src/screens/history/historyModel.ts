@@ -5,6 +5,7 @@ import type {
   OutputFormatView,
 } from "../../bindings";
 import type { BridgeState } from "../../bridge/reducer";
+import { formatWithBitrate } from "../outputFormat";
 import { formatCount } from "../restore/triageModel";
 
 export const HISTORY_PAGE_SIZE = 100;
@@ -94,17 +95,9 @@ export function formatRecordedAt(unixSeconds: number): string {
 
 export function formatOutputFormat(
   format: OutputFormatView | null | undefined,
+  bitrateKbps?: number | null,
 ): string | null {
-  switch (format) {
-    case "flac":
-      return "FLAC";
-    case "wav":
-      return "WAV";
-    case "opus":
-      return "Opus";
-    default:
-      return null;
-  }
+  return formatWithBitrate(format, bitrateKbps);
 }
 
 export function formatDevice(

@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use melomae_core::encode::OutputFormat;
 use melomae_core::inference::{BackendOpener, Device, OnnxOpener};
 use melomae_core::pipeline::{
     plan_batch, resume_file_for_db, retry_failed_job, run_batch, run_pending_jobs, validate_roots,
@@ -323,10 +322,21 @@ impl BridgeService {
                 self.exe_dir.clone()
             }
         };
-        let format = match settings.output_format {
-            OutputFormatView::Wav => OutputFormat::Wav,
-            OutputFormatView::Opus => OutputFormat::Opus,
-            OutputFormatView::Flac => OutputFormat::Flac,
+        let format = settings.output_format.as_core();
+        let bitrate = match settings.output_format {
+            OutputFormatView::Flac | OutputFormatView::Wav => None,
+            OutputFormatView::Mp3 => Some(
+                melomae_core::encode::Bitrate::from_kbps(settings.mp3_bitrate)
+                    .expect("a stored MP3 bitrate is validated"),
+            ),
+            OutputFormatView::Ogg => Some(
+                melomae_core::encode::Bitrate::from_kbps(settings.ogg_bitrate)
+                    .expect("a stored Ogg bitrate is validated"),
+            ),
+            OutputFormatView::Opus => Some(
+                melomae_core::encode::Bitrate::from_kbps(settings.opus_bitrate)
+                    .expect("a stored Opus bitrate is validated"),
+            ),
         };
         let device = match settings.device {
             DeviceSetting::Cpu => Device::Cpu,
@@ -336,6 +346,7 @@ impl BridgeService {
         Ok(PipelineConfig {
             output_root,
             format,
+            bitrate,
             device,
             chunk_seconds: self.chunk_seconds_override(),
         })
@@ -398,11 +409,7 @@ impl BridgeService {
                 errors,
             });
         }
-        let format = match settings.output_format {
-            OutputFormatView::Wav => OutputFormat::Wav,
-            OutputFormatView::Opus => OutputFormat::Opus,
-            OutputFormatView::Flac => OutputFormat::Flac,
-        };
+        let format = settings.output_format.as_core();
         match plan_batch(&prepared, &output_root, format) {
             Ok(planned) => Ok(BatchPreviewView {
                 planned: prepared

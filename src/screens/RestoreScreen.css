@@ -712,7 +712,7 @@
   flex: 0 0 auto;
   z-index: 10;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
@@ -725,9 +725,9 @@
 .restore-bottom-group {
   display: inline-flex;
   flex: 1 1 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-sm);
+  gap: var(--space-xs) var(--space-sm);
   min-width: 0;
 }
 
@@ -741,6 +741,7 @@
 }
 
 .restore-bar-field {
+  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -753,6 +754,16 @@
   min-height: 32px;
   padding: 0 var(--space-xs);
   line-height: 30px;
+}
+
+/* Reserve the Saving chip slot so the select does not jump while the save is in flight. */
+.restore-field-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 68px;
+  width: 68px;
+  min-height: 24px;
 }
 
 .restore-bottom-bar .restore-output-btn {
@@ -888,11 +899,8 @@
     font-size: 12px;
   }
 
-  .restore-bar-field {
-    gap: var(--space-2xs);
-  }
-
-  .restore-bar-field-format .label-text {
+  .restore-bar-field-format .label-text,
+  .restore-bar-field-bitrate .label-text {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -915,6 +923,61 @@
     flex: 0 1 auto;
     min-width: 0;
     max-width: 132px;
+  }
+}
+
+@media (forced-colors: active) {
+  .restore-row-selected::before {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .restore-filter-chip-active {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .restore-cutoff-track {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border-color: CanvasText;
+  }
+
+  .cutoff-meter-present {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    opacity: 1;
+  }
+
+  .cutoff-meter-missing {
+    forced-color-adjust: none;
+    background-image: repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 3px,
+      CanvasText 3px,
+      CanvasText 4px
+    );
+  }
+
+  .cutoff-meter-marker {
+    forced-color-adjust: none;
+    width: 2px;
+    box-sizing: content-box;
+    border-left: 1px solid Canvas;
+    border-right: 1px solid Canvas;
+    background-color: CanvasText;
+  }
+
+  .cutoff-meter-empty {
+    border-bottom-color: CanvasText;
+  }
+
+  .restore-row:focus-visible .restore-file-name {
+    background-color: Canvas;
+    border-color: CanvasText;
   }
 }
 

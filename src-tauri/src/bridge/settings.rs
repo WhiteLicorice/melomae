@@ -8,9 +8,95 @@ use super::{parse_bridge_path, BridgeService};
 
 const SETTING_OUTPUT_FOLDER: &str = "output_folder";
 const SETTING_OUTPUT_FORMAT: &str = "output_format";
+const SETTING_BITRATE_MP3: &str = "mp3_bitrate";
+const SETTING_BITRATE_OGG: &str = "ogg_bitrate";
+const SETTING_BITRATE_OPUS: &str = "opus_bitrate";
 const SETTING_RESTORE_DEFAULT: &str = "restore_default";
 const SETTING_DEVICE: &str = "device";
 const SETTING_VOLUME_MATCHING: &str = "volume_matching";
+
+const DEFAULT_MP3_BITRATE: u32 = 320;
+const DEFAULT_OGG_BITRATE: u32 = 320;
+const DEFAULT_OPUS_BITRATE: u32 = 256;
+
+/// Read a stored bitrate choice. An unset or invalid value falls back to the default and names
+/// the setting key in `invalid_keys`.
+fn parse_stored_bitrate(
+    stored: &Option<String>,
+    format: OutputFormatView,
+    default: u32,
+    key: &str,
+    invalid_keys: &mut Vec<String>,
+) -> u32 {
+    match stored {
+        None => default,
+        Some(text) => match text.parse::<u32>() {
+            Ok(kbps)
+                if format
+                    .as_core()
+                    .allowed_bitrates()
+                    .iter()
+                    .any(|choice| choice.kbps() == kbps) =>
+            {
+                kbps
+            }
+            Ok(_) => {
+                invalid_keys.push(key.to_string());
+                default
+            }
+            Err(_) => {
+                invalid_keys.push(key.to_string());
+                default
+            }
+        },
+    }
+}
+
+/// A refusal for a bitrate choice with a clear message the page shows directly.
+fn bitrate_refusal(format: OutputFormatView, kbps: u32) -> CommandError {
+    let message = format
+        .as_core()
+        .resolve_bitrate_kbps(Some(kbps))
+        .err()
+        .unwrap_or_else(|| {
+            format!(
+                "{kbps} kb/s is not available for {}.",
+                format.as_core().label()
+            )
+        });
+    CommandError {
+        code: ErrorCode::InvalidSettings,
+        message,
+        detail: String::new(),
+    }
+}
+
+/// Parse a bitrate patch value: an integer number of kb/s.
+fn parse_bitrate_value(
+    value: &serde_json::Value,
+    format: OutputFormatView,
+    key: &str,
+) -> Result<u32, CommandError> {
+    let kbps = value
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::InvalidSettings,
+                format!("{key} must be a whole number in kb/s"),
+            )
+        })?;
+    if format
+        .as_core()
+        .allowed_bitrates()
+        .iter()
+        .any(|choice| choice.kbps() == kbps)
+    {
+        Ok(kbps)
+    } else {
+        Err(bitrate_refusal(format, kbps))
+    }
+}
 
 fn parse_stored_flag(
     stored: &Option<String>,
@@ -34,6 +120,9 @@ impl BridgeService {
         let keys = [
             SETTING_OUTPUT_FOLDER,
             SETTING_OUTPUT_FORMAT,
+            SETTING_BITRATE_MP3,
+            SETTING_BITRATE_OGG,
+            SETTING_BITRATE_OPUS,
             SETTING_RESTORE_DEFAULT,
             SETTING_DEVICE,
             SETTING_VOLUME_MATCHING,
@@ -56,17 +145,40 @@ impl BridgeService {
         let output_folder = values[0].clone().filter(|text| !text.is_empty());
         let output_format = match values[1].as_deref() {
             None => OutputFormatView::Flac,
-            Some("wav") => OutputFormatView::Wav,
-            Some("opus") => OutputFormatView::Opus,
             Some("flac") => OutputFormatView::Flac,
+            Some("wav") => OutputFormatView::Wav,
+            Some("mp3") => OutputFormatView::Mp3,
+            Some("ogg") => OutputFormatView::Ogg,
+            Some("opus") => OutputFormatView::Opus,
             Some(_) => {
                 invalid_keys.push(SETTING_OUTPUT_FORMAT.to_string());
                 OutputFormatView::Flac
             }
         };
+        let mp3_bitrate = parse_stored_bitrate(
+            &values[2],
+            OutputFormatView::Mp3,
+            DEFAULT_MP3_BITRATE,
+            SETTING_BITRATE_MP3,
+            &mut invalid_keys,
+        );
+        let ogg_bitrate = parse_stored_bitrate(
+            &values[3],
+            OutputFormatView::Ogg,
+            DEFAULT_OGG_BITRATE,
+            SETTING_BITRATE_OGG,
+            &mut invalid_keys,
+        );
+        let opus_bitrate = parse_stored_bitrate(
+            &values[4],
+            OutputFormatView::Opus,
+            DEFAULT_OPUS_BITRATE,
+            SETTING_BITRATE_OPUS,
+            &mut invalid_keys,
+        );
         let restore_default =
-            parse_stored_flag(&values[2], SETTING_RESTORE_DEFAULT, true, &mut invalid_keys);
-        let device = match values[3].as_deref() {
+            parse_stored_flag(&values[5], SETTING_RESTORE_DEFAULT, true, &mut invalid_keys);
+        let device = match values[6].as_deref() {
             None => DeviceSetting::Auto,
             Some("cpu") => DeviceSetting::Cpu,
             Some("gpu") => DeviceSetting::Gpu,
@@ -77,10 +189,13 @@ impl BridgeService {
             }
         };
         let volume_matching =
-            parse_stored_flag(&values[4], SETTING_VOLUME_MATCHING, true, &mut invalid_keys);
+            parse_stored_flag(&values[7], SETTING_VOLUME_MATCHING, true, &mut invalid_keys);
         Ok(SettingsView {
             output_folder,
             output_format,
+            mp3_bitrate,
+            ogg_bitrate,
+            opus_bitrate,
             restore_default,
             device,
             volume_matching,
@@ -104,6 +219,15 @@ impl BridgeService {
                 SETTING_OUTPUT_FORMAT.to_string(),
                 serde_json::Value::String(value.as_str().to_string()),
             );
+        }
+        if let Some(value) = patch.mp3_bitrate {
+            map.insert(SETTING_BITRATE_MP3.to_string(), serde_json::json!(value));
+        }
+        if let Some(value) = patch.ogg_bitrate {
+            map.insert(SETTING_BITRATE_OGG.to_string(), serde_json::json!(value));
+        }
+        if let Some(value) = patch.opus_bitrate {
+            map.insert(SETTING_BITRATE_OPUS.to_string(), serde_json::json!(value));
         }
         if let Some(value) = patch.restore_default {
             map.insert(
@@ -169,16 +293,31 @@ impl BridgeService {
                     let word = value.as_str().ok_or_else(|| {
                         CommandError::new(
                             ErrorCode::InvalidSettings,
-                            "output_format must be flac, wav, or opus",
+                            "output_format must be flac, wav, mp3, ogg, or opus",
                         )
                     })?;
-                    if !matches!(word, "flac" | "wav" | "opus") {
+                    if !matches!(word, "flac" | "wav" | "mp3" | "ogg" | "opus") {
                         return Err(CommandError::new(
                             ErrorCode::InvalidSettings,
-                            format!("output_format `{word}` is not flac, wav, or opus"),
+                            format!("output_format `{word}` is not flac, wav, mp3, ogg, or opus"),
                         ));
                     }
                     writes.push((SETTING_OUTPUT_FORMAT, word.to_string()));
+                }
+                SETTING_BITRATE_MP3 => {
+                    let kbps =
+                        parse_bitrate_value(value, OutputFormatView::Mp3, SETTING_BITRATE_MP3)?;
+                    writes.push((SETTING_BITRATE_MP3, kbps.to_string()));
+                }
+                SETTING_BITRATE_OGG => {
+                    let kbps =
+                        parse_bitrate_value(value, OutputFormatView::Ogg, SETTING_BITRATE_OGG)?;
+                    writes.push((SETTING_BITRATE_OGG, kbps.to_string()));
+                }
+                SETTING_BITRATE_OPUS => {
+                    let kbps =
+                        parse_bitrate_value(value, OutputFormatView::Opus, SETTING_BITRATE_OPUS)?;
+                    writes.push((SETTING_BITRATE_OPUS, kbps.to_string()));
                 }
                 SETTING_RESTORE_DEFAULT => {
                     let flag = value.as_bool().ok_or_else(|| {

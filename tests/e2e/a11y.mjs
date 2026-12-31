@@ -945,7 +945,7 @@ async function runKeyboardShellJourney(browser, measurements) {
   await waitForSaved(browser);
   formatState = await readSegmentedSelection(browser, "setting-output-format");
   keyboard.stops.push({ name: "settings-format-right", ...formatState });
-  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "WAV") {
+  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "MP3") {
     throw new Error(`ArrowRight focus/selection defect on Output format: ${JSON.stringify(formatState)}`);
   }
   await pressKey(browser, "ArrowLeft");
@@ -1432,6 +1432,17 @@ async function run() {
     if (PART === "work" || PART === "all") {
       if (PART === "work") {
         await markSetupComplete(browser);
+      } else {
+        // The shell journey ends on Settings. Return to Restore before the work scans.
+        const restoreNav = await browser.$(
+          "//nav[@aria-label='Primary']//button[normalize-space(.)='Restore']",
+        );
+        await restoreNav.click();
+        await browser.waitUntil(
+          async () => (await browser.$("#heading-restore")).isDisplayed(),
+          { timeout: 10000, timeoutMsg: "Restore heading did not appear after shell journey" },
+        );
+        await sleep(150);
       }
       await runWorkScansAndKeyboard(browser, measurements);
       writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");

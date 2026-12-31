@@ -477,15 +477,6 @@
 /* Forced colors (Windows High Contrast) */
 
 @media (forced-colors: active) {
-  .compare-switch-group .segmented-option-active {
-    forced-color-adjust: none;
-    background-color: Highlight;
-    color: HighlightText;
-    border-color: Highlight;
-    outline: 2px solid HighlightText;
-    outline-offset: -3px;
-  }
-
   .compare-slider::-webkit-slider-runnable-track,
   .compare-slider::-moz-range-track {
     forced-color-adjust: none;
@@ -504,11 +495,5 @@
     forced-color-adjust: none;
     border: 2px solid CanvasText;
     background: Canvas;
-  }
-
-  .switch-input:checked {
-    forced-color-adjust: none;
-    background-color: Highlight;
-    border-color: Highlight;
   }
 }

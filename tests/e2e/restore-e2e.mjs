@@ -12,7 +12,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remote } from "webdriverio";
 
-import { assertE2eBinary, assertWebView2MatchesDriver } from "./preflight.mjs";
+import {
+  assertE2eBinary,
+  assertWebView2MatchesDriver,
+  decodePng,
+  formatPaintedColor,
+  pngPixel,
+  samePaintedColor,
+} from "./preflight.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
@@ -208,6 +215,49 @@ async function setDarkMode(browser, enabled) {
   throw new Error(`Could not set prefers-color-scheme=${value}`);
 }
 
+async function setForcedColors(browser, theme, active) {
+  const features = [
+    { name: "prefers-color-scheme", value: theme },
+    { name: "forced-colors", value: active ? "active" : "none" },
+  ];
+  for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+    const response = await fetch(
+      `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cmd: "Emulation.setEmulatedMedia",
+          params: { features },
+        }),
+      },
+    );
+    if (response.ok) {
+      await sleep(220);
+      const state = await browser.execute(
+        () => ({
+          forced: window.matchMedia("(forced-colors: active)").matches,
+          dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+        }),
+      );
+      if (state.forced === active && state.dark === (theme === "dark")) return;
+    }
+  }
+  throw new Error(`Could not set forced colors ${active ? "active" : "none"} in ${theme}`);
+}
+
+function parseCssRgb(value) {
+  const match = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(value ?? "");
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3]), 255] : null;
+}
+
+function cssColorsDiffer(first, second) {
+  const a = parseCssRgb(first);
+  const b = parseCssRgb(second);
+  if (a && b) return !samePaintedColor(a, b);
+  return first !== second;
+}
+
 async function setWideFont(browser, on) {
   await browser.execute((enable) => {
     let style = document.getElementById("e2e-wide-font");
@@ -304,6 +354,21 @@ async function checkLayout(browser, label, options = {}) {
     const outputBtnHeight = outputBtn
       ? outputBtn.getBoundingClientRect().height
       : null;
+
+    const fieldGaps = [];
+    for (const field of document.querySelectorAll(".restore-bar-field")) {
+      const label = field.querySelector(".label-text");
+      const control = field.querySelector("select, input");
+      if (!label || !control) continue;
+      const lr = label.getBoundingClientRect();
+      if (lr.width <= 1 || lr.height <= 1) continue;
+      const cr = control.getBoundingClientRect();
+      fieldGaps.push({
+        field: field.className,
+        label: (label.textContent ?? "").trim(),
+        gap: Number((cr.left - lr.right).toFixed(2)),
+      });
+    }
 
     const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
     const viewport = document.querySelector(".restore-grid-viewport");
@@ -483,6 +548,8 @@ async function checkLayout(browser, label, options = {}) {
     return {
       scrollWidth: doc.scrollWidth,
       clientWidth: doc.clientWidth,
+      documentScrollHeight: doc.scrollHeight,
+      documentClientHeight: doc.clientHeight,
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
       overflowX: doc.scrollWidth > doc.clientWidth,
@@ -511,6 +578,7 @@ async function checkLayout(browser, label, options = {}) {
         formatSelectHeight !== null && outputBtnHeight !== null
           ? Math.abs(formatSelectHeight - outputBtnHeight)
           : null,
+      fieldGaps,
       markerCount: markers.length,
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
@@ -528,6 +596,18 @@ async function checkLayout(browser, label, options = {}) {
   }
   if (info.overflowX) {
     throw new Error(`Horizontal page overflow on ${label}: ${info.scrollWidth} > ${info.clientWidth}`);
+  }
+  if (info.documentScrollHeight > info.documentClientHeight) {
+    throw new Error(
+      `Document scrolls on ${label}: scrollHeight=${info.documentScrollHeight} > clientHeight=${info.documentClientHeight}`,
+    );
+  }
+  for (const gap of info.fieldGaps) {
+    if (gap.gap < 7.5 || gap.gap > 12.5) {
+      throw new Error(
+        `Restore bar label "${gap.label}" is ${gap.gap}px from its control on ${label} (expected 8 to 12 px)`,
+      );
+    }
   }
   if (info.innerWidth >= 640 && info.viewportOverflowX) {
     throw new Error(`Horizontal table overflow on ${label}: ${info.viewportScrollWidth} > ${info.viewportClientWidth}`);
@@ -568,6 +648,124 @@ async function saveShot(browser, fileName, measurements) {
   await browser.saveScreenshot(file);
   measurements.shots.push({ file: fileName, layout });
   return layout;
+}
+
+async function assertRestoreForcedColors(browser, label, measurements) {
+  const results = {};
+  for (const theme of ["light", "dark"]) {
+    await setForcedColors(browser, theme, true);
+    await browser.setWindowSize(1100, 720);
+    await sleep(250);
+    const metrics = await browser.execute(() => {
+      const row = document.querySelector(".restore-row-selected");
+      const track = document.querySelector("#e2e-inline-scan .progress-track");
+      const fill = track?.querySelector(".progress-fill");
+      const rect = (el) => {
+        const r = el.getBoundingClientRect();
+        return { left: r.left, top: r.top, width: r.width, height: r.height };
+      };
+      let bgPoint = null;
+      if (row) {
+        const r = row.getBoundingClientRect();
+        const y = r.top + r.height / 2;
+        for (let x = r.left + 4; x <= r.right - 3; x += 1) {
+          if (document.elementFromPoint(x, y) === row) {
+            bgPoint = { x, y };
+            break;
+          }
+        }
+        if (!bgPoint) bgPoint = { x: r.right - 2, y };
+      }
+      return {
+        forced: window.matchMedia("(forced-colors: active)").matches,
+        dark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        row: row
+          ? {
+              ...rect(row),
+              background: getComputedStyle(row).backgroundColor,
+              markBackground: getComputedStyle(row, "::before").backgroundColor,
+              markWidth: getComputedStyle(row, "::before").width,
+              bgPoint,
+            }
+          : null,
+        track: track
+          ? {
+              ...rect(track),
+              background: getComputedStyle(track).backgroundColor,
+              border: getComputedStyle(track).borderTopColor,
+            }
+          : null,
+        fill: fill
+          ? {
+              ...rect(fill),
+              background: getComputedStyle(fill).backgroundColor,
+              styleWidth: fill.style.width,
+            }
+          : null,
+      };
+    });
+    if (!metrics.forced || !metrics.row || !metrics.track || !metrics.fill) {
+      throw new Error(
+        `Forced-colors restore state missing in ${label}-${theme}: ${JSON.stringify(metrics)}`,
+      );
+    }
+    const png = decodePng(Buffer.from(await browser.takeScreenshot(), "base64"));
+    const sx = png.width / metrics.innerWidth;
+    const sy = png.height / metrics.innerHeight;
+    const sample = (x, y) => pngPixel(png, x * sx, y * sy);
+
+    const markPixel = sample(metrics.row.left + 1, metrics.row.top + metrics.row.height / 2);
+    const rowPixel = sample(metrics.row.bgPoint.x, metrics.row.bgPoint.y);
+    if (samePaintedColor(markPixel, rowPixel)) {
+      throw new Error(
+        `Forced-colors selected row mark matches the row in ${label}-${theme}: ` +
+          `mark ${formatPaintedColor(markPixel)}, row ${formatPaintedColor(rowPixel)}`,
+      );
+    }
+    if (!(metrics.fill.width > 0) || metrics.fill.styleWidth === "0%") {
+      throw new Error(
+        `Forced-colors scan fill has no painted width in ${label}-${theme}: ${JSON.stringify(metrics.fill)}`,
+      );
+    }
+    const fillPixel = sample(
+      metrics.fill.left + Math.min(metrics.fill.width - 2, 6),
+      metrics.fill.top + metrics.fill.height / 2,
+    );
+    const trackPixel = sample(
+      metrics.fill.left + metrics.fill.width + Math.max(4, (metrics.track.width - metrics.fill.width) / 2),
+      metrics.track.top + metrics.track.height / 2,
+    );
+    if (samePaintedColor(fillPixel, trackPixel)) {
+      throw new Error(
+        `Forced-colors scan fill matches the track in ${label}-${theme}: ` +
+          `fill ${formatPaintedColor(fillPixel)}, track ${formatPaintedColor(trackPixel)}`,
+      );
+    }
+    if (!cssColorsDiffer(metrics.fill.background, metrics.track.background)) {
+      throw new Error(
+        `Forced-colors scan fill and track share a computed color in ${label}-${theme}: ${JSON.stringify(metrics)}`,
+      );
+    }
+    results[theme] = {
+      forced: metrics.forced,
+      rowBackground: metrics.row.background,
+      markBackground: metrics.row.markBackground,
+      markWidth: metrics.row.markWidth,
+      markPixel: formatPaintedColor(markPixel),
+      rowPixel: formatPaintedColor(rowPixel),
+      fillBackground: metrics.fill.background,
+      fillStyleWidth: metrics.fill.styleWidth,
+      trackBackground: metrics.track.background,
+      trackBorder: metrics.track.border,
+      fillPixel: formatPaintedColor(fillPixel),
+      trackPixel: formatPaintedColor(trackPixel),
+      screenshot: { width: png.width, height: png.height },
+    };
+  }
+  await setForcedColors(browser, "light", false);
+  measurements.forcedColors = results;
 }
 
 function seedFiveThousandInSqlite(dbPath) {
@@ -839,6 +1037,136 @@ async function run() {
     await browser.setWindowSize(400, 300);
     await sleep(150);
     await saveShot(browser, "real-scan-light-400x300.png", measurements);
+
+    // Every format at every size: document height, bar label gap, no horizontal overflow.
+    const restoreFormatScroll = [];
+    for (const format of ["flac", "mp3", "ogg", "opus", "wav"]) {
+      await browser.setWindowSize(1100, 720);
+      await sleep(120);
+      await browser.execute((value) => {
+        const sel = document.querySelector('select[aria-label="Output format"]');
+        const setter = Object.getOwnPropertyDescriptor(
+          HTMLSelectElement.prototype,
+          "value",
+        ).set;
+        setter.call(sel, value);
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }, format);
+      await browser.waitUntil(
+        async () =>
+          (await browser.execute(
+            () => document.querySelector('select[aria-label="Output format"]')?.value,
+          )) === format,
+        { timeout: 5000, timeoutMsg: `Restore did not select ${format}` },
+      );
+      if (format !== "flac" && format !== "wav") {
+        await browser.waitUntil(
+          async () => (await browser.$$('select[aria-label="Bitrate kb/s"]')).length > 0,
+          { timeout: 5000, timeoutMsg: `Bitrate select missing for ${format}` },
+        );
+      }
+      for (const [width, height, sizeName] of [
+        [1100, 720, "1100x720"],
+        [800, 600, "800x600"],
+        [400, 300, "400x300"],
+      ]) {
+        await browser.setWindowSize(width, height);
+        await sleep(180);
+        const info = await checkLayout(
+          browser,
+          `format-sweep-${format}-${sizeName}`,
+        );
+        restoreFormatScroll.push({
+          format,
+          size: sizeName,
+          scrollHeight: info.documentScrollHeight,
+          clientHeight: info.documentClientHeight,
+        });
+      }
+    }
+    measurements.restoreFormatScroll = restoreFormatScroll;
+
+    // A Saving chip in the reserved slot must not move either select.
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await browser.execute(() => {
+      const sel = document.querySelector('select[aria-label="Output format"]');
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      ).set;
+      setter.call(sel, "ogg");
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await browser.waitUntil(
+      async () => (await browser.$$('select[aria-label="Bitrate kb/s"]')).length > 0,
+      { timeout: 5000 },
+    );
+    await sleep(250);
+    const selectRects = () =>
+      browser.execute(() => {
+        const out = {};
+        for (const field of document.querySelectorAll(".restore-bar-field")) {
+          const select = field.querySelector("select");
+          if (!select) continue;
+          const r = select.getBoundingClientRect();
+          out[select.getAttribute("aria-label")] = {
+            left: Number(r.left.toFixed(2)),
+            top: Number(r.top.toFixed(2)),
+            width: Number(r.width.toFixed(2)),
+          };
+        }
+        return out;
+      });
+    const beforeChip = await selectRects();
+    await browser.execute(() => {
+      for (const slot of document.querySelectorAll(".restore-field-status")) {
+        const chip = document.createElement("span");
+        chip.className = "status-chip status-chip-muted";
+        chip.innerHTML = '<span aria-hidden="true">◌</span> Saving';
+        slot.appendChild(chip);
+      }
+    });
+    await sleep(120);
+    const duringChip = await selectRects();
+    await browser.execute(() => {
+      for (const slot of document.querySelectorAll(".restore-field-status")) {
+        slot.querySelector(".status-chip")?.remove();
+      }
+    });
+    await sleep(120);
+    const afterChip = await selectRects();
+    measurements.restoreChipStability = { beforeChip, duringChip, afterChip };
+    for (const key of Object.keys(beforeChip)) {
+      if (
+        beforeChip[key].left !== duringChip[key].left ||
+        beforeChip[key].top !== duringChip[key].top ||
+        beforeChip[key].left !== afterChip[key].left
+      ) {
+        throw new Error(
+          `Restore select "${key}" moved when the Saving chip showed: ${JSON.stringify({ beforeChip, duringChip, afterChip })}`,
+        );
+      }
+    }
+
+    // Leave the batch on FLAC as the rest of the script expects.
+    await browser.execute(() => {
+      const sel = document.querySelector('select[aria-label="Output format"]');
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      ).set;
+      setter.call(sel, "flac");
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.querySelector('select[aria-label="Output format"]')?.value,
+        )) === "flac",
+      { timeout: 5000 },
+    );
+    await sleep(300);
 
     await setWideFont(browser, true);
     for (const [width, height, sizeName] of [
@@ -1151,6 +1479,7 @@ async function run() {
     await setDarkMode(browser, true);
     await sleep(150);
     await saveShot(browser, "scanning-dark-1100x720.png", measurements);
+    await assertRestoreForcedColors(browser, "restore-scan", measurements);
     const tableTopAfter = await browser.execute(() => {
       document.getElementById("e2e-inline-scan")?.remove();
       return document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;

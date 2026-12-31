@@ -11,7 +11,7 @@ use setup::{Fixtures, TempDir, INPUTS};
 
 /// The 44.1 kHz frame count that resampling `frames` at `rate` must produce.
 fn expected_target_frames(frames: usize, rate: u32) -> usize {
-    ((frames as f64) * f64::from(TARGET_SAMPLE_RATE) / f64::from(rate)).ceil() as usize
+    ((frames as u128 * u128::from(TARGET_SAMPLE_RATE)).div_ceil(u128::from(rate))) as usize
 }
 
 #[test]

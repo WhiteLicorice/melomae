@@ -1,5 +1,7 @@
 .sr-only {
   position: absolute;
+  top: 0;
+  left: 0;
   width: 1px;
   height: 1px;
   padding: 0;
@@ -353,5 +355,19 @@ textarea {
   .rail-icon-github,
   .rail-icon-lute {
     forced-color-adjust: none;
+  }
+
+  .rail-icon-lute rect {
+    fill: Highlight;
+  }
+
+  .rail-icon-lute path,
+  .rail-icon-lute circle {
+    fill: HighlightText;
+  }
+
+  .rail-icon-lute path:last-child {
+    fill: none;
+    stroke: Highlight;
   }
 }
