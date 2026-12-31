@@ -998,7 +998,8 @@ describe("RestoreScreen", () => {
 
     const startBtn = screen.getByRole("button", { name: "Restore 3" });
     fireEvent.click(startBtn);
-    expect(startBtn).toBeDisabled();
+    expect(startBtn).toHaveAttribute("aria-disabled", "true");
+    expect(startBtn).not.toBeDisabled();
     expect(screen.getByText("Starting")).toBeInTheDocument();
 
     fireEvent.click(startBtn);
@@ -2221,8 +2222,12 @@ describe("RestoreScreen", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(onStartScan).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByRole("button", { name: "Add folder" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add files" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Add folder" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(
+      screen.getByRole("button", { name: "Add files" }),
+    ).toHaveAttribute("aria-disabled", "true");
   });
 
   it("keeps triageError and scan error visible even when an action error occurs", async () => {
@@ -2682,10 +2687,10 @@ describe("RestoreScreen", () => {
     expect(onSaveSettings).toHaveBeenCalledTimes(1);
 
     const startBtn = screen.getByRole("button", { name: "Restore 1" });
-    expect(startBtn).toBeEnabled();
+    expect(startBtn).not.toHaveAttribute("aria-disabled");
     fireEvent.click(startBtn);
     expect(onStartBatch).toHaveBeenCalledOnce();
-    expect(startBtn).toBeDisabled();
+    expect(startBtn).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(startBtn);
     expect(onStartBatch).toHaveBeenCalledOnce();
 
@@ -3017,5 +3022,51 @@ describe("RestoreScreen", () => {
     rerender(<RestoreScreenView {...baseProps} outputFolderError={null} />);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+  });
+
+  it("keeps focus on Start while Starting and restores it to the heading after Cancel removes the scan button", async () => {
+    let resolveStart!: (value: BatchAck) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<BatchAck>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onStartBatch,
+    });
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    startBtn.focus();
+    fireEvent.click(startBtn);
+    expect(startBtn).toHaveAttribute("aria-disabled", "true");
+    expect(startBtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(startBtn);
+
+    await act(async () => {
+      resolveStart({ attemptId: 4 });
+    });
+
+    cleanup();
+
+    let resolveCancel!: (value: null) => void;
+    const onCancelScan = vi.fn(
+      () => new Promise<null>((resolve) => { resolveCancel = resolve; }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 20),
+      onCancelScan,
+    });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    cancelBtn.focus();
+    fireEvent.click(cancelBtn);
+    const chip = screen.getByText("Cancelling", { selector: ".status-chip" });
+    expect(document.activeElement).toBe(chip.closest("[tabindex='-1']"));
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => {
+      resolveCancel(null);
+    });
+    expect(document.activeElement).not.toBe(document.body);
   });
 });

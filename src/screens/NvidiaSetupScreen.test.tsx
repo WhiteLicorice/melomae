@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -591,5 +592,63 @@ describe("NvidiaSetupView", () => {
       );
       expect(screen.queryByText("Details")).not.toBeInTheDocument();
     }
+  });
+
+  it("keeps focus when Accept, Use CPU, and Cancel turn aria-disabled or are replaced", async () => {
+    let resolveConsent!: (value: CudaView) => void;
+    const props = makeProps({
+      onSetConsent: vi.fn(
+        () => new Promise<CudaView>((resolve) => { resolveConsent = resolve; }),
+      ),
+    });
+    render(<NvidiaSetupView {...props} />);
+    const acceptBtn = screen.getByRole("button", { name: "Accept and download" });
+    const declineBtn = screen.getByRole("button", { name: "Use CPU" });
+    acceptBtn.focus();
+    fireEvent.click(acceptBtn);
+    expect(acceptBtn).toHaveAttribute("aria-disabled", "true");
+    expect(acceptBtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(acceptBtn);
+    expect(declineBtn).toHaveAttribute("aria-disabled", "true");
+    await act(async () => {
+      resolveConsent({ ...baseCuda, consent: "accepted" });
+    });
+
+    cleanup();
+
+    let resolveCancel!: () => void;
+    const progressProps = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      onCancelDownload: vi.fn(
+        () => new Promise<void>((resolve) => { resolveCancel = resolve; }),
+      ),
+      latestEvent: {
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 1,
+        stage: "downloading",
+        payload: {
+          kind: "cudaProgress",
+          progress: {
+            stage: "downloading",
+            archiveIndex: 1,
+            archiveCount: 6,
+            bytesDone: 1024,
+            bytesTotal: 4096,
+          },
+        },
+      },
+    });
+    render(<NvidiaSetupView {...progressProps} />);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    cancelBtn.focus();
+    fireEvent.click(cancelBtn);
+    const chip = screen.getByText("Cancelling", { selector: ".status-chip" });
+    expect(document.activeElement).toBe(chip.closest("[tabindex='-1']"));
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => {
+      resolveCancel();
+    });
   });
 });

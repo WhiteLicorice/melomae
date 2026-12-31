@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type {
   CudaAck,
@@ -14,7 +14,7 @@ import {
   type SetupCommandError,
 } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
-import { restoreFocus } from "../components/focus";
+import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { ProgressBar } from "../components/ProgressBar";
 import { StatusChip, type StatusTone } from "../components/StatusChip";
 import "./NvidiaSetupScreen.css";
@@ -134,10 +134,12 @@ export function NvidiaSetupView({
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancellingChipRef = useRef<HTMLSpanElement | null>(null);
   const acceptBtnRef = useRef<HTMLButtonElement | null>(null);
   const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const wasProgressOpenRef = useRef(false);
   const wasResultOpenRef = useRef(false);
+  const wasCancellingRef = useRef(false);
 
   const progress =
     latestEvent?.payload.kind === "cudaProgress"
@@ -168,6 +170,15 @@ export function NvidiaSetupView({
     }
     wasResultOpenRef.current = isResultOpen;
   }, [isResultOpen]);
+
+  useLayoutEffect(() => {
+    if (cancelling) {
+      restoreFocusIfLost(cancellingChipRef.current, "#heading-nvidia-setup");
+    } else if (wasCancellingRef.current) {
+      restoreFocusIfLost(cancelBtnRef.current, "#heading-nvidia-setup");
+    }
+    wasCancellingRef.current = cancelling;
+  }, [cancelling]);
 
   const stageAnnouncement =
     progress !== null
@@ -374,7 +385,9 @@ export function NvidiaSetupView({
           </div>
           <div className="nvidia-actions">
             {cancelling ? (
-              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+              <span ref={cancellingChipRef} tabIndex={-1}>
+                <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+              </span>
             ) : (
               <button
                 ref={cancelBtnRef}
@@ -448,7 +461,8 @@ export function NvidiaSetupView({
             ref={acceptBtnRef}
             type="button"
             className="btn"
-            disabled={busy || cuda.installed || cuda.agreements.length === 0}
+            disabled={cuda.installed || cuda.agreements.length === 0}
+            aria-disabled={busy ? "true" : undefined}
             onClick={() => void handleAccept()}
           >
             Accept and download
@@ -456,7 +470,7 @@ export function NvidiaSetupView({
           <button
             type="button"
             className="btn"
-            disabled={busy}
+            aria-disabled={busy ? "true" : undefined}
             onClick={() => void handleDecline()}
           >
             Use CPU

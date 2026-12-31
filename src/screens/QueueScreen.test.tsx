@@ -1217,7 +1217,8 @@ describe("QueueScreen", () => {
     fireEvent.click(btn);
     fireEvent.click(btn);
     expect(resumeSpy).toHaveBeenCalledTimes(1);
-    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute("aria-disabled", "true");
+    expect(btn).not.toBeDisabled();
     await act(async () => {
       resolveResume({ attemptId: 99 });
       await Promise.resolve();
@@ -2764,7 +2765,9 @@ describe("QueueScreen", () => {
         within(card).getByText("Cancelling", { selector: ".status-chip" }),
       ).toBeInTheDocument();
     });
-    expect(within(card).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(card).getByRole("button", { name: "Cancel" }),
+    ).toHaveAttribute("aria-disabled", "true");
 
     act(() => {
       createdChannels[0].onmessage?.(progressEvent(1, 5, 2, "cancelled"));

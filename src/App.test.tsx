@@ -1167,7 +1167,8 @@ describe("App", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("Starting")).toBeInTheDocument();
     const startBtn = screen.getByRole("button", { name: "Restore 1" });
-    expect(startBtn).toBeDisabled();
+    expect(startBtn).toHaveAttribute("aria-disabled", "true");
+    expect(startBtn).not.toBeDisabled();
     fireEvent.click(startBtn);
     expect(startBatchCalls()).toBe(0);
     expect(settingsCalls).toHaveLength(1);
@@ -1582,7 +1583,9 @@ describe("App", () => {
       expect(box2).not.toBeChecked();
       expect(box1).toBeDisabled();
       expect(box2).toBeDisabled();
-      expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Restore 1" }),
+      ).toHaveAttribute("aria-disabled", "true");
       expect(
         document.querySelector(".restore-selection-count"),
       ).toHaveTextContent("1 of 2");

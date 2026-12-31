@@ -1046,7 +1046,7 @@ export function QueueScreen() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={continuePending}
+              aria-disabled={continuePending ? "true" : undefined}
               onClick={() => void handleContinue()}
             >
               Continue
@@ -1055,8 +1055,13 @@ export function QueueScreen() {
           <button
             type="button"
             className="btn btn-danger queue-cancel-all"
-            disabled={!hasCancellable || cancellingAll}
-            onClick={() => setConfirmCancelAll(true)}
+            disabled={!hasCancellable}
+            aria-disabled={cancellingAll ? "true" : undefined}
+            onClick={() => {
+              if (!cancellingAll) {
+                setConfirmCancelAll(true);
+              }
+            }}
           >
             Cancel all
           </button>

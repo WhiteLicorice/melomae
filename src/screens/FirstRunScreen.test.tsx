@@ -843,4 +843,43 @@ describe("FirstRunScreen", () => {
     expect(preview).not.toBeNull();
     expect(preview).not.toHaveAttribute("aria-label");
   });
+
+  it("keeps focus when Continue and Cancel turn aria-disabled or replaced while a run waits", async () => {
+    let resolveStep!: (value: SetupView) => void;
+    const props = makeProps({
+      completeStep: vi.fn(
+        () => new Promise<SetupView>((resolve) => { resolveStep = resolve; }),
+      ),
+    });
+    render(<FirstRunScreen {...props} />);
+    const continueBtn = screen.getByRole("button", { name: "Continue" });
+    continueBtn.focus();
+    fireEvent.click(continueBtn);
+    expect(continueBtn).toHaveAttribute("aria-disabled", "true");
+    expect(continueBtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(continueBtn);
+    await act(async () => {
+      resolveStep({ completedSteps: ["caveat"], benchmark: null });
+    });
+
+    cleanup();
+
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () => new Promise<BenchmarkView>((_, reject) => { rejectBench = reject; }),
+    );
+    render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    cancelBtn.focus();
+    fireEvent.click(cancelBtn);
+    const chip = screen.getByText("Cancelling", { selector: ".status-chip" });
+    expect(document.activeElement).toBe(chip.closest("[tabindex='-1']"));
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => {
+      rejectBench({ code: "cancelled", message: "Speed test cancelled.", detail: "cancelled" });
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Retry" }));
+    });
+  });
 });
