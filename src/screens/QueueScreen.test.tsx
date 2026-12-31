@@ -666,6 +666,57 @@ describe("QueueScreen", () => {
     expect(screen.queryByText("No updates (3 min)")).not.toBeInTheDocument();
   });
 
+  it("keeps the stall label and Reconnect button when reconnect fails (F23)", async () => {
+    vi.useFakeTimers();
+    let attachCalls = 0;
+    const attachSpy = vi.fn(async () => {
+      attachCalls += 1;
+      if (attachCalls >= 2) {
+        throw new Error("channel closed");
+      }
+      return 11;
+    });
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 11, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 11, state: "restoring" })],
+      attachBatch: attachSpy,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(11, 11, 1, "restoring", { chunk: 1, chunks: 10 }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(190_000);
+    });
+    expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(attachSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not reconnect to the batch.");
+    expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+  });
+
   it("reattaches and restores the running job state after a page reload", async () => {
     setupInvoke({
       appState: makeAppState({

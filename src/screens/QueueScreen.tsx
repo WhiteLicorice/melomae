@@ -570,13 +570,13 @@ export function QueueScreen() {
 
   const handleReconnect = useCallback(async () => {
     setBannerError(null);
-    const now = Date.now();
-    for (const id of activeIds) {
-      lastEventAtRef.current.set(id, now);
-    }
-    setStalledJobIds(new Set());
     try {
       await reattachBatch();
+      const now = Date.now();
+      for (const id of activeIds) {
+        lastEventAtRef.current.set(id, now);
+      }
+      setStalledJobIds(new Set());
     } catch (caught: unknown) {
       setBannerError(toCommandError(caught, "Could not reconnect to the batch."));
     }
