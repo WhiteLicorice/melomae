@@ -5,6 +5,11 @@ on:
     branches-ignore:
       - "build/**"
   pull_request:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: "Temporary proof base commit"
+        required: false
 
 permissions:
   contents: read
@@ -30,6 +35,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PROOF_BASE_SHA: ${{ inputs.base_sha }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: python3 .github/scripts/changed_code.py
 
