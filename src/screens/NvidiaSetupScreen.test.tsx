@@ -27,6 +27,7 @@ const baseAgreements = [
 const baseCuda: CudaView = {
   consent: "not_asked",
   agreements: baseAgreements,
+  otherComponents: [],
   installed: false,
   libDir: null,
 };
@@ -78,6 +79,7 @@ describe("NvidiaSetupView", () => {
           url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
         },
       ],
+      otherComponents: [],
       installed: false,
       libDir: null,
     };
@@ -290,7 +292,7 @@ describe("NvidiaSetupView", () => {
       runKind: "cuda",
       attemptId: 2,
       seq,
-      stage,
+      stage: "downloading",
       payload: {
         kind: "cudaProgress",
         progress: {

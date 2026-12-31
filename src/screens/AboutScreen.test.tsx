@@ -19,6 +19,7 @@ const baseCuda: CudaView = {
       url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
     },
   ],
+  otherComponents: [],
   installed: false,
   libDir: null,
 };

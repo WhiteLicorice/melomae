@@ -60,6 +60,7 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
     cuda: {
       consent: "accepted",
       agreements: [],
+      otherComponents: [],
       installed: true,
       libDir: "C:\\cuda",
     },
@@ -561,7 +562,7 @@ describe("QueueScreen", () => {
   });
 
   it("shows Copy failed briefly in row and active card copy buttons when clipboard rejects (F22)", async () => {
-    const writeText = vi.fn(async () => {
+    const writeText = vi.fn<() => Promise<void>>(async () => {
       throw new Error("clipboard denied");
     });
     Object.assign(navigator, { clipboard: { writeText } });

@@ -50,6 +50,7 @@ const sampleCuda: CudaView = {
       url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
     },
   ],
+  otherComponents: [],
   installed: true,
   libDir: "C:\\cuda\\lib",
 };
