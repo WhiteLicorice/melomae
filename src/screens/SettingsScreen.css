@@ -79,6 +79,26 @@
   display: contents;
 }
 
+/* Reserve the Saved chip and format detail slots so changing format does not move the controls. */
+.setting-control-format > [aria-live="polite"],
+.setting-control-bitrate > [aria-live="polite"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  min-width: 64px;
+}
+
+.setting-control-format > [aria-live="polite"]:empty,
+.setting-control-bitrate > [aria-live="polite"]:empty {
+  display: inline-flex;
+}
+
+.setting-format-meta {
+  min-width: 112px;
+  text-align: right;
+}
+
 .disclosure-inline-btn {
   position: relative;
   display: inline-flex;

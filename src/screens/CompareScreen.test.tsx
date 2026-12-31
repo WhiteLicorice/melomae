@@ -2842,7 +2842,9 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
 
     const resultHeading = await screen.findByRole("heading", { name: "Blind test result" });
     expect(resultHeading.id).toBe("compare-blind-result-heading");
-    expect(document.activeElement).toBe(resultHeading);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(resultHeading);
+    });
   });
 
   it("R78 F1 (page, view): blocks Play and Space while a blind End is pending and keeps focus with aria-disabled", () => {

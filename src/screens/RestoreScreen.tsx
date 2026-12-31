@@ -1985,9 +1985,11 @@ export function RestoreScreenView({
 
               <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
-                {savingFormat ? (
-                  <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                ) : null}
+                <span className="restore-field-status" aria-live="polite">
+                  {savingFormat ? (
+                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                  ) : null}
+                </span>
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
@@ -2009,11 +2011,13 @@ export function RestoreScreenView({
               {isLossyFormat(displayOutputFormat) && activeBitrate !== null ? (
                 <label className="restore-bar-field restore-bar-field-bitrate">
                   <span className="label-text">Bitrate</span>
-                  {savingBitrate ? (
-                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                  ) : null}
+                  <span className="restore-field-status" aria-live="polite">
+                    {savingBitrate ? (
+                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                    ) : null}
+                  </span>
                   <select
-                    aria-label="Bitrate"
+                    aria-label="Bitrate kb/s"
                     className="field-select restore-bar-select"
                     value={String(activeBitrate)}
                     onChange={(event) => {

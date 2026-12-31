@@ -3572,6 +3572,70 @@ mod tests {
     }
 
     #[test]
+    fn ticket76_a_settings_change_while_a_batch_runs_leaves_its_jobs_alone() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("settings-during-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&service, &input_dir, &input_path)],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
+
+        let before = service.list_jobs().expect("jobs read");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(before[0].bitrate_kbps, None);
+        let planned_output = before[0]
+            .output_path
+            .clone()
+            .expect("the planned FLAC output");
+        assert!(planned_output.ends_with("song.flac"), "{planned_output}");
+
+        let patch = serde_json::json!({ "output_format": "mp3", "mp3_bitrate": 192 });
+        let settings = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings write during batch");
+        assert_eq!(settings.output_format, OutputFormatView::Mp3);
+        assert_eq!(settings.mp3_bitrate, 192);
+
+        // The running batch keeps its own format and bitrate.
+        let during = service.list_jobs().expect("jobs read while held");
+        assert_eq!(during[0].output_path.as_deref(), Some(planned_output.as_str()));
+        assert_eq!(during[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(during[0].bitrate_kbps, None);
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+
+        let after = service.list_jobs().expect("jobs read after finish");
+        assert_eq!(after[0].output_path.as_deref(), Some(planned_output.as_str()));
+        assert_eq!(after[0].output_format, Some(OutputFormatView::Flac));
+        assert_eq!(after[0].bitrate_kbps, None);
+        let history = service.list_history(10, 0).expect("history read");
+        assert_eq!(history.total, 1);
+        assert_eq!(
+            history.rows[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
+        assert!(output_dir.join("song.flac").exists());
+        assert!(!output_dir.join("song.mp3").exists());
+    }
+
+    #[test]
     fn worker_panic_frees_the_slot_and_the_next_start_recovers_the_row() {
         let (work, input_dir, output_dir) = setup_batch_workspace("panic-batch");
         let service = service_in(&work);

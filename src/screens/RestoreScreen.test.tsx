@@ -2307,7 +2307,7 @@ describe("RestoreScreen", () => {
     expect(
       Array.from(format.querySelectorAll("option")).map((option) => option.textContent),
     ).toEqual(["FLAC", "MP3", "Ogg", "Opus", "WAV"]);
-    expect(screen.queryByRole("combobox", { name: "Bitrate" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Bitrate kb/s" })).toBeNull();
 
     const settings = makeSettings({
       outputFormat: "ogg",
@@ -2319,7 +2319,7 @@ describe("RestoreScreen", () => {
       appState: makeAppState({ settings }),
       triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
     });
-    const bitrates = screen.getAllByRole("combobox", { name: "Bitrate" });
+    const bitrates = screen.getAllByRole("combobox", { name: "Bitrate kb/s" });
     const bitrate = bitrates[bitrates.length - 1] as HTMLSelectElement;
     expect(
       Array.from(bitrate.querySelectorAll("option")).map((option) => option.textContent),
@@ -2348,7 +2348,7 @@ describe("RestoreScreen", () => {
       target: { value: "mp3" },
     });
     expect(onSaveSettings).toHaveBeenCalledWith({ outputFormat: "mp3" });
-    const bitrate = screen.getByRole("combobox", { name: "Bitrate" });
+    const bitrate = screen.getByRole("combobox", { name: "Bitrate kb/s" });
     expect(
       Array.from(bitrate.querySelectorAll("option")).map((option) => option.textContent),
     ).toEqual(["128", "192", "256", "320"]);
@@ -2378,7 +2378,7 @@ describe("RestoreScreen", () => {
       triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
       onSaveSettings,
     });
-    const bitrate = screen.getByRole("combobox", { name: "Bitrate" });
+    const bitrate = screen.getByRole("combobox", { name: "Bitrate kb/s" });
     fireEvent.change(bitrate, { target: { value: "500" } });
     expect(onSaveSettings).toHaveBeenCalledWith({ oggBitrate: 500 });
     expect(bitrate).toHaveValue("500");
@@ -2416,7 +2416,7 @@ describe("RestoreScreen", () => {
       onSaveSettings,
       onStartBatch,
     });
-    fireEvent.change(screen.getByRole("combobox", { name: "Bitrate" }), {
+    fireEvent.change(screen.getByRole("combobox", { name: "Bitrate kb/s" }), {
       target: { value: "500" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));

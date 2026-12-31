@@ -755,6 +755,16 @@
   line-height: 30px;
 }
 
+/* Reserve the Saving chip slot so the select does not jump while the save is in flight. */
+.restore-field-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 68px;
+  width: 68px;
+  min-height: 24px;
+}
+
 .restore-bottom-bar .restore-output-btn {
   flex: 0 1 auto;
   min-width: 0;

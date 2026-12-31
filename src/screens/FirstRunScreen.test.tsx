@@ -328,13 +328,17 @@ describe("FirstRunScreen", () => {
     fireEvent.click(continue1);
 
     const h2 = await screen.findByRole("heading", { level: 1, name: "Where to save" });
-    expect(document.activeElement).toBe(h2);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(h2);
+    });
     expect(screen.getByRole("status")).toHaveTextContent("Step 2 of 3: Where to save");
 
     // Back -> Step 1
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     const h1 = await screen.findByRole("heading", { level: 1, name: "What it does" });
-    expect(document.activeElement).toBe(h1);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(h1);
+    });
     expect(screen.getByRole("status")).toHaveTextContent("Step 1 of 3: What it does");
 
     // Step 1 -> Step 2 -> Step 3

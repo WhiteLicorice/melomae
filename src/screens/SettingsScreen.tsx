@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
 import { version } from "../../package.json";
 import type {
@@ -296,7 +303,7 @@ export function SettingsForm({
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pendingKey = pendingRetryFocusRef.current;
     if (pendingKey === null) {
       return;
@@ -750,8 +757,8 @@ export function SettingsForm({
               <span id="label-output-format" className="setting-label field-label">
                 Output format
               </span>
-              <div className="setting-control">
-                <span id="meta-output-format" className="muted-text mono setting-meta">
+              <div className="setting-control setting-control-format">
+                <span id="meta-output-format" className="muted-text mono setting-meta setting-format-meta">
                   {FORMAT_DETAILS[current.outputFormat]}
                 </span>
                 <SegmentedControl
@@ -775,11 +782,10 @@ export function SettingsForm({
                 <span id="label-bitrate" className="setting-label field-label">
                   Bitrate
                 </span>
-                <div className="setting-control">
+                <div className="setting-control setting-control-bitrate">
                   <SegmentedControl
                     id="setting-bitrate"
-                    ariaLabelledBy="label-bitrate"
-                    ariaDescribedBy="setting-bitrate-unit"
+                    ariaLabelledBy="label-bitrate setting-bitrate-unit"
                     options={bitrateOptions}
                     value={String(currentBitrate)}
                     busy={isFieldSaving("bitrate")}

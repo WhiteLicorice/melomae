@@ -26,12 +26,17 @@ fn an_existing_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
 }
 
-/// Run the CLI with the given arguments and capture its output.
-fn run(args: &[&str]) -> Output {
-    Command::new(cli())
+/// Run the CLI binary at the given path with the given arguments and capture its output.
+fn run_exe(exe: &Path, args: &[&str]) -> Output {
+    Command::new(exe)
         .args(args)
         .output()
         .expect("run the CLI")
+}
+
+/// Run the CLI with the given arguments and capture its output.
+fn run(args: &[&str]) -> Output {
+    run_exe(&cli(), args)
 }
 
 /// Test-first plan: the restore subcommand must exist and print its options.
@@ -199,16 +204,32 @@ fn restore_names_a_missing_runtime_file() {
 }
 
 /// With no `--model`, the entry looks beside the executable and, missing the file,
-/// exits 1 and names the default name and the flag.
+/// exits 1 and names the default name and the flag. The binary is copied into its own
+/// empty folder so a model in the build folder cannot affect the result.
 #[test]
 fn restore_names_the_default_model_beside_the_executable() {
-    let output = run(&[
-        "restore",
-        "in.wav",
-        "out.flac",
-        "--onnxruntime",
-        an_existing_file().to_str().unwrap(),
-    ]);
+    let dir = TempDir::new("melomae-cli-default-model");
+    let exe_name = if cfg!(windows) {
+        "melomae-cli.exe"
+    } else {
+        "melomae-cli"
+    };
+    let copied = dir.join(exe_name);
+    fs::copy(cli(), &copied).expect("copy the CLI binary into an empty folder");
+    assert!(
+        !dir.join("apollo.onnx").exists(),
+        "the copied folder must hold no default model"
+    );
+    let output = run_exe(
+        &copied,
+        &[
+            "restore",
+            "in.wav",
+            "out.flac",
+            "--onnxruntime",
+            an_existing_file().to_str().unwrap(),
+        ],
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("apollo.onnx"), "{stderr}");

@@ -147,13 +147,13 @@ describe("SettingsForm", () => {
     expect(
       within(formatGroup).getByRole("radio", { name: "FLAC" }),
     ).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByRole("radiogroup", { name: "Bitrate" })).toBeNull();
+    expect(screen.queryByRole("radiogroup", { name: "Bitrate kb/s" })).toBeNull();
 
     fireEvent.click(within(formatGroup).getByRole("radio", { name: "MP3" }));
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "mp3" });
     });
-    const mp3Bitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    const mp3Bitrate = await screen.findByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(mp3Bitrate)
         .getAllByRole("radio")
@@ -167,7 +167,7 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "ogg" });
     });
-    const oggBitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    const oggBitrate = await screen.findByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(oggBitrate)
         .getAllByRole("radio")
@@ -181,7 +181,7 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "opus" });
     });
-    const opusBitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    const opusBitrate = await screen.findByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(opusBitrate).getByRole("radio", { name: "256" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -189,7 +189,7 @@ describe("SettingsForm", () => {
 
     fireEvent.click(within(formatGroup).getByRole("radio", { name: "FLAC" }));
     await waitFor(() => {
-      expect(screen.queryByRole("radiogroup", { name: "Bitrate" })).toBeNull();
+      expect(screen.queryByRole("radiogroup", { name: "Bitrate kb/s" })).toBeNull();
     });
   });
 
@@ -213,7 +213,7 @@ describe("SettingsForm", () => {
         onSave={onSave}
       />,
     );
-    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate" });
+    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(bitrateGroup).getByRole("radio", { name: "500" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -223,6 +223,63 @@ describe("SettingsForm", () => {
     expect(onSave).toHaveBeenCalledWith({ oggBitrate: 256 });
     const bitrateRow = bitrateGroup.closest(".setting-row-block") as HTMLElement;
     expect(await within(bitrateRow).findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("names the bitrate control with its unit and lets the keys move it like the format control", async () => {
+    let current: SettingsView = {
+      ...baseSettings,
+      outputFormat: "ogg",
+      mp3Bitrate: 192,
+      oggBitrate: 320,
+      opusBitrate: 256,
+    };
+    const onSave = vi.fn(async (patch: SettingsPatch) => {
+      current = { ...current, ...patch } as SettingsView;
+      return current;
+    });
+    render(
+      <SettingsForm
+        settings={current}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+    const group = screen.getByRole("radiogroup", { name: "Bitrate kb/s" });
+    const press = (key: string) => {
+      fireEvent.keyDown(document.activeElement!, { key });
+    };
+    const selected = (value: string) =>
+      within(group).getByRole("radio", { name: value });
+
+    selected("320").focus();
+    press("ArrowRight");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ oggBitrate: 500 }));
+    await waitFor(() =>
+      expect(selected("500")).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(document.activeElement).toBe(selected("500"));
+
+    press("ArrowLeft");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ oggBitrate: 320 }));
+    await waitFor(() =>
+      expect(selected("320")).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(document.activeElement).toBe(selected("320"));
+
+    press("Home");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ oggBitrate: 128 }));
+    await waitFor(() =>
+      expect(selected("128")).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(document.activeElement).toBe(selected("128"));
+
+    press("End");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ oggBitrate: 500 }));
+    await waitFor(() =>
+      expect(selected("500")).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(document.activeElement).toBe(selected("500"));
   });
 
   it("shows each format's own remembered bitrate when the format changes", () => {
@@ -244,7 +301,7 @@ describe("SettingsForm", () => {
         } as SettingsView))}
       />,
     );
-    const mp3Bitrates = screen.getByRole("radiogroup", { name: "Bitrate" });
+    const mp3Bitrates = screen.getByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(mp3Bitrates).getByRole("radio", { name: "192" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -275,7 +332,7 @@ describe("SettingsForm", () => {
     const formatRow = formatGroup.closest(".setting-row-block") as HTMLElement;
     expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
     expect(screen.getByText("Ogg, 48 kHz")).toBeInTheDocument();
-    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate" });
+    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
       within(bitrateGroup).getByRole("radio", { name: "256" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -1215,8 +1272,10 @@ describe("SettingsForm", () => {
       expect(within(folderRow).queryByRole("alert")).not.toBeInTheDocument();
     });
     expect(input).not.toHaveAttribute("aria-invalid");
-    expect(document.activeElement).not.toBe(document.body);
-    expect(folderRow.contains(document.activeElement)).toBe(true);
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(folderRow.contains(document.activeElement)).toBe(true);
+    });
 
     // Slow check race: fail again, start slow focus check, save another folder, then resolve slow check.
     fireEvent.change(input, { target: { value: "D:\\Fixed" } });
@@ -1293,7 +1352,9 @@ describe("SettingsForm", () => {
     // After retry succeeds, focus must stay inside the row (restored to control, not document.body).
     resolveRetry({ ...baseSettings, outputFormat: "wav" });
     expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
-    expect(document.activeElement).not.toBe(document.body);
-    expect(formatRow.contains(document.activeElement)).toBe(true);
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(formatRow.contains(document.activeElement)).toBe(true);
+    });
   });
 });
