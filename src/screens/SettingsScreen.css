@@ -75,6 +75,10 @@
   gap: var(--space-xs);
 }
 
+.setting-control > [aria-live="polite"]:empty {
+  display: contents;
+}
+
 .disclosure-inline-btn {
   position: relative;
   display: inline-flex;
