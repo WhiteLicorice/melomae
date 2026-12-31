@@ -26,6 +26,11 @@ export const commands = {
 	setSettings: (patch: SettingsPatch, options?: InvokeOptions) => __TAURI_INVOKE<SettingsView>("set_settings", { patch }, options),
 	/** Check one output folder without saving it. */
 	validateOutputFolder: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<OutputFolderView>("validate_output_folder", { path }, options),
+	/**
+	 * Check the stored output folder again. Null means no folder is
+	 * stored. The page reads this at launch, with no new save.
+	 */
+	getOutputFolderStatus: (options?: InvokeOptions) => __TAURI_INVOKE<OutputFolderView | null>("get_output_folder_status", undefined, options),
 	/** Start a triage scan on a worker thread. Progress arrives on the Channel. */
 	startScan: (roots: string[], onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<ScanAck>("start_scan", { roots, onEvent }, options),
 	/** Cancel the running scan. */
