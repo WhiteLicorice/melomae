@@ -1079,46 +1079,48 @@ async function run() {
     incompleteContrast: [],
   };
 
-  if (PART === "fr-restore") {
-    const driver = spawnDriver();
-    let browser = null;
-    try {
-      await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
-      browser = await startSession();
-      await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
-      await waitForTauriInvoke(browser);
-      await runFirstRunKeyboard(browser, results);
-      await runRestoreKeyboard(browser, results);
-    } finally {
-      if (browser) { try { await browser.deleteSession(); } catch {} }
-      await stopProcessTree(driver);
+  try {
+    if (PART === "fr-restore") {
+      const driver = spawnDriver();
+      let browser = null;
+      try {
+        await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+        browser = await startSession();
+        await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+        await waitForTauriInvoke(browser);
+        await runFirstRunKeyboard(browser, results);
+        await runRestoreKeyboard(browser, results);
+      } finally {
+        if (browser) { try { await browser.deleteSession(); } catch {} }
+        await stopProcessTree(driver);
+      }
+    } else if (PART === "queue") {
+      const driver = spawnDriver();
+      let browser = null;
+      try {
+        await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+        browser = await startSession();
+        await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+        await waitForTauriInvoke(browser);
+        await browser.execute(async () => {
+          for (const step of ["caveat", "outputFolder", "benchmark"]) {
+            await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
+          }
+        });
+        await browser.refresh();
+        await browser.waitUntil(async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4, { timeout: 15000 });
+        await runQueueKeyboardAndContrast(browser, results);
+      } finally {
+        if (browser) { try { await browser.deleteSession(); } catch {} }
+        await stopProcessTree(driver);
+      }
+      await sleep(400);
+      await runContinueRecoveryKeyboard(results);
     }
-  } else if (PART === "queue") {
-    const driver = spawnDriver();
-    let browser = null;
-    try {
-      await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
-      browser = await startSession();
-      await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
-      await waitForTauriInvoke(browser);
-      await browser.execute(async () => {
-        for (const step of ["caveat", "outputFolder", "benchmark"]) {
-          await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
-        }
-      });
-      await browser.refresh();
-      await browser.waitUntil(async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4, { timeout: 15000 });
-      await runQueueKeyboardAndContrast(browser, results);
-    } finally {
-      if (browser) { try { await browser.deleteSession(); } catch {} }
-      await stopProcessTree(driver);
-    }
-    await sleep(400);
-    await runContinueRecoveryKeyboard(results);
+  } finally {
+    writeFileSync(REPORT_FILE, `${JSON.stringify(results, null, 2)}\n`, "utf8");
+    console.log(`Keyboard E2E (${PART}): ${results.stops.length} stops, ${results.faults.length} faults, ${results.incompleteContrast.length} incomplete contrast nodes. Report: ${REPORT_FILE}`);
   }
-
-  writeFileSync(REPORT_FILE, `${JSON.stringify(results, null, 2)}\n`, "utf8");
-  console.log(`Keyboard E2E (${PART}): ${results.stops.length} stops, ${results.faults.length} faults, ${results.incompleteContrast.length} incomplete contrast nodes. Report: ${REPORT_FILE}`);
   if (results.faults.length > 0) {
     console.error("FAULTS:\n" + results.faults.map((f) => "  - " + f).join("\n"));
     process.exit(1);
