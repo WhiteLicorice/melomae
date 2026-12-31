@@ -15,6 +15,7 @@ import {
   type SetupStep,
   type SetupView,
 } from "../bridge/setupClient";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { StatusChip } from "../components/StatusChip";
 import "./FirstRunScreen.css";
 
@@ -27,6 +28,8 @@ interface FirstRunScreenProps {
   saveOutputFolder: (path: string) => Promise<void>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
+  refreshError?: SetupCommandError | null;
+  onRetryRefresh?: () => void;
   onFinished: () => void;
 }
 
@@ -223,6 +226,8 @@ export function FirstRunScreen({
   saveOutputFolder,
   runBenchmark,
   cancelBenchmark,
+  refreshError = null,
+  onRetryRefresh,
   onFinished,
 }: FirstRunScreenProps) {
   const [step, setStep] = useState<SetupStep>(initialStep);
@@ -459,6 +464,10 @@ export function FirstRunScreen({
             })}
           </ol>
         </header>
+
+        {refreshError !== null ? (
+          <ErrorAlert error={refreshError} onRetry={onRetryRefresh} />
+        ) : null}
 
         <section className="panel setup-card" aria-labelledby={`heading-setup-${step}`}>
           <h1

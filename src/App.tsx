@@ -42,13 +42,29 @@ function AppContent() {
     refresh,
     setup,
     setupLoaded,
+    setupError,
+    retrySetup,
     saveSettings,
     completeSetupStep,
     runBenchmark,
     cancelBenchmark,
   } = useApp();
 
+  const refreshError = appStateError ?? error;
+
   if (appState !== null && !setupLoaded) {
+    if (setupError !== null) {
+      return (
+        <AppShell route={route} onNavigate={navigate}>
+          <ErrorAlert
+            title="Could not load setup"
+            titleId="heading-setup-error"
+            error={setupError}
+            onRetry={() => void retrySetup()}
+          />
+        </AppShell>
+      );
+    }
     return null;
   }
 
@@ -66,12 +82,12 @@ function AppContent() {
         }}
         runBenchmark={runBenchmark}
         cancelBenchmark={cancelBenchmark}
+        refreshError={refreshError}
+        onRetryRefresh={() => void refresh()}
         onFinished={() => navigate("restore")}
       />
     );
   }
-
-  const refreshError = appStateError ?? error;
 
   return (
     <AppShell route={route} onNavigate={navigate}>

@@ -139,6 +139,8 @@ export interface AppContextValue {
   setCudaConsent: (accepted: boolean) => Promise<CudaView>;
   setup: SetupView | null;
   setupLoaded: boolean;
+  setupError: CommandError | null;
+  retrySetup: () => Promise<void>;
   completeSetupStep: (step: SetupStep) => Promise<SetupView>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
@@ -162,6 +164,7 @@ export function AppStateProvider({
   const [appState, setAppState] = useState<AppStateView | null>(null);
   const [setup, setSetup] = useState<SetupView | null>(null);
   const [setupLoaded, setSetupLoaded] = useState(false);
+  const [setupError, setSetupError] = useState<CommandError | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
   const [appStateError, setAppStateError] = useState<CommandError | null>(null);
   const [bridge, setBridge] = useState<BridgeState>(createBridgeState);
@@ -518,13 +521,18 @@ export function AppStateProvider({
     try {
       const loaded = await getSetupClient().getSetup();
       if (aliveRef.current) {
+        setSetupError(null);
         setSetup(loaded);
         setSetupLoaded(true);
       }
-    } catch {
+    } catch (caught: unknown) {
       if (aliveRef.current) {
-        setSetup({ completedSteps: [], benchmark: null });
-        setSetupLoaded(true);
+        setSetupError(
+          toCommandError(
+            caught,
+            "Melomae could not read setup progress. Try again.",
+          ),
+        );
       }
     }
   }, [getSetupClient]);
@@ -738,6 +746,8 @@ export function AppStateProvider({
       setCudaConsent,
       setup,
       setupLoaded,
+      setupError,
+      retrySetup: loadSetup,
       completeSetupStep,
       runBenchmark,
       cancelBenchmark,
@@ -775,6 +785,8 @@ export function AppStateProvider({
       setCudaConsent,
       setup,
       setupLoaded,
+      setupError,
+      loadSetup,
       completeSetupStep,
       runBenchmark,
       cancelBenchmark,
