@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   CudaAck,
@@ -122,6 +122,10 @@ export function NvidiaSetupView({
 }: NvidiaSetupViewProps) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasProgressOpenRef = useRef(false);
+  const wasResultOpenRef = useRef(false);
 
   const progress =
     latestEvent?.payload.kind === "cudaProgress"
@@ -133,6 +137,32 @@ export function NvidiaSetupView({
       : null;
   const streamError =
     latestEvent?.payload.kind === "failed" ? latestEvent.payload.error : null;
+
+  const isProgressOpen = progress !== null;
+  const isResultOpen = progress === null && finished !== null;
+
+  useEffect(() => {
+    if (isProgressOpen && !wasProgressOpenRef.current) {
+      cancelBtnRef.current?.focus();
+    }
+    wasProgressOpenRef.current = isProgressOpen;
+  }, [isProgressOpen]);
+
+  useEffect(() => {
+    if (isResultOpen && !wasResultOpenRef.current) {
+      resultHeadingRef.current?.focus();
+    }
+    wasResultOpenRef.current = isResultOpen;
+  }, [isResultOpen]);
+
+  const stageAnnouncement =
+    progress !== null
+      ? STAGE_LABELS[progress.stage]
+      : finished !== null
+        ? finished.kind === "ready"
+          ? "Ready"
+          : "Using CPU"
+        : "";
 
   const chip = cudaHeaderChip(cuda, latestEvent);
   const progressPercent =
@@ -227,6 +257,10 @@ export function NvidiaSetupView({
 
   return (
     <section className="screen" aria-labelledby="heading-nvidia-setup">
+      <div className="sr-only" role="status" aria-live="polite">
+        {stageAnnouncement}
+      </div>
+
       <div className="back-row">
         <button type="button" className="link-btn" onClick={onBack}>
           Back to Settings
@@ -309,6 +343,7 @@ export function NvidiaSetupView({
           </div>
           <div className="nvidia-actions">
             <button
+              ref={cancelBtnRef}
               type="button"
               className="btn"
               onClick={() => void handleCancel()}
@@ -321,7 +356,12 @@ export function NvidiaSetupView({
 
       {progress === null && finished !== null ? (
         <section className="panel" aria-labelledby="sec-nvidia-result">
-          <h2 id="sec-nvidia-result" className="section-title">
+          <h2
+            ref={resultHeadingRef}
+            id="sec-nvidia-result"
+            className="section-title"
+            tabIndex={-1}
+          >
             Result
           </h2>
           <div className="nvidia-end-row">

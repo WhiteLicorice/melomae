@@ -250,7 +250,15 @@ describe("FirstRunScreen", () => {
   });
 
   it("moves focus to each step heading and announces the step change once during keyboard flow", async () => {
-    const props = makeProps({ initialOutputFolder: "D:\\Music\\Out" });
+    let resolveBench!: (value: BenchmarkView) => void;
+    const runBenchmark = vi.fn(
+      (onStage: (stage: BenchmarkStage) => void) =>
+        new Promise<BenchmarkView>((resolve) => {
+          onStage("opening");
+          resolveBench = resolve;
+        }),
+    );
+    const props = makeProps({ initialOutputFolder: "D:\\Music\\Out", runBenchmark });
     render(<FirstRunScreen {...props} />);
 
     // Step 1 -> Step 2
@@ -274,9 +282,23 @@ describe("FirstRunScreen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     const h3 = await screen.findByRole("heading", { level: 1, name: "How fast" });
-    expect(document.activeElement).toBe(h3);
+    expect(h3).toBeInTheDocument();
+    const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
     expect(screen.getByRole("status")).toHaveTextContent("Step 3 of 3: How fast");
+    expect(document.activeElement).toBe(cancelBtn);
 
+    act(() => {
+      resolveBench({
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+    });
+
+    const resultHeading = await screen.findByRole("heading", { level: 2, name: "4-minute track" });
+    expect(document.activeElement).toBe(resultHeading);
+    expect(screen.getByRole("status")).toHaveTextContent("Result ready");
     await screen.findByText("12.0 min");
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() => {
@@ -302,7 +324,8 @@ describe("FirstRunScreen", () => {
     expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByText("Cancelled")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelled");
+    expect(screen.getAllByText("Cancelled").length).toBeGreaterThanOrEqual(2);
 
     // Simulate restart after cancel: must not auto-start again.
     unmount();
@@ -343,10 +366,62 @@ describe("FirstRunScreen", () => {
     const props = makeProps({ initialStep: "benchmark", runBenchmark });
     render(<FirstRunScreen {...props} />);
 
-    expect(await screen.findByText("Cancelled")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelled");
+    expect(screen.getAllByText("Cancelled").length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+  });
+
+  it("announces benchmark stage changes in one polite live region without elapsed ticks and manages focus (F4, F5)", async () => {
+    vi.useFakeTimers();
+    let emitStage!: (stage: BenchmarkStage) => void;
+    let resolveBench!: (value: BenchmarkView) => void;
+    const runBenchmark = vi.fn(
+      (onStage: (stage: BenchmarkStage) => void) =>
+        new Promise<BenchmarkView>((resolve) => {
+          emitStage = onStage;
+          onStage("opening");
+          resolveBench = resolve;
+        }),
+    );
+
+    render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    const statusRegions = screen.getAllByRole("status");
+    expect(statusRegions).toHaveLength(1);
+    const live = statusRegions[0];
+    expect(live).toHaveAttribute("aria-live", "polite");
+    expect(live).toHaveTextContent("Opening model");
+
+    act(() => {
+      emitStage("cpu");
+      vi.advanceTimersByTime(3000);
+    });
+    expect(live).toHaveTextContent("Testing CPU");
+    expect(live).not.toHaveTextContent("3 s");
+
+    act(() => {
+      emitStage("gpu");
+    });
+    expect(live).toHaveTextContent("Testing GPU");
+
+    act(() => {
+      resolveBench({
+        cpuMinutes: 5.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+    });
+    vi.useRealTimers();
+
+    const resultHeading = await screen.findByRole("heading", { level: 2, name: "4-minute track" });
+    expect(document.activeElement).toBe(resultHeading);
+    expect(live).toHaveTextContent("Result ready");
   });
 
   it("resumes on the first incomplete step after restart", () => {

@@ -249,7 +249,11 @@ export function FirstRunScreen({
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelBenchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const benchResultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const hasTransitionedRef = useRef(false);
+  const wasBenchRunningRef = useRef(false);
+  const wasBenchResultOpenRef = useRef(false);
   const benchRunIdRef = useRef(0);
   const benchAutoStartedRef = useRef(false);
 
@@ -290,16 +294,27 @@ export function FirstRunScreen({
     setBenchResult(null);
     setBenchStage("opening");
     setElapsedSeconds(0);
+    const openingLabel = STAGE_LABELS.opening;
+    setAnnouncement((prev) =>
+      prev.startsWith("Step 3 of 3:") && !prev.includes(openingLabel)
+        ? `${prev}. ${openingLabel}`
+        : openingLabel,
+    );
 
     runBenchmark((stage) => {
       if (benchRunIdRef.current === runId) {
         setBenchStage(stage);
+        const label = STAGE_LABELS[stage];
+        setAnnouncement((prev) =>
+          prev === label || prev.endsWith(`. ${label}`) ? prev : label,
+        );
       }
     })
       .then((result) => {
         if (benchRunIdRef.current === runId) {
           setBenchResult(result);
           setBenchRunning(false);
+          setAnnouncement("Result ready");
         }
       })
       .catch((caught: unknown) => {
@@ -312,8 +327,10 @@ export function FirstRunScreen({
             writeBenchCancelled(true);
             setBenchCancelled(true);
             setBenchError(null);
+            setAnnouncement("Cancelled");
           } else {
             setBenchError(err);
+            setAnnouncement("");
           }
           setBenchRunning(false);
         }
@@ -326,6 +343,7 @@ export function FirstRunScreen({
     setBenchRunning(false);
     setBenchError(null);
     setBenchCancelled(true);
+    setAnnouncement("Cancelled");
     void cancelBenchmark().catch(() => {});
   }, [cancelBenchmark]);
 
@@ -345,6 +363,24 @@ export function FirstRunScreen({
     benchAutoStartedRef.current = true;
     startBenchmarkRun();
   }, [step, benchResult, benchError, benchCancelled, startBenchmarkRun]);
+
+  const isBenchRunning = step === "benchmark" && benchRunning;
+  const isBenchResultOpen =
+    step === "benchmark" && !benchRunning && benchResult !== null;
+
+  useEffect(() => {
+    if (isBenchRunning && !wasBenchRunningRef.current) {
+      cancelBenchBtnRef.current?.focus();
+    }
+    wasBenchRunningRef.current = isBenchRunning;
+  }, [isBenchRunning]);
+
+  useEffect(() => {
+    if (isBenchResultOpen && !wasBenchResultOpenRef.current) {
+      benchResultHeadingRef.current?.focus();
+    }
+    wasBenchResultOpenRef.current = isBenchResultOpen;
+  }, [isBenchResultOpen]);
 
   useEffect(() => {
     const runIdRef = benchRunIdRef;
@@ -650,7 +686,13 @@ export function FirstRunScreen({
 
               {!benchRunning && benchResult !== null ? (
                 <div className="setup-bench-results">
-                  <span className="label-text">4-minute track</span>
+                  <h2
+                    ref={benchResultHeadingRef}
+                    className="label-text setup-result-heading"
+                    tabIndex={-1}
+                  >
+                    4-minute track
+                  </h2>
                   <div className="setup-metric-grid">
                     {benchResult.cpuMinutes !== null ? (
                       <div className="setup-metric-tile">
@@ -689,6 +731,7 @@ export function FirstRunScreen({
                 <div className="setup-actions-right">
                   {benchRunning ? (
                     <button
+                      ref={cancelBenchBtnRef}
                       type="button"
                       className="btn"
                       onClick={handleCancelBenchmark}
