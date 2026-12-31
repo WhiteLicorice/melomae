@@ -601,15 +601,63 @@ fn comparable_path(path: &Path) -> Option<(std::ffi::OsString, std::ffi::OsStrin
     Some((os_compare_key(parent.as_os_str()), os_compare_key(name)))
 }
 
-/// One compare key for a path part. A valid name lowers on Windows. An invalid
-/// name keeps its exact bytes, so a replacement-name neighbour stays distinct.
+/// One compare key for a path part. On Windows each valid character lowers and
+/// each invalid wide unit stays as it stands, so case variants of one invalid
+/// name compare equal and a different invalid unit stays distinct.
+#[cfg(windows)]
 fn os_compare_key(part: &std::ffi::OsStr) -> std::ffi::OsString {
-    if cfg!(windows) {
-        if let Some(text) = part.to_str() {
-            return std::ffi::OsString::from(text.to_lowercase());
+    fold_wide_case(part)
+}
+
+/// One compare key for a path part. Other file systems here read names exactly.
+#[cfg(not(windows))]
+fn os_compare_key(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    part.to_os_string()
+}
+
+/// Lower each valid character in the wide form of `part` and keep each invalid
+/// wide unit unchanged. A valid surrogate pair lowers as one character.
+#[cfg(windows)]
+fn fold_wide_case(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let units: Vec<u16> = part.encode_wide().collect();
+    let mut folded: Vec<u16> = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        let scalar = if (0xD800..0xDC00).contains(&unit) {
+            let low = units.get(index + 1).copied().unwrap_or(0);
+            if (0xDC00..0xE000).contains(&low) {
+                Some(0x1_0000 + (((unit - 0xD800) as u32) << 10) + u32::from(low - 0xDC00))
+            } else {
+                None
+            }
+        } else if (0xDC00..0xE000).contains(&unit) {
+            None
+        } else {
+            Some(u32::from(unit))
+        };
+        match scalar.and_then(char::from_u32) {
+            Some(character) => {
+                let width = if index < units.len() && (0xD800..0xDC00).contains(&unit) {
+                    2
+                } else {
+                    1
+                };
+                for lowered in character.to_lowercase() {
+                    let mut buffer = [0u16; 2];
+                    folded.extend(lowered.encode_utf16(&mut buffer).iter().copied());
+                }
+                index += width.max(1);
+            }
+            None => {
+                folded.push(unit);
+                index += 1;
+            }
         }
     }
-    part.to_os_string()
+    std::ffi::OsString::from_wide(&folded)
 }
 
 /// Install the process cancel handler once.
@@ -741,6 +789,36 @@ mod tests {
             name.push(suffix);
             name
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_invalid_unicode_name_in_both_cases_is_the_input() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let dir = std::env::temp_dir().join(format!("melomae-cli-casefold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the folder");
+        let upper = dir.join(std::ffi::OsString::from_wide(&[
+            'B' as u16, 'A' as u16, 'D' as u16, 0xD800, '.' as u16, 'W' as u16, 'A' as u16,
+            'V' as u16,
+        ]));
+        let lower_same = dir.join(std::ffi::OsString::from_wide(&[
+            'b' as u16, 'a' as u16, 'd' as u16, 0xD800, '.' as u16, 'w' as u16, 'a' as u16,
+            'v' as u16,
+        ]));
+        let lower_other = dir.join(std::ffi::OsString::from_wide(&[
+            'b' as u16, 'a' as u16, 'd' as u16, 0xDC00, '.' as u16, 'w' as u16, 'a' as u16,
+            'v' as u16,
+        ]));
+        assert!(
+            resolves_to_the_input(&upper, &lower_same),
+            "case variants of one invalid name are the same output"
+        );
+        assert!(
+            !resolves_to_the_input(&upper, &lower_other),
+            "a different invalid unit stays a different output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(windows, unix))]
