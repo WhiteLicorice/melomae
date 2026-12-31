@@ -453,6 +453,7 @@ impl From<rusqlite::Error> for StoreError {
 /// A handle to the SQLite database.
 pub struct Store {
     connection: Connection,
+    path: std::path::PathBuf,
 }
 
 impl Store {
@@ -463,7 +464,8 @@ impl Store {
     /// not disturb that work. Call [`Store::recover_interrupted_jobs`] once at
     /// startup to requeue jobs that an earlier run left in flight.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let mut connection = Connection::open(path)?;
+        let owned = path.as_ref().to_path_buf();
+        let mut connection = Connection::open(&owned)?;
         register_lower_function(&connection)?;
         let found = read_user_version(&connection)?;
         if found > SCHEMA_VERSION {
@@ -473,7 +475,16 @@ impl Store {
             });
         }
         migrate(&mut connection, found)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: owned,
+        })
+    }
+
+    /// The database file path this handle opened. The pipeline keeps each job resume
+    /// file in a `resume` folder beside the database (ticket 71).
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Moves every interrupted job back to `queued` and returns how many moved.
@@ -891,6 +902,25 @@ impl Store {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Ends a queued job cancelled in one conditional write. Returns
+    /// `true` when this call wrote the ending. A job in every other
+    /// state keeps its state and the call returns `false`.
+    ///
+    /// The condition on the current state is the claim: the caller
+    /// that needs a waiting job done now (a cancel from the page)
+    /// writes only while the job still waits. Exactly one writer
+    /// takes the ending. The run loop either never starts the job or
+    /// stands down when it finds the cancelled state. No history row
+    /// belongs to a cancelled ending.
+    pub fn finish_cancelled_if_queued(&self, id: JobId) -> Result<bool, StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET state = ?1, error = NULL, temp_path = NULL
+             WHERE id = ?2 AND state = ?3",
+            params![JobState::Cancelled.as_str(), id, JobState::Queued.as_str()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// Reads the history in insertion order.

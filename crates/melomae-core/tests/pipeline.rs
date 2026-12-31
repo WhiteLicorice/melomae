@@ -10,7 +10,7 @@ mod setup;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -22,8 +22,8 @@ fn hash_file(path: &Path) -> Result<String, melomae_core::decode::DecodeError> {
 }
 use melomae_core::encode::{encode, OutputFormat};
 use melomae_core::inference::{
-    BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
-    RestoreSettings,
+    BackendOpener, ChunkedInference, Device, InferenceError, Model, RestoreBackend, RestoreOutcome,
+    RestoreProgress, RestoreSettings,
 };
 use melomae_core::pipeline::{
     plan_batch, plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
@@ -692,6 +692,87 @@ fn pipeline_cancel_all_cancels_the_running_and_waiting_jobs() {
     assert!(!output_root.join("a.flac").exists());
     assert!(!output_root.join("b.flac").exists());
     assert!(store.history().expect("read the history").is_empty());
+}
+
+#[test]
+fn pipeline_a_job_claimed_cancelled_before_its_turn_is_counted_without_events() {
+    let dir = TempDir::new("melomae-pipeline-claim-cancelled-waiting");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first_input = input_root.join("a.wav");
+    let second_input = input_root.join("b.wav");
+    write_tone_wav(&first_input);
+    write_tone_wav(&second_input);
+
+    let db = TempDb::new("claim-cancelled-waiting");
+    let store = db.open();
+    let claim_store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let seen: Arc<Mutex<Vec<(JobId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_in = seen.clone();
+    let mut claimed = false;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, first_input),
+            item(&input_root, second_input),
+        ],
+        &opener,
+        &handle,
+        &mut move |event| {
+            seen_in
+                .lock()
+                .expect("seen lock")
+                .push((event.job_id, format!("{:?}", event.stage)));
+            if !claimed && event.stage == Stage::Restoring && event.progress.is_none() {
+                claimed = true;
+                // The bridge claim, from a second connection: flag the
+                // waiting job and end it cancelled in the store at once.
+                let waiting = claim_store
+                    .jobs()
+                    .expect("read the jobs")
+                    .into_iter()
+                    .find(|job| job.state == JobState::Queued)
+                    .expect("the second job waits");
+                assert!(
+                    cancelling.cancel_job(waiting.id),
+                    "the waiting job registers"
+                );
+                assert!(
+                    claim_store
+                        .finish_cancelled_if_queued(waiting.id)
+                        .expect("the claim writes"),
+                    "the queued job takes the cancelled ending"
+                );
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert!(report.store_failure.is_none(), "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    let waiting = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Cancelled)
+        .expect("the waiting job outcome");
+    let seen = seen.lock().expect("seen lock");
+    assert!(
+        seen.iter().all(|(job_id, _)| *job_id != waiting.job_id),
+        "the loop emits no event for a job claimed cancelled: {seen:?}"
+    );
+    let job = store.job(waiting.job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(
+        store.history().expect("read the history").len(),
+        1,
+        "a cancelled job writes no history row"
+    );
+    assert!(!output_root.join("b.flac").exists());
 }
 
 #[test]
@@ -3180,5 +3261,526 @@ fn pipeline_a_drive_root_input_rejects_an_output_inside_it() {
     assert!(
         error.to_string().contains("outside the input folder"),
         "{error}"
+    );
+}
+
+// --- Continue a stopped restore inside the file (ticket 71) ---
+//
+// The chunked backend runs for real over a counting model, so the pipeline tests prove
+// the file wiring: a crash keeps the file, recovery requeues the same job, the resumed
+// run calls only the missing chunks, and every terminal ending deletes the file.
+
+/// The shared counters and fault switches of the chunked test model.
+struct ChunkState {
+    calls: AtomicUsize,
+    panic_at: Mutex<Option<usize>>,
+    error_at: Mutex<Option<usize>>,
+}
+
+impl ChunkState {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            panic_at: Mutex::new(None),
+            error_at: Mutex::new(None),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+/// A model that transforms each sample and can crash or fail at one call.
+struct ChunkModel {
+    state: Arc<ChunkState>,
+}
+
+impl Model for ChunkModel {
+    fn infer(&mut self, samples: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        let call = self.state.calls.load(Ordering::Relaxed);
+        if *self.state.panic_at.lock().expect("the panic switch") == Some(call) {
+            panic!("a simulated crash in the model");
+        }
+        if *self.state.error_at.lock().expect("the error switch") == Some(call) {
+            return Err(InferenceError::Model("boom".to_string()));
+        }
+        self.state.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(samples.iter().map(|sample| sample * 1.5 + 0.125).collect())
+    }
+}
+
+/// An opener that hands out the real chunked backend over the counting model.
+struct ChunkOpener {
+    state: Arc<ChunkState>,
+}
+
+impl BackendOpener for ChunkOpener {
+    fn gpu_available(&self) -> bool {
+        false
+    }
+
+    fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        Ok(Box::new(ChunkedInference::new(ChunkModel {
+            state: Arc::clone(&self.state),
+        })))
+    }
+}
+
+/// Write a ten second stereo WAV. The fixed test chunk of six seconds makes two
+/// chunks per channel, so the file holds four chunks in all.
+fn write_ten_second_wav(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create the input folder");
+    }
+    let left = sine(44_100, 440.0, 0.4, 441_000);
+    let right = sine(44_100, 660.0, 0.4, 441_000);
+    write_wav_f32(path, 44_100, &[left, right]);
+}
+
+/// The resume file a job uses when the store sits in `dir`.
+fn resume_file(dir: &Path, job_id: JobId) -> PathBuf {
+    dir.join("resume").join(format!("job-{job_id}.bin"))
+}
+
+#[test]
+fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
+    let dir = TempDir::new("melomae-pipeline-resume-crash");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_ten_second_wav(&input);
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let state = Arc::new(ChunkState::new());
+    *state.panic_at.lock().expect("the panic switch") = Some(2);
+    let opener = ChunkOpener {
+        state: Arc::clone(&state),
+    };
+    let handle = BatchHandle::new();
+
+    // The crash unwinds the batch in the third model call. Channel 0 holds two
+    // stored chunks at that point, and the job row stays in the restoring state.
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_batch(
+            &store,
+            &config(output_root.clone()),
+            &[item(&input_root, input.clone())],
+            &opener,
+            &handle,
+            &mut |_| {},
+        )
+    }));
+    assert!(
+        crashed.is_err(),
+        "the simulated crash must unwind the batch"
+    );
+    let job_id = store.jobs().expect("read the jobs")[0].id;
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Restoring
+    );
+    let file = resume_file(dir.path(), job_id);
+    assert!(file.is_file(), "the crash keeps the resume file: {file:?}");
+    assert_eq!(state.calls(), 2, "two chunks finished before the crash");
+
+    let recovery = recover_and_clean(&store).expect("recovery runs");
+    assert_eq!(recovery.requeued, 1, "the crashed job returns to the queue");
+    assert!(file.is_file(), "recovery keeps the file of a live job row");
+
+    *state.panic_at.lock().expect("the panic switch") = None;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut move |event| sink.lock().expect("the event list").push(event),
+    )
+    .expect("the pending jobs run");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(
+        state.calls(),
+        4,
+        "the resumed run calls the model only for channel 1"
+    );
+    let first_progress = events
+        .lock()
+        .expect("the event list")
+        .iter()
+        .find_map(|event| event.progress)
+        .expect("the resumed run reports progress");
+    assert_eq!(
+        (first_progress.channel, first_progress.chunk),
+        (0, 1),
+        "the replay report carries the stored channel 0 position first"
+    );
+    assert!(!file.exists(), "a restored ending deletes the resume file");
+    assert_eq!(
+        store.history().expect("read the history").len(),
+        1,
+        "one restored history row exists"
+    );
+
+    // An uninterrupted run of the same input gives the same decoded samples.
+    let reference_dir = TempDir::new("melomae-pipeline-resume-reference");
+    let reference_store =
+        Store::open(reference_dir.join("store.db")).expect("open the reference store");
+    let reference_state = Arc::new(ChunkState::new());
+    let reference_opener = ChunkOpener {
+        state: reference_state,
+    };
+    let reference_out = reference_dir.join("out");
+    let reference_report = run_batch(
+        &reference_store,
+        &config(reference_out.clone()),
+        &[item(&input_root, input)],
+        &reference_opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("the reference batch runs");
+    assert_eq!(reference_report.count(JobResult::Restored), 1);
+
+    let resumed_audio =
+        melomae_core::decode::decode_file(output_root.join("song.flac")).expect("decode resumed");
+    let reference_audio = melomae_core::decode::decode_file(reference_out.join("song.flac"))
+        .expect("decode reference");
+    assert_eq!(
+        resumed_audio.channels(),
+        reference_audio.channels(),
+        "the resumed output equals the uninterrupted output"
+    );
+}
+
+#[test]
+fn pipeline_cancel_deletes_the_resume_file() {
+    let dir = TempDir::new("melomae-pipeline-resume-cancel");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_ten_second_wav(&input);
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let opener = ChunkOpener {
+        state: Arc::new(ChunkState::new()),
+    };
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let existed_during = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&existed_during);
+    let base = dir.path().to_path_buf();
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &handle,
+        &mut move |event| {
+            if let Some(progress) = event.progress {
+                if progress.channel == 0 && progress.chunk == 1 {
+                    *seen.lock().expect("the seen flag") =
+                        resume_file(&base, event.job_id).is_file();
+                    cancelling.cancel_job(event.job_id);
+                }
+            }
+        },
+    )
+    .expect("the batch runs");
+
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    assert!(
+        *existed_during.lock().expect("the seen flag"),
+        "the resume file exists while the restore runs"
+    );
+    let job_id = report.outcomes[0].job_id;
+    assert!(
+        !resume_file(dir.path(), job_id).exists(),
+        "a user cancel deletes the resume file"
+    );
+}
+
+/// An opener over the counting chunk model that records the device
+/// of every open. It stands in for the two runtime picks a consent
+/// change makes: the CUDA runtime while consent stands, the exe
+/// runtime after a decline.
+struct DeviceChunkOpener {
+    state: Arc<ChunkState>,
+    gpu: bool,
+    devices: Arc<Mutex<Vec<Device>>>,
+}
+
+impl BackendOpener for DeviceChunkOpener {
+    fn gpu_available(&self) -> bool {
+        self.gpu
+    }
+
+    fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        self.devices.lock().expect("device list").push(device);
+        Ok(Box::new(ChunkedInference::new(ChunkModel {
+            state: Arc::clone(&self.state),
+        })))
+    }
+}
+
+#[test]
+fn pipeline_a_job_stopped_on_the_gpu_restarts_from_zero_on_the_cpu() {
+    let dir = TempDir::new("melomae-pipeline-resume-device-change");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_ten_second_wav(&input);
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let state = Arc::new(ChunkState::new());
+    *state.panic_at.lock().expect("the panic switch") = Some(2);
+    let gpu_devices = Arc::new(Mutex::new(Vec::new()));
+    let gpu_opener = DeviceChunkOpener {
+        state: Arc::clone(&state),
+        gpu: true,
+        devices: Arc::clone(&gpu_devices),
+    };
+
+    let mut gpu_config = config(output_root.clone());
+    gpu_config.device = Device::Auto;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_batch(
+            &store,
+            &gpu_config,
+            &[item(&input_root, input)],
+            &gpu_opener,
+            &BatchHandle::new(),
+            &mut |_| {},
+        )
+    }));
+    assert!(
+        crashed.is_err(),
+        "the simulated crash must unwind the batch"
+    );
+    assert_eq!(
+        gpu_devices.lock().expect("device list").as_slice(),
+        [Device::Gpu],
+        "the stopped run used the GPU"
+    );
+    let job_id = store.jobs().expect("read the jobs")[0].id;
+    let file = resume_file(dir.path(), job_id);
+    assert!(file.is_file(), "the crash keeps the GPU resume file");
+    assert_eq!(state.calls(), 2, "two chunks finished before the crash");
+
+    let recovery = recover_and_clean(&store).expect("recovery runs");
+    assert_eq!(recovery.requeued, 1, "the crashed job returns to the queue");
+    assert!(file.is_file(), "recovery keeps the file of a live job row");
+
+    // The consent decline between the stop and the start makes the
+    // bridge pick the exe (CPU) runtime. The CPU attempt stamps its
+    // own device, so the stored GPU chunks do not match and the job
+    // starts from zero. No GPU chunk is used.
+    *state.panic_at.lock().expect("the panic switch") = None;
+    let cpu_devices = Arc::new(Mutex::new(Vec::new()));
+    let cpu_opener = DeviceChunkOpener {
+        state: Arc::clone(&state),
+        gpu: false,
+        devices: Arc::clone(&cpu_devices),
+    };
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &cpu_opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("the pending jobs run");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(
+        cpu_devices.lock().expect("device list").as_slice(),
+        [Device::Cpu],
+        "the restarted run opens only the CPU"
+    );
+    assert_eq!(
+        state.calls(),
+        6,
+        "the CPU run computes every chunk from zero (2 before the crash, 4 after)"
+    );
+    assert!(
+        !file.exists(),
+        "the restored ending deletes the resume file"
+    );
+}
+
+#[test]
+fn pipeline_failed_job_deletes_the_resume_file() {
+    let dir = TempDir::new("melomae-pipeline-resume-failed");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_ten_second_wav(&input);
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let state = Arc::new(ChunkState::new());
+    *state.error_at.lock().expect("the error switch") = Some(2);
+    let opener = ChunkOpener {
+        state: Arc::clone(&state),
+    };
+    let existed_during = Arc::new(Mutex::new(false));
+    let seen = Arc::clone(&existed_during);
+    let base = dir.path().to_path_buf();
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[item(&input_root, input)],
+        &opener,
+        &BatchHandle::new(),
+        &mut move |event| {
+            if event.progress.is_some() {
+                let exists = resume_file(&base, event.job_id).is_file();
+                let mut seen = seen.lock().expect("the seen flag");
+                *seen = *seen || exists;
+            }
+        },
+    )
+    .expect("the batch runs");
+
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
+    assert!(
+        *existed_during.lock().expect("the seen flag"),
+        "the resume file exists while the restore runs"
+    );
+    let job_id = report.outcomes[0].job_id;
+    assert!(
+        !resume_file(dir.path(), job_id).exists(),
+        "a failed ending deletes the resume file"
+    );
+}
+
+#[test]
+fn pipeline_recovery_deletes_resume_files_without_a_job_row() {
+    let dir = TempDir::new("melomae-pipeline-resume-sweep");
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let ids = store
+        .insert_jobs(&[(
+            dir.join("song.wav").to_string_lossy().into_owned(),
+            true,
+            Some(dir.join("song.flac").to_string_lossy().into_owned()),
+            None,
+        )])
+        .expect("insert one job");
+    let live = resume_file(dir.path(), ids[0]);
+    let orphan = resume_file(dir.path(), 424_242);
+    fs::create_dir_all(live.parent().expect("the resume folder")).expect("create the folder");
+    fs::write(&live, b"live").expect("write the live file");
+    fs::write(&orphan, b"orphan").expect("write the orphan file");
+
+    recover_and_clean(&store).expect("recovery runs");
+
+    assert!(live.is_file(), "the file of a present job row stays");
+    assert!(!orphan.exists(), "the file without a job row goes");
+}
+
+/// The resume sweep runs ahead of the repair writes, so a refused repair cannot
+/// strand an orphan resume file. The final pipeline sweeps the recorded temporary
+/// before the finish write, so the temporary goes even though the finish was
+/// refused. The refused job keeps its own resume file, as its row stays active
+/// for the next start.
+#[test]
+fn pipeline_recovery_sweeps_resume_files_before_a_refused_repair() {
+    let dir = TempDir::new("melomae-pipeline-resume-refused");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let db_path = dir.join("store.db");
+    let store = Store::open(&db_path).expect("open the store");
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let live = resume_file(dir.path(), job_id);
+    let orphan = resume_file(dir.path(), 424_242);
+    fs::create_dir_all(live.parent().expect("the resume folder")).expect("create the folder");
+    fs::write(&live, b"live").expect("write the live file");
+    fs::write(&orphan, b"orphan").expect("write the orphan file");
+    let connection = rusqlite::Connection::open(&db_path).expect("open the raw database");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER probe_repair_resume BEFORE INSERT ON history BEGIN
+             SELECT RAISE(ABORT, 'probe repair refused');
+         END;",
+        )
+        .expect("install the refusal trigger");
+    drop(connection);
+
+    let error = recover_and_clean(&store).expect_err("a refused repair stops recovery");
+    assert!(matches!(error, PipelineError::Store(_)), "{error:?}");
+    assert!(
+        !orphan.exists(),
+        "the orphan resume file goes before the refusal"
+    );
+    assert!(live.is_file(), "the active job keeps its resume file");
+    assert!(
+        !temp_path.exists(),
+        "the temporary sweep runs before the refused finish"
+    );
+}
+
+/// A recovery repair ends the job as done outside the job runner, so the repair
+/// branch removes the resume file itself. The sweep also deletes the file of a
+/// row that already stands in a terminal state.
+#[test]
+fn pipeline_recovery_repair_and_terminal_rows_lose_their_resume_files() {
+    let dir = TempDir::new("melomae-pipeline-resume-repair");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let repaired_file = resume_file(dir.path(), job_id);
+    fs::create_dir_all(repaired_file.parent().expect("the resume folder"))
+        .expect("create the folder");
+    fs::write(&repaired_file, b"chunks").expect("write the resume file");
+
+    // A second row already done, with a resume file the next sweep must delete.
+    let done_ids = store
+        .insert_jobs(&[(
+            dir.join("done.wav").to_string_lossy().into_owned(),
+            true,
+            Some(dir.join("done.flac").to_string_lossy().into_owned()),
+            None,
+        )])
+        .expect("insert the done job");
+    let connection =
+        rusqlite::Connection::open(dir.join("store.db")).expect("open the raw database");
+    connection
+        .execute(
+            "UPDATE jobs SET state = 'done' WHERE id = ?1",
+            rusqlite::params![done_ids[0]],
+        )
+        .expect("mark the row done");
+    drop(connection);
+    let done_file = resume_file(dir.path(), done_ids[0]);
+    fs::write(&done_file, b"chunks").expect("write the done resume file");
+
+    let report = recover_and_clean(&store).expect("recovery runs");
+    assert_eq!(report.repaired, 1, "the crashed job repairs");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+    assert!(
+        !repaired_file.exists(),
+        "the repair removes the resume file of the job it ends"
+    );
+    assert!(
+        !done_file.exists(),
+        "the sweep deletes the resume file of a terminal row"
     );
 }

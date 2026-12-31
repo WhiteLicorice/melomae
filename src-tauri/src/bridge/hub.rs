@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::types::{BridgeEventPayload, CommandError, Envelope, EventStage, RecoveryView, RunKind};
+use super::types::{
+    BridgeEventPayload, CommandError, Envelope, ErrorCode, EventStage, RecoveryView, RunKind,
+};
 
 /// Receives bridge events. Production wraps a Tauri Channel. Tests collect.
 pub trait EventSink: Send + Sync {
@@ -52,12 +54,32 @@ impl EventSink for CollectSink {
 /// passes the bound, and at the latest before the terminal event. The hub
 /// keeps only the last event of each stage per job, so a slow page never
 /// builds a queue.
+/// One attached sink with its delivery gate. The gate serializes the
+/// replay sends of `add_sink` and the live sends of `send_now` to this
+/// sink, so a sink never sees a live event before its replay. The
+/// watermark is the last sequence number at attach time: live events
+/// at or below it already reached the sink through the replay (or a
+/// later replay event of the same stage replaced them), so the live
+/// send skips them. `delivered_up_to` records the newest sequence the
+/// sink actually got, which keeps concurrent emits in order.
+struct SinkEntry {
+    sink: Arc<dyn EventSink>,
+    gate: Mutex<SinkGate>,
+}
+
+struct SinkGate {
+    watermark: i64,
+    delivered_up_to: i64,
+}
+
 pub struct EventHub {
     attempt_id: i64,
     run_kind: RunKind,
     throttle_window: Duration,
     seq: AtomicI64,
-    sinks: Mutex<Vec<Arc<dyn EventSink>>>,
+    sinks: Mutex<Vec<Arc<SinkEntry>>>,
+    attach_lock: Mutex<()>,
+    delivery_lock: Mutex<()>,
     latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
     latest_message: Mutex<HashMap<i64, Envelope>>,
     last_progress_at: Mutex<HashMap<i64, Instant>>,
@@ -80,6 +102,8 @@ impl EventHub {
             throttle_window,
             seq: AtomicI64::new(0),
             sinks: Mutex::new(Vec::new()),
+            attach_lock: Mutex::new(()),
+            delivery_lock: Mutex::new(()),
             latest: Mutex::new(HashMap::new()),
             latest_message: Mutex::new(HashMap::new()),
             last_progress_at: Mutex::new(HashMap::new()),
@@ -99,47 +123,80 @@ impl EventHub {
     }
 
     /// Register a sink and replay the latest event of each stage to it.
+    ///
+    /// The push, the replay collection, and the watermark share one
+    /// `attach_lock` hold with the sequence assignment and the sink
+    /// snapshot of `send_now`. A new sink therefore gets each event
+    /// once and in sequence order: events in flight at attach time
+    /// arrive through the replay, and every later event arrives live
+    /// after the replay. The sends themselves run under the sink gate,
+    /// never under `attach_lock`, so a blocked send to another sink
+    /// does not hold an attach.
     pub fn add_sink(&self, sink: Arc<dyn EventSink>) {
-        {
-            let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
-            sinks.push(sink.clone());
-        }
-        let mut replay: Vec<Envelope> = self
-            .latest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        // A fallback message can sit behind later progress of the same
-        // stage. Keep the last message of each job in the replay too.
-        for message in self
-            .latest_message
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-        {
-            if !replay.iter().any(|event| event.seq == message.seq) {
-                replay.push(message.clone());
+        let entry = Arc::new(SinkEntry {
+            sink,
+            gate: Mutex::new(SinkGate {
+                watermark: 0,
+                delivered_up_to: 0,
+            }),
+        });
+        let replay: Vec<Envelope> = {
+            let _attach = self.attach_lock.lock().unwrap_or_else(|p| p.into_inner());
+            self.sinks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(entry.clone());
+            let mut replay: Vec<Envelope> = self
+                .latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            // A fallback message can sit behind later progress of the same
+            // stage. Keep the last message of each job in the replay too.
+            for message in self
+                .latest_message
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .values()
+            {
+                if !replay.iter().any(|event| event.seq == message.seq) {
+                    replay.push(message.clone());
+                }
             }
-        }
-        replay.sort_by_key(|event| event.seq);
+            replay.sort_by_key(|event| event.seq);
+            let watermark = self.seq.load(Ordering::SeqCst);
+            entry
+                .gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .watermark = watermark;
+            replay
+        };
         let mut open = true;
-        for event in replay {
-            if !sink.send(event) {
-                open = false;
-                break;
+        {
+            let mut gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+            for event in replay {
+                if event.seq <= gate.delivered_up_to {
+                    continue;
+                }
+                if !entry.sink.send(event.clone()) {
+                    open = false;
+                    break;
+                }
+                gate.delivered_up_to = event.seq;
             }
         }
         if !open {
-            self.drop_sink(&sink);
+            self.drop_entry(&entry);
         }
     }
 
-    /// Remove one sink from the list. Identity is the allocation.
-    fn drop_sink(&self, sink: &Arc<dyn EventSink>) {
+    /// Remove one sink entry from the list. Identity is the allocation.
+    fn drop_entry(&self, entry: &Arc<SinkEntry>) {
         let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
-        sinks.retain(|candidate| !Arc::ptr_eq(candidate, sink));
+        sinks.retain(|candidate| !Arc::ptr_eq(candidate, entry));
     }
 
     /// The attached sink count. Tests use it to see pruning.
@@ -236,41 +293,64 @@ impl EventHub {
     }
 
     fn send_now(&self, job_id: Option<i64>, stage: EventStage, payload: BridgeEventPayload) {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let event = Envelope {
-            job_id,
-            run_kind: self.run_kind,
-            attempt_id: self.attempt_id,
-            seq,
-            stage,
-            payload,
+        // One emit at a time delivers. Sequence order stays delivery
+        // order even when two threads emit to this hub (the worker and
+        // a cancel claim from a command thread), so no sink sees a
+        // newer event before an older one and none drops as stale.
+        let _delivery = self.delivery_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // Sequence assignment, the latest insert, and the sink snapshot
+        // share one `attach_lock` hold with the push and replay
+        // collection of `add_sink`. No sink can slip between the
+        // snapshot and the replay: it either is in the snapshot with a
+        // sequence above its watermark, or it attaches after the
+        // snapshot and gets this event through the replay.
+        let (event, snapshot) = {
+            let _attach = self.attach_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let event = Envelope {
+                job_id,
+                run_kind: self.run_kind,
+                attempt_id: self.attempt_id,
+                seq,
+                stage,
+                payload,
+            };
+            self.latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((job_id, stage), event.clone());
+            let carries_message = matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+            );
+            if carries_message {
+                if let Some(id) = job_id {
+                    self.latest_message
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, event.clone());
+                }
+            }
+            let snapshot = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            (event, snapshot)
         };
-        self.latest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((job_id, stage), event.clone());
-        let carries_message = matches!(
-            &event.payload,
-            BridgeEventPayload::BatchProgress { event } if event.message.is_some()
-        );
-        if carries_message {
-            if let Some(id) = job_id {
-                self.latest_message
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(id, event.clone());
+        let mut dead: Vec<Arc<SinkEntry>> = Vec::new();
+        for entry in &snapshot {
+            let mut gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if event.seq <= gate.watermark || event.seq <= gate.delivered_up_to {
+                continue;
+            }
+            if entry.sink.send(event.clone()) {
+                gate.delivered_up_to = event.seq;
+            } else {
+                dead.push(entry.clone());
             }
         }
-        let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut live: Vec<Arc<dyn EventSink>> = Vec::with_capacity(sinks.len());
-        for sink in sinks {
-            if sink.send(event.clone()) {
-                live.push(sink);
-            }
-        }
-        let mut held_sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
-        if live.len() != held_sinks.len() {
-            *held_sinks = live;
+        // Remove only the dead sinks of this snapshot, by identity. A
+        // sink that attached during the sends stays in the held list.
+        if !dead.is_empty() {
+            let mut held_sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+            held_sinks.retain(|candidate| !dead.iter().any(|d| Arc::ptr_eq(candidate, d)));
         }
     }
 }
@@ -346,6 +426,11 @@ impl RecoveryGate {
 
     /// Run `run` once per stale period and share its result with every
     /// caller. A caller that finds a fresh result does not run again.
+    ///
+    /// A panic in `run` does not leave the gate running. The runner
+    /// returns an `internal` error the page can show, the state goes
+    /// back to pending, and every waiter wakes: one of them retries
+    /// the run, and a later call retries it too.
     pub fn ensure(
         &self,
         run: impl FnOnce() -> Result<RecoveryView, CommandError>,
@@ -359,7 +444,23 @@ impl RecoveryGate {
                     *state = RecoveryGateState::Running { stale_after: false };
                     drop(state);
                     let runner = run.take().expect("one caller runs recovery");
-                    let result = runner();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(runner));
+                    let result = match outcome {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            let error = CommandError::new(
+                                ErrorCode::Internal,
+                                super::panic_detail(payload),
+                            );
+                            {
+                                let mut pending =
+                                    self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                                *pending = RecoveryGateState::Pending;
+                            }
+                            self.inner.settled.notify_all();
+                            return Err(error);
+                        }
+                    };
                     {
                         let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                         let stale_after =

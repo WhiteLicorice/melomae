@@ -112,8 +112,39 @@ fn parse_step(word: &str) -> Option<SetupStep> {
     }
 }
 
-fn benchmark_signal() -> Vec<Vec<f32>> {
-    let frames = (BENCHMARK_SECONDS * f64::from(SAMPLE_RATE)) as usize;
+/// Minutes for a 4-minute track from timed full windows.
+///
+/// `measured_seconds` covers `timed_windows` stereo windows of the
+/// device chunk schedule. Each window in the schedule costs the same
+/// steady time, and the first window of a real restore carries its
+/// one-time excess once, so the total is the steady window time times
+/// the window count of a 4-minute track plus the excess.
+pub fn estimate_from_timed_windows(
+    measured_seconds: f64,
+    timed_windows: usize,
+    first_window_excess_seconds: f64,
+    chunk_seconds: f64,
+    overlap_seconds: f64,
+    pad_seconds: f64,
+) -> f64 {
+    let settings = RestoreSettings {
+        chunk_seconds: Some(chunk_seconds),
+        overlap_seconds,
+        chunk_pad_seconds: pad_seconds,
+    };
+    let Ok(Some(sizes)) = settings.chunk_sizes() else {
+        return 0.0;
+    };
+    let track_frames = TRACK_SECONDS * SAMPLE_RATE as usize;
+    let windows = window_count(track_frames, sizes.chunk, sizes.overlap);
+    let per_window = measured_seconds / timed_windows.max(1) as f64;
+    let total_seconds = per_window * windows as f64 + first_window_excess_seconds.max(0.0);
+    let minutes = total_seconds / 60.0;
+    (minutes * 10.0).round() / 10.0
+}
+
+fn benchmark_signal_seconds(seconds: f64) -> Vec<Vec<f32>> {
+    let frames = (seconds * f64::from(SAMPLE_RATE)) as usize;
     let rate = f64::from(SAMPLE_RATE);
     (0..BENCHMARK_CHANNELS)
         .map(|channel| {
@@ -126,6 +157,10 @@ fn benchmark_signal() -> Vec<Vec<f32>> {
                 .collect()
         })
         .collect()
+}
+
+fn benchmark_signal() -> Vec<Vec<f32>> {
+    benchmark_signal_seconds(BENCHMARK_SECONDS)
 }
 
 fn cancel_error() -> CommandError {
@@ -173,6 +208,71 @@ fn time_restore_steady(
 ) -> Result<f64, CommandError> {
     let _ = time_restore(backend, channels, settings, cancel)?;
     time_restore(backend, channels, settings, cancel)
+}
+
+/// Time full GPU windows. The input holds a chunk plus one hop, so a
+/// restore runs two full padded windows per channel at the device
+/// chunk size: the same inference calls a real restore makes. A
+/// short input instead takes the whole-file path with a short
+/// inference per channel, and scaling that cost by input seconds
+/// misreads the steady chunk cost.
+///
+/// Returns the timed steady seconds, the window count of the timed
+/// input, and the first window excess measured on the warmup (its
+/// first window duration over the steady per-channel window, never
+/// below zero). The warmup pays the one-time costs apart from that
+/// first window, which a real restore also pays once.
+fn time_gpu_windows(
+    backend: &dyn RestoreBackend,
+    channels: &[Vec<f32>],
+    settings: &RestoreSettings,
+    cancel: &AtomicBool,
+) -> Result<(f64, usize, f64), CommandError> {
+    let origin = Instant::now();
+    let mut stamps: Vec<(usize, usize, f64)> = Vec::new();
+    let outcome = backend
+        .restore(
+            channels,
+            settings,
+            &mut |progress| {
+                stamps.push((
+                    progress.channel,
+                    progress.chunk,
+                    origin.elapsed().as_secs_f64(),
+                ));
+            },
+            cancel,
+        )
+        .map_err(|error| CommandError::new(ErrorCode::BenchmarkFailed, error.to_string()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancel_error());
+    }
+    match outcome {
+        RestoreOutcome::Complete(_) => {}
+        RestoreOutcome::Cancelled => return Err(cancel_error()),
+    }
+    let timed_seconds = time_restore(backend, channels, settings, cancel)?;
+    let windows = match settings.chunk_sizes() {
+        Ok(Some(sizes)) => {
+            let frames = channels.first().map_or(0, Vec::len);
+            window_count(frames, sizes.chunk, sizes.overlap)
+        }
+        _ => 1,
+    };
+    let first_window = stamps
+        .iter()
+        .find(|(channel, chunk, _)| *channel == 0 && *chunk == 0)
+        .and_then(|(_, _, start)| {
+            stamps
+                .iter()
+                .find(|(channel, chunk, _)| *channel == 0 && *chunk == 1)
+                .map(|(_, _, next)| next - start)
+        });
+    let per_channel_steady = timed_seconds / (windows.max(1) * channels.len().max(1)) as f64;
+    let excess = first_window
+        .map(|duration| (duration - per_channel_steady).max(0.0))
+        .unwrap_or(0.0);
+    Ok((timed_seconds, windows, excess))
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -376,10 +476,10 @@ impl super::BridgeService {
             }
             let opener: Arc<dyn BackendOpener + Send + Sync> = match opener {
                 Some(opener) => opener,
-                None => Arc::new(OnnxOpener {
-                    runtime: self.batch_runtime_path(),
-                    model: self.resolve_model_path(),
-                }),
+                None => Arc::new(OnnxOpener::new(
+                    self.batch_runtime_path(),
+                    self.resolve_model_path(),
+                )),
             };
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
@@ -417,30 +517,41 @@ impl super::BridgeService {
         let mut cpu_minutes = 0.0;
         let mut cpu_failed = None;
         let mut cpu_error: Option<CommandError> = None;
-        let cpu_try = (|| -> Result<f64, CommandError> {
-            let (cpu_settings, _cpu_line) =
-                chunk_settings(self.chunk_seconds_override(), shape, Device::Cpu, || {
-                    choose_chunk_for_machine(shape)
-                })
-                .map_err(|error| {
+        // The CPU try carries the same panic guard as the GPU try. The
+        // backend box lives inside the closure, so a panic (or a return)
+        // drops it and releases the model memory before the GPU stage.
+        let cpu_try = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<f64, CommandError> {
+                let (cpu_settings, _cpu_line) =
+                    chunk_settings(self.chunk_seconds_override(), shape, Device::Cpu, || {
+                        choose_chunk_for_machine(shape)
+                    })
+                    .map_err(|error| {
+                        CommandError::new(
+                            ErrorCode::BenchmarkFailed,
+                            format!("cpu chunk settings failed: {error}"),
+                        )
+                    })?;
+                let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
                     CommandError::new(
                         ErrorCode::BenchmarkFailed,
-                        format!("cpu chunk settings failed: {error}"),
+                        format!("cpu session open failed: {error}"),
                     )
                 })?;
-            let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::BenchmarkFailed,
-                    format!("cpu session open failed: {error}"),
-                )
-            })?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancel_error());
-            }
-            let seconds =
-                time_restore_steady(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
-            Ok(minutes_from_settings(seconds, &cpu_settings))
-        })();
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancel_error());
+                }
+                let seconds =
+                    time_restore_steady(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
+                Ok(minutes_from_settings(seconds, &cpu_settings))
+            },
+        )) {
+            Ok(result) => result,
+            Err(_) => Err(CommandError::new(
+                ErrorCode::BenchmarkFailed,
+                "cpu benchmark panicked",
+            )),
+        };
         match cpu_try {
             Ok(minutes) => cpu_minutes = minutes,
             Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
@@ -478,9 +589,25 @@ impl super::BridgeService {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(cancel_error());
                     }
-                    let seconds =
-                        time_restore_steady(gpu_backend.as_ref(), &signal, &gpu_settings, cancel)?;
-                    Ok(minutes_from_settings(seconds, &gpu_settings))
+                    // Time full windows at the GPU chunk size. The
+                    // input is one chunk plus one hop (two windows).
+                    // Its restore peak is one padded chunk, the same
+                    // peak the chooser sized for a real restore, so a
+                    // machine with little memory holds no more than a
+                    // real chunk holds.
+                    let chunk_seconds = gpu_settings.chunk_seconds.unwrap_or(BENCHMARK_SECONDS);
+                    let hop_seconds = (chunk_seconds - gpu_settings.overlap_seconds).max(0.0);
+                    let gpu_signal = benchmark_signal_seconds(chunk_seconds + hop_seconds);
+                    let (seconds, windows, excess) =
+                        time_gpu_windows(gpu_backend.as_ref(), &gpu_signal, &gpu_settings, cancel)?;
+                    Ok(estimate_from_timed_windows(
+                        seconds,
+                        windows,
+                        excess,
+                        chunk_seconds,
+                        gpu_settings.overlap_seconds,
+                        gpu_settings.chunk_pad_seconds,
+                    ))
                 },
             )) {
                 Ok(result) => result,
@@ -863,6 +990,20 @@ mod tests {
     }
 
     #[test]
+    fn estimate_from_timed_windows_scales_full_windows_and_counts_the_excess_once() {
+        // Two timed windows in 1.3 s at chunk 6 s: 48 windows in four
+        // minutes give 31.2 s, which rounds to 0.5 minutes.
+        assert_eq!(estimate_from_timed_windows(1.3, 2, 0.0, 6.0, 1.0, 1.0), 0.5);
+        // A 9 s first-window excess adds once: 40.2 s rounds to 0.7.
+        assert_eq!(estimate_from_timed_windows(1.3, 2, 9.0, 6.0, 1.0, 1.0), 0.7);
+        // A negative excess counts as zero.
+        assert_eq!(
+            estimate_from_timed_windows(1.3, 2, -3.0, 6.0, 1.0, 1.0),
+            0.5
+        );
+    }
+
+    #[test]
     fn benchmark_runs_cpu_and_sends_stages_without_gpu() {
         let work = TempDir::new("bench-cpu");
         let service = service_in(&work);
@@ -942,6 +1083,309 @@ mod tests {
             !service.benchmark_running(),
             "slot must clear after the panic"
         );
+    }
+
+    /// A CPU backend that panics in the restore and records its drop.
+    struct PanicCpuBackend {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for PanicCpuBackend {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push("cpu backend dropped".to_string());
+        }
+    }
+
+    impl RestoreBackend for PanicCpuBackend {
+        fn restore(
+            &self,
+            _channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            _progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            panic!("fake cpu benchmark panic");
+        }
+    }
+
+    struct CpuPanicOpener {
+        events: Arc<Mutex<Vec<String>>>,
+        good: FakeBackend,
+    }
+
+    impl BackendOpener for CpuPanicOpener {
+        fn gpu_available(&self) -> bool {
+            true
+        }
+
+        fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            match device {
+                Device::Cpu => Ok(Box::new(PanicCpuBackend {
+                    events: self.events.clone(),
+                })),
+                _ => {
+                    self.events
+                        .lock()
+                        .expect("events lock")
+                        .push("gpu open".to_string());
+                    Ok(Box::new(self.good.clone()))
+                }
+            }
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            Some(6 * 1024 * 1024 * 1024)
+        }
+    }
+
+    #[test]
+    fn a_cpu_panic_keeps_the_gpu_result_and_releases_the_cpu_backend_first() {
+        let work = TempDir::new("bench-cpu-panic");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let opener = Arc::new(CpuPanicOpener {
+            events: events.clone(),
+            good: FakeBackend {
+                calls: Arc::new(AtomicUsize::new(0)),
+                chunks: 1,
+                delay: Duration::from_millis(10),
+                first_delay: Duration::ZERO,
+                fail: false,
+                panic: false,
+            },
+        });
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("a cpu panic keeps the gpu result");
+        assert_eq!(view.cpu_minutes, 0.0);
+        assert_eq!(view.cpu_failed.as_deref(), Some(CPU_FAILED_MESSAGE));
+        assert!(view.gpu_minutes.is_some(), "the gpu figure survives");
+        assert_eq!(view.gpu_failed, None);
+        let events = events.lock().expect("events lock");
+        let dropped = events
+            .iter()
+            .position(|event| event == "cpu backend dropped")
+            .expect("the cpu backend drops");
+        let gpu_open = events
+            .iter()
+            .position(|event| event == "gpu open")
+            .expect("the gpu stage runs");
+        assert!(
+            dropped < gpu_open,
+            "the failed cpu try releases its backend before the gpu stage: {events:?}"
+        );
+        assert!(
+            !service.benchmark_running(),
+            "slot must clear after the panic"
+        );
+    }
+
+    /// A backend that sleeps once per inference call, like the real
+    /// engine: a whole-file input costs one call per channel, a
+    /// chunked input costs one call per window per channel.
+    struct WindowSleepBackend {
+        sleep: Duration,
+    }
+
+    impl RestoreBackend for WindowSleepBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            let frames = channels.first().map_or(0, Vec::len);
+            let windows = match settings.chunk_sizes() {
+                Ok(Some(sizes)) if frames > sizes.chunk => {
+                    let hop = (sizes.chunk - sizes.overlap).max(1);
+                    let mut count = 1usize;
+                    let mut start = 0usize;
+                    while start + sizes.chunk < frames {
+                        start += hop;
+                        count += 1;
+                    }
+                    count
+                }
+                _ => 1,
+            };
+            for (channel, _) in channels.iter().enumerate() {
+                for chunk in 0..windows {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(RestoreOutcome::Cancelled);
+                    }
+                    progress(RestoreProgress {
+                        chunk,
+                        chunks: windows,
+                        channel,
+                    });
+                    std::thread::sleep(self.sleep);
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(RestoreOutcome::Cancelled);
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct WindowSleepOpener {
+        sleep: Duration,
+    }
+
+    impl BackendOpener for WindowSleepOpener {
+        fn gpu_available(&self) -> bool {
+            true
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(WindowSleepBackend { sleep: self.sleep }))
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            Some(6 * 1024 * 1024 * 1024)
+        }
+    }
+
+    #[test]
+    fn the_gpu_estimate_times_full_chunks_not_the_tiny_input() {
+        let work = TempDir::new("bench-gpu-chunk-time");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let opener = Arc::new(WindowSleepOpener {
+            sleep: Duration::from_millis(100),
+        });
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("the benchmark succeeds");
+        let gpu_minutes = view.gpu_minutes.expect("the gpu figure exists");
+        // One inference sleeps 100 ms. A full stereo window is two
+        // inferences (0.2 s) and a 4 minute track at the test chunk
+        // holds 80 windows, so the estimate sits near 0.3 minutes.
+        // Scaling the tiny 2 s input instead reads about 0.8.
+        assert!(
+            gpu_minutes > 0.0 && gpu_minutes < 0.5,
+            "the gpu estimate times full chunks: {gpu_minutes}"
+        );
+    }
+
+    /// An opener that counts resume-parts reads. The benchmark must
+    /// never ask, so it can never write a resume file.
+    struct CountingResumeOpener {
+        resume_calls: Arc<AtomicUsize>,
+        backend: FakeBackend,
+    }
+
+    impl BackendOpener for CountingResumeOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(self.backend.clone()))
+        }
+
+        fn resume_parts(&self) -> melomae_core::inference::ResumeParts {
+            self.resume_calls.fetch_add(1, Ordering::Relaxed);
+            melomae_core::inference::ResumeParts::default()
+        }
+    }
+
+    #[test]
+    fn the_speed_test_writes_no_resume_file() {
+        let work = TempDir::new("bench-no-resume");
+        let service = service_in(&work);
+        let resume_calls = Arc::new(AtomicUsize::new(0));
+        let opener = Arc::new(CountingResumeOpener {
+            resume_calls: resume_calls.clone(),
+            backend: FakeBackend {
+                calls: Arc::new(AtomicUsize::new(0)),
+                chunks: 1,
+                delay: Duration::from_millis(10),
+                first_delay: Duration::ZERO,
+                fail: false,
+                panic: false,
+            },
+        });
+        let (_, sink) = stage_sink();
+        service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("the benchmark succeeds");
+        assert_eq!(
+            resume_calls.load(Ordering::Relaxed),
+            0,
+            "the benchmark never reads resume parts"
+        );
+        let resume_dir = work.root.join("resume");
+        assert!(
+            !resume_dir.exists()
+                || fs::read_dir(&resume_dir)
+                    .expect("resume dir reads")
+                    .next()
+                    .is_none(),
+            "the speed test writes no resume file"
+        );
+    }
+
+    /// The production benchmark against the real model and the pinned
+    /// CUDA runtime. Ignored by default: run explicitly in a heavy
+    /// slot, for example with `MELOMAE_CUDA_LIB_DIR` pointing at the
+    /// installed library folder.
+    #[test]
+    #[ignore = "needs the real model and the CUDA runtime"]
+    fn real_speed_test_with_the_pinned_cuda_runtime() {
+        let lib_dir = std::env::var_os("MELOMAE_CUDA_LIB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    r"D:\Creative Corner\Projects\Software\melomae\.cache\cuda\v1.31.1-cuda12\lib",
+                )
+            });
+        let runtime = lib_dir.join(crate::bridge::runtime_library_name());
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("models")
+            .join("apollo.onnx");
+        if !runtime.is_file() || !model.is_file() {
+            eprintln!(
+                "skipping real speed test: runtime {} or model {} missing",
+                runtime.display(),
+                model.display()
+            );
+            return;
+        }
+        let work = TempDir::new("real-bench");
+        let service = Arc::new(
+            BridgeService::new(
+                work.root.join("melomae.db"),
+                work.root.join("exe"),
+                work.root.join("cache"),
+            )
+            .expect("service opens"),
+        );
+        seed_gpu(&service, true);
+        let opener = Arc::new(OnnxOpener::new(runtime, model));
+        let (_, sink) = stage_sink();
+        let started = Instant::now();
+        let view = service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("the real benchmark succeeds");
+        eprintln!(
+            "REALBENCH cpu_minutes={} gpu_minutes={:?} gpu_failed={:?} cpu_failed={:?} wall={:.1}s",
+            view.cpu_minutes,
+            view.gpu_minutes,
+            view.gpu_failed,
+            view.cpu_failed,
+            started.elapsed().as_secs_f64()
+        );
+        assert!(view.cpu_minutes > 0.0, "the cpu figure exists");
+        assert!(view.gpu_minutes.is_some(), "the gpu figure exists");
     }
 
     #[test]
@@ -1420,11 +1864,19 @@ mod tests {
             .open_cuda_licenses()
             .expect_err("no installed set is link_unavailable");
         assert_eq!(error.code, ErrorCode::LinkUnavailable);
-        let tag = melomae_core::cuda_download::default_plan().tag;
-        let lib_dir = work.root.join("cache").join(tag).join("lib");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.root.join("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
         fs::create_dir_all(lib_dir.join("licenses")).expect("licenses dir");
         fs::write(lib_dir.join(crate::bridge::runtime_library_name()), b"fake")
             .expect("fake runtime");
+        fs::write(lib_dir.join("onnxruntime_providers_cuda.dll"), b"fake").expect("fake provider");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
         service.open_cuda_licenses().expect("licenses folder opens");
         assert_eq!(
             opener.paths.lock().expect("paths").last(),

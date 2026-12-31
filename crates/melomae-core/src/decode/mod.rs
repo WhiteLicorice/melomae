@@ -8,7 +8,7 @@
 mod hash;
 mod matroska;
 mod mp4;
-mod resample;
+pub(crate) mod resample;
 
 use std::fmt;
 use std::fs::File;

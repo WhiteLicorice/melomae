@@ -39,17 +39,24 @@ use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, Triag
 /// Parse one path text from the page. Empty text, NUL bytes, and
 /// relative paths fail for that file. A relative path would resolve
 /// against the process folder, which depends on how the app started.
-/// Verbatim (`\\?\`) and device (`\\.\`) namespace texts also fail:
-/// the page sends plain paths, and the bridge turns a validated plain
-/// path into the form the core needs. A plain network path
+/// Verbatim and device namespace texts also fail, in every slash
+/// form and with or without the separator after the prefix: the page
+/// sends plain paths, and the bridge turns a validated plain path
+/// into the form the core needs. A plain network path
 /// (`\\server\share\...`) is a normal case and passes.
 /// The bridge never lossy-converts a path into another path.
 pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
-    if text.starts_with("\\\\?\\")
-        || text.starts_with("\\\\.\\")
-        || text.starts_with("//?/")
-        || text.starts_with("//./")
-    {
+    // A namespace prefix is two separators (either slash, mixed
+    // included) plus `?` or `.`, with or without a separator after it.
+    // The separatorless forms (`\\?C:\...`) read as network paths to
+    // `Path::is_absolute`, so the check must not require the separator.
+    // A plain network path (`\\server\share\...`) starts with a letter
+    // at the third character and passes.
+    let mut chars = text.chars();
+    let namespace_form = matches!(chars.next(), Some('\\' | '/'))
+        && matches!(chars.next(), Some('\\' | '/'))
+        && matches!(chars.next(), Some('?' | '.'));
+    if namespace_form {
         return Err(CommandError::new(
             ErrorCode::InvalidPath,
             format!("path text uses a namespace prefix: {text}"),
@@ -618,13 +625,15 @@ impl BridgeService {
     fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((holder, holder_kind)) = *held {
-            let code = match (kind, holder_kind) {
-                (ClaimKind::Batch, ClaimKind::Benchmark) => ErrorCode::BenchmarkRunning,
-                (ClaimKind::Benchmark, ClaimKind::Batch) => ErrorCode::BatchAlreadyRunning,
-                (ClaimKind::Benchmark, _) => ErrorCode::BenchmarkRunning,
-                (ClaimKind::Batch, _) => ErrorCode::BatchAlreadyRunning,
-                (ClaimKind::Scan, _) => ErrorCode::ScanAlreadyRunning,
-                (ClaimKind::Cuda, _) => ErrorCode::CudaAlreadyRunning,
+            // The refusal names the run that holds the claim, never the
+            // asking kind: the code and its message describe the holder,
+            // so the user can wait for or cancel the run that really is
+            // active.
+            let code = match holder_kind {
+                ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
+                ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
+                ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
+                ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
             };
             return Err(CommandError::new(
                 code,
@@ -746,10 +755,7 @@ impl BridgeService {
 
     fn gpu_available(&self) -> bool {
         let runtime = self.batch_runtime_path();
-        self.gpu_available_with(&OnnxOpener {
-            runtime,
-            model: self.resolve_model_path(),
-        })
+        self.gpu_available_with(&OnnxOpener::new(runtime, self.resolve_model_path()))
     }
 
     /// The GPU probe answer for one opener, cached under the model and
@@ -1113,6 +1119,53 @@ mod tests {
         }
         fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
             Ok(Box::new(BlockingBackend {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))
+        }
+    }
+
+    /// A backend that holds until the test releases it and ignores
+    /// the cancel token. It proves a waiting job ends while the
+    /// running job still cannot end.
+    struct HeldBackend {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl RestoreBackend for HeldBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            progress(RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            });
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct HeldOpener {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for HeldOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(HeldBackend {
                 entered: self.entered.clone(),
                 release: self.release.clone(),
             }))
@@ -1493,13 +1546,34 @@ mod tests {
             r"\\?\D:\music\song.wav",
             r"\\.\pipe\melomae",
             r"\\?\UNC\server\share\song.wav",
+            // Separatorless forms read as network paths and must fail too.
+            r"\\?C:\music\song.wav",
+            r"\\.C:\music\song.wav",
+            r"\\?UNC\server\share\song.wav",
+            // Forward slash forms, with and without the separator.
+            r"//?/C:/music/song.wav",
+            r"//./C:/music/song.wav",
+            r"//?C:/music/song.wav",
+            r"//.C:/music/song.wav",
+            // Mixed slash forms.
+            r"\/?C:\music\song.wav",
+            r"\/.\C:\music\song.wav",
+            r"/\?C:\music\song.wav",
+            r"/\.C:\music\song.wav",
+            r"\/?\C:\music\song.wav",
         ] {
             let error = parse_bridge_path(text).expect_err("namespace text must fail");
             assert_eq!(error.code, ErrorCode::InvalidPath, "text: {text}");
+            assert!(
+                error.detail.contains("namespace prefix"),
+                "text {text} refuses as a namespace form: {}",
+                error.detail
+            );
         }
         let unc =
             parse_bridge_path(r"\\server\share\song.wav").expect("a plain network path parses");
         assert_eq!(unc, PathBuf::from(r"\\server\share\song.wav"));
+        parse_bridge_path("//server/share/song.wav").expect("a plain forward network path parses");
         assert_eq!(
             display_path(Path::new(r"\\?\D:\music\song.wav")),
             r"D:\music\song.wav"
@@ -2241,42 +2315,151 @@ mod tests {
         assert_eq!(view.download_bytes, Some(0));
     }
 
+    struct OkLinkOpener;
+
+    impl setup::LinkOpener for OkLinkOpener {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_path(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_runtime_only_cuda_folder_is_not_installed_for_any_pick() {
+        let work = TempWorkspace::new("cuda-runtime-only");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.root.join("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
+        fs::create_dir_all(lib_dir.join("licenses")).expect("licenses dir creates");
+        let cuda_runtime = lib_dir.join(runtime_library_name());
+        fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        service.set_link_opener(Arc::new(OkLinkOpener));
+        service.set_cuda_consent(true).expect("accept records");
+
+        assert!(
+            !service.get_cuda_state().expect("cuda state").installed,
+            "the state view says not installed"
+        );
+        assert_eq!(
+            service.installed_cuda_lib_dir(),
+            None,
+            "the installed pick says not installed"
+        );
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "the batch pick uses the exe runtime"
+        );
+        let error = service
+            .open_cuda_licenses()
+            .expect_err("the licenses folder stays closed");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+        assert!(
+            error.detail.contains("no installed CUDA library set"),
+            "detail: {}",
+            error.detail
+        );
+
+        fs::write(lib_dir.join("onnxruntime_providers_cuda.dll"), b"fake").expect("fake provider");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
+        assert_eq!(
+            service.installed_cuda_lib_dir(),
+            Some(lib_dir.clone()),
+            "a complete install counts as installed"
+        );
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "a complete install wins the batch pick"
+        );
+        service
+            .open_cuda_licenses()
+            .expect("the licenses folder opens for a complete install");
+    }
+
     #[test]
     fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
         let work = TempWorkspace::new("run-claim");
         let service = service_in(&work);
+        // Every refusal names the run that holds the claim: the code is
+        // the holder kind code, the message names the holder kind, and
+        // the detail carries the holder attempt id. The table covers
+        // all twelve cross pairs and the four same-kind pairs.
+        let kinds: [(ClaimKind, ErrorCode, &str, &str); 4] = [
+            (
+                ClaimKind::Batch,
+                ErrorCode::BatchAlreadyRunning,
+                "batch",
+                "batch",
+            ),
+            (
+                ClaimKind::Benchmark,
+                ErrorCode::BenchmarkRunning,
+                "speed benchmark",
+                "benchmark",
+            ),
+            (
+                ClaimKind::Scan,
+                ErrorCode::ScanAlreadyRunning,
+                "scan",
+                "scan",
+            ),
+            (
+                ClaimKind::Cuda,
+                ErrorCode::CudaAlreadyRunning,
+                "CUDA setup",
+                "cuda",
+            ),
+        ];
+        for (index, (holder, holder_code, holder_word, holder_name)) in kinds.iter().enumerate() {
+            let holder_id = 100 + index as i64;
+            service
+                .claim_run(holder_id, *holder)
+                .expect("the holder claims the free slot");
+            for (asker_index, (asker, _, _, _)) in kinds.iter().enumerate() {
+                let error = service
+                    .claim_run(200 + asker_index as i64, *asker)
+                    .expect_err("a held claim refuses every other starter");
+                assert_eq!(
+                    error.code, *holder_code,
+                    "holder {holder_name} refuses asker index {asker_index}"
+                );
+                assert!(
+                    error.message.contains(holder_word),
+                    "the message names the holder ({holder_name}): {}",
+                    error.message
+                );
+                assert!(
+                    error
+                        .detail
+                        .contains(&format!("run attempt {holder_id} is running")),
+                    "the detail names the holder attempt: {}",
+                    error.detail
+                );
+            }
+            service.release_run(999);
+            let error = service
+                .claim_run(300, *holder)
+                .expect_err("a foreign release keeps the claim");
+            assert_eq!(error.code, *holder_code);
+            service.release_run(holder_id);
+        }
         service
-            .claim_run(10, ClaimKind::Batch)
-            .expect("batch claims");
-        let error = service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect_err("benchmark beside a batch");
-        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
-        let error = service
-            .claim_run(12, ClaimKind::Scan)
-            .expect_err("scan beside a batch");
-        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
-        let error = service
-            .claim_run(13, ClaimKind::Cuda)
-            .expect_err("cuda beside a batch");
-        assert_eq!(error.code, ErrorCode::CudaAlreadyRunning);
-        service.release_run(999);
-        let error = service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect_err("a foreign release keeps the claim");
-        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
-        service.release_run(10);
-
-        service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect("benchmark claims after release");
-        let error = service
-            .claim_run(12, ClaimKind::Batch)
-            .expect_err("batch beside a benchmark");
-        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
-        service.release_run(11);
-        service.claim_run(13, ClaimKind::Cuda).expect("cuda claims");
-        service.release_run(13);
+            .claim_run(400, ClaimKind::Scan)
+            .expect("a released slot claims again");
+        service.release_run(400);
     }
 
     #[test]
@@ -2432,6 +2615,71 @@ mod tests {
             handle.join().expect("caller thread");
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_panic_in_recovery_gives_an_error_and_the_next_call_retries() {
+        let gate = RecoveryGate::new();
+        let view = RecoveryView {
+            requeued: 1,
+            repaired: 0,
+            removed_temporaries: Vec::new(),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+        let panicker_gate = gate.clone_gate();
+        let panicker_tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                panicker_gate.ensure(|| {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                    panic!("fake recovery panic");
+                })
+            }));
+            let text = match result {
+                Ok(Ok(_)) => "panicker ok".to_string(),
+                Ok(Err(error)) => format!("panicker {:?}", error.code),
+                Err(_) => "panicker panicked".to_string(),
+            };
+            let _ = panicker_tx.send(text);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the panicking recovery starts");
+
+        let waiter_gate = gate.clone_gate();
+        let waiter_tx = done_tx.clone();
+        let waiter_view = view.clone();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let retries_in = retries.clone();
+        std::thread::spawn(move || {
+            let result = waiter_gate.ensure(|| {
+                retries_in.fetch_add(1, Ordering::Relaxed);
+                Ok(waiter_view)
+            });
+            let text = match result {
+                Ok(_) => "waiter ok".to_string(),
+                Err(error) => format!("waiter {:?}", error.code),
+            };
+            let _ = waiter_tx.send(text);
+        });
+
+        let first = done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the panicking call answers");
+        assert_eq!(
+            first, "panicker Internal",
+            "the panicking call gives the page an error"
+        );
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("no waiter waits forever after the panic");
+        assert_eq!(second, "waiter ok", "a waiting call retries recovery");
+        assert_eq!(retries.load(Ordering::Relaxed), 1);
+
+        let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
+        assert_eq!(cached.expect("the cached recovery answers"), view);
     }
 
     #[test]
@@ -2845,6 +3093,100 @@ mod tests {
         );
     }
 
+    /// A sink that blocks inside its first send until the test
+    /// releases it. It records every event before it blocks.
+    struct BlockingSink {
+        inner: CollectSink,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        blocked_once: AtomicBool,
+    }
+
+    impl EventSink for BlockingSink {
+        fn send(&self, event: Envelope) -> bool {
+            let open = self.inner.send(event);
+            if self.blocked_once.swap(true, Ordering::SeqCst) {
+                return open;
+            }
+            let _ = self.entered.send(());
+            if let Ok(rx) = self.release.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            open
+        }
+    }
+
+    #[test]
+    fn a_sink_that_attaches_during_a_blocked_send_keeps_later_events() {
+        let hub = Arc::new(EventHub::new_with_window(
+            9,
+            RunKind::Batch,
+            Duration::from_secs(3600),
+        ));
+        let dead = Arc::new(ClosingSink {
+            open: Arc::new(AtomicBool::new(false)),
+            received: Mutex::new(Vec::new()),
+        });
+        hub.add_sink(dead.clone());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocking = Arc::new(BlockingSink {
+            inner: CollectSink::default(),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            blocked_once: AtomicBool::new(false),
+        });
+        hub.add_sink(blocking.clone());
+
+        let hub_emit = hub.clone();
+        let emitter = std::thread::spawn(move || {
+            hub_emit.emit(
+                None,
+                EventStage::Finished,
+                BridgeEventPayload::Failed {
+                    error: CommandError::new(ErrorCode::Internal, "first"),
+                },
+            );
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the blocking sink holds the first send");
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed: Vec<i64> = late.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            replayed,
+            vec![1],
+            "the late sink replays the blocked event once"
+        );
+
+        let _ = release_tx.send(());
+        emitter.join().expect("the first emit finishes");
+
+        hub.emit(
+            None,
+            EventStage::Finished,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "second"),
+            },
+        );
+        let late_seqs: Vec<i64> = late.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            late_seqs,
+            vec![1, 2],
+            "the late sink gets the replay and every later event once, in order"
+        );
+        let blocking_seqs: Vec<i64> = blocking
+            .inner
+            .events()
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(blocking_seqs, vec![1, 2]);
+        assert_eq!(hub.sink_count(), 2, "only the dead sink leaves the hub");
+    }
+
     #[test]
     fn a_sink_closed_before_attach_gets_no_replay_and_no_slot() {
         let hub = EventHub::new_with_window(9, RunKind::Batch, Duration::from_secs(3600));
@@ -3045,13 +3387,23 @@ mod tests {
     }
 
     fn install_cuda_fixture(service: &BridgeService, work: &TempWorkspace) -> PathBuf {
-        let lib_dir = work
-            .dir("cache")
-            .join(melomae_core::cuda_download::default_plan().tag)
-            .join("lib");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.dir("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
         fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
         let cuda_runtime = lib_dir.join(runtime_library_name());
         fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        fs::write(
+            lib_dir.join("onnxruntime_providers_cuda.dll"),
+            b"fake provider",
+        )
+        .expect("fake provider writes");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
         let _ = service;
         cuda_runtime
     }
@@ -3635,6 +3987,17 @@ mod tests {
         service
             .cancel_job(second_id)
             .expect("waiting resumed job cancels");
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == second_id)
+            .expect("resumed job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "a waiting resumed job ends cancelled at once"
+        );
         release.store(true, Ordering::SeqCst);
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
@@ -3650,6 +4013,497 @@ mod tests {
             .find(|outcome| outcome.job_id == second_id)
             .expect("waiting job outcome");
         assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
+
+    fn cancelled_event_count(sink: &CollectSink, job_id: i64) -> usize {
+        sink.events()
+            .iter()
+            .filter(|event| {
+                event.job_id == Some(job_id)
+                    && matches!(
+                        &event.payload,
+                        BridgeEventPayload::BatchProgress { event }
+                            if event.stage == EventStage::Cancelled
+                    )
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_cancelled_waiting_job_is_cancelled_at_once_in_store_event_and_count() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-now");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service.cancel_job(waiting_id).expect("waiting job cancels");
+
+        // The first job still holds the batch. The waiting job must
+        // already read cancelled in the store and on the page.
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "the waiting job ends cancelled at once, not at its turn"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, waiting_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            arrived,
+            "the cancelled event reaches the page while the first job still runs"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(
+            waiting.result,
+            JobResultView::Cancelled,
+            "the batch counts the waiting job once"
+        );
+        assert_eq!(
+            cancelled_event_count(&sink, waiting_id),
+            1,
+            "exactly one cancelled event for the waiting job"
+        );
+        let decoding_events = sink
+            .events()
+            .iter()
+            .filter(|event| {
+                event.job_id == Some(waiting_id)
+                    && matches!(
+                        &event.payload,
+                        BridgeEventPayload::BatchProgress { event }
+                            if event.stage == EventStage::Decoding
+                    )
+            })
+            .count();
+        assert_eq!(decoding_events, 0, "the waiting job never starts");
+        let history = service.list_history(10, 0).expect("history reads");
+        assert_eq!(history.total, 1, "only the finished job writes history");
+        assert!(
+            history
+                .rows
+                .iter()
+                .all(|row| !row.input_path.contains("song.wav")),
+            "a cancelled job writes no history row"
+        );
+    }
+
+    #[test]
+    fn cancel_all_cancels_a_waiting_job_at_once() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-now");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(HeldOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service.cancel_batch().expect("cancel all answers");
+
+        // The running job still holds the batch and cannot end. The
+        // waiting job must already read cancelled in the store and
+        // on the page.
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "cancel all ends the waiting job at once"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, waiting_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            arrived,
+            "the cancelled event reaches the page while the first job still runs"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        for outcome in &report.outcomes {
+            assert_eq!(
+                outcome.result,
+                JobResultView::Cancelled,
+                "cancel all counts every job cancelled: {outcome:?}"
+            );
+        }
+        assert_eq!(cancelled_event_count(&sink, waiting_id), 1);
+    }
+
+    #[test]
+    fn a_cancelled_waiting_job_with_a_resume_file_loses_the_file_at_once() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        let file = work
+            .root
+            .join("resume")
+            .join(format!("job-{waiting_id}.bin"));
+        fs::create_dir_all(file.parent().expect("resume dir")).expect("resume dir creates");
+        fs::write(&file, b"stored chunks").expect("resume file seeds");
+
+        service.cancel_job(waiting_id).expect("waiting job cancels");
+
+        assert!(
+            !file.exists(),
+            "the resume file goes with the cancel, not at the job turn"
+        );
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(stored.state, JobStateView::Cancelled);
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn cancel_all_deletes_the_resume_files_of_waiting_and_running_jobs() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(HeldOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let jobs = service.list_jobs().expect("jobs list");
+        let running_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Restoring)
+            .expect("first job runs")
+            .id;
+        let waiting_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        let resume_dir = work.root.join("resume");
+        fs::create_dir_all(&resume_dir).expect("resume dir creates");
+        let running_file = resume_dir.join(format!("job-{running_id}.bin"));
+        let waiting_file = resume_dir.join(format!("job-{waiting_id}.bin"));
+        fs::write(&running_file, b"stored chunks").expect("running file seeds");
+        fs::write(&waiting_file, b"stored chunks").expect("waiting file seeds");
+
+        service.cancel_batch().expect("cancel all answers");
+
+        assert!(
+            !waiting_file.exists(),
+            "the waiting resume file goes with cancel all"
+        );
+        assert!(
+            running_file.exists(),
+            "the running job keeps its file until it ends"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        assert!(
+            !running_file.exists(),
+            "the running ending deletes its file"
+        );
+        let report = finished_batch(&sink).expect("finished report");
+        for outcome in &report.outcomes {
+            assert_eq!(outcome.result, JobResultView::Cancelled);
+        }
+    }
+
+    /// Real GPU job through the app path: `kill` starts a 60 s batch
+    /// and exits the process once stored chunks exist. `resume`
+    /// opens the same app folders, recovers the job row, and resumes
+    /// the batch. `reference` runs the same input to the end on a
+    /// fresh app folder. Ignored by default. Run the three phases in
+    /// heavy slots with `MELOMAE_MERGE_PROOF_PHASE` set.
+    #[test]
+    #[ignore = "needs the real model and the CUDA runtime; three phases via an env var"]
+    fn real_gpu_job_killed_and_started_again_through_the_app_path() {
+        let phase =
+            std::env::var("MELOMAE_MERGE_PROOF_PHASE").unwrap_or_else(|_| "kill".to_string());
+        let proof_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("rep")
+            .join("18-merge-proof");
+        let lib_dir = std::env::var_os("MELOMAE_CUDA_LIB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    r"D:\Creative Corner\Projects\Software\melomae\.cache\cuda\v1.31.1-cuda12\lib",
+                )
+            });
+        let runtime = lib_dir.join(runtime_library_name());
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("models")
+            .join("apollo.onnx");
+        let input_dir = proof_root.join("in");
+        let input = input_dir.join("in60.wav");
+        if !runtime.is_file() || !model.is_file() || !input.is_file() {
+            eprintln!(
+                "skipping merge proof: runtime {} model {} input {}",
+                runtime.display(),
+                model.display(),
+                input.display()
+            );
+            return;
+        }
+        let (app_dir, out_dir) = if phase == "reference" {
+            (proof_root.join("ref"), proof_root.join("out-ref"))
+        } else {
+            (proof_root.join("app"), proof_root.join("out-kill"))
+        };
+        let exe_dir = app_dir.join("exe");
+        fs::create_dir_all(&exe_dir).expect("exe dir creates");
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                let source = entry.path();
+                if source.extension().is_some_and(|ext| ext == "dll") {
+                    let _ = fs::hard_link(&source, exe_dir.join(entry.file_name()));
+                }
+            }
+        }
+        let _ = fs::hard_link(&model, exe_dir.join("apollo.onnx"));
+        let service = Arc::new(
+            BridgeService::new(app_dir.join("melomae.db"), exe_dir, app_dir.join("cache"))
+                .expect("service opens"),
+        );
+        set_output_folder(&service, &out_dir);
+        let patch = serde_json::json!({ "output_format": "wav" });
+        service
+            .set_settings(patch.as_object().expect("settings object"))
+            .expect("wav output records");
+
+        let wait_finished = |sink: &CollectSink| {
+            let deadline = Instant::now() + Duration::from_secs(240);
+            while Instant::now() < deadline {
+                if finished_batch(sink).is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            panic!("the batch never finished");
+        };
+
+        match phase.as_str() {
+            "kill" => {
+                let sink = Arc::new(CollectSink::default());
+                service
+                    .start_batch(vec![batch_item(&service, &input_dir, &input)], sink.clone())
+                    .expect("batch starts");
+                let deadline = Instant::now() + Duration::from_secs(180);
+                loop {
+                    if finished_batch(&sink).is_some() {
+                        panic!("the batch ended before the kill point: {:?}", sink.events());
+                    }
+                    let jobs = service.list_jobs().expect("jobs list");
+                    if let Some(job) = jobs.first() {
+                        let file = app_dir.join("resume").join(format!("job-{}.bin", job.id));
+                        let bytes = fs::metadata(&file).map_or(0, |meta| meta.len());
+                        if bytes > 10_000_000 {
+                            eprintln!(
+                                "MERGEPROOF KILL-ME job={} state={:?} resume_bytes={bytes}",
+                                job.id, job.state
+                            );
+                            std::process::exit(0);
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "stored chunks never reached the kill point"
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            "resume" => {
+                let _ = service.get_app_state().expect("app state answers");
+                let jobs = service.list_jobs().expect("jobs list");
+                let job = jobs.first().expect("the killed job row remains");
+                let file = app_dir.join("resume").join(format!("job-{}.bin", job.id));
+                let bytes = fs::metadata(&file)
+                    .expect("the resume file survived the kill")
+                    .len();
+                eprintln!(
+                    "MERGEPROOF RESUME-START job={} state={:?} resume_bytes={bytes}",
+                    job.id, job.state
+                );
+                assert!(bytes > 10_000_000);
+                let sink = Arc::new(CollectSink::default());
+                service.resume_batch(sink.clone()).expect("batch resumes");
+                wait_finished(&sink);
+                let report = finished_batch(&sink).expect("finished report");
+                assert_eq!(report.outcomes.len(), 1);
+                assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+                assert!(!file.exists(), "the restored ending deletes the file");
+                assert!(
+                    out_dir.join("in60.wav").is_file(),
+                    "the resumed output exists"
+                );
+                let first_progress = sink.events().iter().find_map(|event| match &event.payload {
+                    BridgeEventPayload::BatchProgress { event } => {
+                        match (event.channel, event.chunk) {
+                            (Some(channel), Some(chunk)) => Some((channel, chunk)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                eprintln!("MERGEPROOF FIRST-PROGRESS {first_progress:?}");
+                let (channel, chunk) = first_progress.expect("the resumed run reports progress");
+                assert!(
+                    channel > 0 || chunk > 0,
+                    "the resumed run opens past the stored chunks"
+                );
+            }
+            "reference" => {
+                let sink = Arc::new(CollectSink::default());
+                service
+                    .start_batch(vec![batch_item(&service, &input_dir, &input)], sink.clone())
+                    .expect("batch starts");
+                wait_finished(&sink);
+                let report = finished_batch(&sink).expect("finished report");
+                assert_eq!(report.outcomes.len(), 1);
+                assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+                eprintln!("MERGEPROOF REFERENCE DONE");
+            }
+            other => panic!("unknown merge proof phase {other}"),
+        }
     }
 
     #[cfg(windows)]

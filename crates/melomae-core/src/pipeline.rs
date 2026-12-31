@@ -30,9 +30,11 @@ use crate::encode::{encode_with_temporary, EncodeResult, OutputFormat};
 use crate::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
+use crate::inference::resume::{current_threads, describe_choice, reusable_sizes, ResumeRequest};
 use crate::inference::{
-    chunk_settings, restore_on_device, BackendOpener, Device, Fallback, InferenceError,
-    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
+    chunk_choice, restore_on_device_with_resume, BackendOpener, Device, Fallback, InferenceError,
+    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings, ResumeContext, ResumeParts,
+    CHUNK_PAD_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE,
 };
 use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
 use crate::store::{HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict};
@@ -292,6 +294,18 @@ impl BatchHandle {
         jobs.get(&job_id).cloned()
     }
 
+    /// The registered job ids in ascending order. A cancel-all caller
+    /// uses the list to end every waiting job at once.
+    pub fn registered_jobs(&self) -> Vec<JobId> {
+        let jobs = self
+            .job_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ids: Vec<JobId> = jobs.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Registers a job and returns its flag. A batch cancel already given marks the flag too.
     fn register_job(&self, job_id: JobId) -> Arc<AtomicBool> {
         let mut jobs = self
@@ -357,6 +371,18 @@ impl RestoreBackend for CachedBackend {
     ) -> Result<RestoreOutcome, InferenceError> {
         self.0.restore(channels, settings, progress, cancel)
     }
+
+    fn restore_with_resume(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+        resume: Option<&ResumeContext>,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        self.0
+            .restore_with_resume(channels, settings, progress, cancel, resume)
+    }
 }
 
 impl<'a> CachedOpener<'a> {
@@ -412,6 +438,10 @@ impl BackendOpener for CachedOpener<'_> {
             Some(value) => value,
             None => self.inner.gpu_vram_bytes(),
         }
+    }
+
+    fn resume_parts(&self) -> ResumeParts {
+        self.inner.resume_parts()
     }
 
     fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
@@ -471,6 +501,10 @@ impl BackendOpener for CachedOpener<'_> {
 struct EtaTracker {
     started: Option<Instant>,
     channels: usize,
+    basis: usize,
+    baselined: bool,
+    expect_replay: bool,
+    previous: Option<RestoreProgress>,
 }
 
 impl EtaTracker {
@@ -478,21 +512,74 @@ impl EtaTracker {
         Self {
             started: None,
             channels: channels.max(1),
+            basis: 0,
+            baselined: false,
+            expect_replay: false,
+            previous: None,
         }
     }
 
     fn reset(&mut self) {
         self.started = None;
+        self.basis = 0;
+        self.baselined = false;
+        self.previous = None;
     }
 
     fn on_progress(&mut self, report: RestoreProgress, now: Instant) -> Option<Duration> {
-        let started = *self.started.get_or_insert(now);
         // The total covers every channel of the file from the first report.
         // Counting only the channels seen so far would leave the later
         // channels out of the first channel estimate.
         let completed = report.channel * report.chunks + report.chunk;
         let total = report.chunks * self.channels;
-        eta_for(started, completed.min(total), total, now)
+        if self.started.is_none() && self.expect_replay {
+            // Before the clock starts, a resumed run sends replay reports
+            // only. Each one updates the baseline and starts no clock. The
+            // first live report starts the clock with the baseline at its
+            // own completed count, so only chunks this run computes count
+            // as measured work. The engine sends a live report in three
+            // shapes here. It repeats the replay report of the same chunk
+            // at once. It opens the next channel at chunk zero after the
+            // end report of a full channel. It opens the file at chunk
+            // zero when nothing replayed. A one chunk channel at chunk
+            // zero can still be the end report of a full channel, so that
+            // shape waits for the next report. The pipeline sets
+            // expect_replay only when a resume file is present, so a fresh
+            // run never enters this branch (R50 F6 and check 7, R53
+            // Finding 4).
+            let live = self.previous.is_some_and(|previous| previous == report)
+                || self.previous.is_some_and(|previous| {
+                    report.channel > previous.channel
+                        && report.chunk == 0
+                        && previous.chunk + 1 == previous.chunks
+                })
+                || (self.previous.is_none()
+                    && report.channel == 0
+                    && report.chunk == 0
+                    && report.chunks > 1);
+            self.previous = Some(report);
+            self.basis = completed;
+            if live {
+                self.started = Some(now);
+                self.baselined = true;
+            } else {
+                return None;
+            }
+        }
+        if self.started.is_none() {
+            self.started = Some(now);
+            // A fresh run measures from chunk zero, so its basis stays zero. A
+            // resumed run already set the basis at its replay report.
+            self.baselined = true;
+        }
+        let started = self.started.expect("the clock was just set");
+        let done_this_run = completed.saturating_sub(self.basis);
+        eta_for(
+            started,
+            done_this_run,
+            total.saturating_sub(self.basis),
+            now,
+        )
     }
 }
 
@@ -862,6 +949,34 @@ struct JobSpec {
     restore_enabled: bool,
 }
 
+/// The folder that holds the resume files of the jobs in `store`.
+fn resume_dir_for(store: &Store) -> PathBuf {
+    let parent = store
+        .path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("resume")
+}
+
+/// The resume file of one job (ticket 71). The name carries the job ID, so recovery
+/// finds the file, and a retry under a new ID starts from zero.
+fn resume_file_for(store: &Store, job_id: JobId) -> PathBuf {
+    resume_file_for_db(store.path(), job_id)
+}
+
+/// The resume file of one job for a database path (ticket 71). The
+/// folder beside the database holds it, as in `resume_file_for`. A
+/// caller outside the pipeline (the bridge cancel claim) computes the
+/// same path to remove the file when the claim ends the job.
+pub fn resume_file_for_db(db_path: &Path, job_id: JobId) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("resume").join(format!("job-{job_id}.bin"))
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -974,22 +1089,36 @@ fn finish_failed(
 /// Ends a job cancelled. No history row is written for a cancelled job.
 ///
 /// A refused write stops the batch instead, with no cancelled or failed
-/// outcome and no final event.
+/// outcome and no final event. One refusal stands down quietly: the
+/// store already holds the cancelled ending, because a cancel claim
+/// ended the queued job and emitted its event. The loop then returns
+/// the cancelled outcome for the count and emits nothing more, so the
+/// job ends in one state with one event.
 fn finish_cancelled(
     store: &Store,
     spec: &JobSpec,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    finish_and_sweep_temp(store, spec.job_id, |keep| {
+    match finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
-    })
-    .map_err(|error| stop(spec, error))?;
-    emit(events, spec.job_id, Stage::Cancelled, None, None, None);
-    Ok(JobOutcome {
-        result: JobResult::Cancelled,
-        ..base.clone()
-    })
+    }) {
+        Ok(()) => {
+            emit(events, spec.job_id, Stage::Cancelled, None, None, None);
+            Ok(JobOutcome {
+                result: JobResult::Cancelled,
+                ..base.clone()
+            })
+        }
+        Err(StoreError::IllegalTransition {
+            from: JobState::Cancelled,
+            ..
+        }) => Ok(JobOutcome {
+            result: JobResult::Cancelled,
+            ..base.clone()
+        }),
+        Err(error) => Err(stop(spec, error)),
+    }
 }
 
 /// Ends a job skipped in one transaction, with its reason on the outcome.
@@ -1023,8 +1152,27 @@ fn finish_skipped(
     })
 }
 
-/// Runs one job from its first check to its ending transaction.
+/// Runs one job and deletes its resume file at every terminal ending (ticket 71
+/// scope 7). A refused store write keeps the file, because the job stays active in
+/// its last recorded state and the next start resumes the same job row.
 fn run_one_job(
+    store: &Store,
+    config: &PipelineConfig,
+    spec: &JobSpec,
+    opener: &CachedOpener<'_>,
+    handle: &BatchHandle,
+    winners: &mut HashMap<Vec<String>, PathBuf>,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> JobEnd {
+    let end = run_one_job_inner(store, config, spec, opener, handle, winners, events);
+    if end.is_ok() {
+        let _ = fs::remove_file(resume_file_for(store, spec.job_id));
+    }
+    end
+}
+
+/// Runs one job from its first check to its ending transaction.
+fn run_one_job_inner(
     store: &Store,
     config: &PipelineConfig,
     spec: &JobSpec,
@@ -1046,6 +1194,20 @@ fn run_one_job(
         fallback_reason: None,
         tag_warning: None,
     };
+    // A cancel claim ends a waiting job at once, in the store and on
+    // the page, while an earlier job still runs. When the loop reaches
+    // such a job it counts the cancelled outcome and emits nothing:
+    // the job never starts and its one event already went out.
+    match store.job(spec.job_id) {
+        Ok(job) if job.state == JobState::Cancelled => {
+            return Ok(JobOutcome {
+                result: JobResult::Cancelled,
+                ..base.clone()
+            });
+        }
+        Ok(_) => {}
+        Err(error) => return Err(stop(spec, error)),
+    }
     emit(events, spec.job_id, Stage::Decoding, None, None, None);
 
     let Some(output) = spec.output_path.clone() else {
@@ -1216,8 +1378,17 @@ fn run_restored(
     let mut fallback_reason: Option<String> = None;
 
     let restored_audio = if spec.restore_enabled {
+        // A cancel claim that lands before this transition already
+        // ended the job. Stand down through the cancelled ending:
+        // it emits nothing more and keeps the one event.
         if let Err(error) = store.transition_job(spec.job_id, JobState::Restoring) {
-            return Err(stop(spec, error));
+            return match error {
+                StoreError::IllegalTransition {
+                    from: JobState::Cancelled,
+                    ..
+                } => finish_cancelled(store, spec, events, base),
+                other => Err(stop(spec, other)),
+            };
         }
         emit(events, spec.job_id, Stage::Restoring, None, None, None);
         if handle.cancelled(spec.job_id) {
@@ -1230,17 +1401,54 @@ fn run_restored(
         };
         let chosen_settings = std::cell::Cell::new(None::<RestoreSettings>);
         let chosen_line = std::cell::Cell::new(None::<String>);
+        // The resume request of this job (ticket 71). The file name carries the job
+        // ID, so a retry under a new ID starts from zero on its own.
+        let resume_request = Some(ResumeRequest {
+            file: resume_file_for(store, spec.job_id),
+            input_sha256: hash.clone(),
+            parts: opener.resume_parts(),
+            threads: current_threads(),
+            sample_rate: audio.sample_rate(),
+            channels: audio.channels().len() as u32,
+            frames: audio
+                .channels()
+                .iter()
+                .map(|channel| channel.len() as u64)
+                .collect(),
+            app_version: crate::VERSION.to_string(),
+        });
         // The settings text lands in the job row when the choice is made. A
         // refusal is stashed and stops the batch after the restore call.
         let settings_write_error = std::cell::RefCell::new(None::<StoreError>);
         let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
-            let (settings, line) =
-                chunk_settings(config.chunk_seconds, shape, device, || match device {
-                    Device::Gpu => {
-                        choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+            let choice = chunk_choice(config.chunk_seconds, || match device {
+                Device::Gpu => {
+                    choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+                }
+                _ => choose_chunk_for_machine(shape),
+            })?;
+            let mut settings = RestoreSettings {
+                chunk_seconds: Some(choice.seconds()),
+                overlap_seconds: OVERLAP_SECONDS,
+                chunk_pad_seconds: CHUNK_PAD_SECONDS,
+            };
+            let mut line: Option<String> = None;
+            // A recorded chunk stands when it still fits (ticket 71 scope 4). The
+            // reuse needs the free memory choice, so a fixed chunk skips this step
+            // and the header match alone decides at store open.
+            if config.chunk_seconds.is_none() {
+                if let Some(request) = &resume_request {
+                    let fresh = settings.chunk_sizes()?.expect("the choice chunks");
+                    if let Some(recorded) = reusable_sizes(request, device, fresh, &choice) {
+                        if recorded != fresh {
+                            settings.chunk_seconds =
+                                Some(recorded.chunk as f64 / f64::from(SAMPLE_RATE));
+                            line = Some(describe_choice(shape, device, choice, recorded));
+                        }
                     }
-                    _ => choose_chunk_for_machine(shape),
-                })?;
+                }
+            }
+            let line = line.unwrap_or_else(|| choice.describe(shape, device));
             if let Err(error) = store.set_job_settings(spec.job_id, Some(&line)) {
                 *settings_write_error.borrow_mut() = Some(error);
             }
@@ -1253,7 +1461,13 @@ fn run_restored(
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
         let channel_count = audio.channel_count();
-        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(channel_count)));
+        let mut eta_tracker = EtaTracker::new(channel_count);
+        // A resume file on disk means this run may open with a replay report.
+        // The tracker then baselines on it instead of starting its clock (R50 F6).
+        eta_tracker.expect_replay = resume_request
+            .as_ref()
+            .is_some_and(|request| request.file.is_file());
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(eta_tracker));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
         let progress_sink = &sink;
@@ -1294,7 +1508,7 @@ fn run_restored(
                 )),
             });
         };
-        let report = restore_on_device(
+        let report = restore_on_device_with_resume(
             opener,
             config.device,
             audio.channels(),
@@ -1302,6 +1516,7 @@ fn run_restored(
             &mut progress,
             &mut on_fallback,
             &job_token,
+            resume_request.as_ref(),
         );
         settings_used = chosen_settings.take();
         budget_line = chosen_line.take();
@@ -1357,7 +1572,13 @@ fn run_restored(
     encode_base.fallback_reason = fallback_reason.clone();
 
     if let Err(error) = store.transition_job(spec.job_id, JobState::Encoding) {
-        return Err(stop(spec, error));
+        return match error {
+            StoreError::IllegalTransition {
+                from: JobState::Cancelled,
+                ..
+            } => finish_cancelled(store, spec, events, &encode_base),
+            other => Err(stop(spec, other)),
+        };
     }
     emit(events, spec.job_id, Stage::Encoding, None, None, None);
     if handle.cancelled(spec.job_id) {
@@ -1758,6 +1979,22 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .cloned()
         .collect();
 
+    // Delete the resume file of every job whose row is gone or terminal (ticket 71
+    // scope 7, R50 F4). The sweep runs here, ahead of every repair write, so a
+    // refused repair cannot strand an orphan resume file. A file of a queued or
+    // active row stays, because the requeued job resumes from it.
+    let known: HashSet<JobId> = all_jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.state,
+                JobState::Queued | JobState::Restoring | JobState::Encoding | JobState::Tagging
+            )
+        })
+        .map(|job| job.id)
+        .collect();
+    sweep_resume_files(store, &known);
+
     let mut removed_temporaries: Vec<PathBuf> = Vec::new();
     let mut left_temporaries: Vec<PathBuf> = Vec::new();
     let mut swept: HashSet<JobId> = HashSet::new();
@@ -1830,6 +2067,10 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
                 if gone { None } else { job.temp_path.as_deref() },
             )
             .map_err(PipelineError::Store)?;
+        // The repair ends the job as done outside the job runner, so it removes
+        // the resume file itself (R50 F4). The sweep above already ran and keeps
+        // files of rows that were active at the read.
+        let _ = fs::remove_file(resume_file_for(store, job.id));
         repaired_outputs.insert(resolved);
         repaired_ids.insert(job.id);
         swept.insert(job.id);
@@ -1851,6 +2092,32 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
     removed_temporaries.dedup();
     left_temporaries.sort();
     left_temporaries.dedup();
+
+    /// Delete resume files whose job ID has no row in `known` (ticket 71 scope 7).
+    /// Every failure stays silent, because the sweep must never stop recovery.
+    fn sweep_resume_files(store: &Store, known: &HashSet<JobId>) {
+        let resume_dir = resume_dir_for(store);
+        if !resume_dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&resume_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id_text) = name
+                .strip_prefix("job-")
+                .and_then(|rest| rest.strip_suffix(".bin"))
+            else {
+                continue;
+            };
+            if let Ok(job_id) = id_text.parse::<JobId>() {
+                if !known.contains(&job_id) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 
     Ok(RecoveryReport {
         requeued,
@@ -1944,6 +2211,116 @@ mod tests {
             ),
             Some(Duration::from_secs(8)),
             "two of four chunks done leaves the elapsed time once"
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_resume_counts_only_the_chunks_this_run_computed() {
+        // A resumed run first sends a replay report at channel 1 chunk 0 with
+        // three chunks per channel. It sets the baseline without starting the
+        // clock. The live report for the same chunk starts the clock, and only
+        // the chunks this run computes count as measured work.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 3,
+            channel: 1,
+        };
+        assert_eq!(
+            tracker.on_progress(report(0), start),
+            None,
+            "the replay report starts no clock and no measurement"
+        );
+        assert_eq!(
+            tracker.on_progress(report(0), start),
+            None,
+            "the first live report has no computed chunk yet"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1), at(10)),
+            Some(Duration::from_secs(20)),
+            "one chunk computed in ten seconds leaves two chunks at twenty seconds"
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_full_first_channel_replay_counts_only_computed_chunks() {
+        // The real engine sequence when channel 0 replayed in full and
+        // channel 1 stored chunk 0 (inference/mod.rs: one end report at the
+        // last chunk of a full channel, then a replay report and its live
+        // twin at the first unstored chunk). Five chunks per channel, ten
+        // seconds per computed chunk.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |channel: usize, chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 5,
+            channel,
+        };
+        assert_eq!(tracker.on_progress(report(0, 4), start), None);
+        assert_eq!(tracker.on_progress(report(1, 1), start), None);
+        assert_eq!(
+            tracker.on_progress(report(1, 1), start),
+            None,
+            "the live twin starts the clock with no computed chunk yet"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 2), at(10)),
+            Some(Duration::from_secs(30)),
+            "three chunks left at ten seconds each"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 3), at(20)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 4), at(30)),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_full_first_channel_and_an_unstored_second_counts_only_computed_chunks()
+    {
+        // The real engine sequence when channel 0 replayed in full and
+        // channel 1 stored nothing: the channel 0 end report, then live
+        // reports from channel 1 chunk 0. Five chunks per channel, ten
+        // seconds per computed chunk.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |channel: usize, chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 5,
+            channel,
+        };
+        assert_eq!(tracker.on_progress(report(0, 4), start), None);
+        assert_eq!(
+            tracker.on_progress(report(1, 0), start),
+            None,
+            "the first live report of channel 1 starts the clock"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 1), at(10)),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 2), at(20)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 3), at(30)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 4), at(40)),
+            Some(Duration::from_secs(10))
         );
     }
 

@@ -160,10 +160,20 @@ fn cuda_error(error: CudaDownloadError) -> CommandError {
 }
 
 impl BridgeService {
+    /// The library folder of a finished CUDA install, or `None`. One
+    /// rule counts an install as finished everywhere: the marker text
+    /// of the default plan plus the runtime and the CUDA provider in
+    /// the library folder (`core_installed`). The state view, the
+    /// batch runtime pick, the speed test, the GPU check, and the
+    /// licenses folder all funnel through this rule or through
+    /// `core_installed` itself, so a half installed folder (for
+    /// example the runtime alone after an interrupted install) never
+    /// counts as installed.
     pub(crate) fn installed_cuda_lib_dir(&self) -> Option<PathBuf> {
-        let lib_dir = self.cache_dir.join(default_plan().tag).join("lib");
-        if lib_dir.join(runtime_library_name()).is_file() {
-            Some(lib_dir)
+        let plan = default_plan();
+        let tag_dir = self.cache_dir.join(&plan.tag);
+        if core_installed(&tag_dir, &plan) {
+            Some(tag_dir.join("lib"))
         } else {
             None
         }
