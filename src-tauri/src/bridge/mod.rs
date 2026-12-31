@@ -419,6 +419,7 @@ pub struct BridgeService {
     next_attempt: AtomicI64,
     recovery_gate: RecoveryGate,
     recovery_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    gpu_availability_seam: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     batch_slot: Mutex<Option<RunningBatch>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
@@ -465,11 +466,13 @@ pub(crate) enum ClaimKind {
 type LastLoadedModel = (Option<(SystemTime, u64)>, ModelView);
 
 /// The GPU probe cache entry. The answer belongs to the model file and
-/// the runtime file it was made with. A changed fingerprint re-probes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// the runtime file it was made with: their paths and fingerprints.
+/// The path belongs in the key because a consent change swaps the
+/// runtime path and two runtime files can share a size and a time.
+#[derive(Debug, Clone, PartialEq)]
 struct GpuCacheEntry {
-    model: Option<(SystemTime, u64)>,
-    runtime: Option<(SystemTime, u64)>,
+    model: (PathBuf, Option<(SystemTime, u64)>),
+    runtime: (PathBuf, Option<(SystemTime, u64)>),
     available: bool,
 }
 
@@ -502,6 +505,7 @@ impl BridgeService {
             next_attempt: AtomicI64::new(0),
             recovery_gate: RecoveryGate::new(),
             recovery_seam: Mutex::new(None),
+            gpu_availability_seam: Mutex::new(None),
             batch_slot: Mutex::new(None),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
@@ -753,20 +757,41 @@ impl BridgeService {
         pick_runtime_path(&self.resolve_runtime_path(), cuda_dir.as_deref())
     }
 
+    /// Install the GPU availability seam for tests. Production calls
+    /// never set it.
+    pub fn set_gpu_availability_for_test(&self, seam: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .gpu_availability_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(seam);
+    }
+
     fn gpu_available(&self) -> bool {
+        let seam = self
+            .gpu_availability_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            return seam();
+        }
         let runtime = self.batch_runtime_path();
         self.gpu_available_with(&OnnxOpener::new(runtime, self.resolve_model_path()))
     }
 
     /// The GPU probe answer for one opener, cached under the model and
-    /// runtime fingerprints. Tests pass a fake opener seam.
+    /// runtime paths and fingerprints. Tests pass a fake opener seam.
     fn gpu_available_with(&self, opener: &dyn BackendOpener) -> bool {
-        let model_key = file_fingerprint(&self.resolve_model_path());
+        let model_path = self.resolve_model_path();
+        let model_key = (model_path.clone(), file_fingerprint(&model_path));
         let runtime = self.batch_runtime_path();
-        let runtime_key = file_fingerprint(&runtime);
-        if let Some(entry) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
-            if entry.model == model_key && entry.runtime == runtime_key {
-                return entry.available;
+        let runtime_key = (runtime.clone(), file_fingerprint(&runtime));
+        {
+            let cached = self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = cached.as_ref() {
+                if entry.model == model_key && entry.runtime == runtime_key {
+                    return entry.available;
+                }
             }
         }
         let available = runtime.is_file() && opener.gpu_available();
@@ -2667,17 +2692,22 @@ mod tests {
             let _ = waiter_tx.send(text);
         });
 
+        // Either thread can answer first: the waiter wakes on the
+        // panic notify while the panicking call still returns. Read
+        // both answers before asserting either one.
         let first = done_rx
             .recv_timeout(Duration::from_secs(20))
-            .expect("the panicking call answers");
-        assert_eq!(
-            first, "panicker Internal",
-            "the panicking call gives the page an error"
-        );
+            .expect("a call answers");
         let second = done_rx
             .recv_timeout(Duration::from_secs(20))
             .expect("no waiter waits forever after the panic");
-        assert_eq!(second, "waiter ok", "a waiting call retries recovery");
+        let mut answers = vec![first, second];
+        answers.sort();
+        assert_eq!(
+            answers,
+            vec!["panicker Internal", "waiter ok"],
+            "the panicking call gives the page an error and a waiting call retries recovery"
+        );
         assert_eq!(retries.load(Ordering::Relaxed), 1);
 
         let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
@@ -3317,6 +3347,7 @@ mod tests {
                 .gpu_cache
                 .lock()
                 .expect("gpu cache")
+                .as_ref()
                 .map(|entry| entry.available),
             Some(false),
             "gpu probe result is cached"
@@ -3455,6 +3486,81 @@ mod tests {
         assert!(
             !service.gpu_available_with(&fake),
             "after a decline the cached cuda answer must not serve"
+        );
+    }
+
+    struct CountingOpener {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BackendOpener for CountingOpener {
+        fn gpu_available(&self) -> bool {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Err(InferenceError::ProviderStart("fake opener".to_string()))
+        }
+    }
+
+    #[test]
+    fn gpu_cache_answer_does_not_survive_a_decline_with_an_existing_exe_runtime() {
+        let work = TempWorkspace::new("consent-gpu-cache-equal");
+        let service = service_in(&work);
+        let cuda_runtime = install_cuda_fixture(&service, &work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        // The exe runtime exists and carries the same size and the
+        // same modification time as the CUDA runtime file. Only the
+        // path differs, so a fingerprint-only key serves the stale
+        // answer and the probe count proves it.
+        fs::write(&exe_runtime, b"cuda runtime").expect("exe runtime writes");
+        let cuda_stamp = fs::metadata(&cuda_runtime)
+            .expect("cuda metadata")
+            .modified()
+            .expect("cuda mtime");
+        fs::File::options()
+            .write(true)
+            .open(&exe_runtime)
+            .expect("exe runtime opens")
+            .set_modified(cuda_stamp)
+            .expect("exe mtime sets");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = CountingOpener {
+            calls: calls.clone(),
+        };
+        service.set_cuda_consent(true).expect("accept records");
+        assert!(
+            service.gpu_available_with(&fake),
+            "accepted probes the cuda runtime"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the accept state probes once"
+        );
+        service.set_cuda_consent(false).expect("decline records");
+        assert!(
+            service.gpu_available_with(&fake),
+            "the declined state probes the exe runtime"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "after a decline the cached cuda answer must not serve"
+        );
+        service
+            .set_cuda_consent(true)
+            .expect("accept records again");
+        assert!(
+            service.gpu_available_with(&fake),
+            "the accepted state probes the cuda runtime again"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "after an accept the cached exe answer must not serve"
         );
     }
 
