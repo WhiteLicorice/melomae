@@ -60,6 +60,20 @@ enum EncodeThreadFailure {
     Message(String),
 }
 
+/// The failure for a panicked encoder thread, with its payload text when it has one (R46 F3).
+///
+/// A panic in the encoder is a normal encode error of the job. It must not crash the thread
+/// that runs the batch.
+fn thread_failure(payload: Box<dyn std::any::Any + Send>) -> EncodeThreadFailure {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return EncodeThreadFailure::Message(format!("the encoder thread panicked: {text}"));
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return EncodeThreadFailure::Message(format!("the encoder thread panicked: {text}"));
+    }
+    EncodeThreadFailure::Message("the encoder thread panicked".to_string())
+}
+
 /// File offsets inside the STREAMINFO block the final patch writes. The block starts after the
 /// 4 byte magic and its own 4 byte header: minimum frame size (3 bytes) at 12, maximum frame
 /// size (3 bytes) at 15, and the MD5 (16 bytes) at 26. The block sizes stay at the fixed block
@@ -309,7 +323,11 @@ pub(super) fn write<W: Write + Seek>(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|handle| handle.join().expect("the encoder thread panicked"))
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|payload| Err(thread_failure(payload)))
+                        })
                         .collect()
                 });
 
@@ -513,6 +531,30 @@ mod tests {
         assert_eq!(
             writer.accepted, 70_000,
             "no byte is accepted after the disk fills"
+        );
+    }
+
+    #[test]
+    fn a_thread_panic_payload_becomes_an_encoder_failure_message() {
+        // R46 F3: a panic in an encode thread is a normal encode error of
+        // that job, with the payload text kept. The join site must not
+        // expect, because an expect would crash the batch worker.
+        let failure = thread_failure(Box::new("the window table broke".to_string()));
+        let EncodeThreadFailure::Message(text) = failure else {
+            panic!("a String payload is a message failure");
+        };
+        assert!(text.contains("the window table broke"), "{text}");
+
+        let failure = thread_failure(Box::new("static text"));
+        let EncodeThreadFailure::Message(text) = failure else {
+            panic!("a str payload is a message failure");
+        };
+        assert!(text.contains("static text"), "{text}");
+
+        let failure = thread_failure(Box::new(42i32));
+        assert!(
+            matches!(failure, EncodeThreadFailure::Message(_)),
+            "a payload without text still becomes a message failure"
         );
     }
 
