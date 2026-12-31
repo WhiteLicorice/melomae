@@ -1,0 +1,218 @@
+name: linux-packages
+
+# This workflow builds the Linux packages on Ubuntu 22.04 (glibc
+# 2.35 baseline). It publishes nothing. It uploads the packages and
+# their checksum files as a short lived artifact for inspection.
+# A package that a user gets comes from a release run, not from
+# this workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "build/linux-**"
+
+permissions:
+  contents: read
+
+jobs:
+  payload-tests:
+    # The fast job. It runs the tests of the payload check with no
+    # build. A test change fails here first.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Run the payload check tests
+        run: >-
+          uv run --project tools pytest
+          tools/tests/test_check_linux_payload.py
+          tools/tests/test_check_no_nvidia.py
+          tools/tests/test_check_installer.py -q
+
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The model is in Git LFS. The steps match verify.yml.
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Cache the pinned ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-v1.31.1
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - run: pnpm install --frozen-lockfile
+
+      # The bundle resources name the Linux ONNX Runtime libraries
+      # in .cache/onnxruntime. The fetch script installs them.
+      - name: Fetch the pinned ONNX Runtime
+        run: python tools/fetch_onnxruntime.py
+
+      - name: Build the AppImage and the .deb
+        run: pnpm tauri build --config src-tauri/tauri.linux.conf.json
+
+      - name: Write the checksum files and list the packages
+        run: |
+          set -eu
+          find_packages() {
+            find "$1" -maxdepth 4 -name "$2" -type f
+          }
+          deb=$(find_packages . 'Melomae_*.deb' | head -n 1)
+          appimage=$(find_packages . '*.AppImage' | head -n 1)
+          test -n "$deb"
+          test -n "$appimage"
+          python tools/check_linux_payload.py --write-checksum "$deb"
+          python tools/check_linux_payload.py --write-checksum "$appimage"
+          ls -l "$deb" "$appimage" "$deb.sha256" "$appimage.sha256"
+          sha256sum -c "$deb.sha256"
+          sha256sum -c "$appimage.sha256"
+          mkdir -p dist-packages
+          cp "$deb" "$deb.sha256" "$appimage" "$appimage.sha256" dist-packages/
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist-packages/
+          retention-days: 7
+
+  payload-check:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Cache the pinned ONNX Runtime
+        uses: actions/cache@v4
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-v1.31.1
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Fetch the pinned ONNX Runtime
+        run: python tools/fetch_onnxruntime.py
+
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist-packages
+
+      - name: Extract the packages and list the payloads
+        run: |
+          set -eu
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+          test -n "$deb"
+          test -n "$appimage"
+          sha256sum -c "$deb.sha256"
+          sha256sum -c "$appimage.sha256"
+          dpkg-deb -x "$deb" deb-payload
+          dpkg-deb -f "$deb" Depends > control.txt
+          mkdir -p appimage-work
+          cp "$appimage" appimage-work/
+          chmod +x appimage-work/*.AppImage
+          (cd appimage-work && ./melomae*.AppImage --appimage-extract > /dev/null)
+          mv appimage-work/squashfs-root appimage-payload
+          echo "DEB_PAYLOAD:"; find deb-payload -type f | sort
+          echo "APPIMAGE_PAYLOAD:"; find appimage-payload -type f | sort
+          echo "CONTROL:"; cat deb-payload/DEBIAN/control 2>/dev/null || cat control.txt
+
+      - name: Run the Linux payload check on both packages
+        run: |
+          set -eu
+          python tools/check_linux_payload.py \
+            --deb-payload deb-payload \
+            --control control.txt \
+            --appimage-payload appimage-payload \
+            --source-root . \
+            --forbid-path "$GITHUB_WORKSPACE/"
+
+      - name: Run the NVIDIA check on both resource folders
+        run: |
+          set -eu
+          deb_res=$(find deb-payload -name apollo.onnx -type f | head -n 1)
+          app_res=$(find appimage-payload -name apollo.onnx -type f | head -n 1)
+          test -n "$deb_res"
+          test -n "$app_res"
+          python tools/check_no_nvidia.py "$(dirname "$deb_res")" "$(dirname "$app_res")"
+
+      - name: Show the library needs of the app binary
+        run: |
+          binary=$(find deb-payload -name melomae -type f | head -n 1)
+          echo "binary: $binary"
+          ldd "$binary" || true
+          readelf --version-info "$binary" | grep -E 'Name:|GLIBC' | sort -u || true

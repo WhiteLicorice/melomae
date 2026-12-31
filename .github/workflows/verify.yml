@@ -2,6 +2,8 @@ name: verify
 
 on:
   push:
+    branches-ignore:
+      - "build/**"
   pull_request:
 
 jobs:
