@@ -248,6 +248,70 @@ async function navToQueue(browser) {
   await sleep(150);
 }
 
+async function assertNoRowLabelButtonOverlap(browser, where) {
+  const issues = await browser.execute(() => {
+    const found = [];
+    const rows = document.querySelectorAll(".queue-row, .queue-active-card");
+    for (const row of rows) {
+      const controls = [
+        ...row.querySelectorAll("button, a[href], input, select, textarea"),
+      ].filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      const labels = [...row.querySelectorAll("*")].filter((el) => {
+        if (el.children.length > 0) return false;
+        if (el.closest("button, a[href], input, select, textarea")) return false;
+        const text = (el.textContent ?? "").trim();
+        if (text.length === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      for (const label of labels) {
+        const l = label.getBoundingClientRect();
+        for (const control of controls) {
+          const c = control.getBoundingClientRect();
+          const overlapX =
+            Math.min(l.right, c.right) - Math.max(l.left, c.left);
+          const overlapY =
+            Math.min(l.bottom, c.bottom) - Math.max(l.top, c.top);
+          if (overlapX > 0.5 && overlapY > 0.5) {
+            found.push({
+              kind: "overlap",
+              label: label.textContent.trim().slice(0, 80),
+              control: (
+                control.textContent ??
+                control.getAttribute("aria-label") ??
+                ""
+              )
+                .trim()
+                .slice(0, 80),
+              overlapX: Math.round(overlapX),
+              overlapY: Math.round(overlapY),
+            });
+          }
+        }
+      }
+    }
+    for (const verdict of document.querySelectorAll(".queue-verdict-label")) {
+      if (verdict.scrollWidth > verdict.clientWidth + 1) {
+        found.push({
+          kind: "clipped-verdict",
+          label: verdict.textContent.trim(),
+          clientWidth: verdict.clientWidth,
+          scrollWidth: verdict.scrollWidth,
+        });
+      }
+    }
+    return found;
+  });
+  if (issues.length > 0) {
+    throw new Error(
+      `Queue label check failed in ${where}: ${JSON.stringify(issues)}`,
+    );
+  }
+}
+
 async function captureMatrix(browser, label, measurements) {
   for (const theme of ["light", "dark"]) {
     const ok = await setColorScheme(browser, theme);
@@ -265,6 +329,10 @@ async function captureMatrix(browser, label, measurements) {
           `Horizontal overflow in queue-${label}-${theme}-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
         );
       }
+      await assertNoRowLabelButtonOverlap(
+        browser,
+        `queue-${label}-${theme}-${size.name}`,
+      );
       const file = join(SHOT_DIR, `queue-${label}-${theme}-${size.name}.png`);
       await browser.saveScreenshot(file);
       measurements.screenshots.push({ label, theme, size: size.name, layout, file });
@@ -645,6 +713,42 @@ async function run() {
         await sleep(100);
       }
       await captureMatrix(browser, mode, measurements);
+      if (mode === "mixed") {
+        await browser.execute(() => {
+          const style = document.createElement("style");
+          style.id = "e2e-wide-font";
+          style.textContent =
+            ':root { --font-ui: "DejaVu Sans", Verdana, sans-serif !important; }';
+          document.head.appendChild(style);
+        });
+        await sleep(150);
+        const wideChecks = [];
+        for (const size of SIZES) {
+          await browser.setWindowSize(size.width, size.height);
+          await sleep(200);
+          const layout = await browser.execute(() => ({
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+          }));
+          if (layout.scrollWidth > layout.clientWidth) {
+            throw new Error(
+              `Horizontal overflow in queue-wide-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
+            );
+          }
+          await assertNoRowLabelButtonOverlap(
+            browser,
+            `queue-mixed-wide-${size.name}`,
+          );
+          const file = join(SHOT_DIR, `queue-mixed-wide-light-${size.name}.png`);
+          await browser.saveScreenshot(file);
+          wideChecks.push({ size: size.name, layout, file });
+        }
+        measurements.wideFontChecks = wideChecks;
+        await browser.execute(() =>
+          document.getElementById("e2e-wide-font")?.remove(),
+        );
+        await sleep(150);
+      }
       await browser.deleteSession();
       browser = null;
       await stopProcessTree(driver);
