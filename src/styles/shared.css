@@ -103,12 +103,36 @@
 
 .disclosure-summary {
   min-height: var(--hit-min);
-  display: flex;
+  display: inline-flex;
   align-items: center;
+  gap: 6px;
   cursor: pointer;
   color: var(--color-accent);
   font-weight: 500;
   width: fit-content;
+  list-style: none;
+}
+
+.disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure-summary::before {
+  content: "▸";
+  display: inline-block;
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.disclosure[open] > .disclosure-summary::before {
+  content: "▾";
+}
+
+.disclosure-caret {
+  display: inline-block;
+  font-size: 11px;
+  line-height: 1;
 }
 
 .detail-pre {

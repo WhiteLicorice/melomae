@@ -15,7 +15,7 @@ import type {
   HistoryListView,
   HistoryRowView,
 } from "../bindings";
-import { useApp } from "../bridge/AppStateProvider";
+import { useApp, type CompareOpener } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
 import { ErrorAlert } from "../components/ErrorAlert";
@@ -64,6 +64,8 @@ export interface HistoryScreenViewProps {
   getHistoryDetail: (historyId: number) => Promise<HistoryRowView>;
   onOpenCompare: (source: CompareSource, origin: "queue" | "history") => void;
   onNavigateRestore: () => void;
+  pendingCompareOpener?: CompareOpener | null;
+  onConsumeCompareOpener?: () => void;
   refreshSignal?: string | number;
   persistState?: boolean;
 }
@@ -73,6 +75,8 @@ export function HistoryScreenView({
   getHistoryDetail,
   onOpenCompare,
   onNavigateRestore,
+  pendingCompareOpener = null,
+  onConsumeCompareOpener,
   refreshSignal = "0",
   persistState = true,
 }: HistoryScreenViewProps) {
@@ -529,6 +533,7 @@ export function HistoryScreenView({
     estimateSize: () => rowHeight,
     getItemKey: (index) => rows[index]?.id ?? index,
     overscan: 8,
+    initialOffset: initialSnapshot?.scrollTop ?? 0,
     scrollPaddingStart: isCompactLayout ? 0 : HISTORY_ROW_HEIGHT,
     initialRect: { width: 820, height: 460 },
     observeElementRect: (instance, cb) => {
@@ -583,6 +588,56 @@ export function HistoryScreenView({
       scrollTopRef.current = target;
     }
   }, [loaded, rows.length]);
+
+  // Restore focus to the Compare button (or row) when returning from Compare.
+  useEffect(() => {
+    if (
+      !pendingCompareOpener ||
+      pendingCompareOpener.origin !== "history" ||
+      pendingCompareOpener.source.kind !== "history" ||
+      !loaded
+    ) {
+      return;
+    }
+    const targetHistoryId = pendingCompareOpener.source.history_id;
+    const listIdx = rows.findIndex((r) => r.id === targetHistoryId);
+    const focusTarget = () => {
+      const btn = document.querySelector<HTMLElement>(
+        `[data-compare-source="history:${targetHistoryId}"]`,
+      );
+      if (btn && btn.isConnected) {
+        btn.focus();
+        onConsumeCompareOpener?.();
+        return true;
+      }
+      const rowEl = document.querySelector<HTMLElement>(
+        `[data-history-id="${targetHistoryId}"]`,
+      );
+      if (rowEl && rowEl.isConnected) {
+        rowEl.focus();
+        onConsumeCompareOpener?.();
+        return true;
+      }
+      return false;
+    };
+    if (focusTarget()) {
+      setFocusedId(targetHistoryId);
+      return;
+    }
+    if (listIdx >= 0) {
+      setFocusedId(targetHistoryId);
+      virtualizer.scrollToIndex(listIdx, { align: "auto" });
+      const timer = window.setTimeout(() => {
+        if (!focusTarget()) {
+          onConsumeCompareOpener?.();
+          document.getElementById("heading-history")?.focus();
+        }
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+    onConsumeCompareOpener?.();
+    document.getElementById("heading-history")?.focus();
+  }, [pendingCompareOpener, loaded, rows, virtualizer, onConsumeCompareOpener]);
 
   // Prefetch next cursor page before reaching the end.
   useEffect(() => {
@@ -1009,6 +1064,7 @@ export function HistoryScreenView({
                               <button
                                 type="button"
                                 data-compare-btn="true"
+                                data-compare-source={`history:${row.id}`}
                                 tabIndex={-1}
                                 className="btn history-compare-btn"
                                 aria-label={`Compare ${row.fileName}`}
@@ -1068,7 +1124,14 @@ export function HistoryScreenView({
 }
 
 export function HistoryScreen() {
-  const { navigate, openCompare, historyVersion, bridge } = useApp();
+  const {
+    navigate,
+    openCompare,
+    pendingCompareOpener,
+    consumeCompareOpener,
+    historyVersion,
+    bridge,
+  } = useApp();
   const refreshSignal = useMemo(
     () => deriveTerminalJobSignal(historyVersion, bridge),
     [historyVersion, bridge],
@@ -1085,6 +1148,8 @@ export function HistoryScreen() {
       getHistoryDetail={(historyId) => commands.getHistoryDetail(historyId)}
       onOpenCompare={openCompare}
       onNavigateRestore={handleNavigateRestore}
+      pendingCompareOpener={pendingCompareOpener}
+      onConsumeCompareOpener={consumeCompareOpener}
       refreshSignal={refreshSignal}
     />
   );

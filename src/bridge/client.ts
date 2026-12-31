@@ -1,8 +1,13 @@
 import { Channel } from "@tauri-apps/api/core";
 
-import { commands, type AppStateView, type Envelope } from "../bindings";
+import {
+  commands,
+  type AppStateView,
+  type CompareEvent,
+  type Envelope,
+} from "../bindings";
 
-export type { AppStateView, Envelope };
+export type { AppStateView, CompareEvent, Envelope };
 
 /** Load the full app state. A reload calls this again and loses no batch. */
 export function loadAppState(): Promise<AppStateView> {
@@ -14,6 +19,15 @@ export function makeEventChannel(
   onEvent: (event: Envelope) => void,
 ): Channel<Envelope> {
   const channel = new Channel<Envelope>();
+  channel.onmessage = onEvent;
+  return channel;
+}
+
+/** Make one Tauri Channel that forwards every compare event to the handler. */
+export function makeCompareChannel(
+  onEvent: (event: CompareEvent) => void,
+): Channel<CompareEvent> {
+  const channel = new Channel<CompareEvent>();
   channel.onmessage = onEvent;
   return channel;
 }

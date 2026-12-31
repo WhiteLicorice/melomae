@@ -282,6 +282,11 @@ async function assertRowLayout(browser, tag, expectedCount) {
         for (const sel of checkSelectors) {
           for (const cell of Array.from(row.el.querySelectorAll(sel))) {
             const cr = cell.getBoundingClientRect();
+            const isSrOnlyCompact =
+              cell.classList.contains("history-cell-empty") &&
+              getComputedStyle(cell).position === "absolute" &&
+              cr.width <= 1;
+            if (isSrOnlyCompact) continue;
             if (cell.scrollWidth > cell.clientWidth + 1) {
               issues.push(`cut text horizontally in row ${row.id} ${sel}: scroll=${cell.scrollWidth} client=${cell.clientWidth} text="${cell.textContent?.trim()}"`);
             }
@@ -354,43 +359,50 @@ async function captureMatrix(browser, label, measurements, options = {}) {
 
 function seedDb(dbPath, mode, existingInput, existingOutput, restoredInput = existingInput, restoredOutput = existingOutput) {
   const script = `
-import sqlite3, sys
+import hashlib, sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 cur = conn.cursor()
 cur.execute("DELETE FROM history")
 mode = sys.argv[2]
 in_ok = sys.argv[3]
 out_ok = sys.argv[4]
+restored_in = sys.argv[5]
+restored_out = sys.argv[6]
+with open(restored_in, "rb") as f:
+    real_sha = hashlib.sha256(f.read()).hexdigest()
 sha_a = "a" * 64
 sha_b = "b" * 64
 prov = "melomae=0.1.0 model=apollo sha256=deadbeef0123456789abcdef device=gpu chunk=20s"
 if mode == "mixed":
     long_in = r"D:\\Music\\Very Long Folder Name\\01 - An Extremely Long Track Title With Extra Words To Test Truncation And Wrapping Without Overflow.mp3"
     long_out = r"D:\\Output\\Very Long Folder Name\\01 - An Extremely Long Track Title With Extra Words To Test Truncation And Wrapping Without Overflow.flac"
-    # Insert oldest-first so id DESC matches recorded_at DESC (newest on top).
+    # Insert oldest-first with explicit ids so id DESC matches recorded_at DESC (newest on top).
     rows = [
-        (r"D:\\Music\\Corrupt Track.mp3", None, None, "unreadable", None, None, "failed", 1767190100, 0, None),
-        (r"D:\\Music\\Already Full.flac", sha_b, None, "lossless", None, None, "skipped", 1767190200, 0, None),
-        (in_ok, sha_a, out_ok, "suspect-lossless", None, "melomae=0.1.0 model=none", "restored", 1767190300, 0, None),
-        (long_in, sha_b, long_out, "low-benefit", "chunk 20s: reserve 1 bytes, predicted inference peak 2 bytes", prov.replace("gpu", "cpu"), "restored", 1767190400, 1, "cpu"),
-        (sys.argv[5], sha_a, sys.argv[6], "restore", "chunk 20s: reserve 1 bytes, predicted video memory peak 2 bytes", prov, "restored", 1767190500, 1, "gpu"),
+        (1, r"D:\\Music\\Corrupt Track.mp3", None, None, "unreadable", None, None, "failed", 1767190100, 0, None),
+        (2, r"D:\\Music\\Already Full.flac", sha_b, None, "lossless", None, None, "skipped", 1767190200, 0, None),
+        (3, in_ok, sha_a, out_ok, "suspect-lossless", None, "melomae=0.1.0 model=none", "restored", 1767190300, 0, None),
+        (4, long_in, sha_b, long_out, "low-benefit", "chunk 20s: reserve 1 bytes, predicted inference peak 2 bytes", prov.replace("gpu", "cpu"), "restored", 1767190400, 1, "cpu"),
+        (5, restored_in, real_sha, restored_out, "restore", "chunk 20s: reserve 1 bytes, predicted video memory peak 2 bytes", prov, "restored", 1767190500, 1, "gpu"),
     ]
     cur.executemany(
-        "INSERT INTO history (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
 elif mode == "5000":
     rows = []
     for i in range(1, 5001):
+        if i == 4700:
+            rows.append((i, restored_in, real_sha, restored_out, "restore", "chunk 20s", prov, "restored", 1767100000 + i, 1, "gpu"))
+            continue
         dev = "gpu" if i % 3 == 0 else ("cpu" if i % 3 == 1 else None)
         ran = 1 if dev is not None else 0
         res = "restored" if i % 10 != 0 else "skipped"
         ver = ["restore", "low-benefit", "suspect-lossless", "lossless", "unreadable"][i % 5]
         ext = ["flac", "wav", "opus"][i % 3]
         out_p = f"D:\\\\Output\\\\track-{i:04d}.{ext}" if res == "restored" else None
-        rows.append((f"D:\\\\Music\\\\track-{i:04d}.mp3", sha_a, out_p, ver, "chunk 20s", prov, res, 1767100000 + i, ran, dev))
+        rows.append((i, f"D:\\\\Music\\\\track-{i:04d}.mp3", sha_a, out_p, ver, "chunk 20s", prov, res, 1767100000 + i, ran, dev))
     cur.executemany(
-        "INSERT INTO history (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
 conn.commit()
@@ -548,18 +560,41 @@ async function run() {
     }
     const liveRowCheck = await browser.execute(() => {
       const btn = document.querySelector("button[data-compare-btn='true']");
+      const reason = document.querySelector(".history-compare-reason");
+      return {
+        hasListButton: btn !== null,
+        reasonText: reason?.textContent?.trim() ?? null,
+        hasNoDeviceSr: document.body.textContent?.includes("No device") ?? false,
+      };
+    });
+    if (liveRowCheck.hasListButton || liveRowCheck.reasonText !== "Encode only") {
+      throw new Error(`Unexpected encode-only list Compare cell: ${JSON.stringify(liveRowCheck)}`);
+    }
+    const liveRow = (await browser.$$("[data-history-id]"))[0];
+    await liveRow.click();
+    const liveDetail = await browser.$(".history-detail-panel");
+    await liveDetail.waitForDisplayed({ timeout: 5000 });
+    const detailCompareCheck = await browser.execute(() => {
+      const btn = document.querySelector(".history-detail-panel button.history-compare-btn");
       return {
         ariaDisabled: btn?.getAttribute("aria-disabled") ?? null,
         describedByText: btn?.getAttribute("aria-describedby")
           ? document.getElementById(btn.getAttribute("aria-describedby"))?.textContent ?? null
           : null,
-        hasNoDeviceSr: document.body.textContent?.includes("No device") ?? false,
       };
     });
-    measurements.liveArrivalTest = { outFile: outFiles[0], liveRowCheck };
-    if (liveRowCheck.ariaDisabled !== "true" || !liveRowCheck.describedByText?.includes("Encode only")) {
-      throw new Error(`Unexpected encode-only Compare button state: ${JSON.stringify(liveRowCheck)}`);
+    measurements.liveArrivalTest = { outFile: outFiles[0], liveRowCheck, detailCompareCheck };
+    if (
+      detailCompareCheck.ariaDisabled !== "true" ||
+      !detailCompareCheck.describedByText?.includes("only converted")
+    ) {
+      throw new Error(`Unexpected encode-only detail Compare button: ${JSON.stringify(detailCompareCheck)}`);
     }
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => (await browser.$$(".history-detail-panel")).length === 0,
+      { timeout: 5000 },
+    );
 
     await browser.deleteSession();
     browser = null;
@@ -570,8 +605,8 @@ async function run() {
     // 3. Mixed rows (matrix, details side-by-side & overlay, copy confirmation, Esc focus return, filter, forced colors).
     const restoredInput = join(WORK_DIR, "Midnight Tape.wav");
     const restoredOutput = join(WORK_DIR, "Midnight Tape.restored.wav");
-    writeSilentWav(restoredInput, 1.0);
-    writeSilentWav(restoredOutput, 1.0);
+    writeSilentWav(restoredInput, 2.0);
+    writeSilentWav(restoredOutput, 2.0);
     seedDb(dbPath, "mixed", silentInput, outFiles[0], restoredInput, restoredOutput);
     driver = spawnDriver();
     await waitForDriver(`http://${HOST}:${driverPort}`);
@@ -599,7 +634,56 @@ async function run() {
     if (filterMeta.label !== "Find" || filterMeta.type !== "search") {
       throw new Error(`Unexpected filter field metadata: ${JSON.stringify(filterMeta)}`);
     }
+    measurements.columnWidthsAfter = {};
+    for (const w of [1100, 1280]) {
+      await browser.setWindowSize(w, 720);
+      await sleep(250);
+      measurements.columnWidthsAfter[String(w)] = await browser.execute(() => {
+        const row = document.querySelector("[data-history-id]");
+        const q = (s) => Math.round((row.querySelector(s)?.getBoundingClientRect().width ?? 0) * 10) / 10;
+        const emptyCount = document.querySelectorAll(".history-cell-empty").length;
+        const emptyVisible = Array.from(document.querySelectorAll(".history-cell-empty")).every(
+          (el) => el.getBoundingClientRect().width > 1 && el.textContent?.includes("-"),
+        );
+        return {
+          winW: window.innerWidth,
+          tableW: Math.round(document.querySelector(".history-table-wrap").getBoundingClientRect().width * 10) / 10,
+          date: q(".history-cell-date"),
+          file: q(".history-cell-file"),
+          verdict: q(".history-cell-verdict"),
+          format: q(".history-cell-format"),
+          device: q(".history-cell-device"),
+          result: q(".history-cell-result"),
+          compare: q(".history-cell-compare"),
+          listCompareButtons: document.querySelectorAll("button[data-compare-btn='true']").length,
+          emptyCount,
+          emptyVisible,
+        };
+      });
+    }
+    if (measurements.columnWidthsAfter["1100"].listCompareButtons !== 1) {
+      throw new Error(`Expected exactly 1 Compare button in mixed list, got ${measurements.columnWidthsAfter["1100"].listCompareButtons}`);
+    }
+    if (!measurements.columnWidthsAfter["1100"].emptyVisible) {
+      throw new Error("Expected '-' in wide table empty format/device cells");
+    }
     await captureMatrix(browser, "mixed", measurements, { expectedRows: 5 });
+
+    // Verify compact rows hide '-' visually while keeping sr-only labels.
+    await browser.setWindowSize(800, 600);
+    await sleep(250);
+    const compactEmptyCheck = await browser.execute(() => {
+      const empties = Array.from(document.querySelectorAll(".history-cell-empty"));
+      return {
+        count: empties.length,
+        allVisuallyHidden: empties.every((el) => el.getBoundingClientRect().width <= 1),
+        allHaveSrText: empties.every((el) => (el.querySelector(".sr-only")?.textContent?.trim().length ?? 0) > 0),
+      };
+    });
+    measurements.compactEmptyCheck = compactEmptyCheck;
+    if (compactEmptyCheck.count === 0 || !compactEmptyCheck.allVisuallyHidden || !compactEmptyCheck.allHaveSrText) {
+      throw new Error(`Compact empty cell check failed: ${JSON.stringify(compactEmptyCheck)}`);
+    }
 
     // Forced-colors check
     await browser.setWindowSize(1100, 720);
@@ -615,7 +699,19 @@ async function run() {
       { name: "forced-colors", value: "none" },
     ]);
 
-    // Open details on first row and capture side-by-side (1100x720) + overlay (800x600 & 400x300).
+    // Open details on unavailable row (row 4: long name, Source missing) to inspect disabled Compare button + full reason.
+    const unavailableRow = (await browser.$$("[data-history-id]"))[1];
+    await unavailableRow.click();
+    const unavailableDetail = await browser.$(".history-detail-panel");
+    await unavailableDetail.waitForDisplayed({ timeout: 5000 });
+    await captureMatrix(browser, "detail-blocked", measurements, { expectedRows: 5 });
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => (await browser.$$(".history-detail-panel")).length === 0,
+      { timeout: 5000 },
+    );
+
+    // Open details on first row (Midnight Tape.wav) and capture side-by-side (1100x720) + overlay (800x600 & 400x300).
     const firstRow = (await browser.$$("[data-history-id]"))[0];
     const firstRowId = await firstRow.getAttribute("data-history-id");
     await firstRow.click();
@@ -646,9 +742,60 @@ async function run() {
       throw new Error(`Expected focus to return to row ${firstRowId}, got ${focusedAfterEsc}`);
     }
 
-    // Filter test: match + no match + clear.
+    // Filtered History -> Compare -> Back to History round-trip with real silent WAV files.
     const filterInput = await browser.$("#history-filter");
-    await filterInput.setValue("Already");
+    await filterInput.setValue("Midnight");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.querySelector(".history-header")?.textContent ?? "")).includes("1 of 5"),
+      { timeout: 5000 },
+    );
+    const filteredCompareBtn = await browser.$("[data-compare-source='history:5']");
+    await filteredCompareBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-compare")).isDisplayed(),
+      { timeout: 10000 },
+    );
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".compare-screen")?.textContent ?? "",
+        );
+        return (
+          text.includes("Midnight Tape.wav") &&
+          text.includes("WAV") &&
+          text.includes("GPU") &&
+          text.includes("Back to History") &&
+          text.includes("Play")
+        );
+      },
+      { timeout: 15000, timeoutMsg: "Compare player did not finish loading Midnight Tape.wav" },
+    );
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-filtered-light-1100x720.png"));
+    const backFromFiltered = await browser.$("//button[contains(normalize-space(.), 'Back to History')]");
+    await backFromFiltered.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-history")).isDisplayed(),
+      { timeout: 10000 },
+    );
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:5",
+      { timeout: 5000, timeoutMsg: "Focus did not return to Midnight Tape Compare button" },
+    );
+    const afterFilteredBack = await browser.execute(() => ({
+      filterValue: document.querySelector("#history-filter")?.value ?? null,
+      headerText: document.querySelector(".history-header")?.textContent ?? null,
+      focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
+    }));
+    measurements.compareFilteredRoundTrip = afterFilteredBack;
+    if (afterFilteredBack.filterValue !== "Midnight" || !afterFilteredBack.headerText?.includes("1 of 5")) {
+      throw new Error(`Filtered return state lost: ${JSON.stringify(afterFilteredBack)}`);
+    }
+
+    // Filter test: match + no match + clear.
+    const filterInput2 = await browser.$("#history-filter");
+    await filterInput2.setValue("Already");
     await browser.waitUntil(
       async () => {
         const text = await browser.execute(
@@ -658,7 +805,7 @@ async function run() {
       },
       { timeout: 5000 },
     );
-    await filterInput.setValue("no-such-file-xyz");
+    await filterInput2.setValue("no-such-file-xyz");
     await browser.waitUntil(
       async () => {
         const text = await browser.execute(
@@ -683,8 +830,12 @@ async function run() {
     driver = null;
     await sleep(400);
 
-    // 4. 5,000 rows virtualization + keyboard nav.
-    seedDb(dbPath, "5000", silentInput, outFiles[0]);
+    // 4. 5,000 rows virtualization + keyboard nav + Compare round-trip on far row id=4700.
+    const farInput = join(WORK_DIR, "Midnight Far.wav");
+    const farOutput = join(WORK_DIR, "Midnight Far.restored.wav");
+    writeSilentWav(farInput, 2.0);
+    writeSilentWav(farOutput, 2.0);
+    seedDb(dbPath, "5000", silentInput, outFiles[0], farInput, farOutput);
     driver = spawnDriver();
     await waitForDriver(`http://${HOST}:${driverPort}`);
     browser = await startSession();
@@ -747,6 +898,89 @@ async function run() {
       );
     }
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-5000-light-1100x720.png"));
+
+    // Scroll far down (row 4700 = index 300, past 3 cursor pages) -> Compare -> Back to History.
+    for (let step = 0; step < 25; step++) {
+      const state = await browser.execute(() => {
+        const vp = document.querySelector(".history-grid-viewport");
+        const btn = document.querySelector("[data-compare-source='history:4700']");
+        if (btn && vp) {
+          return { found: true, scrollTop: vp.scrollTop };
+        }
+        if (vp) {
+          const nextY = Math.min(vp.scrollTop + 1800, vp.scrollHeight);
+          vp.scrollTop = nextY;
+          vp.dispatchEvent(new Event("scroll"));
+          return { found: false, scrollTop: vp.scrollTop, scrollHeight: vp.scrollHeight };
+        }
+        return { found: false, scrollTop: 0, scrollHeight: 0 };
+      });
+      if (state.found) break;
+      await sleep(300);
+    }
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.querySelector("[data-compare-source='history:4700']") !== null,
+        )),
+      { timeout: 10000, timeoutMsg: "Row 4700 did not load after scrolling down in 5,000 rows" },
+    );
+    await browser.execute(() => {
+      const btn = document.querySelector("[data-compare-source='history:4700']");
+      btn?.scrollIntoView({ block: "center" });
+    });
+    await sleep(150);
+    const scrollTopBefore = await browser.execute(
+      () => document.querySelector(".history-grid-viewport")?.scrollTop ?? 0,
+    );
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-5000-far-light-1100x720.png"));
+    const farCompareBtn = await browser.$("[data-compare-source='history:4700']");
+    await farCompareBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-compare")).isDisplayed(),
+      { timeout: 10000 },
+    );
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".compare-screen")?.textContent ?? "",
+        );
+        return (
+          text.includes("Midnight Far.wav") &&
+          text.includes("WAV") &&
+          text.includes("GPU") &&
+          text.includes("Back to History") &&
+          text.includes("Play")
+        );
+      },
+      { timeout: 15000, timeoutMsg: "Compare player did not finish loading Midnight Far.wav" },
+    );
+    await captureMatrix(browser, "compare-far", measurements);
+    await browser.setWindowSize(1100, 720);
+    await sleep(250);
+    const backFromFar = await browser.$("//button[contains(normalize-space(.), 'Back to History')]");
+    await backFromFar.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-history")).isDisplayed(),
+      { timeout: 10000 },
+    );
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:4700",
+      { timeout: 5000, timeoutMsg: "Focus did not return to far row 4700 Compare button" },
+    );
+    const scrollTopAfter = await browser.execute(
+      () => document.querySelector(".history-grid-viewport")?.scrollTop ?? 0,
+    );
+    measurements.compareFarRoundTrip = {
+      rowId: "4700",
+      scrollTopBefore,
+      scrollTopAfter,
+      scrollDelta: Math.abs(scrollTopAfter - scrollTopBefore),
+    };
+    if (Math.abs(scrollTopAfter - scrollTopBefore) > 2) {
+      throw new Error(`Far row return shifted scrollTop: before=${scrollTopBefore}, after=${scrollTopAfter}`);
+    }
 
     await browser.deleteSession();
     browser = null;

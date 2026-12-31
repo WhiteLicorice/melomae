@@ -32,6 +32,8 @@ vi.mock("../bridge/AppStateProvider", () => ({
     route: "history",
     navigate: mockNavigate,
     openCompare: mockOpenCompare,
+    pendingCompareOpener: null,
+    consumeCompareOpener: vi.fn(),
     historyVersion: 0,
     bridge: { processStartId: 1, streams: {} },
   }),

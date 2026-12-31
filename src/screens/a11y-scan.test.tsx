@@ -30,6 +30,7 @@ import { AppShell } from "../components/AppShell";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { scanScreen } from "../test/a11y";
 import { AboutView } from "./AboutScreen";
+import { CompareScreenView } from "./CompareScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
 import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
@@ -1175,6 +1176,154 @@ describe("accessibility scans of all screens and states", () => {
     expect(
       await screen.findByText("Cancelling", { selector: ".status-chip" }),
     ).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans Compare states: ready, tooltip open, volume off, no device, device lost, loading, failed, too long, replaced", async () => {
+    const baseCompare = {
+      origin: "queue" as const,
+      meta: {
+        fileName: "Midnight Song.mp3",
+        outputFormat: "FLAC",
+        device: "GPU",
+        recordedAt: 1767052800,
+        inputPath: "D:\\Music\\Midnight Song.mp3",
+        outputPath: "D:\\Out\\Midnight Song.flac",
+      },
+      stage: null,
+      error: null,
+      commandError: null,
+      canRetry: true,
+      onBack: vi.fn(),
+      onRetry: vi.fn(),
+      onPlay: vi.fn(),
+      onPause: vi.fn(),
+      onSeekTo: vi.fn(),
+      onSeekBy: vi.fn(),
+      onSelectVersion: vi.fn(),
+      onSetVolumeMatching: vi.fn(),
+    };
+    const readyState = {
+      sessionId: 1,
+      playing: false,
+      ended: false,
+      positionMs: 83_000,
+      lengthMs: 225_000,
+      version: "b" as const,
+      volumeMatching: true,
+      gainADb: 0,
+      gainBDb: -3.2,
+      loudnessADb: -14.0,
+      loudnessBDb: -10.8,
+      device: { state: "ready" as const, sampleRateHz: 44100, channels: 2, sampleFormat: "f32" },
+    };
+
+    const { rerender } = render(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="ready" state={readyState} />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "Midnight Song.mp3" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Generated detail tooltip open
+    fireEvent.click(screen.getByRole("button", { name: "Help: Generated detail" }));
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    await scanScreen(document.body);
+
+    // Volume matching off + no sound device
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{
+            ...readyState,
+            volumeMatching: false,
+            gainADb: 0,
+            gainBDb: 0,
+            device: { state: "unavailable", sampleRateHz: null, channels: null, sampleFormat: null },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("No sound device")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Device lost
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{
+            ...readyState,
+            device: { state: "error", sampleRateHz: null, channels: null, sampleFormat: null },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("Sound device lost")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Failed load
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="failed"
+          state={null}
+          error={{
+            code: "compare_decode_failed",
+            message: "Melomae cannot read one of those files. Open the file in another player to check it.",
+            detail: "decoder failed",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Too long
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="failed"
+          state={null}
+          canRetry={false}
+          error={{
+            code: "compare_too_long",
+            message: "That recording is too long to compare here. The longest compare is about 50 minutes.",
+            detail: "too long",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Replaced
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="replaced" state={null} />
+      </AppShell>,
+    );
+    expect(screen.getByText("Another compare replaced this one.")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Loading after 1 s
+    vi.useFakeTimers();
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="loading" stage="measuring_loudness" state={null} />
+      </AppShell>,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+    vi.useRealTimers();
+    expect(screen.getByRole("progressbar", { name: "Preparing compare" })).toBeInTheDocument();
     await scanScreen(document.body);
   });
 });
