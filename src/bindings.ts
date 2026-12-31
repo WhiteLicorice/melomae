@@ -123,6 +123,14 @@ export const commands = {
 	 * persists through the settings.
 	 */
 	compareSetVolumeMatching: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_set_volume_matching", { on }, options),
+	/** Start a blind listening session on the open compare. */
+	compareBlindStart: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_start", undefined, options),
+	/** Select slot A, B, or X in the active blind session. */
+	compareBlindSelect: (slot: CompareBlindSlot, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_select", { slot }, options),
+	/** Record an answer ("a" or "b") for the current blind trial. */
+	compareBlindAnswer: (slot: CompareBlindSlot, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_answer", { slot }, options),
+	/** End the active blind session and reveal the results. */
+	compareBlindEnd: (options?: InvokeOptions) => __TAURI_INVOKE<CompareBlindResult>("compare_blind_end", undefined, options),
 	/**
 	 * One newest-first history page by cursor, with an optional name
 	 * filter. The old offset page stays in `list_history`.
@@ -411,6 +419,24 @@ job_id: number } |
 /**  The history row ID. */
 history_id: number };
 
+/**  A slot in a blind listening session. */
+export type CompareBlindSlot = "a" | "b" | "x";
+
+/**  The visible state of an active blind listening session. */
+export type CompareBlindView = {
+	trial: number,
+	slot: CompareBlindSlot,
+};
+
+/**  The outcome summary returned when a blind listening session ends. */
+export type CompareBlindResult = {
+	correct: number,
+	trials: number,
+	pValue: number | null,
+	outcomes: boolean[],
+	a: CompareVersion,
+};
+
 /**  The full state of a compare session, as the page reads it. */
 export type CompareStateView = {
 	/**  The session ID. It rises with every open in one process. */
@@ -430,8 +456,10 @@ export type CompareStateView = {
 	positionMs: number,
 	/**  The session length, in milliseconds. It is the longer version. */
 	lengthMs: number,
-	/**  The selected version. */
-	version: CompareVersion,
+	/**  The selected version, or null in a blind session. */
+	version: CompareVersion | null,
+	/**  The active blind session, or null outside blind mode. */
+	blind?: CompareBlindView | null,
 	/**  Whether volume matching is on. */
 	volumeMatching: boolean,
 	/**
@@ -691,6 +719,10 @@ export type ErrorCode =
 "compare_no_device" | 
 /**  No compare session is open. */
 "compare_no_session" | 
+/**  The command is not allowed while a blind session is active. */
+"compare_blind_active" | 
+/**  No blind session is active on the open compare. */
+"compare_not_blind" | 
 /**  No history row has the requested ID. */
 "history_not_found";
 
