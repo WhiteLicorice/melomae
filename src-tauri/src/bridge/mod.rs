@@ -2913,6 +2913,300 @@ mod tests {
     }
 
     #[test]
+    fn ticket76_bridge_refuses_the_input_folder_for_song_mp3_before_start() {
+        for name in ["song.mp3", "Song.MP3"] {
+            let work = TempWorkspace::new("ticket76-same-folder");
+            let service = service_in(&work);
+            let folder = work.dir("music");
+            let input = folder.join(name);
+            fs::write(&input, b"input mp3 bytes").expect("write the input");
+            let before_bytes = fs::read(&input).expect("read input");
+            let before_time = fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime");
+
+            let patch = serde_json::json!({
+                "output_folder": folder.to_string_lossy().into_owned(),
+                "output_format": "mp3",
+            });
+            service
+                .set_settings(patch.as_object().expect("object"))
+                .expect("settings save");
+            let item = batch_item(&service, &folder, &input);
+
+            let preview = service
+                .preview_batch(std::slice::from_ref(&item))
+                .expect("preview answers");
+            assert!(
+                preview.errors.iter().any(|error| {
+                    error.code == ErrorCode::PlanInvalid
+                        && error.detail.contains("is the input folder")
+                        && error
+                            .detail
+                            .contains("Choose an output folder outside the input folder.")
+                }),
+                "{name}: preview must show the refusal before start: {:?}",
+                preview.errors
+            );
+
+            let sink = Arc::new(CollectSink::default());
+            let mut offline = item.clone();
+            offline.restore_enabled = false;
+            let _ack = service
+                .start_batch_with_opener(
+                    vec![offline],
+                    Arc::new(SlowOpener {
+                        delay: Duration::from_millis(1),
+                    }),
+                    sink.clone(),
+                )
+                .expect("the batch starts and the worker refuses the plan");
+            wait_for("batch plan refusal", || {
+                sink.events().iter().any(|event| {
+                    matches!(&event.payload, BridgeEventPayload::Failed { error }
+                        if error.code == ErrorCode::PlanInvalid
+                            && error.detail.contains("is the input folder"))
+                })
+            });
+            assert!(
+                service.list_jobs().expect("jobs read").is_empty(),
+                "{name}: no job row is written for a refused plan"
+            );
+            assert_eq!(fs::read(&input).expect("input bytes stay"), before_bytes);
+            assert_eq!(
+                fs::metadata(&input)
+                    .and_then(|meta| meta.modified())
+                    .expect("input mtime after"),
+                before_time,
+                "{name}: the input time stays"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket76_bridge_single_file_root_never_plans_the_input_as_output() {
+        let work = TempWorkspace::new("ticket76-single-file-root");
+        let service = service_in(&work);
+        let folder = work.dir("music");
+        let input = folder.join("song.mp3");
+        fs::write(&input, b"input mp3 bytes").expect("write the input");
+        let before_bytes = fs::read(&input).expect("read input");
+        let before_time = fs::metadata(&input)
+            .and_then(|meta| meta.modified())
+            .expect("input mtime");
+        let patch = serde_json::json!({
+            "output_folder": folder.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let item = batch_item(&service, &input, &input);
+        let preview = service.preview_batch(&[item]).expect("preview answers");
+        assert!(
+            preview.errors.iter().any(|error| {
+                error.code == ErrorCode::PlanInvalid
+                    && error.detail.contains("is the input file")
+                    && error
+                        .detail
+                        .contains("Melomae never writes to an input file.")
+            }),
+            "single file root must be refused: {:?}",
+            preview.errors
+        );
+        assert_eq!(fs::read(&input).expect("input stays"), before_bytes);
+        assert_eq!(
+            fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime after"),
+            before_time
+        );
+
+        // On Windows Song.MP3 with MP3 chosen keeps the same casefolded name as Song.mp3.
+        #[cfg(windows)]
+        {
+            let upper = folder.join("Song.MP3");
+            fs::write(&upper, b"upper input").expect("write the upper input");
+            let upper_before = fs::read(&upper).expect("read upper input");
+            let upper_time = fs::metadata(&upper)
+                .and_then(|meta| meta.modified())
+                .expect("upper mtime");
+            let upper_item = batch_item(&service, &upper, &upper);
+            let preview = service
+                .preview_batch(&[upper_item])
+                .expect("preview answers");
+            assert!(
+                preview.errors.iter().any(|error| {
+                    error.code == ErrorCode::PlanInvalid
+                        && error.detail.contains("is the input file")
+                }),
+                "Song.MP3 must not plan Song.mp3: {:?}",
+                preview.errors
+            );
+            assert_eq!(fs::read(&upper).expect("upper stays"), upper_before);
+            assert_eq!(
+                fs::metadata(&upper)
+                    .and_then(|meta| meta.modified())
+                    .expect("upper mtime after"),
+                upper_time
+            );
+        }
+    }
+
+    #[test]
+    fn ticket76_bridge_hard_link_output_is_skipped_and_input_keeps_bytes_and_time() {
+        let work = TempWorkspace::new("ticket76-hard-link");
+        let service = service_in(&work);
+        let input_dir = work.dir("in");
+        let output_dir = work.dir("out");
+        let input = input_dir.join("song.mp3");
+        fs::copy(fixture_wav(), &input).expect("copy the fixture");
+        let linked = output_dir.join("song.mp3");
+        fs::hard_link(&input, &linked).expect("hard link at output");
+        let before_bytes = fs::read(&input).expect("read input");
+        let before_time = fs::metadata(&input)
+            .and_then(|meta| meta.modified())
+            .expect("input mtime");
+        let patch = serde_json::json!({
+            "output_folder": output_dir.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let mut item = batch_item(&service, &input_dir, &input);
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("hard link skip finished", || {
+            finished_batch(&sink).is_some()
+        });
+        let report = finished_batch(&sink).expect("report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Skipped);
+        assert_eq!(
+            report.outcomes[0].skip_reason.as_deref(),
+            Some("exists already")
+        );
+        assert_eq!(fs::read(&input).expect("input bytes"), before_bytes);
+        assert_eq!(fs::read(&linked).expect("linked bytes"), before_bytes);
+        assert_eq!(
+            fs::metadata(&input)
+                .and_then(|meta| meta.modified())
+                .expect("input mtime after"),
+            before_time
+        );
+    }
+
+    #[test]
+    fn ticket76_bridge_same_named_mp3_and_flac_both_plan_to_mp3_and_keep_their_inputs() {
+        let work = TempWorkspace::new("ticket76-a-mp3-a-flac");
+        let service = service_in(&work);
+        let input_dir = work.dir("in");
+        let output_dir = work.dir("out");
+        let flac = input_dir.join("a.flac");
+        let mp3 = input_dir.join("a.mp3");
+        let fixture = fixture_wav();
+        let audio = melomae_core::decode::decode_file(&fixture).expect("decode fixture");
+        let (_, _) = melomae_core::encode::encode(
+            &audio,
+            &flac,
+            melomae_core::encode::OutputFormat::Flac,
+            None,
+            None,
+        )
+        .expect("encode flac input");
+        let (result, _) = melomae_core::encode::encode(
+            &audio,
+            &mp3,
+            melomae_core::encode::OutputFormat::Mp3,
+            None,
+            None,
+        )
+        .expect("encode mp3 input");
+        assert!(matches!(
+            result,
+            melomae_core::encode::EncodeResult::Complete(_)
+        ));
+        let flac_bytes = fs::read(&flac).expect("read flac input");
+        let mp3_bytes = fs::read(&mp3).expect("read mp3 input");
+        let flac_time = fs::metadata(&flac)
+            .and_then(|meta| meta.modified())
+            .expect("flac mtime");
+        let mp3_time = fs::metadata(&mp3)
+            .and_then(|meta| meta.modified())
+            .expect("mp3 mtime");
+        let patch = serde_json::json!({
+            "output_folder": output_dir.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let mut flac_item = batch_item(&service, &input_dir, &flac);
+        flac_item.restore_enabled = false;
+        let mut mp3_item = batch_item(&service, &input_dir, &mp3);
+        mp3_item.restore_enabled = false;
+
+        let preview = service
+            .preview_batch(&[mp3_item.clone(), flac_item.clone()])
+            .expect("preview answers");
+        assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+        let planned: Vec<String> = preview
+            .planned
+            .iter()
+            .map(|plan| plan.output_path.clone())
+            .collect();
+        let expected = output_dir.join("a.mp3").to_string_lossy().into_owned();
+        assert_eq!(planned, vec![expected.clone(), expected]);
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![mp3_item, flac_item], sink.clone())
+            .expect("batch starts");
+        wait_for("same-name batch finished", || {
+            finished_batch(&sink).is_some()
+        });
+        let report = finished_batch(&sink).expect("report");
+        assert_eq!(report.outcomes.len(), 2);
+        let results: Vec<JobResultView> = report
+            .outcomes
+            .iter()
+            .map(|outcome| outcome.result)
+            .collect();
+        assert_eq!(
+            results,
+            vec![JobResultView::Restored, JobResultView::Skipped],
+            "{report:?}"
+        );
+        assert!(report.outcomes[1]
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("same output name as")));
+        assert_eq!(fs::read(&flac).expect("flac input stays"), flac_bytes);
+        assert_eq!(fs::read(&mp3).expect("mp3 input stays"), mp3_bytes);
+        assert_eq!(
+            fs::metadata(&flac)
+                .and_then(|meta| meta.modified())
+                .expect("flac mtime after"),
+            flac_time
+        );
+        assert_eq!(
+            fs::metadata(&mp3)
+                .and_then(|meta| meta.modified())
+                .expect("mp3 mtime after"),
+            mp3_time
+        );
+        let decoded = melomae_core::decode::decode_file(&output_dir.join("a.mp3"))
+            .expect("the output decodes");
+        assert_eq!(decoded.frames(), audio.frames());
+    }
+
+    #[test]
     fn missing_files_fail_as_jobs_and_preview_lists_each_one() {
         let (work, input_dir, output_dir) = setup_batch_workspace("missing-items");
         let service = service_in(&work);

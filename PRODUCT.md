@@ -56,7 +56,9 @@ measurement of a local file.
 
 - Input formats are mp3, m4a, wav, aiff, aif, flac, opus, ogg, and webm (SRS
   §4.1).
-- Output formats are FLAC, WAV, and Opus. FLAC is the default (SRS §7).
+- Output formats are FLAC, WAV, MP3, Ogg Vorbis, and Opus. FLAC is the default
+  (SRS §7). MP3, Ogg Vorbis, and Opus take a bitrate choice; FLAC and WAV do
+  not.
 - Each file gets one verdict: can restore, little to gain, looks converted,
   already full bandwidth, or cannot read (SRS §4.3, `tasks/ux/interface-proposal.md`
   §1).

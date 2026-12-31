@@ -64,4 +64,10 @@ allow = [
 # https://spdx.org/licenses/LLVM-exception.html
 exceptions = [
     { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # mp3lame-sys 0.2.1 bundles LAME 4.1 as static C source compiled into the app.
+    # LAME is LGPL-2.0-or-later and the crate declares LGPL-3.0. The LGPL permits
+    # linking with GPL-3.0-only code, and the notices carry both license texts,
+    # the LAME link, and the source location. Kept per-crate so no other LGPL
+    # dependency is admitted without review.
+    { crate = "mp3lame-sys", allow = ["LGPL-3.0"] },
 ]

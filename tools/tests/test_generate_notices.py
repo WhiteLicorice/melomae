@@ -151,7 +151,17 @@ def test_the_committed_notice_names_the_bundled_components() -> None:
         "| Apollo model (apollo.onnx) | c68bd80f | CC-BY-SA-4.0 |",
         "| symphonia | 0.6.1 | MPL-2.0 |",
         "| opusic-c | 1.6.1 | BSD-3-Clause |",
+        "| mp3lame-sys | 0.2.1 | LGPL-3.0 |",
+        "| vorbis_rs | 0.5.6 | BSD-3-Clause |",
+        "| aotuv_lancer_vorbis_sys | 0.1.6 | BSD-3-Clause |",
+        "| ogg_next_sys | 0.1.5 | BSD-3-Clause |",
         "| @tauri-apps/api | 2.13.0 | Apache-2.0 OR MIT |",
+        "https://lame.sourceforge.io/",
+        "https://crates.io/crates/mp3lame-sys/0.2.1",
+        "https://crates.io/crates/aotuv_lancer_vorbis_sys/0.1.6",
+        "https://crates.io/crates/ogg_next_sys/0.1.5",
+        "GNU LESSER GENERAL PUBLIC LICENSE",
+        "GNU LIBRARY GENERAL PUBLIC LICENSE",
     ):
         assert expected in text, expected
 

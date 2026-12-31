@@ -38,7 +38,8 @@ use crate::inference::{
 };
 use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
 use crate::store::{
-    HistoryDevice, HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict,
+    HistoryDevice, HistoryResult, HistoryRow, JobId, JobState, NewJobRow, Store, StoreError,
+    Verdict,
 };
 use crate::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -1872,20 +1873,18 @@ pub fn run_batch(
 
     // One transaction inserts the whole batch with its output paths. A crash
     // leaves no half batch and no job without a path.
-    let rows: Vec<(String, bool, Option<String>, Option<Verdict>, Option<u32>)> = sorted
+    let rows: Vec<NewJobRow> = sorted
         .iter()
         .zip(planned.iter())
-        .map(|(item, output)| {
-            (
-                item.input_path.to_string_lossy().into_owned(),
-                item.restore_enabled,
-                Some(output.to_string_lossy().into_owned()),
-                item.verdict,
-                bitrate.map(Bitrate::kbps),
-            )
+        .map(|(item, output)| NewJobRow {
+            input_path: item.input_path.to_string_lossy().into_owned(),
+            restore_enabled: item.restore_enabled,
+            output_path: Some(output.to_string_lossy().into_owned()),
+            verdict: item.verdict,
+            bitrate_kbps: bitrate.map(Bitrate::kbps),
         })
         .collect();
-    let job_ids = store.insert_jobs_with_bitrate(&rows)?;
+    let job_ids = store.insert_jobs(&rows)?;
 
     let mut specs = Vec::with_capacity(sorted.len());
     for ((item, output), job_id) in sorted.iter().zip(planned.iter()).zip(job_ids.iter()) {
@@ -1970,13 +1969,13 @@ pub fn retry_failed_job(
              Start the batch again."
         )));
     };
-    let new_ids = store.insert_jobs_with_bitrate(&[(
-        job.input_path.clone(),
-        job.restore_enabled,
-        Some(output.clone()),
-        job.verdict,
-        job.bitrate_kbps,
-    )])?;
+    let new_ids = store.insert_jobs(&[NewJobRow {
+        input_path: job.input_path.clone(),
+        restore_enabled: job.restore_enabled,
+        output_path: Some(output.clone()),
+        verdict: job.verdict,
+        bitrate_kbps: job.bitrate_kbps,
+    }])?;
     let new_id = new_ids[0];
     handle.register_job(new_id);
     let spec = JobSpec {

@@ -295,6 +295,42 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_error_ends_the_mp3_stream_as_an_io_failure() {
+        struct FullWriter;
+        impl Write for FullWriter {
+            fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Seek for FullWriter {
+            fn seek(&mut self, _position: SeekFrom) -> io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let source = AudioBuffer::new(44_100, vec![vec![0.0; 44_100], vec![0.0; 44_100]]);
+        let error = write_with_options(
+            &mut FullWriter,
+            &source,
+            Some(Bitrate::Kbps320),
+            &AtomicBool::new(false),
+            Mp3Options::default(),
+        )
+        .expect_err("a full disk must fail the write");
+        match error {
+            EncodeFailure::Io(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            }
+            other => panic!("expected an I/O failure, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_cancel_after_the_first_block_stops_the_mp3_stream_inside_the_encode() {
         let frames = BLOCK_FRAMES + 8_192;
         let source = AudioBuffer::new(44_100, vec![vec![0.0; frames], vec![0.0; frames]]);

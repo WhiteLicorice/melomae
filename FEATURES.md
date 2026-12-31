@@ -29,7 +29,7 @@ The choice stays yours per song. Melomae ticks the songs that stand to gain, and
 
 - Melomae selects Can restore, Little to gain, and Looks converted by default. Already full bandwidth starts cleared.
 - You can select or clear any file.
-- You pick the output folder, the output format, and the device: Auto, CPU, or GPU.
+- You pick the output folder, the output format, the bitrate for MP3, Ogg, or Opus, and the device: Auto, CPU, or GPU.
 - You can turn restore off for a job. The job then encodes the source audio and keeps its tags.
 
 ## Evensong gets its top end back
@@ -71,7 +71,9 @@ The finished Evensong lands in the output folder you picked, on the same shelf p
 | In | MP3, M4A, WAV, AIFF, AIF, FLAC, Opus, OGG, WebM |
 | Out | FLAC, 24-bit, 44.1 kHz (default) |
 | Out | WAV, 32-bit float, 44.1 kHz |
-| Out | Opus in Ogg, 48 kHz, 256 kb/s VBR |
+| Out | MP3, 44.1 kHz, 320 kb/s constant bitrate by default (128, 192, 256, 320) |
+| Out | Ogg Vorbis, 44.1 kHz, 320 kb/s variable bitrate by default (128, 192, 256, 320, 500) |
+| Out | Opus in Ogg, 48 kHz, 256 kb/s variable bitrate by default (128, 192, 256, 320) |
 
 ## Systems
 
@@ -100,5 +102,5 @@ The finished Evensong lands in the output folder you picked, on the same shelf p
 
 ## For the curious
 
-- The provenance field is the permanent note in each output. WAV carries it as ID3 `TXXX:MELOMAE_PROVENANCE`. FLAC and Opus carry it as the `MELOMAE_PROVENANCE` comment. Its value lists the app version, the model name or `none`, the model checksum, the device, the chunk settings, and the date. Earlier notes stay. Melomae adds its own.
+- The provenance field is the permanent note in each output. WAV and MP3 carry it as ID3 `TXXX:MELOMAE_PROVENANCE`. FLAC, Ogg Vorbis, and Opus carry it as the `MELOMAE_PROVENANCE` comment. Its value lists the app version, the model name or `none`, the model checksum, the device, the chunk settings, and the date. Earlier notes stay. Melomae adds its own.
 - The input hash is the SHA-256 of the input file. The history book stores it with each job. A failed job may omit it when the file could not be read to its end.

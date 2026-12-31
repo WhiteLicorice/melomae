@@ -157,6 +157,31 @@ EXCLUDED_NESTED = {
 PREFIXES = ("LICENSE-", "LICENCE-", "COPYING-", "LICENSE", "LICENCE", "COPYING")
 EXPRESSION_TOKENS = re.compile(r"\b(AND|OR)\b|[()/]")
 
+# License identifier overrides for bundled native source documents whose SPDX
+# expression on the crate is not the identifier of that one file. A `None`
+# value marks a notice document with no single SPDX identifier.
+LICENSE_IDS = {
+    ("mp3lame-sys", "LICENSE"): "LGPL-3.0",
+    ("mp3lame-sys", "lame/COPYING"): "LGPL-2.0-or-later",
+    ("mp3lame-sys", "lame/LICENSE"): None,
+    ("aotuv_lancer_vorbis_sys", "vorbis_vendor/COPYING"): "BSD-3-Clause",
+    ("ogg_next_sys", "ogg_vendor/COPYING"): "BSD-3-Clause",
+}
+
+# Where the bundled native codec sources live and where upstream keeps them.
+NATIVE_SOURCE_NOTES = [
+    "The bundled LAME 4.1 encoder source is the `lame/` folder of the",
+    "`mp3lame-sys` 0.2.1 crate (https://crates.io/crates/mp3lame-sys/0.2.1).",
+    "The upstream LAME project is at https://lame.sourceforge.io/.",
+    "",
+    "The bundled libvorbis source with the aoTuV and Lancer patches is the",
+    "`vorbis_vendor/` folder of the `aotuv_lancer_vorbis_sys` 0.1.6 crate",
+    "(https://crates.io/crates/aotuv_lancer_vorbis_sys/0.1.6). Its bundled libogg",
+    "source is the `ogg_vendor/` folder of the `ogg_next_sys` 0.1.5 crate",
+    "(https://crates.io/crates/ogg_next_sys/0.1.5). The `vorbis_rs` 0.5.6 crate",
+    "wraps both libraries.",
+]
+
 
 def run(command: list[str], cwd: Path) -> str:
     """Run a command and return its standard output.
@@ -428,12 +453,17 @@ def component_texts(groups: dict, component: dict) -> None:
         for label, path in labelled:
             text = read_text(path)
             if text:
+                override_key = (component["name"], label)
+                if override_key in LICENSE_IDS:
+                    spdx = LICENSE_IDS[override_key]
+                else:
+                    spdx = id_for_filename(path.name, component["license"])
                 add_text(
                     groups,
                     text,
                     component=key,
                     filename=label,
-                    spdx=id_for_filename(path.name, component["license"]),
+                    spdx=spdx,
                 )
         return
     for identifier in fallback_ids(component["license"]):
@@ -627,6 +657,10 @@ def build_notices(*, rust=None, scripts=None, runtime=None) -> str:
         "### Bundled components with no package manifest",
         "",
         *component_table(bundled, extra="Note"),
+        "",
+        "### Bundled native codec sources",
+        "",
+        *NATIVE_SOURCE_NOTES,
         "",
         "## License and notice texts",
         "",

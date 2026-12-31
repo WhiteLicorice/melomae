@@ -33,7 +33,9 @@ use melomae_core::pipeline::{
 use melomae_core::provenance::{
     parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
 };
-use melomae_core::store::{HistoryDevice, HistoryResult, JobId, JobState, Store, Verdict};
+use melomae_core::store::{
+    HistoryDevice, HistoryResult, JobId, JobState, NewJobRow, Store, Verdict,
+};
 use melomae_core::tag_copy::read_tags;
 
 use common::{sine, write_wav_f32};
@@ -2681,13 +2683,13 @@ fn ticket76_a_resumed_job_keeps_its_recorded_bitrate_after_the_setting_changes()
     let db = TempDb::new("pending-bitrate");
     let store = db.open();
     let job_id = store
-        .insert_jobs_with_bitrate(&[(
-            input.to_string_lossy().into_owned(),
-            false,
-            Some(output.to_string_lossy().into_owned()),
-            None,
-            Some(192),
-        )])
+        .insert_jobs(&[NewJobRow {
+            input_path: input.to_string_lossy().into_owned(),
+            restore_enabled: false,
+            output_path: Some(output.to_string_lossy().into_owned()),
+            verdict: None,
+            bitrate_kbps: Some(192),
+        }])
         .expect("insert the job")[0];
 
     // The config now says 320 kb/s. The recorded 192 kb/s must win.
@@ -2722,13 +2724,13 @@ fn ticket76_a_retried_job_keeps_its_recorded_bitrate() {
     let db = TempDb::new("retry-bitrate");
     let store = db.open();
     let job_id = store
-        .insert_jobs_with_bitrate(&[(
-            input.to_string_lossy().into_owned(),
-            false,
-            Some(output.to_string_lossy().into_owned()),
-            None,
-            Some(128),
-        )])
+        .insert_jobs(&[NewJobRow {
+            input_path: input.to_string_lossy().into_owned(),
+            restore_enabled: false,
+            output_path: Some(output.to_string_lossy().into_owned()),
+            verdict: None,
+            bitrate_kbps: Some(128),
+        }])
         .expect("insert the job")[0];
     store
         .finish_job(job_id, None, JobState::Cancelled, None, None)
@@ -2757,6 +2759,124 @@ fn ticket76_a_retried_job_keeps_its_recorded_bitrate() {
         Some(128),
         "the retry keeps the recorded bitrate"
     );
+}
+
+#[test]
+fn ticket76_a_fresh_batch_keeps_192_through_a_stop_a_changed_setting_and_a_resume() {
+    struct PanicBackend;
+    impl RestoreBackend for PanicBackend {
+        fn restore(
+            &self,
+            _channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            _progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            panic!("simulated process stop inside the restore");
+        }
+    }
+    struct PanicOpener;
+    impl BackendOpener for PanicOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(PanicBackend))
+        }
+    }
+
+    for (format, extension) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::Vorbis, "ogg")] {
+        let dir = TempDir::new(&format!("melomae-pipeline-fresh-{}", extension));
+        let input_root = dir.join("in");
+        let output_root = dir.join("out");
+        let input = input_root.join("song.wav");
+        write_tone_wav(&input);
+        let output = output_root.join(format!("song.{extension}"));
+        fs::create_dir_all(&output_root).expect("create the output folder");
+
+        let db = TempDb::new(&format!("fresh-bitrate-{}", extension));
+        let store = db.open();
+        let mut cfg = config(output_root.clone());
+        cfg.format = format;
+        cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps192);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_batch(
+                &store,
+                &cfg,
+                &[item(&input_root, input.clone())],
+                &PanicOpener,
+                &BatchHandle::new(),
+                &mut |_| {},
+            )
+        }));
+        assert!(
+            result.is_err(),
+            "the simulated stop unwinds out of run_batch"
+        );
+
+        // The fresh batch row written by run_batch carries the chosen bitrate, and the stop
+        // leaves the job active rather than done.
+        let jobs = store.jobs().expect("read the jobs");
+        assert_eq!(jobs.len(), 1);
+        let job_id = jobs[0].id;
+        assert_eq!(
+            jobs[0].bitrate_kbps,
+            Some(192),
+            "{extension}: the fresh row records the chosen bitrate"
+        );
+        assert_eq!(jobs[0].state, JobState::Restoring);
+
+        // Restart recovery requeues the active job. The setting now says 320 kb/s; the job must
+        // resume with its own recorded 192 kb/s.
+        let recovery = recover_and_clean(&store).expect("recover the stopped batch");
+        assert_eq!(recovery.requeued, 1);
+        assert_eq!(store.job(job_id).unwrap().state, JobState::Queued);
+        cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps320);
+        let report = run_pending_jobs(
+            &store,
+            &cfg,
+            &FakeOpener::new(),
+            &BatchHandle::new(),
+            &mut |_| {},
+        )
+        .expect("resume the job");
+        assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+        let history = store.history().expect("read the history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].bitrate_kbps,
+            Some(192),
+            "{extension}: the resumed history row keeps 192 kb/s"
+        );
+        assert_eq!(store.job(job_id).unwrap().bitrate_kbps, Some(192));
+
+        // The written file itself keeps the 192 kb/s setting, not the changed 320 kb/s setting.
+        let decoded = melomae_core::decode::decode_file(&output).expect("decode the output");
+        assert_eq!(decoded.frames(), 44_100);
+        if format == OutputFormat::Mp3 {
+            let bytes = fs::metadata(&output).expect("size").len() as f64;
+            let mean_kbps = bytes * 8.0 / 1.0 / 1000.0;
+            assert!(
+                (170.0..=230.0).contains(&mean_kbps),
+                "MP3 resumed output measured {mean_kbps:.1} kb/s, not about 192"
+            );
+        } else {
+            let bytes = fs::read(&output).expect("read the Ogg output");
+            let start = bytes
+                .windows(7)
+                .position(|window| window == b"\x01vorbis")
+                .expect("the Vorbis identification header");
+            let nominal = i32::from_le_bytes(
+                bytes[start + 20..start + 24]
+                    .try_into()
+                    .expect("nominal bitrate bytes"),
+            );
+            assert!(
+                (185_000..=199_000).contains(&nominal),
+                "Vorbis resumed output nominal bitrate {nominal} B/s, not about 192 kb/s"
+            );
+        }
+    }
 }
 
 #[test]

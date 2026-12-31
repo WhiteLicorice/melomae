@@ -186,6 +186,41 @@ ALTER TABLE history ADD COLUMN bitrate_kbps INTEGER;
 /// The row identifier of a job.
 pub type JobId = i64;
 
+/// One queued job to insert in a batch: the input and planned output paths, the restore choice,
+/// the triage verdict, and the lossy bitrate choice in kb/s when the format has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJobRow {
+    /// The input file path text.
+    pub input_path: String,
+    /// Whether the job restores the audio.
+    pub restore_enabled: bool,
+    /// The planned output path text, when the job has one.
+    pub output_path: Option<String>,
+    /// The triage verdict recorded on the row, when known.
+    pub verdict: Option<Verdict>,
+    /// The lossy output bitrate in kb/s, or `None` for FLAC, WAV, or an older caller.
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl From<(String, bool, Option<String>, Option<Verdict>)> for NewJobRow {
+    fn from(
+        (input_path, restore_enabled, output_path, verdict): (
+            String,
+            bool,
+            Option<String>,
+            Option<Verdict>,
+        ),
+    ) -> Self {
+        Self {
+            input_path,
+            restore_enabled,
+            output_path,
+            verdict,
+            bitrate_kbps: None,
+        }
+    }
+}
+
 /// Every state of the job state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum JobState {
@@ -797,61 +832,33 @@ impl Store {
         Ok(items)
     }
 
-    /// Inserts a whole batch of queued jobs with their output paths in one transaction.
+    /// Inserts a whole batch of queued jobs with their output paths and bitrate choices in one
+    /// transaction.
     ///
-    /// Each item is `(input path, restore enabled, output path, verdict)`.
-    /// The commit is all or nothing, so a crash cannot leave a batch half
-    /// inserted or a job without its output path. The returned IDs follow
-    /// the item order.
-    pub fn insert_jobs(
-        &self,
-        items: &[(String, bool, Option<String>, Option<Verdict>)],
-    ) -> Result<Vec<JobId>, StoreError> {
+    /// Each item is a [`NewJobRow`] or, for callers with no bitrate choice, the legacy
+    /// `(input path, restore enabled, output path, verdict)` tuple. The commit is all or nothing,
+    /// so a crash cannot leave a batch half inserted or a job without its output path. The
+    /// returned IDs follow the item order.
+    pub fn insert_jobs<I>(&self, items: &[I]) -> Result<Vec<JobId>, StoreError>
+    where
+        I: Clone + Into<NewJobRow>,
+    {
         let transaction = self.connection.unchecked_transaction()?;
         let mut ids = Vec::with_capacity(items.len());
-        for (input_path, restore_enabled, output_path, verdict) in items {
-            transaction.execute(
-                "INSERT INTO jobs (
-                     input_path, output_path, restore_enabled, state, created_at, verdict)
-                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
-                params![
-                    input_path,
-                    output_path,
-                    restore_enabled,
-                    now_unix(),
-                    verdict.map(Verdict::as_str)
-                ],
-            )?;
-            ids.push(transaction.last_insert_rowid());
-        }
-        transaction.commit()?;
-        Ok(ids)
-    }
-
-    /// Inserts a whole batch of queued jobs, each with its lossy bitrate choice.
-    ///
-    /// Each item is `(input path, restore enabled, output path, verdict, bitrate kb/s)`. The
-    /// commit is all or nothing, as in [`Store::insert_jobs`].
-    #[allow(clippy::type_complexity)]
-    pub fn insert_jobs_with_bitrate(
-        &self,
-        items: &[(String, bool, Option<String>, Option<Verdict>, Option<u32>)],
-    ) -> Result<Vec<JobId>, StoreError> {
-        let transaction = self.connection.unchecked_transaction()?;
-        let mut ids = Vec::with_capacity(items.len());
-        for (input_path, restore_enabled, output_path, verdict, bitrate_kbps) in items {
+        for item in items {
+            let row: NewJobRow = item.clone().into();
             transaction.execute(
                 "INSERT INTO jobs (
                      input_path, output_path, restore_enabled, state, created_at, verdict,
                      bitrate_kbps)
                  VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
                 params![
-                    input_path,
-                    output_path,
-                    restore_enabled,
+                    row.input_path,
+                    row.output_path,
+                    row.restore_enabled,
                     now_unix(),
-                    verdict.map(Verdict::as_str),
-                    bitrate_kbps.map(i64::from)
+                    row.verdict.map(Verdict::as_str),
+                    row.bitrate_kbps.map(i64::from)
                 ],
             )?;
             ids.push(transaction.last_insert_rowid());
@@ -1530,21 +1537,21 @@ mod tests {
         let db = TempDb::new("bitrate-store");
         let store = Store::open(db.path()).unwrap();
         let ids = store
-            .insert_jobs_with_bitrate(&[
-                (
-                    "/music/a.wav".to_string(),
-                    false,
-                    Some("/out/a.mp3".to_string()),
-                    None,
-                    Some(192),
-                ),
-                (
-                    "/music/b.wav".to_string(),
-                    false,
-                    Some("/out/b.ogg".to_string()),
-                    None,
-                    Some(500),
-                ),
+            .insert_jobs(&[
+                NewJobRow {
+                    input_path: "/music/a.wav".to_string(),
+                    restore_enabled: false,
+                    output_path: Some("/out/a.mp3".to_string()),
+                    verdict: None,
+                    bitrate_kbps: Some(192),
+                },
+                NewJobRow {
+                    input_path: "/music/b.wav".to_string(),
+                    restore_enabled: false,
+                    output_path: Some("/out/b.ogg".to_string()),
+                    verdict: None,
+                    bitrate_kbps: Some(500),
+                },
             ])
             .unwrap();
         assert_eq!(store.job(ids[0]).unwrap().bitrate_kbps, Some(192));
