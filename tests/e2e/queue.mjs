@@ -312,6 +312,70 @@ async function assertNoRowLabelButtonOverlap(browser, where) {
   }
 }
 
+async function assertQueueRowNameSpace(browser, where) {
+  const issues = await browser.execute(() => {
+    const found = [];
+    const width = window.innerWidth;
+    const twoLine = width <= 1249;
+    for (const row of document.querySelectorAll(".queue-row")) {
+      const name = row.querySelector(".queue-row-name");
+      if (!name) continue;
+      const nr = name.getBoundingClientRect();
+      if (width >= 800 && nr.width < 280 - 0.5) {
+        found.push(
+          `name width ${nr.width.toFixed(1)} < 280: "${name.textContent?.trim().slice(0, 60)}"`,
+        );
+      }
+      if (twoLine) {
+        const meta = row.querySelector(".queue-row-meta-group");
+        if (meta && meta.children.length > 0) {
+          const mr = meta.getBoundingClientRect();
+          if (mr.width > 0 && mr.top < nr.bottom - 1) {
+            found.push(
+              `meta row sits beside or above the name: metaTop=${mr.top.toFixed(1)} nameBottom=${nr.bottom.toFixed(1)}`,
+            );
+          }
+        }
+        const message = row.querySelector(".queue-row-message");
+        if (message && meta) {
+          const mr = meta.getBoundingClientRect();
+          const mr2 = message.getBoundingClientRect();
+          if (mr.width > 0 && mr2.width > 0 && mr2.top < mr.bottom - 1) {
+            found.push(
+              `failed row message sits beside or above the meta row: messageTop=${mr2.top.toFixed(1)} metaBottom=${mr.bottom.toFixed(1)}`,
+            );
+          }
+        }
+      }
+    }
+    if (width >= 800) {
+      for (const card of document.querySelectorAll(".queue-active-card")) {
+        const title = card.querySelector(".queue-filename");
+        if (!title) continue;
+        const tr = title.getBoundingClientRect();
+        if (tr.width < 280 - 0.5) {
+          found.push(
+            `active card title width ${tr.width.toFixed(1)} < 280: "${title.textContent?.trim().slice(0, 60)}"`,
+          );
+        }
+        const meta = card.querySelector(".queue-meta-row");
+        if (meta) {
+          const mr = meta.getBoundingClientRect();
+          if (mr.top < tr.bottom - 1) {
+            found.push("active card meta row sits above the title");
+          }
+        }
+      }
+    }
+    return found;
+  });
+  if (issues.length > 0) {
+    throw new Error(
+      `Queue name space check failed in ${where}: ${JSON.stringify(issues)}`,
+    );
+  }
+}
+
 async function captureMatrix(browser, label, measurements) {
   for (const theme of ["light", "dark"]) {
     const ok = await setColorScheme(browser, theme);
@@ -330,6 +394,10 @@ async function captureMatrix(browser, label, measurements) {
         );
       }
       await assertNoRowLabelButtonOverlap(
+        browser,
+        `queue-${label}-${theme}-${size.name}`,
+      );
+      await assertQueueRowNameSpace(
         browser,
         `queue-${label}-${theme}-${size.name}`,
       );
@@ -377,6 +445,14 @@ elif mode == "500":
         state = "restoring" if i == 1 else ("failed" if i == 3 else ("done" if i == 2 else "queued"))
         err = "decode error: symphonia malformed packet" if i == 3 else None
         rows.append((i, f"D:\\\\Music\\\\track-{i:03d}.mp3", f"D:\\\\Out\\\\track-{i:03d}.flac", 1, state, err, 1700000000 + i, "restore", None, None))
+    cur.executemany(
+        "INSERT INTO jobs (id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+elif mode == "1000":
+    rows = []
+    for i in range(1, 1001):
+        rows.append((i, f"D:\\\\Music\\\\song-{i:04d}.mp3", f"D:\\\\Out\\\\song-{i:04d}.flac", 1, "queued", None, 1700000000 + i, "restore", None, None))
     cur.executemany(
         "INSERT INTO jobs (id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
@@ -574,6 +650,8 @@ async function run() {
     await firstCancel.waitForClickable({ timeout: 10000 });
     await browser.setWindowSize(1100, 720);
     await sleep(200);
+    await assertQueueRowNameSpace(browser, "queue-active-live-light-1100x720");
+    await assertNoRowLabelButtonOverlap(browser, "queue-active-live-light-1100x720");
     await browser.saveScreenshot(join(SHOT_DIR, "queue-active-live-light-1100x720.png"));
     await firstCancel.click();
     await browser.waitUntil(
@@ -618,7 +696,7 @@ async function run() {
     await stopProcessTree(driver);
     driver = null;
 
-    for (const mode of ["mixed", "one", "500"]) {
+    for (const mode of ["mixed", "one", "500", "1000"]) {
       seedDb(dbPath, mode);
       driver = spawnDriver();
       await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
@@ -701,6 +779,119 @@ async function run() {
           );
         }
       }
+      if (mode === "1000") {
+        await browser.setWindowSize(1100, 720);
+        await sleep(250);
+        const startAt = Date.now();
+        const initial = await browser.execute(() => {
+          const inner = document.querySelector(".queue-list-inner");
+          const viewport = document.querySelector(".queue-list-viewport");
+          const rows = [...document.querySelectorAll(".queue-row")];
+          const heights = rows.map((row) => row.getBoundingClientRect().height);
+          return {
+            rendered: rows.length,
+            rowHeight: heights.length > 0 ? heights[0] : 0,
+            minHeight: heights.length > 0 ? Math.min(...heights) : 0,
+            maxHeight: heights.length > 0 ? Math.max(...heights) : 0,
+            innerHeight: inner ? inner.getBoundingClientRect().height : 0,
+            scrollTop: viewport ? viewport.scrollTop : 0,
+            scrollHeight: viewport ? viewport.scrollHeight : 0,
+          };
+        });
+        if (initial.rendered === 0 || initial.rendered >= 80) {
+          throw new Error(`Expected virtualized 1000-row count in 1..79, got ${initial.rendered}`);
+        }
+        if (
+          Math.abs(initial.minHeight - initial.maxHeight) > 1 ||
+          Math.abs(initial.rowHeight - 75) > 1
+        ) {
+          throw new Error(`Expected compact two-line row height 75, got ${JSON.stringify(initial)}`);
+        }
+        const expectedHeight = initial.rowHeight * 1000;
+        if (Math.abs(initial.innerHeight - expectedHeight) > 2) {
+          throw new Error(
+            `1000-row list height mismatch: inner=${initial.innerHeight} expected=${expectedHeight}`,
+          );
+        }
+        await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          if (viewport) viewport.scrollTop = viewport.scrollHeight;
+        });
+        await browser.waitUntil(
+          async () =>
+            browser.execute(() => Boolean(document.querySelector("[data-job-id='1000']"))),
+          { timeout: 5000, timeoutMsg: "1000-row list did not reach song-1000.mp3" },
+        );
+        const endMs = Date.now() - startAt;
+        const atEnd = await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          const rendered = [...document.querySelectorAll(".queue-row")].map((row) =>
+            Number(row.getAttribute("data-job-id")),
+          );
+          return {
+            scrollTop: viewport ? viewport.scrollTop : 0,
+            scrollHeight: viewport ? viewport.scrollHeight : 0,
+            renderedCount: rendered.length,
+            maxId: rendered.length > 0 ? Math.max(...rendered) : 0,
+          };
+        });
+        await sleep(250);
+        const endStable = await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          return viewport ? viewport.scrollTop : 0;
+        });
+        if (Math.abs(endStable - atEnd.scrollTop) > 1) {
+          throw new Error(
+            `1000-row scroll jumped at the end: ${atEnd.scrollTop} -> ${endStable}`,
+          );
+        }
+        if (atEnd.renderedCount >= 80) {
+          throw new Error(`Too many 1000-row items rendered: ${atEnd.renderedCount}`);
+        }
+        await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          if (viewport) viewport.scrollTop = viewport.scrollHeight / 2;
+        });
+        await sleep(300);
+        const middle = await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          const ids = [...document.querySelectorAll(".queue-row")].map((row) =>
+            Number(row.getAttribute("data-job-id")),
+          );
+          return {
+            scrollTop: viewport ? viewport.scrollTop : 0,
+            renderedCount: ids.length,
+            minId: ids.length > 0 ? Math.min(...ids) : 0,
+            maxId: ids.length > 0 ? Math.max(...ids) : 0,
+          };
+        });
+        await sleep(250);
+        const middleStable = await browser.execute(() => {
+          const viewport = document.querySelector(".queue-list-viewport");
+          return viewport ? viewport.scrollTop : 0;
+        });
+        if (Math.abs(middleStable - middle.scrollTop) > 1) {
+          throw new Error(
+            `1000-row scroll jumped in the middle: ${middle.scrollTop} -> ${middleStable}`,
+          );
+        }
+        if (
+          middle.renderedCount === 0 ||
+          middle.renderedCount >= 80 ||
+          middle.minId >= 500 ||
+          middle.maxId <= 500
+        ) {
+          throw new Error(`1000-row middle scroll landed wrong: ${JSON.stringify(middle)}`);
+        }
+        measurements.virtual1000 = {
+          initial,
+          atEnd,
+          middle,
+          endStable,
+          middleStable,
+          elapsedMs: endMs,
+        };
+      }
       if (mode === "mixed") {
         // Also capture Details disclosure opened on the long error row
         await browser.setWindowSize(1100, 720);
@@ -736,6 +927,10 @@ async function run() {
             );
           }
           await assertNoRowLabelButtonOverlap(
+            browser,
+            `queue-mixed-wide-${size.name}`,
+          );
+          await assertQueueRowNameSpace(
             browser,
             `queue-mixed-wide-${size.name}`,
           );
