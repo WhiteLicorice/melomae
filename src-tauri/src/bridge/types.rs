@@ -227,6 +227,18 @@ impl CommandError {
         }
     }
 
+    /// A refused output folder. The message holds the folder text
+    /// that names the folder and says what to do. The detail stays
+    /// empty. It adds nothing, so the page shows the message as it
+    /// stands and never searches it by its first words. Ticket 41.
+    pub fn folder_refusal(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: String::new(),
+        }
+    }
+
     /// A store failure. The raw store text goes only in the detail.
     pub fn from_store(error: StoreError) -> Self {
         match error {

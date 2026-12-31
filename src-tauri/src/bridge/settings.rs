@@ -156,7 +156,10 @@ impl BridgeService {
                         let view = check_output_folder(&path);
                         if !view.ok {
                             let reason = view.reason.expect("a failed check carries its reason");
-                            return Err(CommandError::new(reason.error_code(), view.message));
+                            return Err(CommandError::folder_refusal(
+                                reason.error_code(),
+                                view.message,
+                            ));
                         }
                     }
                     writes.push((SETTING_OUTPUT_FOLDER, text.to_string()));

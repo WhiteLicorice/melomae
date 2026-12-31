@@ -1,6 +1,6 @@
 //! Batch preparation, planning, and workers (ticket 18).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use melomae_core::encode::OutputFormat;
@@ -9,7 +9,7 @@ use melomae_core::pipeline::{
     plan_batch, resume_file_for_db, retry_failed_job, run_batch, run_pending_jobs, validate_roots,
     BatchHandle, BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
 };
-use melomae_core::store::{JobState, Store, Verdict};
+use melomae_core::store::{Job, JobState, Store, Verdict};
 
 use super::hub::EventHub;
 use super::types::{
@@ -26,6 +26,57 @@ use super::{
 /// library stays far below it. The cap stops a bad page request from
 /// forcing unbounded work on the blocking thread.
 pub(crate) const MAX_BATCH_ITEMS: usize = 100_000;
+
+/// The folder a waiting job writes to, from its recorded output
+/// path. The encode temporary sits in the same folder. A job with
+/// no recorded output falls back to its temporary path.
+fn recorded_output_dir(job: &Job) -> Option<PathBuf> {
+    let parent_of = |text: &str| Path::new(text).parent().map(Path::to_path_buf);
+    job.output_path
+        .as_deref()
+        .and_then(parent_of)
+        .or_else(|| job.temp_path.as_deref().and_then(parent_of))
+}
+
+/// True when every component of `prefix` opens `path`. Letter case
+/// folds on Windows only, as in the core path comparison.
+fn path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let mut rest = path.components();
+    for component in prefix.components() {
+        let Some(got) = rest.next() else {
+            return false;
+        };
+        let (got_text, want_text) = (
+            got.as_os_str().to_string_lossy(),
+            component.as_os_str().to_string_lossy(),
+        );
+        let equal = if cfg!(windows) {
+            got_text.eq_ignore_ascii_case(&want_text)
+        } else {
+            got_text == want_text
+        };
+        if !equal {
+            return false;
+        }
+    }
+    true
+}
+
+/// The nearest ancestor of `dir` that exists, itself included.
+/// None when no ancestor exists, as on a missing drive.
+fn nearest_existing_ancestor(dir: &Path) -> Option<PathBuf> {
+    let mut current = Some(dir.to_path_buf());
+    while let Some(path) = current {
+        if path.exists() {
+            return Some(path);
+        }
+        current = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+    None
+}
 
 /// An empty selection starts no batch and previews nothing.
 fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
@@ -168,6 +219,55 @@ impl BridgeService {
         Ok((prepared, errors))
     }
 
+    /// Check each distinct output root of the waiting jobs once,
+    /// before the first job. A failed root refuses the whole start
+    /// with the folder check message. No job state changes and no
+    /// file is touched, so the user connects the drive and presses
+    /// again. Ticket 41.
+    ///
+    /// Root derivation. A job row records no output root. When the
+    /// recorded output folder of a job sits under the stored output
+    /// folder, the stored folder is its recorded root. The check
+    /// then holds the stored folder itself to the strict rule. A
+    /// mirror subfolder below it may be gone. The encode makes
+    /// Melomae-made subfolders again. When the recorded folder sits
+    /// outside the stored folder, the nearest derivable folder is
+    /// its nearest existing ancestor. The check probes that
+    /// ancestor. A drive with no existing ancestor fails as a
+    /// missing drive at the recorded folder.
+    fn check_waiting_output_roots(&self, jobs: &[Job]) -> Result<(), CommandError> {
+        let stored = self
+            .get_settings()?
+            .output_folder
+            .and_then(|text| parse_bridge_path(&text).ok());
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for job in jobs {
+            let Some(recorded_dir) = recorded_output_dir(job) else {
+                continue;
+            };
+            let root = match &stored {
+                Some(stored_root) if path_starts_with(&recorded_dir, stored_root) => {
+                    stored_root.clone()
+                }
+                _ => nearest_existing_ancestor(&recorded_dir).unwrap_or(recorded_dir),
+            };
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        for root in &roots {
+            let view = check_output_folder(root);
+            if !view.ok {
+                let reason = view.reason.expect("a failed check carries its reason");
+                return Err(CommandError::folder_refusal(
+                    reason.error_code(),
+                    view.message,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
         let settings = self.get_settings()?;
         let output_root = match &settings.output_folder {
@@ -177,7 +277,10 @@ impl BridgeService {
                     let view = check_output_folder(&path);
                     if !view.ok {
                         let reason = view.reason.expect("a failed check carries its reason");
-                        return Err(CommandError::new(reason.error_code(), view.message));
+                        return Err(CommandError::folder_refusal(
+                            reason.error_code(),
+                            view.message,
+                        ));
                     }
                 }
                 path
@@ -365,6 +468,20 @@ impl BridgeService {
                 return Err(error);
             }
         };
+        if resume || retry.is_some() {
+            let waiting = if resume {
+                self.store_retry(|store| store.jobs())?
+                    .into_iter()
+                    .filter(|job| job.state == JobState::Queued)
+                    .collect::<Vec<Job>>()
+            } else {
+                vec![self.store_retry(|store| store.job(retry.expect("retry checked above")))?]
+            };
+            if let Err(error) = self.check_waiting_output_roots(&waiting) {
+                self.release_run(attempt_id);
+                return Err(error);
+            }
+        }
         let kind = if resume {
             BatchKind::Resume
         } else if let Some(old_id) = retry {
