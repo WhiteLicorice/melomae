@@ -471,12 +471,12 @@ impl BridgeService {
         };
         if resume || retry.is_some() {
             let waiting = if resume {
-                self.store_retry(|store| store.jobs())?
+                self.store_read_retry(|store| store.jobs())?
                     .into_iter()
                     .filter(|job| job.state == JobState::Queued)
                     .collect::<Vec<Job>>()
             } else {
-                vec![self.store_retry(|store| store.job(retry.expect("retry checked above")))?]
+                vec![self.store_read_retry(|store| store.job(retry.expect("retry checked above")))?]
             };
             if let Err(error) = self.check_waiting_output_roots(&waiting) {
                 self.release_run(attempt_id);
@@ -534,7 +534,7 @@ impl BridgeService {
     }
 
     fn pending_needs_restore(&self) -> Result<bool, CommandError> {
-        let jobs = self.store_retry(|store| store.jobs())?;
+        let jobs = self.store_read_retry(|store| store.jobs())?;
         Ok(jobs
             .iter()
             .any(|job| job.state == JobState::Queued && job.restore_enabled))
@@ -544,7 +544,7 @@ impl BridgeService {
     /// hold an output path. Returns whether the retried job restores.
     /// The worker repeats the check as a backstop.
     fn check_retryable(&self, job_id: i64) -> Result<bool, CommandError> {
-        let job = self.store_retry(|store| store.job(job_id))?;
+        let job = self.store_read_retry(|store| store.job(job_id))?;
         if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
             return Err(CommandError::from_pipeline(
                 melomae_core::pipeline::PipelineError::JobNotRetryable {
@@ -652,7 +652,7 @@ impl BridgeService {
     /// chunks instead. A queued job outside this batch keeps its
     /// queued state.
     pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
-        self.store_retry(|store| store.job(job_id).map(|_| ()))?;
+        self.store_read_retry(|store| store.job(job_id).map(|_| ()))?;
         let running = {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             slot.as_ref()
@@ -722,7 +722,7 @@ impl BridgeService {
     /// sends only the job ID. The stored output path is the only path
     /// used. The file must exist.
     pub fn reveal_job_output(&self, job_id: i64) -> Result<(), CommandError> {
-        let job = self.store_retry(|store| store.job(job_id))?;
+        let job = self.store_read_retry(|store| store.job(job_id))?;
         let output = job.output_path.ok_or_else(|| {
             CommandError::new(
                 ErrorCode::JobNoOutput,

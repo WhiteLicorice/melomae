@@ -1167,7 +1167,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                 format!("input file missing: {}", display_path(&path)),
             ),
             format!(
-                "Melomae cannot find the original file \"{}\".",
+                "Melomae cannot find the original file \"{}\". Put the file back, then try again.",
                 file_name_of(&path)
             ),
         ),
@@ -1177,7 +1177,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                 format!("output file missing: {}", display_path(&path)),
             ),
             format!(
-                "Melomae cannot find the restored file \"{}\".",
+                "Melomae cannot find the restored file \"{}\". Run the restore again to compare.",
                 file_name_of(&path)
             ),
         ),
@@ -1236,7 +1236,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                     format!("decode failed for {}: {reason}", display_path(&path)),
                 ),
                 format!(
-                    "Melomae cannot read the {side} file \"{}\".",
+                    "Melomae cannot read the {side} file \"{}\". Open the file in another player to check it.",
                     file_name_of(&path)
                 ),
             )
@@ -1262,7 +1262,7 @@ fn block_error(block: AvailabilityBlock, input_path: &Path, output_path: &Path) 
                 format!("input file missing: {}", display_path(input_path)),
             ),
             format!(
-                "Melomae cannot find the original file \"{}\".",
+                "Melomae cannot find the original file \"{}\". Put the file back, then try again.",
                 file_name_of(input_path)
             ),
         ),
@@ -1272,7 +1272,7 @@ fn block_error(block: AvailabilityBlock, input_path: &Path, output_path: &Path) 
                 format!("output file missing: {}", display_path(output_path)),
             ),
             format!(
-                "Melomae cannot find the restored file \"{}\".",
+                "Melomae cannot find the restored file \"{}\". Run the restore again to compare.",
                 file_name_of(output_path)
             ),
         ),
@@ -1722,30 +1722,53 @@ impl BridgeService {
             (taken, needs_reconnect, device_state, device_info)
         };
         self.compare.changed.notify_all();
-        let _ = taken.pause();
-        let mut failure: Option<CommandError> = None;
-        let mut device_state = taken_device_state;
-        let mut device_info = taken_device_info;
-        if needs_reconnect {
-            match self.compare.attach(&mut taken, true) {
-                Ok(info) => {
-                    device_state = CompareDeviceState::Ready;
-                    device_info = Some(info);
+        // The device work runs under a panic guard, as the load
+        // does. A panic in the open or the start must not strand
+        // the taken-out session: the waiters on the condvar would
+        // wait for a reinstall that never comes. The guard turns
+        // the panic into the device failure below. The reinstall
+        // then stands the session as Ready with the device in
+        // error, wakes the waiters, and sends its one state. A
+        // close or a new open in the same moment still wins,
+        // because the reinstall checks the generation first.
+        let device_work = std::panic::AssertUnwindSafe(|| {
+            let _ = taken.pause();
+            let mut failure: Option<CommandError> = None;
+            let mut device_state = taken_device_state;
+            let mut device_info = taken_device_info;
+            if needs_reconnect {
+                match self.compare.attach(&mut taken, true) {
+                    Ok(info) => {
+                        device_state = CompareDeviceState::Ready;
+                        device_info = Some(info);
+                    }
+                    Err(error) => {
+                        device_state = CompareDeviceState::Error;
+                        device_info = None;
+                        failure = Some(device_error_to_command(error));
+                    }
                 }
-                Err(error) => {
+            }
+            if failure.is_none() {
+                if let Err(error) = self.compare.start_stream(&mut taken) {
                     device_state = CompareDeviceState::Error;
                     device_info = None;
                     failure = Some(device_error_to_command(error));
                 }
             }
-        }
-        if failure.is_none() {
-            if let Err(error) = self.compare.start_stream(&mut taken) {
-                device_state = CompareDeviceState::Error;
-                device_info = None;
-                failure = Some(device_error_to_command(error));
-            }
-        }
+            (device_state, device_info, failure)
+        });
+        let (device_state, device_info, failure) = match std::panic::catch_unwind(device_work) {
+            Ok(done) => done,
+            Err(_) => (
+                CompareDeviceState::Error,
+                None,
+                Some(CommandError::new(
+                    ErrorCode::WorkerFailed,
+                    "the device open or stream start panicked",
+                )),
+            ),
+        };
         let view = {
             let mut state = self.compare.lock_state();
             if state.generation != generation
@@ -2554,6 +2577,11 @@ mod tests {
             "message names the input file: {}",
             error.message
         );
+        assert!(
+            error.message.contains("Put the file back, then try again."),
+            "message says what to do: {}",
+            error.message
+        );
 
         // An unreadable output fails the load.
         let (input2, output2) = pair_files(&work, "bad-output", 0.5);
@@ -2573,6 +2601,13 @@ mod tests {
             "message names the restored file: {}",
             failed.message
         );
+        assert!(
+            failed
+                .message
+                .contains("Open the file in another player to check it."),
+            "message says what to do: {}",
+            failed.message
+        );
 
         // An unreadable input fails the load on its side.
         let (input3, output3) = pair_files(&work, "bad-input", 0.5);
@@ -2589,6 +2624,62 @@ mod tests {
             failed3.message.contains("original file \"song.wav\""),
             "message names the original file: {}",
             failed3.message
+        );
+        assert!(
+            failed3
+                .message
+                .contains("Open the file in another player to check it."),
+            "message says what to do: {}",
+            failed3.message
+        );
+
+        // A missing output fails the cheap check at open.
+        let (input4, output4) = pair_files(&work, "missing-output", 0.5);
+        let (job_id4, _history_id4) =
+            seed_finished_job(&service, &input4, &output4, true, Some(CPU_LINE));
+        std::fs::remove_file(&output4).expect("remove the output");
+        let error4 = service
+            .open_compare(
+                CompareSource::Job { job_id: job_id4 },
+                Arc::new(CollectCompareSink::default()),
+            )
+            .expect_err("a missing output refuses at open");
+        assert_eq!(error4.code, ErrorCode::CompareOutputMissing);
+        assert!(
+            error4
+                .message
+                .contains("restored file \"song_restored.wav\""),
+            "message names the restored file: {}",
+            error4.message
+        );
+        assert!(
+            error4.message.contains("Run the restore again to compare."),
+            "message says what to do: {}",
+            error4.message
+        );
+
+        // A changed input fails the load with its next step.
+        let (input5, output5) = pair_files(&work, "changed-input", 0.5);
+        let (job_id5, _history_id5) =
+            seed_finished_job(&service, &input5, &output5, true, Some(CPU_LINE));
+        write_stereo_wav(&input5, 2.0, 0.7);
+        let sink5 = Arc::new(CollectCompareSink::default());
+        let ack5 = service
+            .open_compare(CompareSource::Job { job_id: job_id5 }, sink5.clone())
+            .expect("the load starts");
+        let failed5 = wait_for_failed(&sink5, ack5.session_id);
+        assert_eq!(failed5.code, ErrorCode::CompareInputChanged);
+        assert!(
+            failed5.message.contains("original file \"song.wav\""),
+            "message names the original file: {}",
+            failed5.message
+        );
+        assert!(
+            failed5
+                .message
+                .contains("Run the restore again to compare."),
+            "message says what to do: {}",
+            failed5.message
         );
         service.close_compare().expect("close");
     }
@@ -3581,6 +3672,171 @@ mod tests {
             "no playing state after the close: {events:?}"
         );
         assert!(service.get_compare_state().is_none());
+    }
+
+    #[test]
+    fn compare_panic_in_the_device_open_reinstalls_ready_with_the_device_in_error() {
+        let work = TestWorkspace::new("panic-open");
+        let service = test_service(&work);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let seam_panicked = panicked.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect && !seam_panicked.swap(true, Ordering::Relaxed) {
+                    panic!("device open boom");
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
+        let states_before = sink
+            .events()
+            .iter()
+            .filter(|event| matches!(event, CompareEvent::State { .. }))
+            .count();
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+        let pause_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = pause_tx.send(pause_service.compare_pause());
+        });
+
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends after the panic");
+        let error = played.expect_err("the panic fails the play");
+        assert_eq!(error.code, ErrorCode::WorkerFailed);
+        let paused = pause_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiting pause returns after the panic")
+            .expect("pause applies to the recovered session");
+        assert_eq!(paused.device.state, CompareDeviceState::Error);
+        assert!(!paused.playing);
+
+        let current = service
+            .get_compare_state()
+            .expect("the session stands after the panic");
+        assert_eq!(current.device.state, CompareDeviceState::Error);
+        assert!(!current.playing);
+
+        let states_after = sink
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, CompareEvent::State { .. }))
+            .count();
+        assert_eq!(
+            states_after,
+            states_before + 2,
+            "one state event from the recovery and one from the pause"
+        );
+
+        let replayed = service
+            .compare_play()
+            .expect("a second play works after the panic");
+        assert_eq!(replayed.device.state, CompareDeviceState::Ready);
+        assert!(replayed.playing);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_panic_in_the_stream_start_loses_to_a_close_in_the_same_moment() {
+        let work = TestWorkspace::new("panic-start-close");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_compare_start_seam(Some(Arc::new(move |_session: &mut Session| {
+            seam_entered.store(true, Ordering::Relaxed);
+            while !seam_release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("stream start boom");
+        })));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        wait_until("the stream start entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+        let pause_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = pause_tx.send(pause_service.compare_pause());
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let close_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = close_tx.send(close_service.close_compare());
+        });
+        close_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the close must not wait for the start")
+            .expect("close passes");
+
+        release.store(true, Ordering::Relaxed);
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends after the panic and the close");
+        let error = played.expect_err("the close superseded the panicked play");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        let paused = pause_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiting pause returns")
+            .expect_err("the close ends the waiting pause");
+        assert_eq!(paused.code, ErrorCode::CompareNoSession);
+
+        assert!(service.get_compare_state().is_none());
+        let events = sink.events();
+        let closed_count = events
+            .iter()
+            .filter(|event| matches!(event, CompareEvent::Closed { .. }))
+            .count();
+        assert_eq!(closed_count, 1, "one closed event: {events:?}");
+        let closed_at = events
+            .iter()
+            .position(|event| matches!(event, CompareEvent::Closed { .. }))
+            .expect("one closed event");
+        assert!(
+            !events[closed_at + 1..]
+                .iter()
+                .any(|event| matches!(event, CompareEvent::State { .. })),
+            "no state after the closed event: {events:?}"
+        );
     }
 
     #[test]

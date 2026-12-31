@@ -31,7 +31,7 @@ Record the time for each step and compare it with SRS §12 and Stack §K. Repeat
 
 ## Blocking inputs
 
-This task cannot finish before bootstrap item 6 (the name check) is complete. If it is missing, follow the human-input protocol.
+None. The owner completed the name check (bootstrap item 6).
 
 ## Out of scope
 

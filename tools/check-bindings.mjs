@@ -23,7 +23,7 @@ try {
       "--quiet",
       "-p",
       "melomae",
-      "--bin",
+      "--example",
       "export-bindings",
       "--",
       generatedPath,
