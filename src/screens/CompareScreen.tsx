@@ -117,9 +117,13 @@ function isSpaceNativeControl(target: HTMLElement | null): boolean {
   if (!target) {
     return false;
   }
+  const radio = target.closest('[role="radio"]');
+  if (radio) {
+    return radio.getAttribute("aria-checked") !== "true";
+  }
   return Boolean(
     target.closest(
-      'button, a[href], summary, [role="button"], [role="radio"], [role="switch"], [role="checkbox"], input[type="checkbox"], input[type="radio"]',
+      'button, a[href], summary, [role="button"], [role="switch"], [role="checkbox"], input[type="checkbox"], input[type="radio"]',
     ),
   );
 }
@@ -340,18 +344,30 @@ export function CompareScreenView({
     if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       onSeekBy(-SEEK_STEP_MS);
     } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       onSeekBy(SEEK_STEP_MS);
     } else if (event.key === "Home") {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       onSeekTo(0);
     } else if (event.key === "End") {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) {
+        return;
+      }
       onSeekTo(state.lengthMs);
     }
   };
