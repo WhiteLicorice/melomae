@@ -1013,6 +1013,217 @@ fn a_same_rate_capped_pair_loads_with_a_peak_near_one_budget() {
     );
 }
 
+/// Segment signal for the mixed-action test: one second per segment, alternating signs.
+fn segment_stereo(amplitude: f32, segments: usize) -> AudioBuffer {
+    let per = TARGET_SAMPLE_RATE as usize;
+    let mut plane = Vec::with_capacity(per * segments);
+    for segment in 0..segments {
+        let value = if segment % 2 == 0 {
+            amplitude
+        } else {
+            -amplitude
+        };
+        plane.extend(std::iter::repeat_n(value, per));
+    }
+    AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane])
+}
+
+#[test]
+fn mixed_actions_inside_one_fade_never_click_and_the_final_state_sounds() {
+    for rate in [44_100u32, 48_000] {
+        for block_frames in [16usize, 64] {
+            let a = segment_stereo(0.9, 4);
+            let b = segment_stereo(-0.45, 4);
+            let session =
+                Session::from_buffers(a, b, BufferOptions::default()).expect("build the session");
+            let sink = NullSink::default();
+            let mut engine = session.engine_for(rate, 2);
+            session.play().expect("play");
+            render_frames(&mut engine, &sink, 3_000, 2);
+
+            let second = TARGET_SAMPLE_RATE as u64;
+            let actions: Vec<Box<dyn Fn(&Session)>> = vec![
+                Box::new(|s: &Session| s.switch()),
+                Box::new(move |s: &Session| s.seek_to(second + 500)),
+                Box::new(|s: &Session| s.switch()),
+                Box::new(move |s: &Session| s.seek_to(2 * second + 500)),
+                Box::new(|s: &Session| s.set_volume_matching(false)),
+                Box::new(|s: &Session| s.switch()),
+                Box::new(move |s: &Session| s.seek_to(500)),
+                Box::new(|s: &Session| s.set_volume_matching(true)),
+                Box::new(|s: &Session| s.switch()),
+                Box::new(move |s: &Session| s.seek_to(second + 500)),
+                Box::new(|s: &Session| s.switch()),
+                Box::new(move |s: &Session| s.seek_to(2 * second + 500)),
+                Box::new(|s: &Session| s.set_volume_matching(false)),
+                Box::new(|s: &Session| s.switch()),
+            ];
+            let mut all = Vec::new();
+            for action in &actions {
+                action(&session);
+                all.extend(render_frames(&mut engine, &sink, block_frames, 2));
+            }
+            let settled = render_frames(&mut engine, &sink, 6_000, 2);
+            all.extend(settled.iter().copied());
+            let worst = max_step(&all);
+            eprintln!("mixed actions at {rate} Hz block {block_frames}: largest step {worst}");
+            assert!(
+                worst < 0.02,
+                "at {rate} Hz block {block_frames} a step of {worst} clicked"
+            );
+
+            let state = session.state();
+            let segment = (state.position_frames / second as u64) as usize;
+            let base = match state.active_version {
+                VersionId::A => {
+                    if segment % 2 == 0 {
+                        0.9
+                    } else {
+                        -0.9
+                    }
+                }
+                VersionId::B => {
+                    if segment % 2 == 0 {
+                        -0.45
+                    } else {
+                        0.45
+                    }
+                }
+            };
+            let gain = if state.volume_matching && state.active_version == VersionId::A {
+                0.5012
+            } else {
+                1.0
+            };
+            let tail = settled[settled.len() - 2];
+            assert!(
+                (tail - base * gain).abs() < 0.02,
+                "final state {:?} matching {} segment {segment}: tail {tail}, want {}",
+                state.active_version,
+                state.volume_matching,
+                base * gain
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pause_in_the_last_block_settles_ended_at_the_length() {
+    let mut plane = vec![0.9f32; 44_100];
+    plane.extend(vec![-0.9f32; 44_100]);
+    let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
+    for attempt in 0..40u32 {
+        let session =
+            Session::from_buffers(signal.clone(), signal.clone(), BufferOptions::default())
+                .expect("build the session");
+        let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+        session.seek_to(86_200);
+        session.play().expect("play");
+        let render_thread = std::thread::spawn(move || {
+            let mut block = vec![0f32; 2_000_000 * 2];
+            engine.render(&mut block);
+            engine
+        });
+        // Stagger the pause so some attempt lands after the block sync and before its
+        // end frame at 2000 frames in.
+        for _ in 0..attempt * 2_000 {
+            std::thread::yield_now();
+        }
+        session.pause().expect("pause");
+        let mut engine = render_thread.join().expect("render thread");
+        let sink = NullSink::default();
+        render_frames(&mut engine, &sink, 4_000, 2);
+        let state = session.state();
+        if state.position_frames == state.length_frames {
+            assert!(!state.playing, "paused: {state:?}");
+            assert!(
+                state.ended,
+                "playback reached the length but ended reads false: {state:?}"
+            );
+            return;
+        }
+    }
+    panic!("no attempt landed the pause in the last block before the end frame");
+}
+
+#[test]
+fn repeated_play_through_the_last_block_settles_ended_then_restarts() {
+    let mut plane = vec![0.9f32; 44_100];
+    plane.extend(vec![-0.9f32; 44_100]);
+    let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
+    let session =
+        Session::from_buffers(signal.clone(), signal, BufferOptions::default()).expect("build");
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.seek_to(86_200);
+    session.play().expect("play");
+    let render_thread = std::thread::spawn(move || {
+        let mut block = vec![0f32; 2_000_000 * 2];
+        engine.render(&mut block);
+        engine
+    });
+    for _ in 0..200_000 {
+        if render_thread.is_finished() {
+            break;
+        }
+        let _ = session.play();
+    }
+    let mut engine = render_thread.join().expect("render thread");
+    let sink = NullSink::default();
+    render_frames(&mut engine, &sink, 4_000, 2);
+    let state = session.state();
+    assert!(
+        state.ended && !state.playing,
+        "settled at the end expected: {state:?}"
+    );
+    assert_eq!(state.position_frames, state.length_frames, "{state:?}");
+
+    session.play().expect("play after the end");
+    let first = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!(
+        (first[first.len() - 1] - 0.9).abs() < 1e-4,
+        "the restart must sound the first segment"
+    );
+}
+
+#[test]
+fn pair_peaks_at_sixty_seconds_and_ten_minutes_stay_near_the_pair_bytes() {
+    let measure = |seconds: usize, budget: u64| -> usize {
+        let dir = TempDir::new("melomae-playback-peak-long");
+        let input = dir.join("long.wav");
+        let frames = TARGET_SAMPLE_RATE as usize * seconds;
+        write_wav_f32(
+            &input,
+            TARGET_SAMPLE_RATE,
+            &sine_stereo(440.0, 0.4, frames).into_channels(),
+        );
+        let mut request = LoadRequest::new(input.clone(), input);
+        request.memory_budget_bytes = Some(budget);
+        let cancel = AtomicBool::new(false);
+        prime_counting();
+        reset_counters();
+        set_counting(true);
+        let loaded = Session::load(&request, &cancel, &|_| {});
+        let peak = ALLOC_PEAK.load(Ordering::Relaxed);
+        set_counting(false);
+        loaded.expect("the pair fits its budget");
+        peak
+    };
+    let peak60 = measure(60, 45_000_000);
+    let pair60 = 42_336_000usize;
+    let peak600 = measure(600, 450_000_000);
+    let pair600 = 423_360_000usize;
+    eprintln!("peak 60 s: {peak60} against pair bytes {pair60}");
+    eprintln!("peak 600 s: {peak600} against pair bytes {pair600}");
+    assert!(
+        peak60 <= pair60 * 11 / 10,
+        "60 second peak {peak60} passes pair bytes {pair60} by over ten percent"
+    );
+    assert!(
+        peak600 <= pair600 * 11 / 10,
+        "10 minute peak {peak600} passes pair bytes {pair600} by over ten percent"
+    );
+}
+
 #[test]
 fn two_switches_inside_one_crossfade_stay_continuous() {
     let session = Session::from_buffers(

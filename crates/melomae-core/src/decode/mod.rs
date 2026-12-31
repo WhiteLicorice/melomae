@@ -1422,6 +1422,58 @@ mod tests {
     }
 
     #[test]
+    fn the_restore_path_and_the_capped_path_agree_on_samples_and_hash() {
+        let path = std::env::temp_dir().join(format!(
+            "melomae-decode-agree-{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames = 48_000usize;
+        let data_len = (frames * 2 * 4) as u32;
+        let mut out = Vec::with_capacity(44 + frames * 2 * 4);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&18u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let sample =
+                (0.3 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 48_000.0).sin()) as f32;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&path, out).expect("write the agree probe wav");
+
+        let restored = decode_file(&path).expect("the restore path decodes");
+        let (capped, hash_capped) =
+            decode_file_with_sha256_and_cancel(&path, &AtomicBool::new(false), None)
+                .expect("the capped path decodes");
+        let (_, hash_plain) = decode_file_with_sha256(&path).expect("the hash path decodes");
+        assert_eq!(hash_capped, hash_plain);
+        assert_eq!(capped.frames(), restored.frames());
+        assert_eq!(capped.channel_count(), restored.channel_count());
+        for (left, right) in capped
+            .channels()
+            .iter()
+            .zip(restored.channels())
+            .flat_map(|(a, b)| a.iter().zip(b))
+        {
+            assert_eq!(left.to_bits(), right.to_bits(), "samples must not change");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn decode_error_display_names_the_file_and_the_reason() {
         let error = DecodeError::new(
             DecodeErrorKind::Decode,

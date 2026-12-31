@@ -528,14 +528,13 @@ impl Session {
             offset_db: matched.offset_db,
             ended: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
-            control: std::sync::atomic::AtomicU32::new(if volume_matching {
+            control: std::sync::atomic::AtomicU64::new(if volume_matching {
                 CONTROL_MATCHING
             } else {
                 0
             }),
             seek_pos_bits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             seek_gen: std::sync::atomic::AtomicU64::new(0),
-            request_gen: std::sync::atomic::AtomicU64::new(0),
             position_frames: std::sync::atomic::AtomicU64::new(0),
             callback_count: std::sync::atomic::AtomicU64::new(0),
         });
@@ -590,7 +589,8 @@ impl Session {
             .ended
             .store(target >= self.shared.length_frames, Ordering::Relaxed);
         self.shared.position_frames.store(target, Ordering::Relaxed);
-        self.shared.bump_request();
+        // The generation bump in the control word publishes this seek last.
+        self.shared.bump_gen();
     }
 
     /// Seek by a signed frame delta from the shown position. The result clamps.
