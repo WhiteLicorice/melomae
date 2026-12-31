@@ -38,7 +38,32 @@ fn prime_counting() {
     let _ = counting_on();
 }
 
+static COUNTING_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static COUNTING_GUARD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Hold the counting lock for one counting window. The counters are global, so two
+/// counting tests on different threads would otherwise add their allocations into
+/// each other's windows.
+fn lock_counting() {
+    let held = COUNTING_GUARD.with(|slot| slot.borrow().is_some());
+    if !held {
+        let guard = COUNTING_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        COUNTING_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+    }
+}
+
+fn unlock_counting() {
+    COUNTING_GUARD.with(|slot| slot.borrow_mut().take());
+}
+
 fn reset_counters() {
+    lock_counting();
     ALLOC_COUNT.store(0, Ordering::Relaxed);
     ALLOC_CURRENT.store(0, Ordering::Relaxed);
     ALLOC_PEAK.store(0, Ordering::Relaxed);
@@ -46,7 +71,13 @@ fn reset_counters() {
 }
 
 fn set_counting(on: bool) {
-    COUNTING_ENABLED.with(|cell| cell.set(on));
+    if on {
+        lock_counting();
+        COUNTING_ENABLED.with(|cell| cell.set(on));
+    } else {
+        COUNTING_ENABLED.with(|cell| cell.set(on));
+        unlock_counting();
+    }
 }
 
 unsafe impl GlobalAlloc for CountingAllocator {
@@ -98,7 +129,7 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 
 use melomae_core::decode::{
     decode_file, decode_file_with_sha256, decode_file_with_sha256_and_cancel, AudioBuffer,
-    TARGET_SAMPLE_RATE,
+    DecodeErrorKind, TARGET_SAMPLE_RATE,
 };
 use melomae_core::encode::{encode, EncodeResult, OutputFormat};
 use melomae_core::playback::{
@@ -1834,6 +1865,81 @@ fn capped_growth_copies_stay_in_steps_for_opus_and_headerless_mp3() {
         assert!(
             reallocs <= 512,
             "{label} reallocated growing buffers {reallocs} times in one capped decode"
+        );
+    }
+}
+
+#[test]
+fn a_packet_past_the_limit_refuses_inside_the_bound_and_the_exact_limit_loads() {
+    let dir = TempDir::new("melomae-playback-limit-packet");
+    let buffer = sine_stereo(440.0, 0.4, 44_100 * 60);
+
+    let opus = dir.join("minute.opus");
+    let (result, _) =
+        encode(&buffer, &opus, OutputFormat::Opus, None, None).expect("encode the opus");
+    assert!(
+        matches!(result, EncodeResult::Complete(_)),
+        "encode must complete: {result:?}"
+    );
+
+    let wav = dir.join("minute.wav");
+    write_wav_f32(&wav, TARGET_SAMPLE_RATE, buffer.channels());
+    let mp3 = dir.join("minute.mp3");
+    let run = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-codec:a", "libmp3lame", "-write_xing", "0"])
+        .arg(&mp3)
+        .output()
+        .expect("encode the mp3");
+    assert!(
+        run.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let cancel = AtomicBool::new(false);
+    // Both fixtures are stereo. The Opus packet holds 960 frames at 48 kHz. The MP3 packet
+    // holds 1,152 frames at 44.1 kHz. The exact limit is the decoded packet count times
+    // the packet size, so the exact-limit decode fills the allowance to the frame.
+    for (path, exact_limit, packet, label) in [
+        (opus, 2_880_960u64, 960u64, "opus"),
+        (mp3, 2_647_296, 1_152, "headerless mp3"),
+    ] {
+        let loaded = decode_file_with_sha256_and_cancel(&path, &cancel, Some(exact_limit));
+        assert!(
+            loaded.is_ok(),
+            "{label} at the exact limit must load, got {:?}",
+            loaded.err().map(|error| error.error().kind())
+        );
+
+        let over = exact_limit - packet;
+        prime_counting();
+        reset_counters();
+        set_counting(true);
+        let refused = decode_file_with_sha256_and_cancel(&path, &cancel, Some(over));
+        let peak = ALLOC_PEAK.load(Ordering::Relaxed);
+        set_counting(false);
+        let error = match refused {
+            Ok(_) => panic!("{label} one packet past the limit must refuse"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error.error().kind(), DecodeErrorKind::FrameLimit),
+            "{label}: the refusal kind is {:?}",
+            error.error().kind()
+        );
+        // The allowance is the limit on both channels. The bound adds one plane copy at
+        // the limit (the old block held beside the new one during one reallocation) and
+        // slack for packet planes and decoder buffers.
+        let allowance = over * 2 * 4;
+        let bound = allowance + over * 4 + 2_000_000;
+        eprintln!(
+            "{label} over-limit peak {peak} against allowance {allowance} plus bound {bound}"
+        );
+        assert!(
+            peak as u64 <= bound,
+            "{label} peaked at {peak}, past its allowance {allowance} plus one plane copy"
         );
     }
 }

@@ -323,8 +323,10 @@ fn native_frame_limit(max_target_frames: Option<u64>, sample_rate: u32) -> Optio
 ///
 /// One step is one sixteenth of the native frame limit, never less than the packet and
 /// never past the limit. A plane therefore copies at most 16 times in one capped decode,
-/// instead of once for every packet. The decode still shrinks the plane at the end, so
-/// retained capacity past the decoded length leaves with the shrink.
+/// instead of once for every packet. Callers compare the length plus the packet with the
+/// limit before this reserve, so the packet always fits under the clamp and the append
+/// never grows by doubling. The decode still shrinks the plane at the end, so retained
+/// capacity past the decoded length leaves with the shrink.
 fn reserve_capped_step(channel: &mut Vec<f32>, packet_len: usize, limit: usize) {
     let needed = channel.len().saturating_add(packet_len);
     if channel.capacity() >= needed {
@@ -929,27 +931,29 @@ fn decode_with_symphonia(
                         }
                     }
                 }
-                // Grow in steps of one sixteenth of the limit whenever the capacity cannot
-                // hold the next packet. This holds when the container states no length, and
-                // also when it states too small a length. Exact growth per packet would
+                // Compare with the limit before the reserve. A packet that passes the limit
+                // refuses here with the same frame count the old append-then-check order
+                // reported. Grow in steps of one sixteenth of the limit whenever the capacity
+                // cannot hold the next packet. This holds when the container states no length,
+                // and also when it states too small a length. Exact growth per packet would
                 // copy the plane for every packet. The end shrink releases the overshoot.
                 if let Some(limit) = native_frame_limit(max_target_frames, rate) {
+                    let packet_frames = planes.first().map_or(0, Vec::len);
+                    let seen = channels[0].len() + packet_frames;
+                    if seen > limit {
+                        return Err(frame_limit_error(
+                            path,
+                            seen as u64,
+                            rate,
+                            max_target_frames.unwrap_or(0),
+                        ));
+                    }
                     for (channel, plane) in channels.iter_mut().zip(&planes) {
                         reserve_capped_step(channel, plane.len(), limit);
                     }
                 }
                 for (channel, plane) in channels.iter_mut().zip(&planes) {
                     channel.extend_from_slice(plane);
-                }
-                if let Some(limit) = native_frame_limit(max_target_frames, rate) {
-                    if channels[0].len() > limit {
-                        return Err(frame_limit_error(
-                            path,
-                            channels[0].len() as u64,
-                            rate,
-                            max_target_frames.unwrap_or(0),
-                        ));
-                    }
                 }
                 // On the capped path, trim back to the stated length as soon as the decode
                 // passes it. A too-small stated length then retains only the stated frames.
@@ -1139,6 +1143,20 @@ fn decode_opus(
         if matroska_trim.is_none() {
             trailing_padding += packet.trim_end.get() as usize;
         }
+        // Compare with the limit before the reserve and the append. A packet that passes
+        // the limit refuses here with the same frame count the old append-then-check order
+        // reported, and no doubling growth happens on the crossing packet.
+        if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
+            let seen = channels[0].len() + decoded;
+            if seen > limit {
+                return Err(frame_limit_error(
+                    path,
+                    seen as u64,
+                    OPUS_SAMPLE_RATE,
+                    max_target_frames.unwrap_or(0),
+                ));
+            }
+        }
         for (channel, plane) in channels.iter_mut().enumerate() {
             if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
                 reserve_capped_step(plane, decoded, limit);
@@ -1147,16 +1165,6 @@ fn decode_opus(
             }
             for frame in 0..decoded {
                 plane.push(block[frame * channel_count + channel]);
-            }
-        }
-        if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
-            if channels[0].len() > limit {
-                return Err(frame_limit_error(
-                    path,
-                    channels[0].len() as u64,
-                    OPUS_SAMPLE_RATE,
-                    max_target_frames.unwrap_or(0),
-                ));
             }
         }
 
