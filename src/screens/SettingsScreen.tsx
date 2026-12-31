@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { version } from "../../package.json";
 import type {
@@ -8,14 +8,17 @@ import type {
   DeviceView,
   ModelState,
   ModelView,
+  OutputFolderView,
   OutputFormatView,
   SettingsPatch,
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { commands } from "../bridge/client";
 import { hasExtraErrorDetail } from "../bridge/errors";
 import { NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { restoreFocusIfLost } from "../components/focus";
 import { HelpTip } from "../components/HelpTip";
 import {
   SegmentedControl,
@@ -36,6 +39,7 @@ interface SettingsFormProps {
   outputFolderStatusError?: CommandError | null;
   outputFolderCheckVisible?: boolean;
   onClearOutputFolderError?: () => void;
+  onValidateOutputFolder?: (path: string) => Promise<OutputFolderView>;
 }
 
 type SettingsFieldKey =
@@ -47,9 +51,14 @@ type SettingsFieldKey =
 
 type FieldSaveStatus =
   | { kind: "idle" }
-  | { kind: "saving" }
+  | { kind: "saving"; retryError?: CommandError; retryPatch?: SettingsPatch }
   | { kind: "saved" }
   | { kind: "failed"; error: CommandError; retryPatch: SettingsPatch };
+
+interface ApplyPatchOptions {
+  fromRetry?: boolean;
+  retryError?: CommandError;
+}
 
 type PickerErrorState = CommandError | null;
 
@@ -59,6 +68,14 @@ const INVALID_KEY_LABELS: Record<string, string> = {
   restore_default: "Restore by default",
   device: "Device",
   volume_matching: "Equal loudness when comparing",
+};
+
+const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
+  outputFolder: "error-output-folder",
+  outputFormat: "error-output-format",
+  restoreDefault: "error-restore-default",
+  device: "error-device",
+  volumeMatching: "error-volume-matching",
 };
 
 const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = [
@@ -119,6 +136,50 @@ function gpuSetupStatusInfo(cuda: CudaView): {
   return { label: "Not set up", tone: "muted" };
 }
 
+function FieldErrorBlock({
+  errorId,
+  error,
+  hasRetry,
+  saving,
+  onRetry,
+}: {
+  errorId: string;
+  error: CommandError;
+  hasRetry: boolean;
+  saving: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <div id={errorId} className="setting-field-error">
+      <div className="setting-field-error-row">
+        <p className="field-error-text" role="alert">
+          {error.message}
+        </p>
+        {hasRetry ? (
+          <button
+            type="button"
+            className="btn"
+            aria-disabled={saving ? "true" : undefined}
+            onClick={() => {
+              if (!saving) {
+                onRetry();
+              }
+            }}
+          >
+            Try again
+          </button>
+        ) : null}
+      </div>
+      {hasExtraErrorDetail(error) ? (
+        <details className="disclosure">
+          <summary className="disclosure-summary">Details</summary>
+          <pre className="detail-pre mono">{error.detail}</pre>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
 export function SettingsForm({
   settings,
   device,
@@ -130,22 +191,33 @@ export function SettingsForm({
   outputFolderStatusError = null,
   outputFolderCheckVisible = false,
   onClearOutputFolderError,
+  onValidateOutputFolder,
 }: SettingsFormProps) {
   const [localOverride, setLocalOverride] = useState<{
     base: SettingsView;
     value: SettingsView;
   } | null>(null);
   const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
-  const [folderError, setFolderError] = useState<CommandError | null>(null);
   const [pickerError, setPickerError] = useState<PickerErrorState>(null);
   const [fieldStatuses, setFieldStatuses] = useState<
     Partial<Record<SettingsFieldKey, FieldSaveStatus>>
   >({});
   const [pickingFolder, setPickingFolder] = useState(false);
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
+  const aliveRef = useRef(true);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const folderEditRef = useRef<{ draft: string } | null>(null);
   const pickerOpenRef = useRef(false);
+  const fieldStatusesRef = useRef(fieldStatuses);
+  const saveSeqRef = useRef(0);
+  const latestAppliedSeqRef = useRef(0);
+  const fieldAppliedSeqRef = useRef<Partial<Record<SettingsFieldKey, number>>>({});
+  const refusedCheckSeqRef = useRef(0);
+  const refusedCheckInFlightRef = useRef<{
+    path: string;
+    promise: Promise<unknown>;
+  } | null>(null);
+  const pendingRetryFocusRef = useRef<SettingsFieldKey | null>(null);
 
   const current =
     localOverride !== null && localOverride.base === settings
@@ -154,27 +226,149 @@ export function SettingsForm({
   const folderDraft =
     folderEdit !== null ? folderEdit.draft : (current.outputFolder ?? "");
   const savedFolder = (current.outputFolder ?? "").trim();
+  const savedFolderRef = useRef(savedFolder);
   const folderDirty = folderDraft.trim() !== savedFolder;
-  const isSaving = Object.values(fieldStatuses).some(
-    (entry) => entry?.kind === "saving",
-  );
-  const visibleFolderError =
-    folderError ?? (folderDirty ? null : outputFolderStatusError);
+  const isFieldSaving = (key: SettingsFieldKey): boolean =>
+    fieldStatuses[key]?.kind === "saving";
+  const folderStatus = fieldStatuses.outputFolder;
+  const visibleFolderErrorState: {
+    error: CommandError;
+    retryPatch: SettingsPatch | null;
+  } | null =
+    folderStatus?.kind === "failed"
+      ? { error: folderStatus.error, retryPatch: folderStatus.retryPatch }
+      : folderStatus?.kind === "saving" && folderStatus.retryError !== undefined
+        ? { error: folderStatus.retryError, retryPatch: folderStatus.retryPatch ?? null }
+        : !folderDirty && outputFolderStatusError !== null
+          ? {
+              error: outputFolderStatusError,
+              retryPatch:
+                savedFolder.length > 0 ? { outputFolder: savedFolder } : null,
+            }
+          : null;
+  const visibleFolderError = visibleFolderErrorState?.error ?? null;
 
   const setFieldStatus = (key: SettingsFieldKey, next: FieldSaveStatus) => {
+    fieldStatusesRef.current = { ...fieldStatusesRef.current, [key]: next };
     setFieldStatuses((prev) => ({ ...prev, [key]: next }));
   };
+
+  useEffect(() => {
+    savedFolderRef.current = savedFolder;
+  }, [savedFolder]);
+
+  useEffect(() => {
+    fieldStatusesRef.current = fieldStatuses;
+  }, [fieldStatuses]);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const getRowControl = (key: SettingsFieldKey): HTMLElement | null => {
+    switch (key) {
+      case "outputFolder":
+        return folderInputRef.current;
+      case "outputFormat":
+        return document.querySelector<HTMLElement>(
+          "#setting-output-format [tabindex='0']",
+        );
+      case "restoreDefault":
+        return document.getElementById("setting-restore-default");
+      case "device":
+        return document.querySelector<HTMLElement>(
+          "#setting-device [tabindex='0']",
+        );
+      case "volumeMatching":
+        return document.getElementById("setting-volume-matching");
+    }
+  };
+
+  useEffect(() => {
+    const pendingKey = pendingRetryFocusRef.current;
+    if (pendingKey === null) {
+      return;
+    }
+    const status = fieldStatuses[pendingKey];
+    if (status?.kind === "saved" || status?.kind === "idle") {
+      pendingRetryFocusRef.current = null;
+      restoreFocusIfLost(getRowControl(pendingKey), "#heading-settings");
+    } else if (status?.kind === "failed") {
+      pendingRetryFocusRef.current = null;
+      const retryBtn = document.querySelector<HTMLElement>(
+        `#${FIELD_ERROR_IDS[pendingKey]} button`,
+      );
+      restoreFocusIfLost(retryBtn, "#heading-settings");
+    }
+  }, [fieldStatuses]);
+
+  useEffect(() => {
+    if (!onValidateOutputFolder) {
+      return;
+    }
+    const onFocus = () => {
+      const status = fieldStatusesRef.current.outputFolder;
+      if (status?.kind !== "failed") {
+        return;
+      }
+      const refusedPath = (status.retryPatch.outputFolder ?? "").trim();
+      if (refusedPath.length === 0) {
+        return;
+      }
+      if (refusedCheckInFlightRef.current?.path === refusedPath) {
+        return;
+      }
+      const seq = ++refusedCheckSeqRef.current;
+      const task = onValidateOutputFolder(refusedPath)
+        .then((view) => {
+          if (!aliveRef.current || seq !== refusedCheckSeqRef.current) {
+            return;
+          }
+          const latest = fieldStatusesRef.current.outputFolder;
+          if (
+            latest?.kind !== "failed" ||
+            (latest.retryPatch.outputFolder ?? "").trim() !== refusedPath
+          ) {
+            return;
+          }
+          if (view.ok) {
+            pendingRetryFocusRef.current = "outputFolder";
+            setFieldStatus("outputFolder", { kind: "idle" });
+            if (refusedPath === savedFolderRef.current) {
+              onClearOutputFolderError?.();
+            }
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (refusedCheckInFlightRef.current?.promise === task) {
+            refusedCheckInFlightRef.current = null;
+          }
+        });
+      refusedCheckInFlightRef.current = { path: refusedPath, promise: task };
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [onClearOutputFolderError, onValidateOutputFolder]);
 
   const renderFieldChip = (key: SettingsFieldKey) => {
     const status = fieldStatuses[key];
     if (status?.kind === "saving") {
       return <StatusChip tone="muted" shape="open-dot" label="Saving" />;
     }
-    if (status?.kind === "saved") {
-      return <StatusChip tone="ok" label="Saved" />;
-    }
     if (status?.kind === "failed") {
       return <StatusChip tone="danger" label="Failed" />;
+    }
+    if (key === "outputFolder" && !folderDirty && outputFolderStatusError !== null) {
+      return <StatusChip tone="danger" label="Failed" />;
+    }
+    if (status?.kind === "saved") {
+      return <StatusChip tone="ok" label="Saved" />;
     }
     if (
       key === "outputFolder" &&
@@ -186,43 +380,16 @@ export function SettingsForm({
     return null;
   };
 
-  const renderFieldError = (key: SettingsFieldKey) => {
-    const status = fieldStatuses[key];
-    if (status?.kind !== "failed") {
-      return null;
-    }
-    return (
-      <div id={`error-${key}`} className="setting-field-error">
-        <div className="setting-field-error-row">
-          <p className="field-error-text" role="alert">
-            {status.error.message}
-          </p>
-          <button
-            type="button"
-            className="btn"
-            aria-disabled={isSaving ? "true" : undefined}
-            onClick={() => {
-              if (!isSaving) {
-                void applyPatch(status.retryPatch);
-              }
-            }}
-          >
-            Try again
-          </button>
-        </div>
-        {hasExtraErrorDetail(status.error) ? (
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{status.error.detail}</pre>
-          </details>
-        ) : null}
-      </div>
-    );
-  };
-
   const updateFolderEdit = (next: { draft: string } | null) => {
     folderEditRef.current = next;
     setFolderEdit(next);
+  };
+
+  const clearFolderFailureIfIdle = () => {
+    refusedCheckSeqRef.current += 1;
+    if (fieldStatusesRef.current.outputFolder?.kind === "failed") {
+      setFieldStatus("outputFolder", { kind: "idle" });
+    }
   };
 
   const isSubmittedDraftUnchanged = (submitted: string) =>
@@ -243,20 +410,65 @@ export function SettingsForm({
     return "volumeMatching";
   };
 
-  const applyPatch = async (patch: SettingsPatch): Promise<void> => {
+  const applyUpdatedSettings = (
+    fieldKey: SettingsFieldKey,
+    patch: SettingsPatch,
+    updated: SettingsView,
+    seq: number,
+  ) => {
+    if (seq < (fieldAppliedSeqRef.current[fieldKey] ?? 0)) {
+      return;
+    }
+    fieldAppliedSeqRef.current[fieldKey] = seq;
+    setLocalOverride((prev) => {
+      if (seq >= latestAppliedSeqRef.current) {
+        latestAppliedSeqRef.current = seq;
+        return { base: settings, value: updated };
+      }
+      const baseVal =
+        prev !== null && prev.base === settings ? prev.value : settings;
+      const nextVal: SettingsView = { ...baseVal };
+      if ("outputFolder" in patch) nextVal.outputFolder = updated.outputFolder;
+      if ("outputFormat" in patch) nextVal.outputFormat = updated.outputFormat;
+      if ("restoreDefault" in patch) nextVal.restoreDefault = updated.restoreDefault;
+      if ("device" in patch) nextVal.device = updated.device;
+      if ("volumeMatching" in patch) nextVal.volumeMatching = updated.volumeMatching;
+      return { base: settings, value: nextVal };
+    });
+  };
+
+  const applyPatch = async (
+    patch: SettingsPatch,
+    options: ApplyPatchOptions = {},
+  ): Promise<void> => {
     const fieldKey = patchFieldKey(patch);
+    if (fieldStatusesRef.current[fieldKey]?.kind === "saving") {
+      return;
+    }
     const isFolderPatch = fieldKey === "outputFolder";
+    const fromRetry = options.fromRetry === true;
     const submittedFolder = isFolderPatch ? (patch.outputFolder ?? "") : null;
+    const seq = ++saveSeqRef.current;
+    if (fromRetry) {
+      pendingRetryFocusRef.current = fieldKey;
+    }
     setPickerError(null);
     if (isFolderPatch) {
-      setFolderError(null);
+      refusedCheckSeqRef.current += 1;
     }
-    setFieldStatus(fieldKey, { kind: "saving" });
+    setFieldStatus(
+      fieldKey,
+      fromRetry
+        ? { kind: "saving", retryError: options.retryError, retryPatch: patch }
+        : { kind: "saving" },
+    );
     try {
       const updated = await onSave(patch);
-      setLocalOverride({ base: settings, value: updated });
+      applyUpdatedSettings(fieldKey, patch, updated, seq);
       if (submittedFolder !== null) {
-        clearSubmittedDraftIfUnchanged(submittedFolder);
+        if (!fromRetry) {
+          clearSubmittedDraftIfUnchanged(submittedFolder);
+        }
         onClearOutputFolderError?.();
       }
       setFieldStatus(fieldKey, { kind: "saved" });
@@ -273,12 +485,24 @@ export function SettingsForm({
           ? { ...rawError, message: NO_NVIDIA_GPU_MESSAGE }
           : rawError;
       if (submittedFolder !== null) {
-        if (isSubmittedDraftUnchanged(submittedFolder)) {
-          updateFolderEdit(null);
-          setFolderError(error);
-          folderInputRef.current?.focus();
+        const draftUnchanged = fromRetry
+          ? folderEditRef.current === null
+          : isSubmittedDraftUnchanged(submittedFolder);
+        if (draftUnchanged) {
+          if (!fromRetry) {
+            updateFolderEdit(null);
+          }
+          setFieldStatus(fieldKey, {
+            kind: "failed",
+            error,
+            retryPatch: { outputFolder: submittedFolder },
+          });
+          if (!fromRetry) {
+            folderInputRef.current?.focus();
+          }
+        } else {
+          setFieldStatus(fieldKey, { kind: "idle" });
         }
-        setFieldStatus(fieldKey, { kind: "idle" });
       } else {
         setFieldStatus(fieldKey, {
           kind: "failed",
@@ -289,8 +513,45 @@ export function SettingsForm({
     }
   };
 
+  const getFieldErrorState = (
+    key: SettingsFieldKey,
+  ): { error: CommandError; retryPatch: SettingsPatch | null } | null => {
+    const status = fieldStatuses[key];
+    if (status?.kind === "failed") {
+      return { error: status.error, retryPatch: status.retryPatch };
+    }
+    if (status?.kind === "saving" && status.retryError !== undefined) {
+      return { error: status.retryError, retryPatch: status.retryPatch ?? null };
+    }
+    return null;
+  };
+
+  const renderFieldError = (key: SettingsFieldKey) => {
+    const state = getFieldErrorState(key);
+    if (state === null) {
+      return null;
+    }
+    const { error, retryPatch } = state;
+    return (
+      <FieldErrorBlock
+        errorId={FIELD_ERROR_IDS[key]}
+        error={error}
+        hasRetry={retryPatch !== null}
+        saving={isFieldSaving(key)}
+        onRetry={() => {
+          if (retryPatch !== null) {
+            void applyPatch(retryPatch, { fromRetry: true, retryError: error });
+          }
+        }}
+      />
+    );
+  };
+
   const handleBrowseFolder = async () => {
-    if (isSaving || pickerOpenRef.current) {
+    if (
+      fieldStatusesRef.current.outputFolder?.kind === "saving" ||
+      pickerOpenRef.current
+    ) {
       return;
     }
     pickerOpenRef.current = true;
@@ -303,7 +564,7 @@ export function SettingsForm({
         return;
       }
       updateFolderEdit({ draft: picked });
-      setFolderError(null);
+      clearFolderFailureIfIdle();
       void applyPatch({ outputFolder: picked });
     } catch (caught: unknown) {
       if ((folderEditRef.current?.draft ?? null) === draftAtOpen) {
@@ -324,7 +585,7 @@ export function SettingsForm({
 
   const handleFolderSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!folderDirty || isSaving) {
+    if (!folderDirty || fieldStatusesRef.current.outputFolder?.kind === "saving") {
       return;
     }
     void applyPatch({ outputFolder: folderDraft.trim() });
@@ -334,7 +595,7 @@ export function SettingsForm({
     if (event.key === "Escape") {
       event.preventDefault();
       updateFolderEdit(null);
-      setFolderError(null);
+      clearFolderFailureIfIdle();
     }
   };
 
@@ -406,7 +667,7 @@ export function SettingsForm({
                     placeholder="Not set"
                     onChange={(event) => {
                       updateFolderEdit({ draft: event.target.value });
-                      setFolderError(null);
+                      clearFolderFailureIfIdle();
                     }}
                     onKeyDown={handleFolderKeyDown}
                   />
@@ -414,7 +675,11 @@ export function SettingsForm({
                 <button
                   type="button"
                   className="btn"
-                  aria-disabled={isSaving || pickingFolder ? "true" : undefined}
+                  aria-disabled={
+                    isFieldSaving("outputFolder") || pickingFolder
+                      ? "true"
+                      : undefined
+                  }
                   onClick={() => void handleBrowseFolder()}
                 >
                   Browse
@@ -423,25 +688,28 @@ export function SettingsForm({
                   type="submit"
                   className="btn"
                   disabled={!folderDirty}
-                  aria-disabled={isSaving ? "true" : undefined}
+                  aria-disabled={isFieldSaving("outputFolder") ? "true" : undefined}
                 >
                   Save folder
                 </button>
                 <span aria-live="polite">{renderFieldChip("outputFolder")}</span>
               </div>
             </form>
-            {visibleFolderError !== null ? (
-              <div id="error-output-folder" className="setting-field-error">
-                <p className="field-error-text" role="alert">
-                  {visibleFolderError.message}
-                </p>
-                {hasExtraErrorDetail(visibleFolderError) ? (
-                  <details className="disclosure">
-                    <summary className="disclosure-summary">Details</summary>
-                    <pre className="detail-pre mono">{visibleFolderError.detail}</pre>
-                  </details>
-                ) : null}
-              </div>
+            {visibleFolderErrorState !== null ? (
+              <FieldErrorBlock
+                errorId={FIELD_ERROR_IDS.outputFolder}
+                error={visibleFolderErrorState.error}
+                hasRetry={visibleFolderErrorState.retryPatch !== null}
+                saving={isFieldSaving("outputFolder")}
+                onRetry={() => {
+                  if (visibleFolderErrorState.retryPatch !== null) {
+                    void applyPatch(visibleFolderErrorState.retryPatch, {
+                      fromRetry: true,
+                      retryError: visibleFolderErrorState.error,
+                    });
+                  }
+                }}
+              />
             ) : null}
           </div>
 
@@ -460,7 +728,7 @@ export function SettingsForm({
                   ariaDescribedBy="meta-output-format"
                   options={FORMAT_OPTIONS}
                   value={current.outputFormat}
-                  busy={isSaving}
+                  busy={isFieldSaving("outputFormat")}
                   onChange={(next) => void applyPatch({ outputFormat: next })}
                 />
                 <span aria-live="polite">{renderFieldChip("outputFormat")}</span>
@@ -497,9 +765,9 @@ export function SettingsForm({
                   className="switch-input"
                   aria-describedby="tip-restore-default"
                   checked={current.restoreDefault}
-                  aria-disabled={isSaving ? "true" : undefined}
+                  aria-disabled={isFieldSaving("restoreDefault") ? "true" : undefined}
                   onChange={(event) => {
-                    if (!isSaving) {
+                    if (!isFieldSaving("restoreDefault")) {
                       void applyPatch({ restoreDefault: event.target.checked });
                     }
                   }}
@@ -525,7 +793,7 @@ export function SettingsForm({
                   ariaLabelledBy="label-device"
                   options={deviceOptions}
                   value={current.device}
-                  busy={isSaving}
+                  busy={isFieldSaving("device")}
                   onChange={(next) => void applyPatch({ device: next })}
                 />
                 <span aria-live="polite">{renderFieldChip("device")}</span>
@@ -614,9 +882,9 @@ export function SettingsForm({
                   role="switch"
                   className="switch-input"
                   checked={current.volumeMatching}
-                  aria-disabled={isSaving ? "true" : undefined}
+                  aria-disabled={isFieldSaving("volumeMatching") ? "true" : undefined}
                   onChange={(event) => {
-                    if (!isSaving) {
+                    if (!isFieldSaving("volumeMatching")) {
                       void applyPatch({ volumeMatching: event.target.checked });
                     }
                   }}
@@ -689,6 +957,7 @@ export function SettingsScreen() {
       outputFolderStatusError={outputFolderError}
       outputFolderCheckVisible={outputFolderCheckVisible}
       onClearOutputFolderError={clearOutputFolderError}
+      onValidateOutputFolder={(path) => commands.validateOutputFolder(path)}
     />
   );
 }
