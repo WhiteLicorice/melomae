@@ -226,6 +226,10 @@
   min-width: 0;
 }
 
+.restore-grid-empty {
+  flex: 0 0 auto;
+}
+
 .restore-grid-viewport {
   flex: 1 1 0;
   min-height: 0;

@@ -984,4 +984,43 @@ describe("RestoreScreen", () => {
     ).toBeInTheDocument();
     noRoots.unmount();
   });
+
+  it("renders No matching files outside the ARIA grid when filters match zero rows", () => {
+    const { rerender } = render(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={[makeRow({ path: "D:\\Music\\01.mp3", verdict: "restore" })]}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={[makeRow({ path: "D:\\Music\\02.flac", verdict: "lossless" })]}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+
+    const grid = screen.getByRole("grid", { name: "Files" });
+    expect(within(grid).queryByText("No matching files")).toBeNull();
+    const emptyMsg = screen.getByText("No matching files");
+    expect(emptyMsg).toHaveAttribute("role", "status");
+    expect(grid.contains(emptyMsg)).toBe(false);
+  });
 });

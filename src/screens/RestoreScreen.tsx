@@ -1131,7 +1131,11 @@ export function RestoreScreenView({
               role="grid"
               aria-label="Files"
               aria-rowcount={visibleRows.length + 1}
-              className="restore-grid"
+              className={
+                visibleRows.length === 0
+                  ? "restore-grid restore-grid-empty"
+                  : "restore-grid"
+              }
               onKeyDown={handleGridKeyDown}
             >
               <div
@@ -1182,11 +1186,7 @@ export function RestoreScreenView({
                 </div>
 
                 <div role="rowgroup" className="restore-grid-body">
-                  {visibleRows.length === 0 ? (
-                    <div className="restore-empty-filter body-text">
-                      No matching files
-                    </div>
-                  ) : (
+                  {visibleRows.length > 0 ? (
                     <div
                       className="restore-grid-spacer"
                       style={{ height: `${virtualizer.getTotalSize()}px` }}
@@ -1398,10 +1398,15 @@ export function RestoreScreenView({
                         );
                       })}
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
             </div>
+            {visibleRows.length === 0 ? (
+              <div className="restore-empty-filter body-text" role="status">
+                No matching files
+              </div>
+            ) : null}
           </div>
 
           <footer className="restore-bottom-bar" aria-label="Batch controls">
