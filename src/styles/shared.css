@@ -730,6 +730,22 @@ input[type="search"]::-webkit-search-cancel-button {
     outline-offset: 2px;
   }
 
+  .data-row-selected::before,
+  .progress-fill {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  .progress-track {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border-color: CanvasText;
+  }
+
+  .progress-fill-indeterminate {
+    opacity: 1;
+  }
+
   .switch-input {
     forced-color-adjust: none;
     background-color: Canvas;

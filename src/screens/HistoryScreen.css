@@ -541,6 +541,7 @@
 
 @media (forced-colors: active) {
   .history-row-selected::before {
+    forced-color-adjust: none;
     background-color: Highlight;
   }
 
