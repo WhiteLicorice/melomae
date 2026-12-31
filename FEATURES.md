@@ -94,7 +94,7 @@ The finished Evensong lands in the output folder you picked, on the same shelf p
 - The new high notes are generated, so the result is an approximation. Apollo writes plausible detail from patterns in its training data.
 - A verdict is an estimate from one cutoff reading. You decide per file.
 - An existing output file stops that file. Delete it or pick another output folder.
-- An output folder inside the input folder gets refused. Pick a folder outside it.
+- Melomae refuses an output folder inside the input folder. Pick a folder outside it.
 - Restore time grows with file length. A one-hour song takes far longer than a short one on the CPU.
 - Sound louder than an integer format can hold gets trimmed to fit. The job report counts the trimmed samples.
 
