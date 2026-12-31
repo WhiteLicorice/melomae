@@ -833,6 +833,12 @@ fn spawn_ticker(shared: Arc<CompareShared>, session_id: i64) {
             break;
         }
         let Some(view) = snapshot_view(&shared, session_id) else {
+            // The slot stands empty while a reconnect open runs with
+            // the session taken out. The generation still matches,
+            // so the ticker waits for the reinstall instead of dying.
+            if shared.is_current(session_id) {
+                continue;
+            }
             break;
         };
         if !send_state(&shared, &view, false) {
@@ -1244,29 +1250,115 @@ impl BridgeService {
     /// Play the open compare. A device in the error state retries
     /// the current default device first.
     pub fn compare_play(&self) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|slot, shared| {
-            if slot.device_state != CompareDeviceState::Ready || slot.session.state().device_error {
-                match shared.attach(&mut slot.session, true) {
-                    Ok(info) => {
-                        slot.device_state = CompareDeviceState::Ready;
-                        slot.device_info = Some(info);
-                    }
-                    Err(error) => {
-                        slot.device_state = CompareDeviceState::Error;
-                        slot.device_info = None;
-                        return Err(device_error_to_command(error));
-                    }
-                }
+        // The slot lock decides in place. A reconnect takes the slot
+        // out and opens the device with no lock held, so a hanging
+        // open stalls neither a close nor a state read. The pending
+        // entry carries the sink while the slot is out. A close or
+        // a new open takes that entry and sends the closed event.
+        enum Plan {
+            InPlace,
+            Reconnect(CompareSlot),
+        }
+        let plan = {
+            let mut guard = self
+                .compare
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let slot = guard.as_mut().ok_or_else(no_session)?;
+            if slot.device_state == CompareDeviceState::Ready && !slot.session.state().device_error
+            {
+                Plan::InPlace
+            } else {
+                let taken = guard.take().expect("the slot holds a session");
+                let session_id = taken.session_id;
+                let volume_matching = taken.session.state().volume_matching;
+                let mut pending = self
+                    .compare
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *pending = Some(PendingLoad {
+                    session_id,
+                    sink: taken.sink.clone(),
+                    stage: None,
+                    volume_matching,
+                });
+                Plan::Reconnect(taken)
             }
-            match slot.session.play() {
+        };
+        match plan {
+            Plan::InPlace => self.run_session_command(|slot, _shared| match slot.session.play() {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     slot.device_state = CompareDeviceState::Error;
                     slot.device_info = None;
                     Err(device_error_to_command(error))
                 }
+            }),
+            Plan::Reconnect(mut taken) => {
+                let mut failure: Option<CommandError> = None;
+                match self.compare.attach(&mut taken.session, true) {
+                    Ok(info) => {
+                        taken.device_state = CompareDeviceState::Ready;
+                        taken.device_info = Some(info);
+                        if let Err(error) = taken.session.play() {
+                            taken.device_state = CompareDeviceState::Error;
+                            taken.device_info = None;
+                            failure = Some(device_error_to_command(error));
+                        }
+                    }
+                    Err(error) => {
+                        taken.device_state = CompareDeviceState::Error;
+                        taken.device_info = None;
+                        failure = Some(device_error_to_command(error));
+                    }
+                }
+                let session_id = taken.session_id;
+                let view = {
+                    let mut slot = self
+                        .compare
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut pending = self
+                        .compare
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !self.compare.is_current(session_id) || slot.is_some() {
+                        if pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.session_id == session_id)
+                        {
+                            *pending = None;
+                        }
+                        drop(taken);
+                        return Err(no_session());
+                    }
+                    if let Some(opening) = pending
+                        .as_ref()
+                        .filter(|pending| pending.session_id == session_id)
+                    {
+                        taken.sink = opening.sink.clone();
+                    }
+                    *pending = None;
+                    let view = state_view(
+                        taken.session_id,
+                        &taken.session,
+                        taken.device_state,
+                        taken.device_info.as_ref(),
+                    );
+                    *slot = Some(taken);
+                    view
+                };
+                send_state(&self.compare, &view, true);
+                match failure {
+                    Some(error) => Err(error),
+                    None => Ok(view),
+                }
             }
-        })
+        }
     }
 
     /// Pause the open compare.
@@ -2486,6 +2578,78 @@ mod tests {
         assert_eq!(after.device.channels, None);
         assert_eq!(after.device.sample_format, None);
         service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_close_and_state_do_not_wait_for_a_hanging_device_open() {
+        let work = TestWorkspace::new("hanging-open");
+        let service = test_service(&work);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect {
+                    seam_entered.store(true, Ordering::Relaxed);
+                    while !seam_release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        {
+            let mut slot = service.compare.slot.lock().expect("slot lock");
+            slot.as_mut().expect("session open").device_state = CompareDeviceState::Error;
+        }
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        wait_until("the device open entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+
+        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let state_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = state_tx.send(state_service.get_compare_state());
+        });
+        let state_prompt = state_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let close_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = close_tx.send(close_service.close_compare());
+        });
+        let close_prompt = close_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+
+        release.store(true, Ordering::Relaxed);
+        let play_outcome = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends");
+        let _ = state_rx.recv_timeout(Duration::from_secs(2));
+        let _ = close_rx.recv_timeout(Duration::from_secs(2));
+
+        assert!(state_prompt, "get_compare_state waited for the device open");
+        assert!(close_prompt, "close waited for the device open");
+        let error = play_outcome.expect_err("the close superseded the play");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
     }
 
     #[test]
