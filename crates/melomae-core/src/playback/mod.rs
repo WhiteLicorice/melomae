@@ -735,6 +735,14 @@ fn decode_one(task: DecodeOne) -> Result<AudioBuffer, LoadError> {
                     task.budget_bytes,
                 )
             })?;
+    // The decode refuses a zero-frame result. Guard the load as well, so a silent pair can
+    // never reach a session through any decode path.
+    if buffer.frames() == 0 {
+        return Err(LoadError::DecodeFailed {
+            path: task.path.to_path_buf(),
+            reason: "the file decodes to no audio frames".to_string(),
+        });
+    }
     if let Some(expected) = task.expected_sha256 {
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(if task.input_file {

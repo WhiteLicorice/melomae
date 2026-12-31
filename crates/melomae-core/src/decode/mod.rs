@@ -850,7 +850,9 @@ fn decode_with_symphonia(
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut planes: Vec<Vec<f32>> = Vec::new();
     let mut rate = sample_rate;
-    let mut reserved_stated = false;
+    // An edit list can keep frames past the stated track length, so a mid-loop trim to the
+    // stated length runs only where no edit list applies.
+    let edit_may_keep_more = needs_edit_list(format.format_info().short_name);
 
     // An unknown-size Matroska Segment runs to the end of the file, which the demuxer reports as
     // an unexpected EOF. A structural scan proves that end is valid. Every other format, and a
@@ -905,12 +907,17 @@ fn decode_with_symphonia(
                         for channel in &mut channels {
                             channel.reserve_exact(want);
                         }
-                        reserved_stated = true;
                     }
                 }
-                if max_target_frames.is_some() && !reserved_stated {
+                // Reserve exact room for the next packet whenever the capacity does not
+                // cover it. This holds when the container states no length, and also when
+                // it states too small a length: the stated reserve must never let growth
+                // copies raise the capped peak.
+                if max_target_frames.is_some() {
                     for (channel, plane) in channels.iter_mut().zip(&planes) {
-                        channel.reserve_exact(plane.len());
+                        if channel.capacity() < channel.len() + plane.len() {
+                            channel.reserve_exact(plane.len());
+                        }
                     }
                 }
                 for (channel, plane) in channels.iter_mut().zip(&planes) {
@@ -924,6 +931,19 @@ fn decode_with_symphonia(
                             rate,
                             max_target_frames.unwrap_or(0),
                         ));
+                    }
+                }
+                // On the capped path, trim back to the stated length as soon as the decode
+                // passes it. A too-small stated length then retains only the stated frames.
+                // The final trim below still applies the same bound, so this changes only
+                // what stays allocated during the loop.
+                if max_target_frames.is_some() && !edit_may_keep_more {
+                    if let Some(valid) = length.valid_frames {
+                        if channels[0].len() > valid {
+                            for channel in &mut channels {
+                                channel.truncate(valid);
+                            }
+                        }
                     }
                 }
             }
@@ -986,6 +1006,15 @@ fn decode_with_symphonia(
     };
     let end = valid_frames.unwrap_or(decoded_frames).min(decoded_frames);
     let start_trim = start_trim.min(end);
+    // A stated length of zero, or a trim that removes every frame, yields no audio. Refuse
+    // it instead of returning a silent buffer that callers mistake for a real track.
+    if end == start_trim {
+        return Err(DecodeError::new(
+            DecodeErrorKind::Malformed,
+            path,
+            "the decoded stream holds no valid audio frames",
+        ));
+    }
     for channel in &mut channels {
         channel.truncate(end);
         channel.drain(..start_trim);
@@ -1159,6 +1188,13 @@ fn decode_opus(
     for plane in &mut channels {
         plane.truncate(end);
         plane.drain(..pre_skip);
+    }
+    if channels[0].is_empty() {
+        return Err(DecodeError::new(
+            DecodeErrorKind::Malformed,
+            path,
+            "the decoded Opus stream holds no valid audio frames",
+        ));
     }
 
     // The `OpusHead` output gain is a signed Q7.8 decibel value. Apply it once as a float scale,
