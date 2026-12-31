@@ -867,7 +867,7 @@ async function run() {
       { timeout: 15000, timeoutMsg: "Compare player did not finish loading Midnight Tape.wav" },
     );
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-filtered-light-1100x720.png"));
-    // F5: full reload on #/compare must preserve History filter (note pre-existing 11be0ce attach_compare stub mismatch).
+    // F5: full reload on #/compare must re-attach, keep History filter, and return focus to history:5.
     await browser.refresh();
     await browser.waitUntil(
       async () => (await browser.$("#heading-compare")).isDisplayed(),
@@ -878,17 +878,10 @@ async function run() {
         const text = await browser.execute(
           () => document.querySelector(".compare-screen")?.textContent ?? "",
         );
-        return (
-          (text.includes("Midnight Tape.wav") && text.includes("Back to History")) ||
-          (text.includes("Back to History") && text.includes("could not reconnect"))
-        );
+        return text.includes("Midnight Tape.wav") && text.includes("Back to History");
       },
-      { timeout: 15000, timeoutMsg: "Compare did not settle after reload" },
+      { timeout: 15000, timeoutMsg: "Compare did not re-attach after reload" },
     );
-    const reloadScreenText = await browser.execute(
-      () => document.querySelector(".compare-screen")?.textContent ?? "",
-    );
-    const compareReattached = reloadScreenText.includes("Midnight Tape.wav");
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-after-reload-light-1100x720.png"));
     const backFromFiltered = await browser.$("//button[contains(normalize-space(.), 'Back to History')]");
     await backFromFiltered.click();
@@ -900,31 +893,26 @@ async function run() {
       async () => (await browser.$$("[data-history-id]")).length > 0,
       { timeout: 10000, timeoutMsg: "History rows did not reload from sessionStorage" },
     );
-    if (compareReattached) {
-      await browser.waitUntil(
-        async () =>
-          (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:5",
-        { timeout: 5000, timeoutMsg: "Focus did not return to Midnight Tape Compare button after reload" },
-      );
-    }
-    const afterFilteredBack = await browser.execute(
-      (reattached) => ({
-        filterValue: document.querySelector("#history-filter")?.value ?? null,
-        headerText: document.querySelector(".history-header")?.textContent ?? null,
-        focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
-        focusedRowId: document.activeElement?.getAttribute("data-history-id") ?? null,
-        focusedId: document.activeElement?.id ?? null,
-        reloadedOnCompare: true,
-        compareReattached: reattached,
-        reloadScreenText: null,
-      }),
-      compareReattached,
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:5",
+      { timeout: 5000, timeoutMsg: "Focus did not return to Midnight Tape Compare button after reload" },
     );
-    if (!compareReattached) {
-      afterFilteredBack.reloadScreenText = reloadScreenText.slice(0, 240);
-    }
+    const afterFilteredBack = await browser.execute(() => ({
+      filterValue: document.querySelector("#history-filter")?.value ?? null,
+      headerText: document.querySelector(".history-header")?.textContent ?? null,
+      focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
+      focusedRowId: document.activeElement?.getAttribute("data-history-id") ?? null,
+      focusedId: document.activeElement?.id ?? null,
+      reloadedOnCompare: true,
+      compareReattached: true,
+    }));
     measurements.compareFilteredRoundTrip = afterFilteredBack;
-    if (afterFilteredBack.filterValue !== "Midnight" || !afterFilteredBack.headerText?.includes("1 of 5")) {
+    if (
+      afterFilteredBack.filterValue !== "Midnight" ||
+      !afterFilteredBack.headerText?.includes("1 of 5") ||
+      afterFilteredBack.focusedSource !== "history:5"
+    ) {
       throw new Error(`Filtered return state lost after reload: ${JSON.stringify(afterFilteredBack)}`);
     }
 
