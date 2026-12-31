@@ -1255,4 +1255,88 @@ describe("RestoreScreen", () => {
     expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
     expect(screen.getByText("Batch running")).toBeInTheDocument();
   });
+
+  it("derives focused row index from path across removal, insertion, sort, and filter (F1)", () => {
+    const a = makeRow({ path: "D:\\Music\\a.mp3", verdict: "lossless" });
+    const b = makeRow({ path: "D:\\Music\\b.mp3", verdict: "lossless" });
+    const c = makeRow({ path: "D:\\Music\\c.mp3", verdict: "restore" });
+    const d = makeRow({ path: "D:\\Music\\d.mp3", verdict: "lossless" });
+    const z0 = makeRow({ path: "D:\\Music\\z0.mp3", verdict: "lossless" });
+    const makeProps = (items: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems: items,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(items),
+    });
+
+    const { rerender } = render(<RestoreScreenView {...makeProps([a, b, c, d])} />);
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const rowC = () =>
+      screen.getByRole("checkbox", { name: "Select c.mp3" }).closest("[role='row']") as HTMLElement;
+    const box = (name: string) =>
+      screen.getByRole("checkbox", { name: `Select ${name}` }) as HTMLInputElement;
+
+    // Focus c.mp3 (index 2, checked by default).
+    act(() => {
+      rowC().focus();
+    });
+    expect(box("c.mp3").checked).toBe(true);
+
+    // 1. Remove a.mp3 before focused c.mp3 -> Space toggles c.mp3 (NOT d.mp3).
+    rerender(<RestoreScreenView {...makeProps([b, c, d])} />);
+    expect(document.activeElement).toBe(rowC());
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("d.mp3").checked).toBe(false);
+
+    // Shift+ArrowDown from c.mp3 selects c.mp3 and d.mp3 (NOT b.mp3).
+    fireEvent.keyDown(rowC(), { key: "ArrowDown", shiftKey: true });
+    expect(box("c.mp3").checked).toBe(true);
+    expect(box("d.mp3").checked).toBe(true);
+    expect(box("b.mp3").checked).toBe(false);
+
+    // 2. Insert a.mp3 and z0.mp3 before c.mp3 -> Space toggles c.mp3 (NOT b.mp3).
+    rerender(<RestoreScreenView {...makeProps([a, z0, b, c, d])} />);
+    act(() => {
+      rowC().focus();
+    });
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("b.mp3").checked).toBe(false);
+
+    // Shift+ArrowUp from c.mp3 selects b.mp3 and c.mp3 (NOT a.mp3 or z0.mp3).
+    fireEvent.keyDown(rowC(), { key: "ArrowUp", shiftKey: true });
+    expect(box("b.mp3").checked).toBe(true);
+    expect(box("c.mp3").checked).toBe(true);
+    expect(box("a.mp3").checked).toBe(false);
+    expect(box("z0.mp3").checked).toBe(false);
+
+    // 3. Re-sort list ([d, c, b, a, z0]) while c.mp3 is focused -> focus stays on c.mp3 and Space toggles c.mp3.
+    act(() => {
+      rowC().focus();
+    });
+    rerender(<RestoreScreenView {...makeProps([d, c, b, a, z0])} />);
+    expect(document.activeElement).toBe(rowC());
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("b.mp3").checked).toBe(true);
+    expect(box("d.mp3").checked).toBe(true);
+
+    // 4. Filter to "Can restore" (c.mp3 moves to index 0) -> Space toggles c.mp3, Ctrl+A selects visible only.
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    act(() => {
+      rowC().focus();
+    });
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(true);
+    fireEvent.keyDown(grid, { key: "a", ctrlKey: true });
+    expect(box("c.mp3").checked).toBe(true);
+    expect(screen.getByText("3 of 5")).toBeInTheDocument(); // c + b (hidden) + d (hidden)
+  });
 });

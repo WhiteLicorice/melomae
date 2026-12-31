@@ -274,7 +274,8 @@ export function RestoreScreenView({
   const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
-  const [focusedIndex, setFocusedIndex] = useState<number>(0);
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const [fallbackFocusIndex, setFallbackFocusIndex] = useState<number>(0);
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
@@ -457,19 +458,40 @@ export function RestoreScreenView({
     });
   }, [triageItems, verdictFilter, resultFilter, outcomesByPath]);
 
-  // Clamp focus safely whenever the visible list shrinks or becomes empty.
-  const safeFocusedIndex =
-    visibleRows.length === 0
-      ? -1
-      : Math.min(Math.max(0, focusedIndex), visibleRows.length - 1);
+  // Derive focused index from focusedPath so removal, insertion, sort, or filter
+  // changes before the active row never drift Space/Shift+Arrow/Ctrl+A targets.
+  const safeFocusedIndex = useMemo(() => {
+    if (visibleRows.length === 0) {
+      return -1;
+    }
+    if (focusedPath !== null) {
+      const matchIndex = visibleRows.findIndex(
+        (row) => row.path === focusedPath,
+      );
+      if (matchIndex !== -1) {
+        return matchIndex;
+      }
+    }
+    return Math.min(Math.max(0, fallbackFocusIndex), visibleRows.length - 1);
+  }, [visibleRows, focusedPath, fallbackFocusIndex]);
+
+  const setFocusedRow = useCallback(
+    (index: number) => {
+      setFallbackFocusIndex(index);
+      const path = visibleRows[index]?.path ?? null;
+      focusedPathRef.current = path;
+      setFocusedPath(path);
+    },
+    [visibleRows],
+  );
 
   useEffect(() => {
-    if (safeFocusedIndex !== focusedIndex && safeFocusedIndex >= 0) {
-      setFocusedIndex(safeFocusedIndex);
-    } else if (visibleRows.length === 0 && focusedIndex !== 0) {
-      setFocusedIndex(0);
+    if (safeFocusedIndex >= 0 && safeFocusedIndex !== fallbackFocusIndex) {
+      setFallbackFocusIndex(safeFocusedIndex);
+    } else if (visibleRows.length === 0 && fallbackFocusIndex !== 0) {
+      setFallbackFocusIndex(0);
     }
-  }, [safeFocusedIndex, focusedIndex, visibleRows.length]);
+  }, [safeFocusedIndex, fallbackFocusIndex, visibleRows.length]);
 
   const folderLabels = useMemo(
     () => buildFolderLabels(triageItems, knownRoots),
@@ -529,7 +551,7 @@ export function RestoreScreenView({
       if (index < 0 || index >= visibleRows.length) {
         return;
       }
-      setFocusedIndex(index);
+      setFocusedRow(index);
       virtualizer.scrollToIndex(index);
       pendingFocusIndexRef.current = index;
       const attemptFocus = () => {
@@ -549,7 +571,7 @@ export function RestoreScreenView({
         requestAnimationFrame(attemptFocus);
       }
     },
-    [virtualizer, visibleRows.length],
+    [virtualizer, visibleRows.length, setFocusedRow],
   );
 
   const toggleSingleRow = useCallback((row: TriageView) => {
@@ -998,12 +1020,11 @@ export function RestoreScreenView({
         `[data-row-index="${nearestIdx}"]`,
       );
       if (nearestEl) {
-        focusedPathRef.current = visibleRows[nearestIdx]?.path ?? null;
-        setFocusedIndex(nearestIdx);
+        setFocusedRow(nearestIdx);
         nearestEl.focus();
       }
     }
-  }, [visibleRows, virtualRows, safeFocusedIndex]);
+  }, [visibleRows, virtualRows, safeFocusedIndex, setFocusedRow]);
 
   const isModelError =
     disabledReason === "Model missing" || disabledReason === "Model damaged";
@@ -1411,8 +1432,7 @@ export function RestoreScreenView({
                             }}
                             onFocus={() => {
                               gridRowFocusedRef.current = true;
-                              focusedPathRef.current = row.path;
-                              setFocusedIndex(index);
+                              setFocusedRow(index);
                             }}
                             onBlur={(event) => {
                               const next = event.relatedTarget as Node | null;
@@ -1433,7 +1453,7 @@ export function RestoreScreenView({
                               ) {
                                 return;
                               }
-                              setFocusedIndex(index);
+                              setFocusedRow(index);
                               if (selectable) {
                                 handleRowSelection(index, event.shiftKey);
                               }
@@ -1452,7 +1472,7 @@ export function RestoreScreenView({
                                 disabled={!selectable}
                                 onClick={(event) => {
                                   event.stopPropagation();
-                                  setFocusedIndex(index);
+                                  setFocusedRow(index);
                                   handleRowSelection(index, event.shiftKey);
                                 }}
                                 onChange={() => {}}
