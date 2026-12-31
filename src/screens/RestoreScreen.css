@@ -944,12 +944,12 @@
    The labels hide again below 640 px, where the bar wraps. */
 @media (min-width: 640px) and (max-width: 960px) {
   .restore-bottom-bar {
-    gap: 2px;
+    gap: 4px;
     padding: var(--space-2xs);
   }
 
   .restore-bottom-group {
-    gap: 2px;
+    gap: 4px;
   }
 
   .restore-bar-field-format .label-text,
@@ -966,13 +966,9 @@
     padding: 0 2px;
   }
 
-  .restore-bar-field-bitrate .setting-meta {
-    margin-left: -4px;
-  }
-
   .restore-bottom-bar .restore-output-btn {
-    padding-left: 2px;
-    padding-right: 2px;
+    padding-left: var(--space-2xs);
+    padding-right: var(--space-2xs);
   }
 }
 
