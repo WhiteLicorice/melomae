@@ -1042,25 +1042,34 @@ fn mixed_actions_inside_one_fade_never_click_and_the_final_state_sounds() {
             render_frames(&mut engine, &sink, 3_000, 2);
 
             let second = TARGET_SAMPLE_RATE as u64;
-            let actions: Vec<Box<dyn Fn(&Session)>> = vec![
-                Box::new(|s: &Session| s.switch()),
-                Box::new(move |s: &Session| s.seek_to(second + 500)),
-                Box::new(|s: &Session| s.switch()),
-                Box::new(move |s: &Session| s.seek_to(2 * second + 500)),
-                Box::new(|s: &Session| s.set_volume_matching(false)),
-                Box::new(|s: &Session| s.switch()),
-                Box::new(move |s: &Session| s.seek_to(500)),
-                Box::new(|s: &Session| s.set_volume_matching(true)),
-                Box::new(|s: &Session| s.switch()),
-                Box::new(move |s: &Session| s.seek_to(second + 500)),
-                Box::new(|s: &Session| s.switch()),
-                Box::new(move |s: &Session| s.seek_to(2 * second + 500)),
-                Box::new(|s: &Session| s.set_volume_matching(false)),
-                Box::new(|s: &Session| s.switch()),
+            enum Action {
+                Switch,
+                Seek(u64),
+                Matching(bool),
+            }
+            let actions = [
+                Action::Switch,
+                Action::Seek(second + 500),
+                Action::Switch,
+                Action::Seek(2 * second + 500),
+                Action::Matching(false),
+                Action::Switch,
+                Action::Seek(500),
+                Action::Matching(true),
+                Action::Switch,
+                Action::Seek(second + 500),
+                Action::Switch,
+                Action::Seek(2 * second + 500),
+                Action::Matching(false),
+                Action::Switch,
             ];
             let mut all = Vec::new();
             for action in &actions {
-                action(&session);
+                match action {
+                    Action::Switch => session.switch(),
+                    Action::Seek(frame) => session.seek_to(*frame),
+                    Action::Matching(on) => session.set_volume_matching(*on),
+                }
                 all.extend(render_frames(&mut engine, &sink, block_frames, 2));
             }
             let settled = render_frames(&mut engine, &sink, 6_000, 2);
@@ -1073,17 +1082,17 @@ fn mixed_actions_inside_one_fade_never_click_and_the_final_state_sounds() {
             );
 
             let state = session.state();
-            let segment = (state.position_frames / second as u64) as usize;
+            let segment = (state.position_frames / second) as usize;
             let base = match state.active_version {
                 VersionId::A => {
-                    if segment % 2 == 0 {
+                    if segment.is_multiple_of(2) {
                         0.9
                     } else {
                         -0.9
                     }
                 }
                 VersionId::B => {
-                    if segment % 2 == 0 {
+                    if segment.is_multiple_of(2) {
                         -0.45
                     } else {
                         0.45
