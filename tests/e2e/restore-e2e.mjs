@@ -208,6 +208,24 @@ async function setDarkMode(browser, enabled) {
   throw new Error(`Could not set prefers-color-scheme=${value}`);
 }
 
+async function setWideFont(browser, on) {
+  await browser.execute((enable) => {
+    let style = document.getElementById("e2e-wide-font");
+    if (enable) {
+      if (!style) {
+        style = document.createElement("style");
+        style.id = "e2e-wide-font";
+        style.textContent =
+          ':root { --font-ui: "DejaVu Sans", Verdana, sans-serif !important; }';
+        document.head.appendChild(style);
+      }
+    } else if (style) {
+      style.remove();
+    }
+  }, on);
+  await sleep(120);
+}
+
 async function checkLayout(browser, label) {
   const info = await browser.execute(() => {
     const doc = document.documentElement;
@@ -295,6 +313,132 @@ async function checkLayout(browser, label) {
     const viewportClientWidth = viewport ? viewport.clientWidth : null;
     const startGroup = document.querySelector(".restore-start-group");
     const startRect = startGroup ? startGroup.getBoundingClientRect().toJSON() : null;
+
+    const textIssues = [];
+    const isVisible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1 && style.position === "absolute") {
+        return false;
+      }
+      return r.width > 0 && r.height > 0;
+    };
+    if (header) {
+      const headerRect = header.getBoundingClientRect();
+      const headerBoxes = visibleHeaderCells
+        .filter(isVisible)
+        .map((el) => ({ el, r: el.getBoundingClientRect() }));
+      for (const { el, r } of headerBoxes) {
+        const headingText = (el.textContent ?? "").trim();
+        if (!headingText) continue;
+        if (el.scrollWidth > el.clientWidth + 1) {
+          textIssues.push(
+            `cut heading "${headingText}": scroll=${el.scrollWidth} client=${el.clientWidth}`,
+          );
+        }
+        if (r.left < headerRect.left - 1 || r.right > headerRect.right + 1) {
+          textIssues.push(
+            `heading "${el.textContent?.trim()}" escapes the header row`,
+          );
+        }
+      }
+      for (let i = 1; i < headerBoxes.length; i++) {
+        if (headerBoxes[i - 1].r.right > headerBoxes[i].r.left + 0.5) {
+          textIssues.push(
+            `headings overlap: "${headerBoxes[i - 1].el.textContent?.trim()}" and "${headerBoxes[i].el.textContent?.trim()}"`,
+          );
+        }
+      }
+    }
+    for (const row of document.querySelectorAll(".restore-row")) {
+      if (!isVisible(row)) continue;
+      const rowRect = row.getBoundingClientRect();
+      for (const cell of row.querySelectorAll("[role='gridcell']")) {
+        if (!isVisible(cell)) continue;
+        if (cell.classList.contains("restore-cell-name")) continue;
+        if (cell.classList.contains("restore-cell-check")) continue;
+        const cellText = (cell.textContent ?? "").trim();
+        if (!cellText) continue;
+        const cr = cell.getBoundingClientRect();
+        if (cell.scrollWidth > cell.clientWidth + 1) {
+          textIssues.push(
+            `cut cell "${cell.className}": scroll=${cell.scrollWidth} client=${cell.clientWidth} text="${cell.textContent?.trim().slice(0, 60)}"`,
+          );
+        }
+        if (
+          cr.left < rowRect.left - 1 ||
+          cr.right > rowRect.right + 1 ||
+          cr.top < rowRect.top - 1 ||
+          cr.bottom > rowRect.bottom + 1
+        ) {
+          textIssues.push(`cell "${cell.className}" escapes its row`);
+        }
+        for (const chip of cell.querySelectorAll(".restore-verdict-chip")) {
+          if (!isVisible(chip)) continue;
+          if (chip.scrollWidth > chip.clientWidth + 1) {
+            textIssues.push(
+              `cut verdict "${chip.textContent?.trim()}": scroll=${chip.scrollWidth} client=${chip.clientWidth}`,
+            );
+          }
+        }
+      }
+      const controls = Array.from(
+        row.querySelectorAll("button, a[href], input, select, textarea"),
+      ).filter(isVisible);
+      const labels = Array.from(row.querySelectorAll("*")).filter((el) => {
+        if (el.children.length > 0) return false;
+        if (el.closest("button, a[href], input, select, textarea")) return false;
+        if (el.closest(".sr-only")) return false;
+        if (el.classList.contains("restore-file-name")) return false;
+        if ((el.textContent ?? "").trim().length === 0) return false;
+        return isVisible(el);
+      });
+      for (const label of labels) {
+        const l = label.getBoundingClientRect();
+        for (const control of controls) {
+          const c = control.getBoundingClientRect();
+          const ox = Math.min(l.right, c.right) - Math.max(l.left, c.left);
+          const oy = Math.min(l.bottom, c.bottom) - Math.max(l.top, c.top);
+          if (ox > 0.5 && oy > 0.5) {
+            textIssues.push(
+              `label "${label.textContent?.trim().slice(0, 60)}" overlaps control "${(control.textContent ?? control.getAttribute("aria-label") ?? "").trim().slice(0, 60)}"`,
+            );
+          }
+        }
+      }
+    }
+    for (const group of document.querySelectorAll(".restore-header, .restore-bottom-bar")) {
+      if (!isVisible(group)) continue;
+      const controls = Array.from(
+        group.querySelectorAll("button, a[href], input, select, textarea"),
+      ).filter(isVisible);
+      const labels = Array.from(group.querySelectorAll("*")).filter((el) => {
+        if (el.children.length > 0) return false;
+        if (el.closest("button, a[href], input, select, textarea")) return false;
+        if (el.closest(".sr-only")) return false;
+        if ((el.textContent ?? "").trim().length === 0) return false;
+        return isVisible(el);
+      });
+      for (const label of labels) {
+        const l = label.getBoundingClientRect();
+        if (label.scrollWidth > label.clientWidth + 1) {
+          textIssues.push(
+            `cut label "${label.textContent?.trim().slice(0, 60)}": scroll=${label.scrollWidth} client=${label.clientWidth}`,
+          );
+        }
+        for (const control of controls) {
+          const c = control.getBoundingClientRect();
+          const ox = Math.min(l.right, c.right) - Math.max(l.left, c.left);
+          const oy = Math.min(l.bottom, c.bottom) - Math.max(l.top, c.top);
+          if (ox > 0.5 && oy > 0.5) {
+            textIssues.push(
+              `label "${label.textContent?.trim().slice(0, 60)}" overlaps control "${(control.textContent ?? control.getAttribute("aria-label") ?? "").trim().slice(0, 60)}"`,
+            );
+          }
+        }
+      }
+    }
     return {
       scrollWidth: doc.scrollWidth,
       clientWidth: doc.clientWidth,
@@ -327,8 +471,12 @@ async function checkLayout(browser, label) {
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
       tableBottom: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().bottom ?? null,
+      textIssues,
     };
   });
+  if (info.textIssues.length > 0) {
+    throw new Error(`Restore heading/cell check failed on ${label}: ${info.textIssues.join("; ")}`);
+  }
   if (info.overflowX) {
     throw new Error(`Horizontal page overflow on ${label}: ${info.scrollWidth} > ${info.clientWidth}`);
   }
@@ -642,6 +790,23 @@ async function run() {
     await browser.setWindowSize(400, 300);
     await sleep(150);
     await saveShot(browser, "real-scan-light-400x300.png", measurements);
+
+    await setWideFont(browser, true);
+    for (const [width, height, sizeName] of [
+      [1100, 720, "1100x720"],
+      [800, 600, "800x600"],
+      [400, 300, "400x300"],
+    ]) {
+      await browser.setWindowSize(width, height);
+      await sleep(200);
+      await checkLayout(browser, `wide-font-real-scan-light-${sizeName}`);
+      await browser.saveScreenshot(
+        join(SHOT_DIR, `wide-font-real-scan-light-${sizeName}.png`),
+      );
+    }
+    await setWideFont(browser, false);
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
 
     // Dark theme real scan
     await setDarkMode(browser, true);

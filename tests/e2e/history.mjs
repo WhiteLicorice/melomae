@@ -229,6 +229,119 @@ async function navToHistory(browser) {
   await sleep(200);
 }
 
+async function setWideFont(browser, on) {
+  await browser.execute((enable) => {
+    let style = document.getElementById("e2e-wide-font");
+    if (enable) {
+      if (!style) {
+        style = document.createElement("style");
+        style.id = "e2e-wide-font";
+        style.textContent =
+          ':root { --font-ui: "DejaVu Sans", Verdana, sans-serif !important; }';
+        document.head.appendChild(style);
+      }
+    } else if (style) {
+      style.remove();
+    }
+  }, on);
+  await sleep(120);
+}
+
+async function assertHistoryTextClear(browser, tag) {
+  const issues = await browser.execute(() => {
+    const found = [];
+    const visible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1 && style.position === "absolute") {
+        return false;
+      }
+      return r.width > 0 && r.height > 0;
+    };
+    const gridHeader = document.querySelector(".history-grid-header");
+    const headerShown = (() => {
+      if (!gridHeader) return false;
+      const style = getComputedStyle(gridHeader);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = gridHeader.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    })();
+    const headers = headerShown
+      ? Array.from(document.querySelectorAll(".history-col-header")).filter(visible)
+      : [];
+    const headerBoxes = headers.map((h) => ({ el: h, r: h.getBoundingClientRect() }));
+    for (const { el: header, r } of headerBoxes) {
+      if (header.scrollWidth > header.clientWidth + 1) {
+        found.push(
+          `cut heading "${header.textContent?.trim()}": scroll=${header.scrollWidth} client=${header.clientWidth}`,
+        );
+      }
+      const gridHeader = header.closest(".history-grid-header");
+      if (gridHeader) {
+        const gr = gridHeader.getBoundingClientRect();
+        if (r.left < gr.left - 1 || r.right > gr.right + 1) {
+          found.push(`heading "${header.textContent?.trim()}" escapes its header row`);
+        }
+      }
+    }
+    for (let i = 1; i < headerBoxes.length; i++) {
+      if (headerBoxes[i - 1].r.right > headerBoxes[i].r.left + 0.5) {
+        found.push(
+          `headings overlap: "${headerBoxes[i - 1].el.textContent?.trim()}" and "${headerBoxes[i].el.textContent?.trim()}"`,
+        );
+      }
+    }
+    for (const row of document.querySelectorAll(".history-row, .history-detail-panel")) {
+      if (!visible(row)) continue;
+      for (const cell of row.querySelectorAll(".history-cell")) {
+        if (!visible(cell)) continue;
+        if (cell.classList.contains("history-cell-file")) continue;
+        if (cell.scrollWidth > cell.clientWidth + 1) {
+          found.push(
+            `cut cell "${cell.className}": scroll=${cell.scrollWidth} client=${cell.clientWidth} text="${cell.textContent?.trim().slice(0, 60)}"`,
+          );
+        }
+      }
+      const controls = Array.from(
+        row.querySelectorAll("button, a[href], input, select, textarea"),
+      ).filter(visible);
+      const labels = Array.from(row.querySelectorAll("*")).filter((el) => {
+        if (el.children.length > 0) return false;
+        if (el.closest("button, a[href], input, select, textarea")) return false;
+        if (el.closest(".sr-only")) return false;
+        if (el.classList.contains("history-file-name")) return false;
+        if ((el.textContent ?? "").trim().length === 0) return false;
+        return visible(el);
+      });
+      for (const label of labels) {
+        const l = label.getBoundingClientRect();
+        if (label.scrollWidth > label.clientWidth + 1) {
+          found.push(
+            `cut label "${label.textContent?.trim().slice(0, 60)}": scroll=${label.scrollWidth} client=${label.clientWidth}`,
+          );
+        }
+        for (const control of controls) {
+          const c = control.getBoundingClientRect();
+          const ox = Math.min(l.right, c.right) - Math.max(l.left, c.left);
+          const oy = Math.min(l.bottom, c.bottom) - Math.max(l.top, c.top);
+          if (ox > 0.5 && oy > 0.5) {
+            found.push(
+              `label "${label.textContent?.trim().slice(0, 60)}" overlaps control "${(control.textContent ?? control.getAttribute("aria-label") ?? "").trim().slice(0, 60)}"`,
+            );
+          }
+        }
+      }
+    }
+    return found;
+  });
+  if (issues.length > 0) {
+    throw new Error(
+      `History heading/cell check failed for ${tag}: ${issues.join("; ")}`,
+    );
+  }
+}
+
 async function assertRowLayout(browser, tag, expectedCount) {
   const result = await browser.execute((expected) => {
     const rowEls = Array.from(document.querySelectorAll("[data-history-id]"));
@@ -346,6 +459,10 @@ async function captureMatrix(browser, label, measurements, options = {}) {
           expectedRows,
         );
       }
+      await assertHistoryTextClear(
+        browser,
+        `history-PH-${label}-${theme}-${size.name}`,
+      );
       const file = join(SHOT_DIR, `history-PH-${label}-${theme}-${size.name}.png`);
       await browser.saveScreenshot(file);
       measurements.screenshots.push({ label, theme, size: size.name, layout, rowCheck, file });
@@ -682,6 +799,27 @@ async function run() {
       throw new Error("Expected '-' in wide table empty format/device cells");
     }
     await captureMatrix(browser, "mixed", measurements, { expectedRows: 5 });
+    await setWideFont(browser, true);
+    measurements.wideFontChecks = [];
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(250);
+      await assertHistoryTextClear(
+        browser,
+        `history-PH-mixed-wide-${size.name}`,
+      );
+      if (size.name === "1100x720") {
+        await assertRowLayout(
+          browser,
+          "history-PH-mixed-wide-1100x720",
+          5,
+        );
+      }
+      const file = join(SHOT_DIR, `history-PH-mixed-wide-light-${size.name}.png`);
+      await browser.saveScreenshot(file);
+      measurements.wideFontChecks.push({ size: size.name, file });
+    }
+    await setWideFont(browser, false);
 
     // Verify compact rows hide '-' visually while keeping sr-only labels.
     await browser.setWindowSize(800, 600);

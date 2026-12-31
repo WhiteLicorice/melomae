@@ -298,6 +298,7 @@ export interface RestoreScreenViewProps {
   savingFormat?: boolean;
   formatSaveError?: CommandError | null;
   startPending?: boolean;
+  pendingStartItems?: BatchItemInput[] | null;
   onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
 }
 
@@ -326,6 +327,7 @@ export function RestoreScreenView({
   savingFormat = false,
   formatSaveError = null,
   startPending = false,
+  pendingStartItems = null,
   onSaveOutputFormat,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
@@ -339,6 +341,16 @@ export function RestoreScreenView({
     return initial;
   });
   const touchedPathsRef = useRef<Set<string>>(new Set());
+  // While a pressed start waits, show the songs of that press and keep the
+  // rows fixed until the start succeeds or fails.
+  const selectionLocked = startPending && pendingStartItems !== null;
+  const lockedSelectedPaths = useMemo(() => {
+    if (!selectionLocked || pendingStartItems === null) {
+      return null;
+    }
+    return new Set(pendingStartItems.map((item) => item.inputPath));
+  }, [selectionLocked, pendingStartItems]);
+  const effectiveSelectedPaths = lockedSelectedPaths ?? selectedPaths;
   const [verdictFilter, setVerdictFilter] = useState<VerdictView | null>(null);
   const [resultFilter, setResultFilter] = useState<JobResultView | null>(null);
   const [openDetailPath, setOpenDetailPath] = useState<string | null>(null);
@@ -647,12 +659,12 @@ export function RestoreScreenView({
   const selectedVisibleCount = useMemo(() => {
     let count = 0;
     for (const row of visibleSelectable) {
-      if (selectedPaths.has(row.path)) {
+      if (effectiveSelectedPaths.has(row.path)) {
         count++;
       }
     }
     return count;
-  }, [visibleSelectable, selectedPaths]);
+  }, [visibleSelectable, effectiveSelectedPaths]);
 
   const allVisibleSelected =
     visibleSelectable.length > 0 &&
@@ -669,12 +681,12 @@ export function RestoreScreenView({
   const selectedTotalCount = useMemo(() => {
     let count = 0;
     for (const row of triageItems) {
-      if (isSelectable(row) && selectedPaths.has(row.path)) {
+      if (isSelectable(row) && effectiveSelectedPaths.has(row.path)) {
         count++;
       }
     }
     return count;
-  }, [triageItems, selectedPaths]);
+  }, [triageItems, effectiveSelectedPaths]);
 
   // TanStack Virtual's hook returns non-memoizable functions by design.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -709,7 +721,7 @@ export function RestoreScreenView({
   );
 
   const toggleSingleRow = useCallback((row: TriageView) => {
-    if (!isSelectable(row)) {
+    if (selectionLocked || !isSelectable(row)) {
       return;
     }
     touchedPathsRef.current.add(row.path);
@@ -723,11 +735,11 @@ export function RestoreScreenView({
       }
       return next;
     });
-  }, []);
+  }, [selectionLocked]);
 
   const selectRangeTo = useCallback(
     (targetIndex: number) => {
-      if (targetIndex < 0 || targetIndex >= visibleRows.length) {
+      if (selectionLocked || targetIndex < 0 || targetIndex >= visibleRows.length) {
         return;
       }
       const anchorPath = anchorPathRef.current;
@@ -754,13 +766,13 @@ export function RestoreScreenView({
         return next;
       });
     },
-    [visibleRows],
+    [selectionLocked, visibleRows],
   );
 
   const handleRowSelection = useCallback(
     (index: number, shiftKey: boolean) => {
       const row = visibleRows[index];
-      if (!row || !isSelectable(row)) {
+      if (selectionLocked || !row || !isSelectable(row)) {
         return;
       }
       if (shiftKey && anchorPathRef.current !== null) {
@@ -769,11 +781,11 @@ export function RestoreScreenView({
         toggleSingleRow(row);
       }
     },
-    [visibleRows, selectRangeTo, toggleSingleRow],
+    [selectionLocked, visibleRows, selectRangeTo, toggleSingleRow],
   );
 
   const handleHeaderToggle = useCallback(() => {
-    if (visibleSelectable.length === 0) {
+    if (selectionLocked || visibleSelectable.length === 0) {
       return;
     }
     for (const row of visibleSelectable) {
@@ -792,7 +804,7 @@ export function RestoreScreenView({
       }
       return next;
     });
-  }, [visibleSelectable, allVisibleSelected]);
+  }, [selectionLocked, visibleSelectable, allVisibleSelected]);
 
   const handleGridKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -818,6 +830,9 @@ export function RestoreScreenView({
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
         event.preventDefault();
+        if (selectionLocked) {
+          return;
+        }
         for (const row of visibleSelectable) {
           touchedPathsRef.current.add(row.path);
         }
@@ -930,6 +945,7 @@ export function RestoreScreenView({
       outcomesByPath,
       focusRowElement,
       selectRangeTo,
+      selectionLocked,
       toggleSingleRow,
     ],
   );
@@ -1124,11 +1140,17 @@ export function RestoreScreenView({
         "Melomae could not start the batch.",
       );
       if (isOutputFolderError(startError)) {
-        if (onReportOutputFolderError) {
-          setFolderError(null);
-          onReportOutputFolderError(startError);
+        if (mountedRef.current || onReportStartError === undefined) {
+          if (onReportOutputFolderError) {
+            setFolderError(null);
+            onReportOutputFolderError(startError);
+          } else {
+            setFolderError(startError);
+          }
         } else {
-          setFolderError(startError);
+          // The user left Restore while the pressed start waited. Report the
+          // refusal where the user is, as any other start error.
+          onReportStartError(startError);
         }
       } else if (mountedRef.current) {
         setActionError(startError);
@@ -1275,7 +1297,9 @@ export function RestoreScreenView({
   const isModelError =
     disabledReason === "Model missing" || disabledReason === "Model damaged";
 
-  const startLabel = restoreEnabled
+  const startLabel = (selectionLocked
+    ? (pendingStartItems?.[0]?.restoreEnabled ?? restoreEnabled)
+    : restoreEnabled)
     ? `Restore ${formatCount(selectedTotalCount)}`
     : `Encode ${formatCount(selectedTotalCount)}`;
 
@@ -1568,7 +1592,9 @@ export function RestoreScreenView({
                       className="restore-checkbox"
                       aria-label="Select visible files"
                       checked={allVisibleSelected}
-                      aria-disabled={visibleSelectable.length === 0}
+                      aria-disabled={
+                        visibleSelectable.length === 0 || selectionLocked
+                      }
                       onChange={handleHeaderToggle}
                     />
                   </div>
@@ -1616,7 +1642,7 @@ export function RestoreScreenView({
                           return null;
                         }
                         const selectable = isSelectable(row);
-                        const checked = selectable && selectedPaths.has(row.path);
+                        const checked = selectable && effectiveSelectedPaths.has(row.path);
                         const meta = VERDICT_META[row.verdict];
                         const name = fileNameOf(row.path);
                         const folderLabel = folderLabels.get(row.path) ?? null;
@@ -1747,7 +1773,7 @@ export function RestoreScreenView({
                                 return;
                               }
                               setFocusedRow(index);
-                              if (selectable) {
+                              if (selectable && !selectionLocked) {
                                 handleRowSelection(index, event.shiftKey);
                               }
                             }}
@@ -1762,14 +1788,16 @@ export function RestoreScreenView({
                                 className="restore-checkbox"
                                 aria-label={checkboxLabel}
                                 checked={checked}
-                                disabled={!selectable}
+                                disabled={!selectable || selectionLocked}
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   setFocusedRow(index);
                                   event.currentTarget
                                     .closest<HTMLElement>("[role='row']")
                                     ?.focus();
-                                  handleRowSelection(index, event.shiftKey);
+                                  if (!selectionLocked) {
+                                    handleRowSelection(index, event.shiftKey);
+                                  }
                                 }}
                                 onChange={() => {}}
                               />
@@ -1975,6 +2003,7 @@ export function RestoreScreen() {
     formatSaveError,
     saveOutputFormat,
     restoreStartPending,
+    pendingStartItems,
     startBatchAfterSave,
     startScan,
     saveSettings,
@@ -2008,6 +2037,7 @@ export function RestoreScreen() {
       savingFormat={savingOutputFormat}
       formatSaveError={formatSaveError}
       startPending={restoreStartPending}
+      pendingStartItems={pendingStartItems}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
       onNavigateSettings={handleNavigateSettings}
