@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 import { AppStateProvider, useApp } from "./bridge/AppStateProvider";
 import {
   firstIncompleteStep,
@@ -54,25 +56,45 @@ function AppContent() {
   } = useApp();
 
   const refreshError = appStateError ?? error;
+  const isInitialLoading =
+    (appState === null && error === null) ||
+    (appState !== null && !setupLoaded && setupError === null);
+  const [loadingTimerElapsed, setLoadingTimerElapsed] = useState(false);
 
-  if (appState === null && error === null) {
-    return null;
+  useEffect(() => {
+    if (!isInitialLoading) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setLoadingTimerElapsed(true);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [isInitialLoading]);
+
+  if (isInitialLoading) {
+    if (!loadingTimerElapsed) {
+      return null;
+    }
+    return (
+      <main className="loading-screen" aria-busy="true">
+        <p className="body-text" role="status" aria-live="polite">
+          Loading
+        </p>
+      </main>
+    );
   }
 
-  if (appState !== null && !setupLoaded) {
-    if (setupError !== null) {
-      return (
-        <AppShell route={route} onNavigate={navigate}>
-          <ErrorAlert
-            title="Could not load setup"
-            titleId="heading-setup-error"
-            error={setupError}
-            onRetry={() => void retrySetup()}
-          />
-        </AppShell>
-      );
-    }
-    return null;
+  if (appState !== null && !setupLoaded && setupError !== null) {
+    return (
+      <AppShell route={route} onNavigate={navigate}>
+        <ErrorAlert
+          title="Could not load setup"
+          titleId="heading-setup-error"
+          error={setupError}
+          onRetry={() => void retrySetup()}
+        />
+      </AppShell>
+    );
   }
 
   if (appState !== null && !isSetupComplete(setup)) {

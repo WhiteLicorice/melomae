@@ -157,6 +157,18 @@ textarea {
   gap: var(--space-lg);
 }
 
+/* Initial loading state (shown only after 1 s delay) */
+
+.loading-screen {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-xl);
+  background-color: var(--color-canvas);
+  color: var(--color-ink);
+}
+
 /* Error boundary */
 
 .error-boundary {

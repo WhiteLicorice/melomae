@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -661,5 +662,52 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Where to save" }),
     ).toBeInTheDocument();
+  });
+
+  it("shows nothing before 1 s and a polite Loading status after 1 s while get_app_state is pending", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveAppState!: (value: unknown) => void;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") {
+          return new Promise((resolve) => {
+            resolveAppState = resolve;
+          });
+        }
+        if (command === "list_jobs" || command === "list_triage_items") {
+          return Promise.resolve([]);
+        }
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+
+      render(<App setupClient={makeSetupClient(doneSetup)} />);
+      expect(screen.queryByText("Loading")).not.toBeInTheDocument();
+      expect(screen.queryByRole("heading", { level: 1, name: "Restore" })).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(999);
+      });
+      expect(screen.queryByText("Loading")).not.toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      const status = screen.getByRole("status");
+      expect(status).toHaveAttribute("aria-live", "polite");
+      expect(status).toHaveTextContent("Loading");
+
+      await act(async () => {
+        resolveAppState(readyState);
+        await Promise.resolve();
+      });
+      vi.useRealTimers();
+
+      expect(
+        await screen.findByRole("heading", { level: 1, name: "Restore" }),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Loading")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
