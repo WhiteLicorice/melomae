@@ -331,7 +331,7 @@ export type CompareAttachView = {
  *  Nothing before the end tells the page any outcome or mapping.
  */
 export type CompareBlindResult = {
-	/**  The trials answered with the slot that held the source. */
+	/**  The number of trials whose answer matched the slot that held X. */
 	correct: number,
 	/**  The trials answered. An unanswered trial does not count. */
 	trials: number,

@@ -298,7 +298,7 @@ pub struct CompareBlindView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct CompareBlindResult {
-    /// The trials answered with the slot that held the source.
+    /// The number of trials whose answer matched the slot that held X.
     pub correct: i64,
     /// The trials answered. An unanswered trial does not count.
     pub trials: i64,
