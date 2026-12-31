@@ -217,3 +217,109 @@ jobs:
           echo "binary: $binary"
           ldd "$binary" || true
           readelf --version-info "$binary" | grep -E 'Name:|GLIBC' | sort -u || true
+
+  e2e:
+    # The packaged app walk. It builds nothing. It installs the
+    # .deb form, or extracts the AppImage form, and drives the
+    # packaged binary with tauri-driver and WebKitWebDriver under
+    # Xvfb. The binary that runs is the user package binary. It
+    # has no E2E build hook. The data folders are fresh XDG folders
+    # for each form.
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        form: [deb, appimage]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the E2E system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xvfb \
+            webkit2gtk-driver \
+            libwebkit2gtk-4.1-0 \
+            libgtk-3-0 \
+            libayatana-appindicator3-1 \
+            librsvg2-2 \
+            libasound2
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache tauri-driver 2.2.0
+        uses: actions/cache@v4
+        with:
+          path: .cache/tauri-driver-install
+          key: tauri-driver-2.2.0-linux
+
+      - name: Install tauri-driver 2.2.0 if missing
+        run: |
+          if [ ! -x .cache/tauri-driver-install/bin/tauri-driver ]; then
+            cargo install tauri-driver --version 2.2.0 --locked \
+              --root .cache/tauri-driver-install
+          fi
+          .cache/tauri-driver-install/bin/tauri-driver --version
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download the packages
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist-packages
+
+      - name: Prepare the ${{ matrix.form }} binary
+        run: |
+          set -eu
+          if [ "${{ matrix.form }}" = "deb" ]; then
+            deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+            sudo apt-get install -y "$deb"
+            echo "E2E_APP_BINARY=/usr/bin/melomae" >> "$GITHUB_ENV"
+          else
+            appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+            mkdir -p appimage-work
+            cp "$appimage" appimage-work/
+            appimage_name=$(basename "$appimage")
+            chmod +x "appimage-work/$appimage_name"
+            (cd appimage-work && "./$appimage_name" --appimage-extract > /dev/null)
+            binary=$(find appimage-work/squashfs-root -path '*/usr/bin/melomae' -type f | head -n 1)
+            test -n "$binary"
+            echo "E2E_APP_BINARY=$PWD/$binary" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run the packaged app walk (${{ matrix.form }})
+        env:
+          E2E_LABEL: ${{ matrix.form }}
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+          E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/${{ matrix.form }}
+          XDG_DATA_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/data
+          XDG_CACHE_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/cache
+          XDG_CONFIG_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/config
+        run: xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: List the files the first run wrote
+        if: always()
+        run: |
+          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          find "e2e-work/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+
+      - name: Upload the E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-e2e-${{ matrix.form }}
+          path: |
+            e2e-work/${{ matrix.form }}/
+            e2e-xdg/${{ matrix.form }}/
+          retention-days: 7
+          if-no-files-found: warn
