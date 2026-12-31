@@ -1933,6 +1933,9 @@ describe("RestoreScreen", () => {
     expect(
       screen.getByText("Melomae could not finish scanning. Try again."),
     ).toBeInTheDocument();
+    const alertsWrap = document.querySelector(".restore-alerts");
+    expect(alertsWrap).not.toBeNull();
+    expect(alertsWrap!.querySelectorAll('[role="alert"]')).toHaveLength(3);
   });
 
   it("does not mark the saved output folder invalid when the Browse dialog throws", async () => {

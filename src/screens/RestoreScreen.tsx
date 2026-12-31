@@ -1264,16 +1264,24 @@ export function RestoreScreenView({
         ) : null}
       </header>
 
-      {actionError !== null ? <ErrorAlert error={actionError} /> : null}
-      {folderError !== null ? <ErrorAlert error={folderError} /> : null}
-      {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
-      {batchState.report?.storeFailure ? (
-        <ErrorAlert error={batchState.report.storeFailure} />
+      {actionError !== null ||
+      folderError !== null ||
+      scanState.error !== null ||
+      batchState.report?.storeFailure ||
+      triageError !== null ? (
+        <div className="restore-alerts">
+          {actionError !== null ? <ErrorAlert error={actionError} /> : null}
+          {folderError !== null ? <ErrorAlert error={folderError} /> : null}
+          {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
+          {batchState.report?.storeFailure ? (
+            <ErrorAlert error={batchState.report.storeFailure} />
+          ) : null}
+          <ListErrorAlert
+            error={triageError}
+            onRetry={() => void onRefreshTriage().catch(() => {})}
+          />
+        </div>
       ) : null}
-      <ListErrorAlert
-        error={triageError}
-        onRetry={() => void onRefreshTriage().catch(() => {})}
-      />
 
       {scanState.finishedReport?.cancelled ? (
         <div className="panel warn-banner" role="status">
