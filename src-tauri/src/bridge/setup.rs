@@ -834,9 +834,17 @@ mod tests {
     }
 
     fn seed_gpu(service: &BridgeService, available: bool) {
+        let model_path = service.resolve_model_path();
+        let runtime_path = service.batch_runtime_path();
         *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
-            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-            runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
+            model: (
+                model_path.clone(),
+                crate::bridge::file_fingerprint(&model_path),
+            ),
+            runtime: (
+                runtime_path.clone(),
+                crate::bridge::file_fingerprint(&runtime_path),
+            ),
             available,
         });
     }
@@ -1400,9 +1408,16 @@ mod tests {
         fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
         let cuda_runtime = lib_dir.join(crate::bridge::runtime_library_name());
         fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        let model_path = service.resolve_model_path();
         *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
-            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-            runtime: crate::bridge::file_fingerprint(&cuda_runtime),
+            model: (
+                model_path.clone(),
+                crate::bridge::file_fingerprint(&model_path),
+            ),
+            runtime: (
+                cuda_runtime.clone(),
+                crate::bridge::file_fingerprint(&cuda_runtime),
+            ),
             available: true,
         });
         let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));
