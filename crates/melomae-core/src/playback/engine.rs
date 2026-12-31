@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The device-free render core of the compare player.
 //!
 //! One [`EngineCore`] turns the two session buffers into interleaved f32 blocks at a device

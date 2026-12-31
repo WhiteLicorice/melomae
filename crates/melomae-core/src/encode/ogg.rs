@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! A minimal Ogg page writer, used to place Opus packets in an Ogg stream.
 //!
 //! One packet is written per page. A page is a 27-byte header, a segment table of lacing values,

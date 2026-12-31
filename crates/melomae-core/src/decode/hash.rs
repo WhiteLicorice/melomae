@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The SHA-256 of an input file, computed from the bytes the decoder reads (task 31 scope 4).
 //!
 //! The history row holds the input hash (SRS §8.8). The decoder already reads the whole audio

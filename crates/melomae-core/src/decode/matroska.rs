@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! A streaming Matroska/WebM reader for the Opus track's `CodecDelay` and `DiscardPadding`.
 //!
 //! Symphonia's Matroska reader builds untrimmed packets: it shifts packet timestamps by

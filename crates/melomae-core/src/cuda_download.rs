@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Download the CUDA runtime on demand (task 37, SRS §11.12).
 //!
 //! The app downloads each pinned archive from its original source. It

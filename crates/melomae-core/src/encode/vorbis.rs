@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Ogg Vorbis writing: 44.1 kHz variable bitrate through the bundled libvorbis (aoTuV and
 //! Lancer patches) in `vorbis_rs`.
 //!

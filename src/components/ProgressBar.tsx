@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 interface ProgressBarProps {
   /** Percent from 0 to 100, or null/undefined while unknown. */
   value: number | null | undefined;

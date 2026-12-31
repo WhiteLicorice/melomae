@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 export type StatusTone = "ok" | "warn" | "danger" | "muted";
 export type StatusShape = "dot" | "ring" | "open-dot" | "triangle" | "cross" | "slashed-ring";
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! History page and detail commands (tickets 23 and 42, Rust part).
 //!
 //! The page reads newest-first pages by cursor. A cursor is the ID

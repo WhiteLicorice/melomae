@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The Melomae headless command line.
 //!
 //! The CLI is the end-to-end restore path that agents and tests use (Stack §B). It

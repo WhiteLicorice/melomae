@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The ONNX Runtime model.
 //!
 //! The session loads `apollo.onnx` from a caller-given path. The model input

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The UI bridge logic (ticket 18): typed views, errors, settings, and workers.
 //!
 //! This module holds no Tauri type. `lib.rs` wires these functions to Tauri

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! A minimal ISO base media file reader for the audio track's edit list.
 //!
 //! Symphonia exposes the container's `elst` atom but does not apply it, and its AAC decoder does

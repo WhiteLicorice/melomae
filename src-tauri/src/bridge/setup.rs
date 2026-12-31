@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! First-run setup state, speed benchmark, and fixed links (ticket 25).
 
 use std::path::{Path, PathBuf};

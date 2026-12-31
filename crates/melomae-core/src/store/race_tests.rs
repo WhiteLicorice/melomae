@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Deterministic concurrency regressions for the store.
 //!
 //! Each test installs a SQLite busy callback on the store's own connection. The

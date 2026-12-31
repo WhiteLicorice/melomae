@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Event sink, event hub, and recovery gate (ticket 18).
 
 use std::collections::HashMap;

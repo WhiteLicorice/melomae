@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 import { HelpTip } from "../../components/HelpTip";
 import { VERDICT_META, VERDICT_ORDER } from "./triageModel";
 import { VerdictShape } from "./VerdictShape";

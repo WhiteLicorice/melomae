@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Triage: which input files can gain from restoration (SRS §4).
 //!
 //! [`triage_file`] reads one file, measures its spectral cutoff, and assigns one [`Verdict`].

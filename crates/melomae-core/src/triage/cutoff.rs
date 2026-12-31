@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Measure the spectral cutoff of decoded audio.
 //!
 //! A lossy codec removes the top band with a low-pass filter. The cutoff is the highest frequency

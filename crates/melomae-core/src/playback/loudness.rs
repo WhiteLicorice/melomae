@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Integrated EBU R128 loudness of one buffer, and the gain match for a pair (SRS section 10.4).
 
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! FLAC writing: 24-bit, at the input sample rate, with the pure-Rust `flacenc` encoder.
 //!
 //! `flacenc` supports up to 24 bits per sample (`flacenc::constant::MAX_BITS_PER_SAMPLE`), so the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Encode restored audio to FLAC, WAV, MP3, Ogg Vorbis, or Opus.
 //!
 //! [`encode`] writes one [`AudioBuffer`] to a file. It picks the writer for the output format, uses

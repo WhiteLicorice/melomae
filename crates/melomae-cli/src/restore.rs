@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The `restore` subcommand.
 //!
 //! It chains the four core stages (task 07 scope 1): decode to 44.1 kHz float audio

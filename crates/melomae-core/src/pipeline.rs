@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The job pipeline: decode, restore, encode, tags, provenance, and history (ticket 17).
 //!
 //! One worker runs the jobs one at a time. The caller owns the thread (task 18

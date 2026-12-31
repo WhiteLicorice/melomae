@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! WAV writing: IEEE float 32-bit, at the input sample rate.
 //!
 //! The file is a canonical RIFF/WAVE with a 16-byte `fmt ` chunk and one `data` chunk. The format

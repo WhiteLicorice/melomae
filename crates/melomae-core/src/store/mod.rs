@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Persistence for settings, jobs, triage results, and history.
 //!
 //! One SQLite database holds all four. The caller passes the database path, so

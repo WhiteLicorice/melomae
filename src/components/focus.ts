@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 function isDisabledControl(el: HTMLElement): boolean {
   return (
     ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) ||

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The provenance field that records how each output was made (SRS §8.5 to §8.7).
 //!
 //! [`Provenance::value`] builds the one-line value. [`stamp`] adds it to the tag set that the

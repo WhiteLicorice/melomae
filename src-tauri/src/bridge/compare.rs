@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Compare player commands (tickets 23 and 42, Rust part).
 //!
 //! The page opens a compare by a job ID or a history ID. It never sends

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! MP3 writing: 44.1 kHz constant bitrate, joint stereo for stereo and mono for mono, through the
 //! bundled LAME 4.1 C library in `mp3lame-sys`.
 //!

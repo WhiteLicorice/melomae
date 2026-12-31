@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Decode every supported input format to planar 32-bit float audio.
 //!
 //! [`decode_file`] demuxes and decodes MP3, AAC/M4A, Opus (Ogg and WebM), Vorbis, FLAC, ALAC,

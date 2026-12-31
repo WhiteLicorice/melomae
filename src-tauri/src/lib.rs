@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The Tauri app (ticket 18): commands, events, and packaging only.
 //!
 //! All logic lives in [`bridge`], a plain Rust module with no Tauri type.

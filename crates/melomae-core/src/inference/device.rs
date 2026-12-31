@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The execution device of a restore, and the CPU fallback (SRS §6.3, §6.9, task 08).
 //!
 //! The device has three values: [`Device::Auto`], [`Device::Cpu`], and [`Device::Gpu`].

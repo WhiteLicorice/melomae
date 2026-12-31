@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The cpal backend: one output stream on the default device.
 //!
 //! The stream holds silence until the session plays. User pause stays in the render core, so

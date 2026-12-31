@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The ONNX opener and the per device chunk choice (tasks 07, 08, and 17).
 //!
 //! The CLI restore command and the job pipeline call the same opener. It loads

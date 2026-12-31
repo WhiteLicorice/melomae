@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Copy every tag and picture from a source file to an output file.
 //!
 //! [`read_tags`] reads a file's tags with `lofty`, carries the standard fields in lofty's generic

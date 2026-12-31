@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The compare player core: play the decoded input and the restored output side by side.
 //!
 //! A [`Session`] holds both versions as 44.1 kHz f32 buffers. The input buffer comes from the

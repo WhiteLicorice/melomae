@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The Microsoft Visual C++ runtime check for ONNX Runtime (ticket 77).
 //!
 //! ONNX Runtime 1.31.1 needs four Microsoft Visual C++ runtime files:

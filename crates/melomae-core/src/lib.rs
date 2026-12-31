@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! The Melomae core pipeline.
 //!
 //! This crate holds decode, inference, encode, triage, tag, provenance,

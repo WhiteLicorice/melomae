@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Choose the restore chunk size from the memory available at job start.
 //!
 //! SRS §6.4 and §12.3 require that a long file does not exhaust RAM. The peak

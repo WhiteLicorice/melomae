@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Resampling to the target sample rate with rubato's high-quality sinc resampler.
 
 use std::f64::consts::PI;

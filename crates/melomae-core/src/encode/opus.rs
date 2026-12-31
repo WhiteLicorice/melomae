@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 //! Opus writing: 48 kHz, 256 kb/s VBR, in Ogg, with the libopus from `opusic-c`.
 //!
 //! The input is resampled to 48 kHz, the only rate libopus codes. The encoder writes one 20 ms
