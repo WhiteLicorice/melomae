@@ -144,22 +144,71 @@ pub struct CompareStateView {
     pub position_ms: i64,
     /// The session length, in milliseconds. It is the longer version.
     pub length_ms: i64,
-    /// The selected version.
-    pub version: CompareVersion,
-    /// Whether volume matching is on.
+    /// The selected version. Null in a blind session. The bridge
+    /// keeps the secret: no blind answer names a version.
+    pub version: Option<CompareVersion>,
+    /// Whether volume matching is on. True in a blind session.
     pub volume_matching: bool,
     /// The gain the player applies to version A, in decibels. The
     /// louder version carries the negative offset while matching is
-    /// on. Both values are zero while matching is off.
-    pub gain_a_db: f64,
-    /// The gain the player applies to version B, in decibels.
-    pub gain_b_db: f64,
+    /// on. Both values are zero while matching is off. Null in a
+    /// blind session.
+    pub gain_a_db: Option<f64>,
+    /// The gain the player applies to version B, in decibels. Null
+    /// in a blind session.
+    pub gain_b_db: Option<f64>,
     /// The integrated loudness of version A in LUFS, when measured.
+    /// Null in a blind session.
     pub loudness_a_db: Option<f64>,
     /// The integrated loudness of version B in LUFS, when measured.
+    /// Null in a blind session.
     pub loudness_b_db: Option<f64>,
     /// The output sound device state.
     pub device: CompareDeviceView,
+    /// The blind session state. Null outside a blind session.
+    pub blind: Option<CompareBlindView>,
+}
+
+/// One slot of a blind session. A and B are the two versions behind
+/// the slots. X is the slot that plays until the listener picks A
+/// or B to hear. The page never learns which version a slot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareBlindSlot {
+    /// Slot A.
+    A,
+    /// Slot B.
+    B,
+    /// The slot that plays now. One random draw per trial picks it.
+    X,
+}
+
+/// The blind session state in one answer or event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareBlindView {
+    /// The current trial. The first trial is 1.
+    pub trial: i64,
+    /// The slot that plays now.
+    pub slot: CompareBlindSlot,
+}
+
+/// The result of one blind session, from `compareBlindEnd` only.
+/// Nothing before the end tells the page any outcome or mapping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareBlindResult {
+    /// The trials answered with the slot that held the source.
+    pub correct: i64,
+    /// The trials answered. An unanswered trial does not count.
+    pub trials: i64,
+    /// The one-sided p-value, `P(X >= correct)` for `trials` trials
+    /// at one half. Null with no answered trial.
+    pub p_value: Option<f64>,
+    /// One outcome per answered trial, in order. True is correct.
+    pub outcomes: Vec<bool>,
+    /// What slot A was in this session.
+    pub a: CompareVersion,
 }
 
 /// The acknowledgement of a compare open. The load runs on its own
@@ -438,10 +487,10 @@ impl CompareState {
                 ended: false,
                 position_ms: 0,
                 length_ms: 0,
-                version: CompareVersion::A,
+                version: Some(CompareVersion::A),
                 volume_matching: self.volume_matching,
-                gain_a_db: 0.0,
-                gain_b_db: 0.0,
+                gain_a_db: Some(0.0),
+                gain_b_db: Some(0.0),
                 loudness_a_db: None,
                 loudness_b_db: None,
                 device: CompareDeviceView {
@@ -450,6 +499,7 @@ impl CompareState {
                     channels: None,
                     sample_format: None,
                 },
+                blind: None,
             }),
             ComparePhase::Ready => {
                 let revision = i64::try_from(self.take_seq()).unwrap_or(i64::MAX);
@@ -504,7 +554,7 @@ pub(crate) type StateKey = (
     bool,
     bool,
     i64,
-    CompareVersion,
+    Option<CompareVersion>,
     bool,
     CompareDeviceState,
     Option<u32>,
@@ -834,6 +884,10 @@ fn no_session() -> CommandError {
     CommandError::new(ErrorCode::CompareNoSession, "no compare session is open")
 }
 
+fn not_blind() -> CommandError {
+    CommandError::new(ErrorCode::CompareNotBlind, "no blind session is running")
+}
+
 /// Frames to milliseconds on the 44.1 kHz timeline.
 fn frames_to_ms(frames: u64) -> i64 {
     let ms = (u128::from(frames) * 1000) / u128::from(TARGET_SAMPLE_RATE);
@@ -921,10 +975,10 @@ fn state_view(
         ended: state.ended,
         position_ms: frames_to_ms(state.position_frames),
         length_ms: frames_to_ms(state.length_frames),
-        version: state.active_version.into(),
+        version: Some(state.active_version.into()),
         volume_matching: state.volume_matching,
-        gain_a_db,
-        gain_b_db,
+        gain_a_db: Some(gain_a_db),
+        gain_b_db: Some(gain_b_db),
         loudness_a_db: state.loudness_a_db,
         loudness_b_db: state.loudness_b_db,
         device: CompareDeviceView {
@@ -933,6 +987,7 @@ fn state_view(
             channels,
             sample_format,
         },
+        blind: None,
     }
 }
 
@@ -1638,6 +1693,37 @@ impl BridgeService {
         })
     }
 
+    /// Start a blind listening session on the ready compare. The
+    /// slot starts at X. The position and the play state stay.
+    pub fn compare_blind_start(&self) -> Result<CompareStateView, CommandError> {
+        // Contract stub. The behavior lands in the next commit of
+        // this lane. A ready session exists, but no blind session
+        // runs yet.
+        self.compare.wait_ready()?;
+        Err(not_blind())
+    }
+
+    /// Play one blind slot at the current position.
+    pub fn compare_blind_select(
+        &self,
+        _slot: CompareBlindSlot,
+    ) -> Result<CompareStateView, CommandError> {
+        Err(not_blind())
+    }
+
+    /// Answer the current blind trial with slot A or slot B.
+    pub fn compare_blind_answer(
+        &self,
+        _slot: CompareBlindSlot,
+    ) -> Result<CompareStateView, CommandError> {
+        Err(not_blind())
+    }
+
+    /// End the blind session and read its result.
+    pub fn compare_blind_end(&self) -> Result<CompareBlindResult, CommandError> {
+        Err(not_blind())
+    }
+
     /// Install a device seam for tests.
     #[cfg(test)]
     pub fn set_compare_attach_seam(&self, seam: Option<CompareAttachSeam>) {
@@ -1981,7 +2067,7 @@ mod tests {
             ]
         );
         assert!(!state.playing);
-        assert_eq!(state.version, CompareVersion::A);
+        assert_eq!(state.version, Some(CompareVersion::A));
         assert!(state.volume_matching);
         assert!(
             (1900..=2100).contains(&state.length_ms),
@@ -1991,8 +2077,8 @@ mod tests {
         assert_eq!(state.position_ms, 0);
         assert_eq!(state.device.state, CompareDeviceState::Ready);
         assert_eq!(state.device.sample_rate_hz, Some(44_100));
-        assert_eq!(state.gain_a_db, 0.0);
-        assert_eq!(state.gain_b_db, 0.0);
+        assert_eq!(state.gain_a_db, Some(0.0));
+        assert_eq!(state.gain_b_db, Some(0.0));
         service.close_compare().expect("close");
     }
 
@@ -2314,7 +2400,7 @@ mod tests {
         let switched = service
             .compare_select_version(CompareVersion::B)
             .expect("select B");
-        assert_eq!(switched.version, CompareVersion::B);
+        assert_eq!(switched.version, Some(CompareVersion::B));
         assert!((480..=520).contains(&switched.position_ms));
         service.close_compare().expect("close");
     }
@@ -2340,18 +2426,18 @@ mod tests {
         let loud_b = state.loudness_b_db.expect("loudness of B");
         assert!(loud_a > loud_b + 5.0, "loudness {loud_a} vs {loud_b}");
         assert!(
-            (state.gain_a_db + 12.04).abs() < 1.5,
-            "gain A {}",
+            (state.gain_a_db.expect("gain A") + 12.04).abs() < 1.5,
+            "gain A {:?}",
             state.gain_a_db
         );
-        assert_eq!(state.gain_b_db, 0.0);
+        assert_eq!(state.gain_b_db, Some(0.0));
 
         let off = service
             .compare_set_volume_matching(false)
             .expect("matching off");
         assert!(!off.volume_matching);
-        assert_eq!(off.gain_a_db, 0.0);
-        assert_eq!(off.gain_b_db, 0.0);
+        assert_eq!(off.gain_a_db, Some(0.0));
+        assert_eq!(off.gain_b_db, Some(0.0));
 
         let second = test_service(&work);
         assert!(!second.get_settings().expect("settings").volume_matching);
