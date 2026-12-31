@@ -66,6 +66,31 @@ pub enum ErrorCode {
     NoNvidiaGpu,
     /// An unexpected failure with no narrower code.
     Internal,
+    /// The input file of a compare is missing.
+    CompareInputMissing,
+    /// The input file changed since the restore the compare belongs to.
+    CompareInputChanged,
+    /// The output file of a compare is missing.
+    CompareOutputMissing,
+    /// The output file changed since the restore the compare belongs to.
+    CompareOutputChanged,
+    /// The compare pair is too long for the memory budget. The message
+    /// names the longest compare this machine holds.
+    CompareTooLong,
+    /// One file of a compare pair cannot be decoded.
+    CompareDecodeFailed,
+    /// The job only encoded the file. It holds no restored version.
+    CompareEncodeOnly,
+    /// The job of a compare has not finished.
+    CompareNotFinished,
+    /// The history row of a compare holds no restored version.
+    CompareNotRestored,
+    /// No output sound device is available for the compare player.
+    CompareNoDevice,
+    /// No compare session is open.
+    CompareNoSession,
+    /// No history row has the requested ID.
+    HistoryNotFound,
 }
 
 fn message_for(code: ErrorCode) -> &'static str {
@@ -149,6 +174,38 @@ fn message_for(code: ErrorCode) -> &'static str {
             "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file."
         }
         ErrorCode::Internal => "Something went wrong in Melomae. Try again.",
+        ErrorCode::CompareInputMissing => {
+            "The source file of that restore is gone. Melomae cannot play a compare without it."
+        }
+        ErrorCode::CompareInputChanged => {
+            "The source file changed since that restore. Melomae cannot compare against a different file."
+        }
+        ErrorCode::CompareOutputMissing => {
+            "The restored file of that restore is gone. Run the restore again to compare."
+        }
+        ErrorCode::CompareOutputChanged => {
+            "The restored file changed since that restore. Run the restore again to compare."
+        }
+        ErrorCode::CompareTooLong => "That recording is too long to compare here.",
+        ErrorCode::CompareDecodeFailed => {
+            "Melomae cannot read one of those files. Open the file in another player to check it."
+        }
+        ErrorCode::CompareEncodeOnly => {
+            "That job only converted the file. It has no restored version to compare."
+        }
+        ErrorCode::CompareNotFinished => {
+            "That restore has not finished. A compare is possible after it finishes."
+        }
+        ErrorCode::CompareNotRestored => {
+            "That restore did not finish. There is no restored version to compare."
+        }
+        ErrorCode::CompareNoDevice => {
+            "No output sound device is available. Connect a speaker or headphones and try again."
+        }
+        ErrorCode::CompareNoSession => "No compare is open. Open a compare first.",
+        ErrorCode::HistoryNotFound => {
+            "Melomae cannot find that history row. Refresh the history and try again."
+        }
     }
 }
 

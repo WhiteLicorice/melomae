@@ -5,7 +5,9 @@
 //! without a Tauri runtime.
 
 pub mod batch;
+pub mod compare;
 pub mod cuda;
+pub mod history;
 pub mod hub;
 pub mod scan;
 pub mod settings;
@@ -13,6 +15,11 @@ pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
+pub use self::compare::{
+    CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage,
+    CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
+};
+pub use self::history::{CompareUnavailableReason, HistoryListView, HistoryRowView};
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};
 pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
@@ -416,6 +423,7 @@ pub struct BridgeService {
     reveal_opener: Mutex<Arc<RevealOpener>>,
     benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
     link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
+    compare: Arc<compare::CompareShared>,
     #[cfg(test)]
     notice_root_for_test: Mutex<Option<PathBuf>>,
     run_claim: Mutex<Option<(i64, ClaimKind)>>,
@@ -498,6 +506,7 @@ impl BridgeService {
             reveal_opener: Mutex::new(default_reveal_opener()),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
+            compare: Arc::new(compare::CompareShared::new()),
             #[cfg(test)]
             notice_root_for_test: Mutex::new(None),
             run_claim: Mutex::new(None),
