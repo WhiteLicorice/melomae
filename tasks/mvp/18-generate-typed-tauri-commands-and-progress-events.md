@@ -7,7 +7,7 @@
 **Stack:** §A, §B
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** Done on lane/commands. Tauri-specta 2.0.0-rc.30 generates `src/bindings.ts` with 22 commands and Channel progress. The fix round made every command async, gated recovery before the next batch after a panic, typed every view word as an enum, put the run kind on each envelope, listed every running kind, and set `default-run` so `tauri build` finds the main binary. Gates ran in parts in slots. Full `pnpm verify` did not run.
+**Outcome:** Done on lane/commands. Tauri-specta 2.0.0-rc.30 generates `src/bindings.ts` with 22 commands and Channel progress. The fix round made every command async, gated recovery before the next batch after a panic, typed every view word as an enum, put the run kind on each envelope, listed every running kind, and set `default-run` so `tauri build` finds the main binary. Gates ran in parts in slots. Full `pnpm verify` did not run. Fix round 4 closed review R56 faults A, B, C, E, and F in Rust. It also closed fault H. A waiting job now ends cancelled at once in the store, the event, and the batch count. The deferred page items and the CSP run proof stay open for the merged page. This ticket stays open for that reason.
 
 ## Goal
 

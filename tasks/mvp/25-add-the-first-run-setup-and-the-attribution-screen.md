@@ -7,7 +7,7 @@
 **Stack:** §A
 **Assigned to:** Agent
 **Started:** 2026-12-31 07:25
-**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR.
+**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR. Fix round 4 closed review R56 faults B in part, D, E, and G. A CPU panic in the speed test now keeps the GPU figure. The GPU estimate times full windows. The heavy-slot proof reads a speed test wall of 22.1 s. The GPU estimate reads 1.1 minutes against a real 4 minute GPU restore wall of 65.6 s.
 
 ## Goal
 
