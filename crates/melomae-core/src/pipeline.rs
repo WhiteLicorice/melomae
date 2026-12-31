@@ -1088,6 +1088,7 @@ fn finish_and_sweep_temp(
 /// because a cancel claim ended the queued job and emitted its event.
 /// The loop then returns the cancelled outcome for the count and emits
 /// nothing more, as in `finish_cancelled`.
+#[allow(clippy::too_many_arguments)]
 fn finish_failed(
     store: &Store,
     spec: &JobSpec,
