@@ -269,8 +269,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # The walk cuts the licensed fixture wav. It stands in
-      # Git LFS. Fetch it like the build job does.
+      # The walk copies the licensed parity fixture wav. It
+      # stands in Git LFS. Fetch it like the build job does.
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
 

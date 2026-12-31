@@ -7,15 +7,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { remote } from "webdriverio";
 
 // The Linux package walk (ticket 28). This script drives one
 // packaged Melomae binary (the .deb install or the AppImage) through
 // the first-run flow, one CPU restore from the page, the decoded
 // output file, the notices on the About screen, and Compare. The
-// restore input is the licensed parity wav with its top end cut
-// in the recording. The walk proves on the decoded output
+// restore input is the licensed parity wav. Its recorded top end
+// stands near 5 kHz. The walk proves on the decoded output
 // that sound comes back and that the high band holds more energy
 // than in the input. The runner has no sound device, so the
 // honest Compare state is the no device state. The script records
@@ -44,7 +44,7 @@ const SHOT_DIR = join(WORK_DIR, "shots");
 const REPORT_FILE = join(WORK_DIR, "linux-packages-measurements.json");
 const INPUT_DIR = join(WORK_DIR, "input");
 const OUTPUT_DIR = join(WORK_DIR, "output");
-const FIXTURE = join(INPUT_DIR, "ori_cut.wav");
+const FIXTURE = join(INPUT_DIR, "input_wav.wav");
 const FIXTURE_SAMPLES = 44100 * 6;
 const FFMPEG_BIN = process.env.E2E_FFMPEG ?? "";
 
@@ -64,26 +64,16 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-// The restore input. The source is tools/parity/input_wav.wav
-// from the JusperLee/Apollo repository. The repository license
-// is CC BY-SA 4.0. The same license note stands for the
-// sibling file in fixtures/README.md. The recorded top end
-// stands cut at about 5 kHz. Energy above 6 kHz measures
-// 2.6e-8 of the total. The walk holds the app to restoring
-// sound above the cut. Local measurement with the command
-// line restore on this engine: the input reads RMS 4101. The
-// restored output reads RMS 4357 and a high share of 0.0465.
-// It differs from the input in 99.9% of samples. The stock
-// golden in tools/parity/golden.wav reads the same 4.7%
-// high share. MEASURED AND REJECTED: cuts of
-// fixtures/ori_wav.wav at 3.5 kHz biquad, 4 kHz, 5 kHz, and
-// 8 kHz brickwall. Apollo ran on each one. No cut made it
-// synthesize energy above the cut. The output high share
-// stayed at the input level each time. Workflow runs 13 and
-// 14 proved the 3.5 kHz and 4 kHz cases on the packaged app.
-// The limits in runRestore keep a wide margin under the
-// measured numbers. No output hash is pinned.
-function makeCutFixture() {
+// The restore input. Its source is JusperLee/Apollo, first
+// commit d72b12c on 2024-09-07, still present at e84bcac. The
+// license is CC BY-SA 4.0, as part of the Apollo repository.
+// Separate rights in the recording were not confirmed. The
+// license lines stand in models/README.md under the parity
+// input. The recorded top end stands cut at about 5 kHz from
+// the source asserts. Cuts of fixtures/ori_wav.wav at four
+// cutoffs were measured and rejected. Apollo ran on each cut
+// and synthesized nothing above it.
+function copyFixture() {
   if (!FFMPEG_BIN) {
     throw new Error("E2E_FFMPEG is required for this walk");
   }
@@ -94,6 +84,27 @@ function makeCutFixture() {
     throw new Error(`fixture source not found: ${source}. Run git lfs pull`);
   }
   copyFileSync(source, FIXTURE);
+}
+
+function decodePcm(file, rawName) {
+  const rawPath = join(WORK_DIR, rawName);
+  const decoded = spawnSync(
+    FFMPEG_BIN,
+    [
+      "-v", "error", "-y", "-i", file,
+      "-ar", "44100", "-f", "s16le", rawPath,
+    ],
+    { encoding: "utf8" },
+  );
+  if (decoded.status !== 0) {
+    throw new Error(`ffmpeg could not decode ${file}: ${decoded.stderr}`);
+  }
+  const buffer = readFileSync(rawPath);
+  const samples = new Int16Array(buffer.length / 2);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = buffer.readInt16LE(i * 2);
+  }
+  return samples;
 }
 
 function decodePcmMono(file, rawName) {
@@ -190,6 +201,41 @@ function measurePcm(samples) {
     rms: Math.sqrt(sum / Math.max(1, samples.length)),
     highShare: total > 0 ? high / total : 0,
   };
+}
+
+// The golden compare. Both sample sets are interleaved
+// stereo s16. The distance reads in float units. The app
+// restores in one 10 s chunk. The golden used 6 s chunks
+// with 1 s overlap on an 18 s tiled input. The settings
+// differ at the five second boundary. The measured correct
+// distance over the first five seconds reads max 0.00036
+// and RMSE 0.000021. An input copy reads RMSE 0.0395.
+// White noise and a pure tone read RMSE 0.20. A shifted
+// output reads RMSE 0.0467. The limits sit between the
+// correct case and every bad case with a wide margin on
+// both sides. No output hash is pinned. Runtime code paths
+// differ across processors. The last bits may differ.
+export const GOLDEN_LIMITS = { maxAbs: 0.002, rmse: 0.0002 };
+export const GOLDEN_COMPARE_FRAMES = 44100 * 5;
+
+export function comparePcm(actual, expected, frames) {
+  const count = frames * 2;
+  let maxAbs = 0;
+  let sumSq = 0;
+  for (let i = 0; i < count; i++) {
+    const diff = (actual[i] - expected[i]) / 32768;
+    const abs = Math.abs(diff);
+    if (abs > maxAbs) maxAbs = abs;
+    sumSq += diff * diff;
+  }
+  return { maxAbs, rmse: Math.sqrt(sumSq / count) };
+}
+
+export function goldenComparePasses(result) {
+  return (
+    result.maxAbs <= GOLDEN_LIMITS.maxAbs &&
+    result.rmse <= GOLDEN_LIMITS.rmse
+  );
 }
 
 async function waitForDriver(timeoutMs = 30000) {
@@ -455,7 +501,7 @@ async function runRestore() {
       const baseName = titlePath.split(/[\\/]/).pop() ?? "";
       const checkbox = row.querySelector('input[type="checkbox"]');
       if (!checkbox || checkbox.disabled) continue;
-      const shouldCheck = baseName === "ori_cut.wav";
+      const shouldCheck = baseName === "input_wav.wav";
       if (checkbox.checked !== shouldCheck) checkbox.click();
     }
   });
@@ -475,7 +521,7 @@ async function runRestore() {
   while (Date.now() < deadline) {
     const result = await invoke("list_jobs");
     const jobs = result.ok ? result.value : [];
-    job = jobs.find((entry) => entry.inputPath?.endsWith("ori_cut.wav")) ?? null;
+    job = jobs.find((entry) => entry.inputPath?.endsWith("input_wav.wav")) ?? null;
     if (job?.state === "done" && job.outputPath && existsSync(job.outputPath)) {
       break;
     }
@@ -571,6 +617,37 @@ async function runRestore() {
   if (outputMeasure.highShare < highLimit) {
     throw new Error(
       `Output high share ${outputMeasure.highShare} is under the limit ${highLimit}`,
+    );
+  }
+  // Compare every channel of the decoded output with the
+  // first five seconds of the stock golden. Noise, a tone,
+  // a copy of the input, and a shifted output all miss the
+  // limits by a wide margin. See comparePcm.
+  const goldenPath = process.env.E2E_GOLDEN_WAV
+    ? resolve(process.env.E2E_GOLDEN_WAV)
+    : join(repoRoot, "tools", "parity", "golden.wav");
+  const goldenSamples = decodePcm(goldenPath, "golden.raw");
+  const outputInterleaved = decodePcm(job.outputPath, "output-stereo.raw");
+  if (goldenSamples.length < GOLDEN_COMPARE_FRAMES * 2) {
+    throw new Error("Golden file holds too few samples for the compare");
+  }
+  if (outputInterleaved.length !== FIXTURE_SAMPLES * 2) {
+    throw new Error(
+      `Decoded stereo output holds ${outputInterleaved.length} samples, expected ${FIXTURE_SAMPLES * 2}`,
+    );
+  }
+  const goldenCompare = comparePcm(
+    outputInterleaved,
+    goldenSamples,
+    GOLDEN_COMPARE_FRAMES,
+  );
+  measurements.steps.restore.goldenCompare = {
+    frames: GOLDEN_COMPARE_FRAMES,
+    ...goldenCompare,
+  };
+  if (!goldenComparePasses(goldenCompare)) {
+    throw new Error(
+      `Output differs from the golden: max ${goldenCompare.maxAbs} rmse ${goldenCompare.rmse}`,
     );
   }
   await shot("04-queue-done");
@@ -669,7 +746,7 @@ async function main() {
   mkdirSync(INPUT_DIR, { recursive: true });
   mkdirSync(OUTPUT_DIR, { recursive: true });
   mkdirSync(SHOT_DIR, { recursive: true });
-  makeCutFixture();
+  copyFixture();
 
   driver = spawnDriver();
   driver.stderr.on("data", (chunk) => {
@@ -712,7 +789,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
