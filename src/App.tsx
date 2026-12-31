@@ -110,10 +110,12 @@ function AppContent() {
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
           ) : null}
-          <ListErrorAlert
-            error={jobsError}
-            onRetry={() => void refreshJobs().catch(() => {})}
-          />
+          {route !== "queue" ? (
+            <ListErrorAlert
+              error={jobsError}
+              onRetry={() => void refreshJobs().catch(() => {})}
+            />
+          ) : null}
           {selectScreen(route)}
         </>
       )}

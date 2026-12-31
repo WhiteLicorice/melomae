@@ -518,6 +518,59 @@ describe("App", () => {
     });
   });
 
+  it("shows jobsError once on Queue and triageError once on Restore (R58 F1)", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read the queue. Try again.",
+          detail: "jobs db locked",
+        });
+      }
+      if (command === "list_triage_items") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read the scanned files. Try again.",
+          detail: "triage db locked",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+
+    const restoreAlerts = await screen.findAllByRole("alert");
+    expect(
+      restoreAlerts.filter((el) =>
+        el.textContent?.includes("Melomae could not read the queue. Try again."),
+      ),
+    ).toHaveLength(1);
+    expect(
+      restoreAlerts.filter((el) =>
+        el.textContent?.includes(
+          "Melomae could not read the scanned files. Try again.",
+        ),
+      ),
+    ).toHaveLength(1);
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Queue" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Queue" }),
+    ).toBeInTheDocument();
+
+    const queueAlerts = await screen.findAllByRole("alert");
+    expect(
+      queueAlerts.filter((el) =>
+        el.textContent?.includes("Melomae could not read the queue. Try again."),
+      ),
+    ).toHaveLength(1);
+  });
+
   it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {
     const stateWithInvalidKey = {
       ...readyState,
