@@ -1475,9 +1475,14 @@ impl BridgeService {
 
     /// Turn volume matching on or off. The value persists through
     /// the setting of ticket 19 and applies to the open session.
+    /// With no ready session the command returns
+    /// `compare_no_session` and writes nothing.
     pub fn compare_set_volume_matching(&self, on: bool) -> Result<CompareStateView, CommandError> {
-        if self.get_compare_state().is_none() {
-            return Err(no_session());
+        {
+            let state = self.compare.lock_state();
+            if state.phase != ComparePhase::Ready || state.session.is_none() {
+                return Err(no_session());
+            }
         }
         let patch = SettingsPatch {
             output_folder: None,
@@ -2702,6 +2707,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn compare_volume_matching_during_a_load_writes_nothing() {
+        let work = TestWorkspace::new("volume-during-load");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let gate = LoadGate::new();
+        let seam_gate = gate.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                seam_gate.wait();
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let before = service.get_settings().expect("settings").volume_matching;
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("the load starts");
+        wait_until("the load entered the seam", || {
+            gate.entered.load(Ordering::Relaxed)
+        });
+        let error = service
+            .compare_set_volume_matching(!before)
+            .expect_err("no ready session during a load");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        assert_eq!(
+            service.get_settings().expect("settings").volume_matching,
+            before,
+            "the setting stays unwritten"
+        );
+        gate.release();
+        wait_for_state(&sink, ack.session_id);
+        let applied = service
+            .compare_set_volume_matching(!before)
+            .expect("a ready session accepts the switch");
+        assert_eq!(applied.volume_matching, !before);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_volume_matching_during_a_reconnect_open_writes_nothing() {
+        let work = TestWorkspace::new("volume-during-open");
+        let service = test_service(&work);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect {
+                    seam_entered.store(true, Ordering::Relaxed);
+                    while !seam_release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        wait_until("the reconnect open entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+        let before = service.get_settings().expect("settings").volume_matching;
+        let (volume_tx, volume_rx) = std::sync::mpsc::channel();
+        let volume_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = volume_tx.send(volume_service.compare_set_volume_matching(!before));
+        });
+        let first = volume_rx.recv_timeout(Duration::from_secs(2));
+        let prompt = first.is_ok();
+        release.store(true, Ordering::Relaxed);
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends");
+        played.expect("play completes after the open");
+        assert!(prompt, "the volume command answered during the open");
+        let outcome = first
+            .ok()
+            .or_else(|| volume_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .expect("volume ends");
+        let error = outcome.expect_err("no ready session during a device open");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        assert_eq!(
+            service.get_settings().expect("settings").volume_matching,
+            before,
+            "the setting stays unwritten"
+        );
+        service.close_compare().expect("close");
     }
 
     #[test]
