@@ -337,6 +337,7 @@ async function run() {
     measurements.checks.deletedOnRestore = await browser.execute(() => ({
       alert: document.querySelector("[role='alert']")?.textContent?.trim(),
       hasChooseButton: true,
+      hasDetails: document.querySelector(".error-banner details") !== null,
     }));
     await captureSet(browser, nativePort, "OP-restore-missing", measurements);
 
@@ -391,7 +392,14 @@ async function run() {
     if (afterFileVal !== goodDir) {
       throw new Error(`Expected field to keep ${goodDir} after file error, got ${afterFileVal}`);
     }
+    const fileDetails = await browser.execute(() =>
+      document.querySelector("#error-output-folder details") !== null,
+    );
+    if (fileDetails) {
+      throw new Error("Expected no Details disclosure on Settings file-as-folder error");
+    }
     measurements.checks.fileAsFolder = await browser.$("#error-output-folder [role='alert']").getText();
+    measurements.checks.fileAsFolderHasDetails = fileDetails;
     await captureSet(browser, nativePort, "OP-settings-file-error", measurements);
 
     // Scenario 3: folder without write permission via icacls.
@@ -419,7 +427,14 @@ async function run() {
     if (afterDenyVal !== goodDir) {
       throw new Error(`Expected field to keep ${goodDir} after deny error, got ${afterDenyVal}`);
     }
+    const noWriteDetails = await browser.execute(() =>
+      document.querySelector("#error-output-folder details") !== null,
+    );
+    if (noWriteDetails) {
+      throw new Error("Expected no Details disclosure on Settings no-write error");
+    }
     measurements.checks.noWriteAccess = await browser.$("#error-output-folder [role='alert']").getText();
+    measurements.checks.noWriteHasDetails = noWriteDetails;
     await captureSet(browser, nativePort, "OP-settings-nowrite", measurements);
 
     // Verify no probe file left in goodDir.

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -998,7 +999,51 @@ async function run() {
     await browser.saveScreenshot(join(SHOT_DIR, "queue-continue-light-800x600.png"));
     await browser.setWindowSize(1100, 720);
     await sleep(100);
-    await continueBtn.click();
+    // Refuse resume once when the waiting job's output root is missing, then restore and click Try again.
+    const crashOutDirAside = `${crashOutDir}-aside`;
+    if (existsSync(crashOutDirAside)) rmSync(crashOutDirAside, { recursive: true, force: true });
+    renameSync(crashOutDir, crashOutDirAside);
+    try {
+      await continueBtn.click();
+      await browser.waitUntil(
+        async () => {
+          const text = await browser.execute(() =>
+            [...document.querySelectorAll("[role='alert']")]
+              .map((el) => el.textContent?.trim() ?? "")
+              .join(" | "),
+          );
+          return text.includes(crashOutDir) && text.includes("does not exist");
+        },
+        { timeout: 10000, timeoutMsg: "Refused resume did not show missing output folder error" },
+      );
+      const refusedResumeCheck = await browser.execute(() => {
+        const banner = document.querySelector(".error-banner");
+        const alertText = banner?.querySelector("[role='alert']")?.textContent?.trim() ?? "";
+        const hasDetails = banner?.querySelector("details") !== null;
+        const buttons = [...(banner?.querySelectorAll("button") ?? [])].map((b) =>
+          b.textContent?.trim(),
+        );
+        return { alertText, hasDetails, buttons };
+      });
+      if (refusedResumeCheck.hasDetails) {
+        throw new Error(`Expected no Details disclosure on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
+      }
+      if (!refusedResumeCheck.buttons.includes("Try again")) {
+        throw new Error(`Expected Try again button on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
+      }
+      if (refusedResumeCheck.buttons.includes("Choose folder")) {
+        throw new Error(`Did not expect Choose folder button on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
+      }
+      await browser.saveScreenshot(join(SHOT_DIR, "queue-resume-refused-light-1100x720.png"));
+      measurements.refusedResumeCheck = refusedResumeCheck;
+    } finally {
+      if (existsSync(crashOutDirAside) && !existsSync(crashOutDir)) {
+        renameSync(crashOutDirAside, crashOutDir);
+      }
+    }
+    const retryResumeBtn = await browser.$("//button[normalize-space(.)='Try again']");
+    await retryResumeBtn.waitForClickable({ timeout: 5000 });
+    await retryResumeBtn.click();
     await browser.waitUntil(
       async () => {
         const jobs = await browser.execute(async () =>

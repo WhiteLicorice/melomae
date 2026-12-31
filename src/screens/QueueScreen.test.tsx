@@ -2182,4 +2182,71 @@ describe("QueueScreen", () => {
     });
     expect(listJobsCalls()).toBe(baseline + 3);
   });
+
+  it("shows folder refusal message with Try again and no Details or Choose folder on refused resume and retry", async () => {
+    const resumeMsg =
+      "The output folder D:\\OldOut does not exist. Create the folder, or pick an existing folder.";
+    const retryMsg =
+      "Melomae cannot write in the output folder D:\\LockedOut. Pick a folder Melomae can write to, or fix the folder permissions.";
+    let resumeCalls = 0;
+    let retryCalls = 0;
+    const jobsRef = setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\waiting.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\failed.mp3", state: "failed", error: "decode error" }),
+      ],
+      resumeBatch: async () => {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          throw { code: "output_folder_invalid", message: resumeMsg, detail: "" };
+        }
+        return { attemptId: 10 };
+      },
+      retryJob: async (jobId) => {
+        retryCalls += 1;
+        if (retryCalls === 1) {
+          throw { code: "output_folder_unusable", message: retryMsg, detail: "" };
+        }
+        jobsRef.current = jobsRef.current.map((j) =>
+          j.id === jobId ? { ...j, state: "queued", error: null } : j,
+        );
+        return { attemptId: 11, oldJobId: jobId };
+      },
+    });
+
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(continueBtn);
+
+    await waitFor(() => {
+      const banner = document.querySelector(".error-banner");
+      expect(banner?.querySelector("[role='alert']")).toHaveTextContent(resumeMsg);
+    });
+    let banner = document.querySelector(".error-banner") as HTMLElement;
+    expect(banner.querySelector("details")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Choose folder" })).not.toBeInTheDocument();
+
+    fireEvent.click(banner.querySelector("button") as HTMLButtonElement);
+    await waitFor(() => expect(resumeCalls).toBe(2));
+    expect(document.querySelector(".error-banner")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      const nextBanner = document.querySelector(".error-banner");
+      expect(nextBanner?.querySelector("[role='alert']")).toHaveTextContent(retryMsg);
+    });
+    banner = document.querySelector(".error-banner") as HTMLElement;
+    expect(banner.querySelector("details")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Choose folder" })).not.toBeInTheDocument();
+    expect(banner.querySelector("button")).toHaveTextContent("Try again");
+
+    fireEvent.click(banner.querySelector("button") as HTMLButtonElement);
+    await waitFor(() => expect(retryCalls).toBe(2));
+    expect(document.querySelector(".error-banner")).toBeNull();
+  });
 });

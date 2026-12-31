@@ -63,6 +63,9 @@ export function QueueScreen() {
   const [filter, setFilter] = useState<QueueBucket | null>(null);
   const [confirmCancelAll, setConfirmCancelAll] = useState(false);
   const [bannerError, setBannerError] = useState<CommandError | null>(null);
+  const [bannerRetry, setBannerRetry] = useState<
+    { kind: "resume" } | { kind: "retry"; jobId: number } | null
+  >(null);
   const [locationErrors, setLocationErrors] = useState<Record<number, LocationErrorView>>({});
   const [announcement, setAnnouncement] = useState("");
   const [stalledJobIds, setStalledJobIds] = useState<Set<number>>(() => new Set());
@@ -590,6 +593,7 @@ export function QueueScreen() {
       setJobBusy(jobId, true);
       setJobCancelling(jobId, true);
       setBannerError(null);
+      setBannerRetry(null);
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
         currentIdx >= 0
@@ -604,6 +608,7 @@ export function QueueScreen() {
         pendingFocusJobRef.current = null;
         pendingFallbackJobRef.current = null;
         setJobCancelling(jobId, false);
+        setBannerRetry(null);
         setBannerError(toCommandError(caught, "Could not cancel this job."));
       } finally {
         setJobBusy(jobId, false);
@@ -620,6 +625,7 @@ export function QueueScreen() {
     cancellingAllRef.current = true;
     setCancellingAll(true);
     setBannerError(null);
+    setBannerRetry(null);
     const activeIds = activeItems.map((item) => item.id);
     for (const id of activeIds) {
       setJobCancelling(id, true);
@@ -631,6 +637,7 @@ export function QueueScreen() {
       for (const id of activeIds) {
         setJobCancelling(id, false);
       }
+      setBannerRetry(null);
       setBannerError(toCommandError(caught, "Could not cancel all jobs."));
     } finally {
       cancellingAllRef.current = false;
@@ -645,6 +652,7 @@ export function QueueScreen() {
       }
       setJobBusy(jobId, true);
       setBannerError(null);
+      setBannerRetry(null);
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
         currentIdx >= 0
@@ -659,6 +667,7 @@ export function QueueScreen() {
         pendingFocusJobRef.current = null;
         pendingFallbackJobRef.current = null;
         setBannerError(toCommandError(caught, "Could not retry this job."));
+        setBannerRetry({ kind: "retry", jobId });
       } finally {
         setJobBusy(jobId, false);
       }
@@ -673,6 +682,7 @@ export function QueueScreen() {
     continuePendingRef.current = true;
     setContinuePending(true);
     setBannerError(null);
+    setBannerRetry(null);
     try {
       const ack = await resumeBatch();
       continueAttemptIdRef.current = ack.attemptId;
@@ -684,6 +694,7 @@ export function QueueScreen() {
       pendingContinueFocusRef.current = false;
       setContinueStarted(false);
       setBannerError(toCommandError(caught, "Could not continue the batch."));
+      setBannerRetry({ kind: "resume" });
     } finally {
       continuePendingRef.current = false;
       setContinuePending(false);
@@ -692,6 +703,7 @@ export function QueueScreen() {
 
   const handleReconnect = useCallback(async () => {
     setBannerError(null);
+    setBannerRetry(null);
     try {
       await reattachBatch();
       const now = Date.now();
@@ -700,6 +712,7 @@ export function QueueScreen() {
       }
       setStalledJobIds(new Set());
     } catch (caught: unknown) {
+      setBannerRetry(null);
       setBannerError(toCommandError(caught, "Could not reconnect to the batch."));
     }
   }, [activeIds, reattachBatch]);
@@ -821,7 +834,19 @@ export function QueueScreen() {
         {announcement}
       </div>
 
-      {bannerError ? <ErrorAlert error={bannerError} /> : null}
+      {bannerError ? (
+        <ErrorAlert
+          error={bannerError}
+          onRetry={
+            bannerRetry?.kind === "resume"
+              ? () => void handleContinue()
+              : bannerRetry?.kind === "retry"
+                ? () => void handleRetry(bannerRetry.jobId)
+                : undefined
+          }
+          retryLabel="Try again"
+        />
+      ) : null}
       <ListErrorAlert
         error={jobsError}
         onRetry={() => void refreshJobs().catch(() => {})}
