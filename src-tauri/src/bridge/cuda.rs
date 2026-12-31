@@ -283,7 +283,7 @@ impl BridgeService {
                     format!("cuda download attempt {} is running", running.attempt_id),
                 ));
             }
-            let consent = self.store_retry(consent_from_store)?;
+            let consent = self.store_read_retry(consent_from_store)?;
             if consent != CudaConsent::Accepted {
                 let word = match consent {
                     CudaConsent::NotAsked => "not_asked",

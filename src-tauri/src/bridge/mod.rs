@@ -909,7 +909,7 @@ impl BridgeService {
     /// only the next batch.
     pub fn batch_runtime_path(&self) -> PathBuf {
         let accepted = matches!(
-            self.store_retry(melomae_core::cuda_download::consent_from_store),
+            self.store_read_retry(melomae_core::cuda_download::consent_from_store),
             Ok(melomae_core::cuda_download::CudaConsent::Accepted)
         );
         let cuda_dir = if accepted {

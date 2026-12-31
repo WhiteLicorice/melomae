@@ -963,7 +963,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                 format!("input file missing: {}", display_path(&path)),
             ),
             format!(
-                "Melomae cannot find the original file \"{}\".",
+                "Melomae cannot find the original file \"{}\". Put the file back, then try again.",
                 file_name_of(&path)
             ),
         ),
@@ -973,7 +973,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                 format!("output file missing: {}", display_path(&path)),
             ),
             format!(
-                "Melomae cannot find the restored file \"{}\".",
+                "Melomae cannot find the restored file \"{}\". Run the restore again to compare.",
                 file_name_of(&path)
             ),
         ),
@@ -1032,7 +1032,7 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                     format!("decode failed for {}: {reason}", display_path(&path)),
                 ),
                 format!(
-                    "Melomae cannot read the {side} file \"{}\".",
+                    "Melomae cannot read the {side} file \"{}\". Open the file in another player to check it.",
                     file_name_of(&path)
                 ),
             )
@@ -1058,7 +1058,7 @@ fn block_error(block: AvailabilityBlock, input_path: &Path, output_path: &Path) 
                 format!("input file missing: {}", display_path(input_path)),
             ),
             format!(
-                "Melomae cannot find the original file \"{}\".",
+                "Melomae cannot find the original file \"{}\". Put the file back, then try again.",
                 file_name_of(input_path)
             ),
         ),
@@ -1068,7 +1068,7 @@ fn block_error(block: AvailabilityBlock, input_path: &Path, output_path: &Path) 
                 format!("output file missing: {}", display_path(output_path)),
             ),
             format!(
-                "Melomae cannot find the restored file \"{}\".",
+                "Melomae cannot find the restored file \"{}\". Run the restore again to compare.",
                 file_name_of(output_path)
             ),
         ),
@@ -2173,6 +2173,11 @@ mod tests {
             "message names the input file: {}",
             error.message
         );
+        assert!(
+            error.message.contains("Put the file back, then try again."),
+            "message says what to do: {}",
+            error.message
+        );
 
         // An unreadable output fails the load.
         let (input2, output2) = pair_files(&work, "bad-output", 0.5);
@@ -2192,6 +2197,13 @@ mod tests {
             "message names the restored file: {}",
             failed.message
         );
+        assert!(
+            failed
+                .message
+                .contains("Open the file in another player to check it."),
+            "message says what to do: {}",
+            failed.message
+        );
 
         // An unreadable input fails the load on its side.
         let (input3, output3) = pair_files(&work, "bad-input", 0.5);
@@ -2208,6 +2220,62 @@ mod tests {
             failed3.message.contains("original file \"song.wav\""),
             "message names the original file: {}",
             failed3.message
+        );
+        assert!(
+            failed3
+                .message
+                .contains("Open the file in another player to check it."),
+            "message says what to do: {}",
+            failed3.message
+        );
+
+        // A missing output fails the cheap check at open.
+        let (input4, output4) = pair_files(&work, "missing-output", 0.5);
+        let (job_id4, _history_id4) =
+            seed_finished_job(&service, &input4, &output4, true, Some(CPU_LINE));
+        std::fs::remove_file(&output4).expect("remove the output");
+        let error4 = service
+            .open_compare(
+                CompareSource::Job { job_id: job_id4 },
+                Arc::new(CollectCompareSink::default()),
+            )
+            .expect_err("a missing output refuses at open");
+        assert_eq!(error4.code, ErrorCode::CompareOutputMissing);
+        assert!(
+            error4
+                .message
+                .contains("restored file \"song_restored.wav\""),
+            "message names the restored file: {}",
+            error4.message
+        );
+        assert!(
+            error4.message.contains("Run the restore again to compare."),
+            "message says what to do: {}",
+            error4.message
+        );
+
+        // A changed input fails the load with its next step.
+        let (input5, output5) = pair_files(&work, "changed-input", 0.5);
+        let (job_id5, _history_id5) =
+            seed_finished_job(&service, &input5, &output5, true, Some(CPU_LINE));
+        write_stereo_wav(&input5, 2.0, 0.7);
+        let sink5 = Arc::new(CollectCompareSink::default());
+        let ack5 = service
+            .open_compare(CompareSource::Job { job_id: job_id5 }, sink5.clone())
+            .expect("the load starts");
+        let failed5 = wait_for_failed(&sink5, ack5.session_id);
+        assert_eq!(failed5.code, ErrorCode::CompareInputChanged);
+        assert!(
+            failed5.message.contains("original file \"song.wav\""),
+            "message names the original file: {}",
+            failed5.message
+        );
+        assert!(
+            failed5
+                .message
+                .contains("Run the restore again to compare."),
+            "message says what to do: {}",
+            failed5.message
         );
         service.close_compare().expect("close");
     }
