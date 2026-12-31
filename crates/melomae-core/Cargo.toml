@@ -18,6 +18,7 @@ rubato = "5.0.1"
 rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "functions"] }
 sha2 = "0.10.9"
 symphonia = { version = "0.6.1", features = ["all"] }
+unicode-normalization = "0.1.26"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system", "disk"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 

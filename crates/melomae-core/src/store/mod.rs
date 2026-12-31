@@ -944,9 +944,10 @@ impl Store {
     /// between two pages has a larger id, so it never shifts a later
     /// page. `name_filter` keeps the rows whose input path holds the
     /// filter text, without regard to upper or lower case. The query
-    /// folds both texts with the Unicode lowercase of `ml_lower`, so
-    /// characters such as `Ä` match. The text is a plain substring, so
-    /// `%` and `_` match only themselves.
+    /// folds both texts with `ml_lower`: Unicode lowercase, `ß` folded
+    /// to `ss`, and NFC composition. So `Ä` matches in either
+    /// normalization form, and `STRASSE` matches `straße`. The text is
+    /// a plain substring, so `%` and `_` match only themselves.
     pub fn history_page(
         &self,
         limit: usize,
@@ -1005,11 +1006,16 @@ impl Store {
     }
 }
 
-/// Registers `ml_lower`, the Unicode lowercase of one text. SQLite folds
-/// only ASCII letters. The history name filter needs the full fold, so
-/// the query calls this function on both sides of the substring test.
+/// Registers `ml_lower`, the filter fold of one text. SQLite folds
+/// only ASCII letters. The history name filter needs the full fold,
+/// so the query calls this function on both sides of the substring
+/// test. The fold lowercases, folds `ß` to `ss`, and composes to
+/// NFC, so a name in either normalization form matches either form
+/// of the filter text. ASCII text takes the fast path and allocates
+/// only the lowered copy.
 fn register_lower_function(connection: &Connection) -> Result<(), StoreError> {
     use rusqlite::functions::FunctionFlags;
+    use unicode_normalization::UnicodeNormalization;
 
     connection.create_scalar_function(
         "ml_lower",
@@ -1017,7 +1023,14 @@ fn register_lower_function(connection: &Connection) -> Result<(), StoreError> {
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |context| {
             let text: Option<String> = context.get(0)?;
-            Ok(text.map(|text| text.to_lowercase()))
+            Ok(text.map(|text| {
+                if text.is_ascii() {
+                    text.to_ascii_lowercase()
+                } else {
+                    let lowered = text.to_lowercase().replace('ß', "ss");
+                    lowered.nfc().collect()
+                }
+            }))
         },
     )?;
     Ok(())
@@ -2278,6 +2291,72 @@ mod tests {
         let hundred = store.history_page(10, None, Some("100%")).unwrap();
         assert_eq!(page_ids(&hundred), vec![ids[2]]);
         assert_eq!(hundred.total, 1);
+    }
+
+    #[test]
+    fn history_page_filter_matches_both_unicode_forms_and_sharp_s() {
+        let db = TempDb::new("history-page-unicode-forms");
+        let store = Store::open(db.path()).unwrap();
+        let nfc_row = "C:\\music\\Änderung.wav";
+        let nfd_row = "C:\\music\\A\u{0308}nderung.wav";
+        let sharp_row = "C:\\music\\straße.wav";
+        let ids = seed_page_rows(
+            &store,
+            &[nfc_row, nfd_row, sharp_row, "C:\\music\\plain.wav"],
+        );
+
+        let nfc_filter = store.history_page(10, None, Some("ä")).unwrap();
+        assert_eq!(page_ids(&nfc_filter), vec![ids[1], ids[0]]);
+        assert_eq!(nfc_filter.total, 2);
+
+        let nfd_filter = store.history_page(10, None, Some("a\u{0308}")).unwrap();
+        assert_eq!(page_ids(&nfd_filter), vec![ids[1], ids[0]]);
+        assert_eq!(nfd_filter.total, 2);
+
+        let upper_strasse = store.history_page(10, None, Some("STRASSE")).unwrap();
+        assert_eq!(page_ids(&upper_strasse), vec![ids[2]]);
+        assert_eq!(upper_strasse.total, 1);
+
+        let lower_strasse = store.history_page(10, None, Some("strasse")).unwrap();
+        assert_eq!(page_ids(&lower_strasse), vec![ids[2]]);
+
+        let sharp_filter = store.history_page(10, None, Some("straße")).unwrap();
+        assert_eq!(page_ids(&sharp_filter), vec![ids[2]]);
+    }
+
+    #[test]
+    fn history_page_filtered_scan_on_100k_rows_stays_under_300_ms() {
+        let db = TempDb::new("history-page-100k");
+        let mut store = Store::open(db.path()).unwrap();
+        {
+            let transaction = store.connection.transaction().unwrap();
+            for index in 0..100_000 {
+                transaction
+                    .execute(
+                        "INSERT INTO history
+                             (input_path, input_sha256, output_path, verdict, settings,
+                              provenance, result, recorded_at)
+                         VALUES (?1, 'hash', 'C:\\out\\song.flac', 'restore', 'chunk 8s',
+                                 'prov=1', 'restored', ?2)",
+                        params![format!("C:\\music\\song{index}.wav"), index],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        // One warm read puts the database pages in cache. The timed
+        // read then measures the scan itself.
+        let _warm = store.history_page(500, None, Some("song99999")).unwrap();
+        let start = std::time::Instant::now();
+        let page = store.history_page(500, None, Some("song99999")).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.total, 1);
+        assert!(
+            elapsed < std::time::Duration::from_millis(300),
+            "one filtered page on 100,000 rows took {elapsed:?}"
+        );
+        eprintln!("100k filtered page: {elapsed:?}");
     }
 
     #[test]

@@ -468,6 +468,7 @@ full, below.
 | time-core | 0.1.9 | MIT OR Apache-2.0 |
 | time-macros | 0.2.32 | MIT OR Apache-2.0 |
 | tinystr | 0.8.4 | Unicode-3.0 |
+| tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT |
 | tokio | 1.53.1 | MIT |
 | tokio-util | 0.7.19 | MIT |
 | toml | 1.1.6+spec-1.1.0 | MIT OR Apache-2.0 |
@@ -489,6 +490,7 @@ full, below.
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicode-ident | 1.0.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 |
 | ureq | 3.6.1 | MIT OR Apache-2.0 |
 | ureq-proto | 0.7.3 | MIT OR Apache-2.0 |
@@ -1579,6 +1581,7 @@ Gregory Maxwell (greg@xiph.org)
 
 Components covered by this text:
 
+- unicode-normalization 0.1.26 (`COPYRIGHT`)
 - unicode-segmentation 1.13.3 (`COPYRIGHT`)
 
 ```
@@ -10721,6 +10724,7 @@ Components covered by this text:
 - ort-sys 2.0.0-rc.15 (`LICENSE-APACHE`)
 - serialize-to-javascript 0.1.2 (`LICENSE-APACHE`)
 - serialize-to-javascript-impl 0.1.2 (`LICENSE-APACHE`)
+- tinyvec 1.13.3 (`LICENSE-APACHE.md`)
 - ureq 3.6.1 (`LICENSE-APACHE`)
 - ureq-proto 0.7.3 (`LICENSE-APACHE.txt`)
 - utf8_iter 1.0.4 (`LICENSE-APACHE`)
@@ -15051,6 +15055,7 @@ Components covered by this text:
 - tempfile 3.27.0 (`LICENSE-APACHE`)
 - tendril 0.5.1 (`LICENSE-APACHE`)
 - tray-icon 0.27.0 (`LICENSE-APACHE`)
+- unicode-normalization 0.1.26 (`LICENSE-APACHE`)
 - unicode-segmentation 1.13.3 (`LICENSE-APACHE`)
 - url 2.5.8 (`LICENSE-APACHE`)
 - uuid 1.26.1 (`LICENSE-APACHE`)
@@ -17631,6 +17636,7 @@ Components covered by this text:
 
 - fs2 0.4.3 (`LICENSE-MIT`)
 - heck 0.5.0 (`LICENSE-MIT`)
+- unicode-normalization 0.1.26 (`LICENSE-MIT`)
 - unicode-segmentation 1.13.3 (`LICENSE-MIT`)
 
 ```
@@ -22181,6 +22187,7 @@ Components covered by this text:
 
 - ctor 1.0.15 (`LICENSE-MIT`)
 - link-section 0.19.5 (`LICENSE-MIT`)
+- tinyvec 1.13.3 (`LICENSE-MIT.md`)
 
 ```
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
@@ -24361,6 +24368,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 Components covered by this text:
 
 - unicode-ident 1.0.26 (`LICENSE-UNICODE`)
+- unicode-normalization 0.1.26 (`LICENSE-UNICODE`)
 
 ```
 UNICODE LICENSE V3
@@ -24613,6 +24621,7 @@ freely, subject to the following restrictions:
 Components covered by this text:
 
 - bytemuck 1.25.2 (`LICENSE-ZLIB`)
+- tinyvec 1.13.3 (`LICENSE-ZLIB.md`)
 
 ```
 Copyright (c) 2019 Daniel "Lokathor" Gee.
