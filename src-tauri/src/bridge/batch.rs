@@ -61,6 +61,7 @@ fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
         chunk: event.progress.map(|p| p.chunk),
         chunks: event.progress.map(|p| p.chunks),
         channel: event.progress.map(|p| p.channel),
+        channels: event.channels,
         eta_seconds: event.eta.map(|d| d.as_secs_f64()),
         message: event.message,
     }

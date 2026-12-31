@@ -597,6 +597,12 @@ export type PipelineEventView = {
 	chunks?: number | null,
 	/**  The zero-based channel index, on restore reports only. */
 	channel?: number | null,
+	/**
+	 *  The total channel count of the decoded audio, on restoring
+	 *  reports after the decode. The screen needs it to compute the
+	 *  whole file from one channel report.
+	 */
+	channels?: number | null,
 	/**  The measured ETA in seconds, when a measurement exists. */
 	etaSeconds?: number | null,
 	/**  A short message for the user, on stage changes and endings. */

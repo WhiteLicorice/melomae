@@ -1146,7 +1146,7 @@ mod tests {
             )
             .expect("batch starts");
         wait_for("batch finished event", || finished_batch(&sink).is_some());
-        let progress_channels: Vec<i64> = sink
+        let progress_channels: Vec<usize> = sink
             .events()
             .iter()
             .filter_map(|envelope| match &envelope.payload {
@@ -1748,6 +1748,7 @@ mod tests {
                 chunk: Some(chunk),
                 chunks: Some(10),
                 channel: Some(0),
+                channels: None,
                 eta_seconds: None,
                 message: None,
             },
@@ -2583,10 +2584,18 @@ mod tests {
             .reveal_job_output(no_output_id)
             .expect_err("no output fails");
         assert_eq!(error.code, ErrorCode::JobNoOutput);
+        assert_eq!(error.message, "That job has no output file to show.");
         let error = service
             .reveal_job_output(gone_id)
             .expect_err("gone output fails");
         assert_eq!(error.code, ErrorCode::JobOutputGone);
+        assert_eq!(error.message, "The output file of that job is gone.");
+        assert!(
+            error.detail.contains("gone.flac"),
+            "the path rides in detail: {}",
+            error.detail
+        );
+        assert!(!error.message.contains("gone.flac"));
         assert!(seen.lock().expect("seen lock").is_empty());
 
         service

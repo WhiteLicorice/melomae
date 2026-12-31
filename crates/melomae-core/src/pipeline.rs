@@ -94,6 +94,9 @@ pub struct PipelineEvent {
     pub stage: Stage,
     /// The chunk progress, on restore progress events only.
     pub progress: Option<RestoreProgress>,
+    /// The total channel count of the decoded audio, on restoring
+    /// events after the decode. `None` before the decode.
+    pub channels: Option<usize>,
     /// The measured ETA. `None` until a chunk measurement exists.
     pub eta: Option<Duration>,
     /// A message for the user, on stage changes and endings.
@@ -864,6 +867,7 @@ fn emit(
         job_id,
         stage,
         progress,
+        channels: None,
         eta,
         message,
     });
@@ -1202,8 +1206,9 @@ fn run_restored(
         // tracker, and the fallback reason. Each callback borrows them one at
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
+        let channel_count = audio.channel_count();
         let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(
-            audio.channel_count(),
+            channel_count,
         )));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
@@ -1219,6 +1224,7 @@ fn run_restored(
                 job_id,
                 stage: Stage::Restoring,
                 progress: Some(report),
+                channels: Some(channel_count),
                 eta,
                 message: None,
             });
@@ -1236,6 +1242,7 @@ fn run_restored(
                 job_id,
                 stage: Stage::Restoring,
                 progress: None,
+                channels: Some(channel_count),
                 eta: None,
                 message: Some(format!(
                     "the GPU restore failed: {}. Falling back to the CPU.",

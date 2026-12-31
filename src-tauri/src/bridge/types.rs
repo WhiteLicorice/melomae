@@ -743,6 +743,10 @@ pub struct PipelineEventView {
     pub chunks: Option<usize>,
     /// The zero-based channel index, on restore reports only.
     pub channel: Option<usize>,
+    /// The total channel count of the decoded audio, on restoring
+    /// reports after the decode. The screen needs it to compute the
+    /// whole file from one channel report.
+    pub channels: Option<usize>,
     /// The measured ETA in seconds, when a measurement exists.
     pub eta_seconds: Option<f64>,
     /// A short message for the user, on stage changes and endings.
