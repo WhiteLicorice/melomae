@@ -168,12 +168,6 @@ export function NvidiaSetupView({
     wasResultOpenRef.current = isResultOpen;
   }, [isResultOpen]);
 
-  useEffect(() => {
-    if (progress === null && cancelling) {
-      setCancelling(false);
-    }
-  }, [progress, cancelling]);
-
   const stageAnnouncement =
     progress !== null
       ? STAGE_LABELS[progress.stage]
@@ -194,6 +188,7 @@ export function NvidiaSetupView({
       return;
     }
     setBusy(true);
+    setCancelling(false);
     setActionError(null);
     try {
       await onSetConsent(true);
