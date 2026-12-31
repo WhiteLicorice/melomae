@@ -8,7 +8,7 @@ import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { ListErrorAlert } from "../components/ListErrorAlert";
-import { restoreFocus } from "../components/focus";
+import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -269,10 +269,7 @@ export function QueueScreen() {
   useEffect(() => {
     if (filter === null && pendingChipResetFocusRef.current) {
       pendingChipResetFocusRef.current = false;
-      const activeEl = document.activeElement;
-      if (!activeEl || activeEl === document.body || !activeEl.isConnected) {
-        restoreFocus(null, "#heading-queue");
-      }
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [filter]);
 
@@ -349,18 +346,14 @@ export function QueueScreen() {
     const prevActiveIds = prevActiveIdsRef.current;
     prevListIdsRef.current = new Set(listItems.map((item) => item.id));
     prevActiveIdsRef.current = new Set(activeItems.map((item) => item.id));
-    if (
-      focusedJobId === null ||
-      document.activeElement !== document.body ||
-      pendingFocusJobRef.current !== null
-    ) {
+    if (focusedJobId === null || !isFocusLost() || pendingFocusJobRef.current !== null) {
       return;
     }
     if (prevListIds.has(focusedJobId) && activeItems.some((item) => item.id === focusedJobId)) {
       const card = document.querySelector<HTMLElement>(
         `article.queue-active-card[data-job-id='${focusedJobId}']`,
       );
-      restoreFocus(card, "#heading-queue");
+      restoreFocusIfLost(card, "#heading-queue");
     } else if (
       prevActiveIds.has(focusedJobId) &&
       listItems.some((item) => item.id === focusedJobId)
@@ -368,7 +361,7 @@ export function QueueScreen() {
       const row = document.querySelector<HTMLElement>(
         `article.queue-row[data-job-id='${focusedJobId}']`,
       );
-      restoreFocus(row, "#heading-queue");
+      restoreFocusIfLost(row, "#heading-queue");
     }
   }, [focusedJobId, listItems, activeItems]);
 
@@ -391,7 +384,7 @@ export function QueueScreen() {
     initialRect: { width: 800, height: 480 },
   });
 
-  // Restore focus after a cancel moves focus or when the empty state is not shown (F5).
+  // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
   useEffect(() => {
     const target = pendingFocusJobRef.current;
     if (target === null) {
@@ -400,36 +393,39 @@ export function QueueScreen() {
     const fallbackId = pendingFallbackJobRef.current;
     pendingFocusJobRef.current = null;
     pendingFallbackJobRef.current = null;
+    if (!isFocusLost()) {
+      return;
+    }
     if (target === "empty") {
       if (emptyActionRef.current) {
-        emptyActionRef.current.focus();
+        restoreFocusIfLost(emptyActionRef.current, "#heading-queue");
         return;
       }
       if (fallbackId !== null) {
         const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
         if (selfEl) {
           setFocusedJobId(fallbackId);
-          selfEl.focus();
+          restoreFocusIfLost(selfEl, "#heading-queue");
           return;
         }
       }
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
       return;
     }
     const el = document.querySelector<HTMLElement>(`[data-job-id='${target}']`);
     if (el) {
       setFocusedJobId(target);
-      el.focus();
+      restoreFocusIfLost(el, "#heading-queue");
     } else if (fallbackId !== null) {
       const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
       if (selfEl) {
         setFocusedJobId(fallbackId);
-        selfEl.focus();
+        restoreFocusIfLost(selfEl, "#heading-queue");
       } else {
-        document.getElementById("heading-queue")?.focus();
+        restoreFocusIfLost(null, "#heading-queue");
       }
     } else {
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [jobs, visibleItems]);
 
@@ -658,7 +654,7 @@ export function QueueScreen() {
   useEffect(() => {
     if (!canContinue && pendingContinueFocusRef.current) {
       pendingContinueFocusRef.current = false;
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [canContinue]);
   const visibleChips =
