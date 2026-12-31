@@ -15,6 +15,7 @@ import type {
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { restoreFocusIfLost } from "../components/focus";
 import { HelpTip } from "../components/HelpTip";
 import { ProgressBar } from "../components/ProgressBar";
 import {
@@ -173,22 +174,40 @@ export function CompareScreenView({
     stage: CompareLoadStage | null;
   }>({ status, stage });
   if (prevTrack.status !== status || prevTrack.stage !== stage) {
-    const wasLoading = prevTrack.status === "loading";
+    const prevStatus = prevTrack.status;
     setPrevTrack({ status, stage });
     if (status === "loading") {
       setLiveStatus(stage ? LOAD_STAGE_LABELS[stage] : "Checking files");
-    } else if (wasLoading) {
-      if (status === "ready") {
-        setLiveStatus("Compare ready.");
-      } else if (status === "failed") {
-        setLiveStatus("Compare failed.");
-      } else if (status === "replaced") {
-        setLiveStatus("Another compare replaced this one.");
-      } else {
-        setLiveStatus("");
-      }
+    } else if (status === "replaced") {
+      setLiveStatus("Another compare replaced this one.");
+    } else if (status === "failed" && (prevStatus === "loading" || prevStatus === "ready")) {
+      setLiveStatus("Compare failed.");
+    } else if (status === "ready" && prevStatus === "loading") {
+      setLiveStatus("Compare ready.");
+    } else if (prevStatus === "loading") {
+      setLiveStatus("");
     }
   }
+  const screenRef = useRef<HTMLElement | null>(null);
+  const reopenBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevStatusRef = useRef<CompareStatus>(status);
+  useEffect(() => {
+    if (prevStatusRef.current === status) {
+      return;
+    }
+    prevStatusRef.current = status;
+    if (status === "replaced") {
+      restoreFocusIfLost(reopenBtnRef.current, "#heading-compare");
+    } else if (status === "failed") {
+      const retryBtn =
+        screenRef.current?.querySelector<HTMLElement>(
+          ".error-banner .error-actions button",
+        ) ?? null;
+      restoreFocusIfLost(retryBtn, "#heading-compare");
+    } else if (status === "empty" || status === "loading" || status === "ready") {
+      restoreFocusIfLost(null, "#heading-compare");
+    }
+  }, [status, canRetry]);
   const sliderRef = useRef<HTMLInputElement | null>(null);
   const dragRef = useRef<{
     active: boolean;
@@ -635,7 +654,11 @@ export function CompareScreenView({
   const showDeviceBanner = deviceUnavailable || deviceLost;
 
   return (
-    <section className="screen compare-screen" aria-labelledby="heading-compare">
+    <section
+      ref={screenRef}
+      className="screen compare-screen"
+      aria-labelledby="heading-compare"
+    >
       <div className="back-row">
         <button type="button" className="link-btn" onClick={onBack}>
           {backLabel}
@@ -700,11 +723,16 @@ export function CompareScreenView({
       ) : null}
 
       {status === "replaced" ? (
-        <section className="panel compare-status-panel" role="status" aria-live="polite">
+        <section className="panel compare-status-panel">
           <p className="body-text">Another compare replaced this one.</p>
           <div className="error-actions">
             {canRetry ? (
-              <button type="button" className="btn btn-primary" onClick={onRetry}>
+              <button
+                ref={reopenBtnRef}
+                type="button"
+                className="btn btn-primary"
+                onClick={onRetry}
+              >
                 Reopen
               </button>
             ) : null}

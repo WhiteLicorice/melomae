@@ -119,6 +119,8 @@
 .compare-player {
   gap: var(--space-sm);
   padding: var(--space-md);
+  container-type: inline-size;
+  container-name: compare-player;
 }
 
 /* Primary A/B switch: largest and first element on screen */
@@ -344,14 +346,22 @@
   line-height: 1;
 }
 
-/* Narrow / 200% zoom reflow */
+/* Narrow / 200% zoom reflow driven by panel width */
 
-@media (max-width: 639px) {
-  .compare-player {
-    padding: var(--space-md);
-    gap: var(--space-sm);
+@container compare-player (max-width: 560px) {
+  .compare-matching-row {
+    flex-wrap: wrap;
+    gap: var(--space-xs);
   }
 
+  .compare-matching-control {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+}
+
+@container compare-player (max-width: 440px) {
   .compare-switch-group .segmented-option {
     min-height: 60px;
     padding: var(--space-sm) var(--space-xs);
@@ -369,11 +379,6 @@
 
   .compare-timeline {
     width: 100%;
-  }
-
-  .compare-matching-control {
-    flex-wrap: wrap;
-    justify-content: space-between;
   }
 }
 
