@@ -5,18 +5,25 @@ import { ProgressBar } from "../../components/ProgressBar";
 import { StatusChip } from "../../components/StatusChip";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
 
+interface LocationErrorView {
+  message: string;
+  detail: string;
+}
+
 interface ActiveJobCardProps {
   item: QueueJobItem;
   isConnecting: boolean;
+  isBusy?: boolean;
   onCancel: (jobId: number) => void;
   onReconnect: () => void;
   onOpenLocation: (jobId: number) => void;
-  locationError: string | null;
+  locationError: LocationErrorView | null;
 }
 
 export function ActiveJobCard({
   item,
   isConnecting,
+  isBusy = false,
   onCancel,
   onReconnect,
   onOpenLocation,
@@ -26,13 +33,14 @@ export function ActiveJobCard({
   const [copied, setCopied] = useState(false);
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
+  const technicalDetail = locationError?.detail ?? fallbackDetail;
   const detailsId = `queue-active-details-${item.id}`;
 
-  const copyFallback = () => {
-    if (!fallbackDetail || !navigator.clipboard?.writeText) {
+  const copyDetail = () => {
+    if (!technicalDetail || !navigator.clipboard?.writeText) {
       return;
     }
-    void navigator.clipboard.writeText(fallbackDetail).then(() => {
+    void navigator.clipboard.writeText(technicalDetail).then(() => {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });
@@ -59,7 +67,7 @@ export function ActiveJobCard({
                 label={item.deviceChip.label}
               />
             ) : null}
-            {fallbackDetail ? (
+            {technicalDetail ? (
               <button
                 type="button"
                 className="btn queue-meta-details-btn"
@@ -88,6 +96,7 @@ export function ActiveJobCard({
             <button
               type="button"
               className="btn"
+              disabled={isBusy}
               onClick={() => onOpenLocation(item.id)}
             >
               Open location
@@ -96,6 +105,7 @@ export function ActiveJobCard({
           <button
             type="button"
             className="btn btn-danger"
+            disabled={isBusy}
             onClick={() => onCancel(item.id)}
           >
             Cancel
@@ -128,11 +138,11 @@ export function ActiveJobCard({
         </div>
       ) : null}
 
-      {detailsOpen && fallbackDetail ? (
+      {detailsOpen && technicalDetail ? (
         <div id={detailsId} className="queue-row-details" role="region" aria-label="Technical details">
-          <pre className="detail-pre mono">{fallbackDetail}</pre>
+          <pre className="detail-pre mono">{technicalDetail}</pre>
           <div>
-            <button type="button" className="btn" onClick={copyFallback}>
+            <button type="button" className="btn" onClick={copyDetail}>
               {copied ? "Copied" : "Copy"}
             </button>
           </div>
@@ -174,7 +184,7 @@ export function ActiveJobCard({
 
       {locationError ? (
         <p className="queue-inline-error" role="alert">
-          {locationError}
+          {locationError.message}
         </p>
       ) : null}
     </article>

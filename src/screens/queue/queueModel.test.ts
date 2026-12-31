@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   STALL_TIMEOUT_MS,
+  deriveQueueItems,
   formatBitrateCodec,
   formatEta,
   friendlyJobError,
+  friendlyLocationError,
   parseProvenanceDevice,
   smoothEta,
   verdictDisplay,
@@ -78,5 +80,101 @@ describe("queueModel", () => {
       label: "Already full bandwidth",
       shape: "■",
     });
+  });
+
+  it("computes 1-based monotonic whole-file progress across stereo channels (F1)", () => {
+    const makeStream = (seq: number, channel: number, chunk: number, chunks: number, channels: number) => ({
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: seq,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq,
+        stage: "restoring" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage: "restoring" as const, channel, chunk, chunks, channels },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage: null,
+    });
+    const base = {
+      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1 }],
+      triageByPath: new Map(),
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    };
+
+    const first = deriveQueueItems({ ...base, streams: { "batch:1": makeStream(1, 0, 0, 12, 2) } }).items[0];
+    expect(first.chunkLabel).toBe("1 / 24");
+    expect(first.percent).toBe(4);
+
+    const endCh0 = deriveQueueItems({ ...base, streams: { "batch:1": makeStream(2, 0, 11, 12, 2) } }).items[0];
+    expect(endCh0.chunkLabel).toBe("12 / 24");
+    expect(endCh0.percent).toBe(50);
+
+    const startCh1 = deriveQueueItems({ ...base, streams: { "batch:1": makeStream(3, 1, 0, 12, 2) } }).items[0];
+    expect(startCh1.chunkLabel).toBe("13 / 24");
+    expect(startCh1.percent).toBe(54);
+
+    const endCh1 = deriveQueueItems({ ...base, streams: { "batch:1": makeStream(4, 1, 11, 12, 2) } }).items[0];
+    expect(endCh1.chunkLabel).toBe("24 / 24");
+    expect(endCh1.percent).toBe(100);
+  });
+
+  it("shows no stale restoring ETA during Writing or Tagging (F8)", () => {
+    const base = {
+      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1 }],
+      triageByPath: new Map(),
+      etaByJob: new Map([[1, { attemptId: 1, smoothedSeconds: 420, hadFallback: false }]]),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    };
+    const stream = {
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 5,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 5,
+        stage: "encoding" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage: "encoding" as const, etaSeconds: null },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage: null,
+    };
+    const item = deriveQueueItems({ ...base, streams: { "batch:1": stream } }).items[0];
+    expect(item.stageLabel).toBe("Writing");
+    expect(item.etaText).toBe("—");
+  });
+
+  it("maps revealJobOutput errors to short plain messages without paths (F9)", () => {
+    const gone = friendlyLocationError({
+      code: "job_output_gone",
+      message: "output file is gone: D:\\Out\\secret\\track.flac",
+      detail: "missing D:\\Out\\secret\\track.flac",
+    });
+    expect(gone).toBe("Could not open file location. The output file is missing.");
+    expect(gone).not.toContain("D:\\");
+
+    const none = friendlyLocationError({
+      code: "job_no_output",
+      message: "job 4 has no output path",
+      detail: "null output_path",
+    });
+    expect(none).toBe("Could not open file location. No output file exists.");
   });
 });

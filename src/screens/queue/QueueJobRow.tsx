@@ -1,21 +1,34 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent } from "react";
 
 import { HelpTip } from "../../components/HelpTip";
 import { StatusChip } from "../../components/StatusChip";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
 
+interface LocationErrorView {
+  message: string;
+  detail: string;
+}
+
 interface QueueJobRowProps {
   item: QueueJobItem;
   isLast?: boolean;
+  isBusy?: boolean;
+  rowTabIndex?: number;
+  onRowKeyDown?: (event: KeyboardEvent<HTMLElement>) => void;
+  onRowFocus?: () => void;
   onCancel: (jobId: number) => void;
   onRetry: (jobId: number) => void;
   onOpenLocation: (jobId: number) => void;
-  locationError: string | null;
+  locationError: LocationErrorView | null;
 }
 
 export function QueueJobRow({
   item,
   isLast = false,
+  isBusy = false,
+  rowTabIndex = -1,
+  onRowKeyDown,
+  onRowFocus,
   onCancel,
   onRetry,
   onOpenLocation,
@@ -25,7 +38,7 @@ export function QueueJobRow({
   const [copied, setCopied] = useState(false);
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
-  const technicalDetail = item.errorDetail ?? fallbackDetail;
+  const technicalDetail = item.errorDetail ?? locationError?.detail ?? fallbackDetail;
   const detailsId = `queue-details-${item.id}`;
 
   const handleCopy = () => {
@@ -59,7 +72,9 @@ export function QueueJobRow({
       data-job-id={item.id}
       data-virtual-job=""
       data-last-row={isLast ? "true" : undefined}
-      tabIndex={-1}
+      tabIndex={rowTabIndex}
+      onKeyDown={onRowKeyDown}
+      onFocus={onRowFocus}
       aria-label={item.fileName}
     >
       <span className="queue-row-name" title={item.fileName}>
@@ -137,7 +152,7 @@ export function QueueJobRow({
           ) : null}
           {locationError ? (
             <p className="queue-inline-error" role="alert">
-              {locationError}
+              {locationError.message}
             </p>
           ) : null}
         </div>
@@ -145,12 +160,12 @@ export function QueueJobRow({
 
       <div className="queue-row-actions">
         {isCancelled || isFailed ? (
-          <button type="button" className="btn" onClick={() => onRetry(item.id)}>
+          <button type="button" className="btn" disabled={isBusy} onClick={() => onRetry(item.id)}>
             Retry
           </button>
         ) : null}
         {isWaiting ? (
-          <button type="button" className="btn" onClick={() => onCancel(item.id)}>
+          <button type="button" className="btn" disabled={isBusy} onClick={() => onCancel(item.id)}>
             Cancel
           </button>
         ) : null}
@@ -158,6 +173,7 @@ export function QueueJobRow({
           <button
             type="button"
             className="btn"
+            disabled={isBusy}
             onClick={() => onOpenLocation(item.id)}
           >
             Open location

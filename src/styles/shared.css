@@ -624,27 +624,25 @@
 
 /* Confirm dialog */
 
-.confirm-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 300;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: var(--space-md);
-  background-color: rgba(23, 22, 20, 0.55);
-}
-
 .confirm-dialog {
   width: 100%;
   max-width: 420px;
+  margin: auto;
   background-color: var(--color-surface);
+  color: var(--color-ink);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   padding: var(--space-md);
+}
+
+.confirm-dialog[open] {
   display: flex;
   flex-direction: column;
   gap: var(--space-sm);
+}
+
+.confirm-dialog::backdrop {
+  background-color: rgba(23, 22, 20, 0.55);
 }
 
 .confirm-actions {

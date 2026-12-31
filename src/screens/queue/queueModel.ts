@@ -1,4 +1,5 @@
 import type {
+  CommandError,
   DeviceSetting,
   DeviceView,
   EventStage,
@@ -9,6 +10,8 @@ import type {
   TriageView,
   VerdictView,
 } from "../../bindings";
+
+type ProgressWithChannels = PipelineEventView & { channels?: number | null };
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
 
@@ -130,6 +133,19 @@ export function smoothEta(
     return next;
   }
   return prev * 0.65 + next * 0.35;
+}
+
+export function friendlyLocationError(err: CommandError): string {
+  switch (err.code) {
+    case "job_output_gone":
+      return "Could not open file location. The output file is missing.";
+    case "job_no_output":
+      return "Could not open file location. No output file exists.";
+    case "job_not_found":
+      return "Could not open file location. The job was not found.";
+    default:
+      return "Could not open file location.";
+  }
 }
 
 export function friendlyJobError(raw: string | null | undefined): string {
@@ -300,6 +316,7 @@ export function deriveQueueItems(params: {
   triageByPath: Map<string, TriageView>;
   streams: Record<string, TrackedStream>;
   etaByJob: Map<number, EtaRecord>;
+  maxPercentByJob?: Map<number, number>;
   outcomesByJob: Map<number, JobOutcomeView>;
   appDevice: DeviceView | null;
   stalledJobIds: Set<number>;
@@ -341,31 +358,41 @@ export function deriveQueueItems(params: {
     const meta = stageMeta(effectiveStage);
     counts[meta.bucket] += 1;
 
+    const typedProgress = progress as ProgressWithChannels | null;
     const isRestoringProgress =
       effectiveStage === "restoring" &&
-      progress !== null &&
-      typeof progress.chunks === "number" &&
-      progress.chunks > 0 &&
-      typeof progress.chunk === "number" &&
-      progress.chunk >= 0;
+      typedProgress !== null &&
+      typeof typedProgress.chunks === "number" &&
+      typedProgress.chunks > 0 &&
+      typeof typedProgress.chunk === "number" &&
+      typedProgress.chunk >= 0 &&
+      typeof typedProgress.channels === "number" &&
+      typedProgress.channels > 0;
 
-    const chunk = isRestoringProgress ? Math.min(progress.chunk!, progress.chunks!) : null;
-    const chunks = isRestoringProgress ? progress.chunks! : null;
-    const channel = isRestoringProgress ? (progress.channel ?? 0) : null;
-    const percent =
-      chunk !== null && chunks !== null && chunks > 0
-        ? Math.min(100, Math.max(0, Math.round((chunk / chunks) * 100)))
-        : null;
-    const chunkLabel =
-      chunk !== null && chunks !== null
-        ? channel !== null && channel > 0
-          ? `Ch ${channel + 1} · ${chunk} / ${chunks}`
-          : `${chunk} / ${chunks}`
-        : null;
+    let chunk: number | null = null;
+    let chunks: number | null = null;
+    let channel: number | null = null;
+    let percent: number | null = null;
+    let chunkLabel: string | null = null;
+
+    if (isRestoringProgress && typedProgress) {
+      const chCount = typedProgress.channels!;
+      const perCh = typedProgress.chunks!;
+      const chIdx = Math.max(0, Math.min(chCount - 1, typedProgress.channel ?? 0));
+      const total = chCount * perCh;
+      const completed = Math.min(total, chIdx * perCh + typedProgress.chunk! + 1);
+      const rawPercent = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
+      const prevMax = params.maxPercentByJob?.get(job.id) ?? 0;
+      percent = Math.max(prevMax, rawPercent);
+      chunk = completed;
+      chunks = total;
+      channel = chIdx;
+      chunkLabel = `${completed} / ${total}`;
+    }
 
     const etaRec = params.etaByJob.get(job.id);
     const etaSeconds =
-      meta.bucket === "active"
+      effectiveStage === "restoring"
         ? (etaRec?.smoothedSeconds ?? progress?.etaSeconds ?? null)
         : null;
 
@@ -397,7 +424,7 @@ export function deriveQueueItems(params: {
       percent,
       chunkLabel,
       etaSeconds,
-      etaText: meta.bucket === "active" ? formatEta(etaSeconds) : "—",
+      etaText: effectiveStage === "restoring" ? formatEta(etaSeconds) : "—",
       deviceChip: resolveDeviceChip({
         restoreEnabled: job.restoreEnabled,
         fallbackDetail,

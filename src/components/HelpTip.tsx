@@ -145,6 +145,7 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
         aria-label={`Help: ${label}`}
         aria-expanded={open}
         aria-controls={id}
+        aria-describedby={open ? id : undefined}
         onMouseEnter={handlePointerEnter}
         onMouseLeave={handlePointerLeave}
         onFocus={() => {

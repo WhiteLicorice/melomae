@@ -111,6 +111,7 @@ function progressEvent(
     chunk?: number | null;
     chunks?: number | null;
     channel?: number | null;
+    channels?: number | null;
     etaSeconds?: number | null;
     message?: string | null;
   },
@@ -131,7 +132,8 @@ function progressEvent(
         channel: opts?.channel ?? null,
         etaSeconds: opts?.etaSeconds ?? null,
         message: opts?.message ?? null,
-      },
+        ...(opts?.channels !== undefined ? { channels: opts.channels } : {}),
+      } as Envelope["payload"] extends { kind: "batchProgress"; event: infer E } ? E : never,
     },
   };
 }
@@ -264,6 +266,7 @@ describe("QueueScreen", () => {
     );
 
     expect(await screen.findByText("No jobs")).toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Job filters" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Go to Restore" })).toBeInTheDocument();
     expect(screen.queryByText(/Add folders/i)).not.toBeInTheDocument();
 
@@ -318,12 +321,20 @@ describe("QueueScreen", () => {
     expect(live?.textContent).toMatch(/Reading/);
 
     act(() => {
-      ch.onmessage?.(progressEvent(10, 7, 2, "restoring", { chunk: 4, chunks: 12, etaSeconds: 660 }));
+      ch.onmessage?.(
+        progressEvent(10, 7, 2, "restoring", {
+          channel: 0,
+          channels: 2,
+          chunk: 3,
+          chunks: 12,
+          etaSeconds: 660,
+        }),
+      );
     });
     await waitFor(() => {
       const bar = screen.getByRole("progressbar");
-      expect(bar).toHaveAttribute("aria-valuenow", "33");
-      expect(screen.getByText("4 / 12")).toBeInTheDocument();
+      expect(bar).toHaveAttribute("aria-valuenow", "17");
+      expect(screen.getByText("4 / 24")).toBeInTheDocument();
       expect(screen.getByText("11 min")).toBeInTheDocument();
     });
 
@@ -331,18 +342,33 @@ describe("QueueScreen", () => {
     await waitFor(() => {
       expect(live?.textContent).toMatch(/Restoring/);
     });
-    expect(live?.textContent).not.toMatch(/4 \/ 12|33%/);
+    expect(live?.textContent).not.toMatch(/4 \/ 24|17%/);
 
-    // Another chunk must not change the live region text.
+    // Channel 2 continues monotonically across the whole file with no "Ch 2" prefix.
     const liveAfterStage = live?.textContent;
     act(() => {
-      ch.onmessage?.(progressEvent(10, 7, 3, "restoring", { chunk: 5, chunks: 12, etaSeconds: 600 }));
+      ch.onmessage?.(
+        progressEvent(10, 7, 3, "restoring", {
+          channel: 1,
+          channels: 2,
+          chunk: 3,
+          chunks: 12,
+          etaSeconds: 600,
+        }),
+      );
     });
-    await waitFor(() => expect(screen.getByText("5 / 12")).toBeInTheDocument());
+    await waitFor(() => {
+      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "67");
+      expect(screen.getByText("16 / 24")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Ch 2/)).not.toBeInTheDocument();
     expect(live?.textContent).toBe(liveAfterStage);
 
     act(() => {
       ch.onmessage?.(progressEvent(10, 7, 4, "encoding"));
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
     });
     await waitFor(() => {
       const bar = screen.getByRole("progressbar");
@@ -574,7 +600,10 @@ describe("QueueScreen", () => {
     fireEvent.click(reconnect);
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(attachSpy).toHaveBeenCalledTimes(2);
     expect(screen.queryByText("No updates (3 min)")).not.toBeInTheDocument();
   });
 
@@ -595,11 +624,17 @@ describe("QueueScreen", () => {
     // Simulated replay emitted by Hub on attach_batch
     act(() => {
       createdChannels[0].onmessage?.(
-        progressEvent(15, 15, 3, "restoring", { chunk: 7, chunks: 12, etaSeconds: 300 }),
+        progressEvent(15, 15, 3, "restoring", {
+          channels: 1,
+          channel: 0,
+          chunk: 7,
+          chunks: 12,
+          etaSeconds: 300,
+        }),
       );
     });
 
-    expect(await screen.findByText("7 / 12")).toBeInTheDocument();
+    expect(await screen.findByText("8 / 12")).toBeInTheDocument();
     expect(screen.getByText("5 min")).toBeInTheDocument();
   });
 
@@ -767,6 +802,178 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("keeps earlier batch outcomes when a second batch finishes (F3)", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }] }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\one.mp3", state: "done" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\two.mp3", state: "failed", error: "boom" }),
+      ],
+      retryJob: async () => {
+        jobsRef.current = jobsRef.current.map((j) =>
+          j.id === 2 ? { ...j, state: "done", error: null } : j,
+        );
+        return { attemptId: 2, oldJobId: 2 };
+      },
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const ch1 = createdChannels[0];
+    act(() => {
+      ch1.onmessage?.(
+        finishedEvent(1, 1, [
+          { jobId: 1, inputPath: "D:\\Music\\one.mp3", result: "restored", clamped: 7, unsupportedFields: ["LYRICS"], device: "cpu" },
+        ]),
+      );
+    });
+    expect(await screen.findByText("7 clamped")).toBeInTheDocument();
+    expect(screen.getByText("1 tag fields")).toBeInTheDocument();
+
+    // Start a real second batch attempt (attempt 2) so bridge.streams["batch:null"] is replaced.
+    const channelsBefore = createdChannels.length;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThan(channelsBefore));
+    const ch2 = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch2.onmessage?.(
+        finishedEvent(2, 1, [
+          { jobId: 2, inputPath: "D:\\Music\\two.mp3", result: "restored", clamped: 3, unsupportedFields: [], device: "gpu" },
+        ]),
+      );
+    });
+    await waitFor(() => {
+      expect(screen.getByText("3 clamped")).toBeInTheDocument();
+      expect(screen.getByText("7 clamped")).toBeInTheDocument();
+      expect(screen.getByText("1 tag fields")).toBeInTheDocument();
+    });
+  });
+
+  it("keeps focus off body when cancelling the only job (F5)", async () => {
+    const jobsRef = setupInvoke({
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\solo.mp3", state: "queued" })],
+      cancelJob: async () => {
+        jobsRef.current = [{ ...jobsRef.current[0], state: "cancelled" }];
+        return null;
+      },
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelBtn);
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(document.activeElement?.closest("[data-job-id='1']")).not.toBeNull();
+    });
+  });
+
+  it("guards double-click on Continue and hides it while resolving (F6, F13)", async () => {
+    let resolveResume!: (ack: { attemptId: number }) => void;
+    const resumeSpy = vi.fn(
+      () => new Promise<{ attemptId: number }>((res) => { resolveResume = res; }),
+    );
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [makeJob({ id: 1, state: "queued" })],
+      resumeBatch: resumeSpy,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const btn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    expect(resumeSpy).toHaveBeenCalledTimes(1);
+    expect(btn).toBeDisabled();
+    await act(async () => {
+      resolveResume({ attemptId: 99 });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    });
+  });
+
+  it("maps job_output_gone to plain text and hides the path behind Details (F9)", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") {
+        return Promise.resolve([
+          makeJob({ id: 5, inputPath: "D:\\Music\\song.mp3", outputPath: "D:\\Out\\song.flac", state: "done" }),
+        ]);
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "reveal_job_output") {
+        return Promise.reject({
+          code: "job_output_gone",
+          message: "output file is gone: D:\\Out\\secret\\song.flac",
+          detail: "output file is gone: D:\\Out\\secret\\song.flac",
+        });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Open location" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not open file location. The output file is missing.");
+    expect(alert.textContent).not.toContain("D:\\Out\\secret\\song.flac");
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText(/D:\\Out\\secret\\song\.flac/)).toBeInTheDocument();
+  });
+
+  it("surfaces non-CommandError rejections via toCommandError (F10)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [makeJob({ id: 1, state: "queued" })],
+      resumeBatch: async () => {
+        throw new Error("transport disconnected");
+      },
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).not.toContain("transport disconnected");
+    expect(alert).toHaveTextContent(/Could not/i);
+  });
+
+  it("resets an active filter to all rows when its count drops to 0 (F11)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 7, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const activeChip = await screen.findByRole("button", { name: /Active\s*1/i });
+    fireEvent.click(activeChip);
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 7, 1, "done"));
+    });
+    await waitFor(() => {
+      expect(screen.getByText("only.mp3")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
+    });
+  });
+
   it("virtualizes a 500-job stream and renders only the visible rows", async () => {
     const jobs = Array.from({ length: 500 }, (_, i) =>
       makeJob({
@@ -795,6 +1002,39 @@ describe("QueueScreen", () => {
     expect(renderedRows.length).toBeGreaterThan(0);
     expect(renderedRows.length).toBeLessThan(40);
 
+    // Simulate browser layout metrics and scrollTo firing a scroll event in jsdom.
+    const viewport = screen.getByRole("region", { name: "Jobs" });
+    Object.defineProperty(viewport, "clientHeight", { configurable: true, value: 480 });
+    Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 499 * 52 });
+    Object.defineProperty(viewport, "scrollTo", {
+      configurable: true,
+      value: (arg: number | ScrollToOptions) => {
+        const top = typeof arg === "number" ? arg : (arg.top ?? 0);
+        viewport.scrollTop = top;
+        viewport.dispatchEvent(new Event("scroll"));
+      },
+    });
+
+    // Keyboard navigation with roving tabindex reaches row 500 and returns home (F4).
+    const firstRow = screen.getByLabelText("track-002.mp3");
+    expect(firstRow).toHaveAttribute("tabindex", "0");
+    firstRow.focus();
+    fireEvent.keyDown(firstRow, { key: "ArrowDown" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("track-003.mp3")).toHaveAttribute("tabindex", "0");
+      expect(document.activeElement).toBe(screen.getByLabelText("track-003.mp3"));
+    });
+    fireEvent.keyDown(screen.getByLabelText("track-003.mp3"), { key: "End" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("track-500.mp3")).toHaveAttribute("tabindex", "0");
+      expect(document.activeElement).toBe(screen.getByLabelText("track-500.mp3"));
+    });
+    fireEvent.keyDown(screen.getByLabelText("track-500.mp3"), { key: "Home" });
+    await waitFor(() => {
+      expect(screen.getByLabelText("track-002.mp3")).toHaveAttribute("tabindex", "0");
+      expect(document.activeElement).toBe(screen.getByLabelText("track-002.mp3"));
+    });
+
     // Send 500 rapid chunk progress events in one burst and measure coalescing.
     const ch = createdChannels[0];
     const t1 = performance.now();
@@ -802,7 +1042,9 @@ describe("QueueScreen", () => {
       for (let seq = 1; seq <= 500; seq++) {
         ch.onmessage?.(
           progressEvent(1, 50, seq, "restoring", {
-            chunk: seq % 12,
+            channel: 0,
+            channels: 1,
+            chunk: Math.min(11, Math.floor((seq / 500) * 12)),
             chunks: 12,
             etaSeconds: 600 - (seq % 100),
           }),
@@ -811,7 +1053,7 @@ describe("QueueScreen", () => {
     });
     const streamMs = performance.now() - t1;
     await waitFor(() => {
-      expect(screen.getByText("8 / 12")).toBeInTheDocument();
+      expect(screen.getByText("12 / 12")).toBeInTheDocument();
     });
     console.info(
       `[PROFILE-500] mount=${mountMs.toFixed(1)}ms renderedRows=${renderedRows.length}/499 burst500=${streamMs.toFixed(1)}ms`,

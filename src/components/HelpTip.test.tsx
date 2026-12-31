@@ -47,10 +47,12 @@ describe("HelpTip", () => {
       fireEvent.click(trigger);
       expect(tooltip).not.toHaveAttribute("hidden");
       expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(trigger).toHaveAttribute("aria-describedby", "tip-folder");
 
       fireEvent.keyDown(document, { key: "Escape" });
       expect(tooltip).toHaveAttribute("hidden");
       expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(trigger).not.toHaveAttribute("aria-describedby");
     } finally {
       vi.useRealTimers();
     }

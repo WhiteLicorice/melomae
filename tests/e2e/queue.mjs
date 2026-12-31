@@ -378,11 +378,13 @@ async function run() {
     continueAfterCrashTest: null,
     screenshots: [],
     virtual500RowsRendered: null,
+    virtual500KeyboardNav: null,
   };
 
   let driver = spawnDriver();
   let browser = null;
   let driverStderr = "";
+  let runError = null;
   driver.stderr.on("data", (chunk) => {
     driverStderr += chunk.toString();
   });
@@ -524,6 +526,66 @@ async function run() {
         if (count === 0 || count >= 50) {
           throw new Error(`Expected virtualized 500-job row count in 1..49, got ${count}`);
         }
+        // Verify roving tabindex keyboard navigation reaches row 500 and returns home in WebView2 (F4).
+        await browser.setWindowSize(1100, 720);
+        await sleep(150);
+        const firstRow = await browser.$("[data-virtual-job][tabindex='0']");
+        const startLabel = await firstRow.getAttribute("aria-label");
+        await browser.execute((el) => el.focus(), firstRow);
+        await browser.keys("ArrowDown");
+        await sleep(150);
+        const afterDown = await browser.execute(
+          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        );
+        await browser.keys("PageDown");
+        await sleep(150);
+        const afterPageDown = await browser.execute(
+          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        );
+        await browser.keys("PageUp");
+        await sleep(150);
+        const afterPageUp = await browser.execute(
+          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        );
+        await browser.keys("End");
+        await browser.waitUntil(
+          async () => {
+            const label = await browser.execute(
+              () => document.activeElement?.getAttribute("aria-label") ?? null,
+            );
+            return label === "track-500.mp3";
+          },
+          { timeout: 10000, timeoutMsg: "End key did not scroll to and focus track-500.mp3" },
+        );
+        const atEnd = await browser.execute(
+          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        );
+        await browser.keys("Home");
+        await browser.waitUntil(
+          async () => {
+            const label = await browser.execute(
+              () => document.activeElement?.getAttribute("aria-label") ?? null,
+            );
+            return label === startLabel;
+          },
+          { timeout: 10000, timeoutMsg: `Home key did not return focus to ${startLabel}` },
+        );
+        const atHome = await browser.execute(
+          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        );
+        measurements.virtual500KeyboardNav = {
+          startLabel,
+          afterDown,
+          afterPageDown,
+          afterPageUp,
+          atEnd,
+          atHome,
+        };
+        if (afterDown === startLabel || afterPageDown === afterDown || atEnd !== "track-500.mp3" || atHome !== startLabel) {
+          throw new Error(
+            `Keyboard navigation failed on 500-row virtual list: ${JSON.stringify(measurements.virtual500KeyboardNav)}`,
+          );
+        }
       }
       if (mode === "mixed") {
         // Also capture Details disclosure opened on the long error row
@@ -574,11 +636,11 @@ async function run() {
   const emitStream = (rawChannel) => {
     const events = isFallback
       ? [
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 2, chunks: 12, channel: 0, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 2, chunks: 12, channel: 0, etaSeconds: 1080 } } }
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080 } } }
         ]
       : [
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 4, chunks: 12, channel: 0, etaSeconds: 312 } } }
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 7, chunks: 12, channel: 0, channels: 2, etaSeconds: 312 } } }
         ];
     if (rawChannel && typeof rawChannel.onmessage === "function") {
       events.forEach((env) => rawChannel.onmessage(env));
@@ -688,7 +750,12 @@ async function run() {
         await edgeBrowser.waitUntil(
           async () => {
             const text = await edgeBrowser.$(".queue-active-card").getText();
-            return isFallback ? text.includes("CPU instead of GPU") : text.includes("4 / 12");
+            if (text.includes("Ch 2")) {
+              throw new Error(`Unexpected 'Ch 2' label in active card: ${text}`);
+            }
+            return isFallback
+              ? text.includes("CPU instead of GPU") && text.includes("16 / 24")
+              : text.includes("8 / 24");
           },
           { timeout: 10000, timeoutMsg: `Recorded stream did not render for ${scene}` },
         );
@@ -846,6 +913,9 @@ async function run() {
     }
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+  } catch (err) {
+    runError = err;
+    throw err;
   } finally {
     if (browser) {
       try {
@@ -858,15 +928,26 @@ async function run() {
     if (existsSync(WORK_DIR)) {
       rmSync(WORK_DIR, { recursive: true, force: true });
     }
+    if (existsSync(E2E_DATA_DIR)) {
+      rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+    }
     if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
-  }
-
-  for (const { dir, snap } of beforeReal) {
-    const after = snapshotDirectory(dir);
-    if (!mapsEqual(snap, after)) {
-      throw new Error(`Real app data changed during queue E2E: ${dir}`);
+    const changedReal = [];
+    for (const { dir, snap } of beforeReal) {
+      const after = snapshotDirectory(dir);
+      if (!mapsEqual(snap, after)) {
+        changedReal.push(dir);
+      }
+    }
+    if (changedReal.length > 0) {
+      const msg = `Real app data changed during queue E2E: ${changedReal.join(", ")}`;
+      if (runError) {
+        console.error(msg);
+      } else {
+        throw new Error(msg);
+      }
     }
   }
 
