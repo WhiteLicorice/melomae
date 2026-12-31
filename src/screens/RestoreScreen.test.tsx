@@ -449,6 +449,7 @@ describe("RestoreScreen", () => {
     fireEvent.click(helpButtons[0]);
     const legend = screen.getByRole("tooltip");
     expect(legend).toBeVisible();
+    expect(helpButtons[0]).toHaveAttribute("aria-describedby", legend.id);
     expect(legend.textContent).toContain("Can restore");
     expect(legend.textContent).toContain("Little to gain");
     expect(legend.textContent).toContain("Looks converted");

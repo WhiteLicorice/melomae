@@ -4,19 +4,28 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 
 interface HelpTipProps {
   id: string;
   label: string;
-  text: string;
+  text?: string;
+  children?: ReactNode;
+  popupClassName?: string;
 }
 
 const VIEWPORT_MARGIN = 8;
 const TRIGGER_GAP = 6;
 const HOVER_CLOSE_DELAY_MS = 150;
 
-export function HelpTip({ id, label, text }: HelpTipProps) {
+export function HelpTip({
+  id,
+  label,
+  text,
+  children,
+  popupClassName,
+}: HelpTipProps) {
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -71,7 +80,7 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
 
     popupRef.current.style.left = `${left}px`;
     popupRef.current.style.top = `${top}px`;
-  }, [open, text]);
+  }, [open, text, children]);
 
   useEffect(() => {
     if (!open) {
@@ -167,12 +176,16 @@ export function HelpTip({ id, label, text }: HelpTipProps) {
         ref={popupRef}
         id={id}
         role="tooltip"
-        className="help-tip-popup"
+        className={
+          popupClassName
+            ? `help-tip-popup ${popupClassName}`
+            : "help-tip-popup"
+        }
         hidden={!open}
         onMouseEnter={handlePointerEnter}
         onMouseLeave={handlePointerLeave}
       >
-        {text}
+        {children ?? text}
       </span>
     </span>
   );
