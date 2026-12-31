@@ -776,6 +776,26 @@ input[type="search"]::-webkit-search-cancel-button {
     background-color: GrayText;
   }
 
+  .switch-input:checked:disabled,
+  .switch-input:checked[aria-disabled="true"] {
+    background-color: GrayText;
+    border-color: GrayText;
+  }
+
+  .switch-input:checked:disabled::before,
+  .switch-input:checked[aria-disabled="true"]::before {
+    background-color: Canvas;
+  }
+
+  .status-chip {
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
+  }
+
+  .status-chip > span[aria-hidden="true"] {
+    -webkit-text-stroke: 0.6px CanvasText;
+  }
+
   .segmented-option-active,
   .segmented-option-active:hover:not(:disabled) {
     forced-color-adjust: none;
