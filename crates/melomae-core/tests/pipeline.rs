@@ -1601,6 +1601,177 @@ fn pipeline_recovery_stops_at_a_refused_repair() {
     assert!(store.history().expect("read the history").is_empty());
 }
 
+/// R46 F4: a job repaired before a later refusal still loses its temporary
+/// in the same recovery. The refused job keeps its own temporary.
+#[test]
+fn pipeline_recovery_sweeps_a_repaired_temp_before_a_later_refusal() {
+    let dir = TempDir::new("melomae-pipeline-repair-refused-second");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first_input = input_root.join("a-song.wav");
+    let second_input = input_root.join("b-song.wav");
+    write_tone_wav(&first_input);
+    write_tone_wav(&second_input);
+    let first_output = output_root.join("a-song.flac");
+    let second_output = output_root.join("b-song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let first_temp = output_root.join(".a-song.flac.melomae-999-1.tmp");
+    let second_temp = output_root.join(".b-song.flac.melomae-999-2.tmp");
+    write_stamped_flac(&first_output, &value);
+    write_stamped_flac(&second_output, &value);
+    fs::write(&first_temp, b"leftover one").expect("write the first temporary");
+    fs::write(&second_temp, b"leftover two").expect("write the second temporary");
+
+    let db = TempDb::new("repair-refused-second");
+    let store = db.open();
+    let first = crashed_job(
+        &store,
+        &first_input,
+        &first_output,
+        &first_temp,
+        &value,
+        "hash-one",
+    );
+    let second = crashed_job(
+        &store,
+        &second_input,
+        &second_output,
+        &second_temp,
+        &value,
+        "hash-two",
+    );
+    install_trigger(
+        &db,
+        &format!(
+            "CREATE TRIGGER probe_second BEFORE INSERT ON history
+             WHEN NEW.input_path = '{}'
+             BEGIN SELECT RAISE(ABORT, 'probe second refused'); END;",
+            second_input.to_string_lossy()
+        ),
+    );
+
+    let error = recover_and_clean(&store).expect_err("the second repair is refused");
+    assert!(matches!(error, PipelineError::Store(_)), "{error:?}");
+    assert_eq!(
+        store.job(first).expect("read the first job").state,
+        JobState::Done,
+        "the first repair stands"
+    );
+    assert!(
+        !first_temp.exists(),
+        "the repaired job loses its temporary at once"
+    );
+    assert_eq!(
+        store.job(second).expect("read the second job").state,
+        JobState::Encoding,
+        "the refused job stays encoding"
+    );
+    assert!(second_temp.is_file(), "the refused job keeps its temporary");
+    assert_eq!(store.history().expect("read the history").len(), 1);
+}
+
+/// R46 F4, crash window side: a recorded temporary of a job that is not
+/// active (Done or Queued) is swept at the next start.
+#[test]
+fn pipeline_recovery_sweeps_stale_temporaries_of_finished_and_queued_jobs() {
+    let dir = TempDir::new("melomae-pipeline-stale-temp");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let done_output = output_root.join("done.flac");
+    let queued_output = output_root.join("queued.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let done_temp = output_root.join(".done.flac.melomae-999-1.tmp");
+    let queued_temp = output_root.join(".queued.flac.melomae-999-2.tmp");
+    fs::write(&done_temp, b"stale done").expect("write the done temporary");
+    fs::write(&queued_temp, b"stale queued").expect("write the queued temporary");
+
+    let db = TempDb::new("stale-temp");
+    let store = db.open();
+    let done_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(done_output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the done job")[0];
+    store
+        .set_job_provenance_temp(done_id, "value", &done_temp.to_string_lossy(), "hash")
+        .expect("record the done job");
+    store
+        .transition_job(done_id, JobState::Restoring)
+        .expect("restoring");
+    store
+        .transition_job(done_id, JobState::Encoding)
+        .expect("encoding");
+    store
+        .transition_job(done_id, JobState::Tagging)
+        .expect("tagging");
+    store.transition_job(done_id, JobState::Done).expect("done");
+    let queued_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(queued_output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the queued job")[0];
+    store
+        .set_job_provenance_temp(queued_id, "value", &queued_temp.to_string_lossy(), "hash")
+        .expect("record the queued job");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 0, "{recovery:?}");
+    assert!(
+        !done_temp.exists(),
+        "the finished job loses its stale temporary"
+    );
+    assert!(
+        !queued_temp.exists(),
+        "the queued job loses its stale temporary"
+    );
+    assert_eq!(recovery.removed_temporaries.len(), 2, "{recovery:?}");
+    assert_eq!(
+        store.job(done_id).expect("read the done job").state,
+        JobState::Done
+    );
+    assert_eq!(
+        store.job(queued_id).expect("read the queued job").state,
+        JobState::Queued
+    );
+}
+
+/// R46 check 1 reporting gap: a directory at the recorded temporary path
+/// passes the form check, stays, and is reported left.
+#[test]
+fn pipeline_recovery_reports_a_directory_at_the_temporary_path_as_left() {
+    let dir = TempDir::new("melomae-pipeline-temp-dir");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let temp_dir = output_root.join(".song.flac.melomae-999-1.tmp");
+    fs::create_dir_all(&temp_dir).expect("create the directory at the temp path");
+    fs::write(temp_dir.join("keep.txt"), b"keep").expect("write inside the directory");
+
+    let db = TempDb::new("temp-dir");
+    let store = db.open();
+    crashed_job(&store, &input, &output, &temp_dir, "value", "hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert!(
+        temp_dir.join("keep.txt").is_file(),
+        "the directory stays untouched"
+    );
+    assert_eq!(recovery.left_temporaries, vec![temp_dir], "{recovery:?}");
+    assert!(recovery.removed_temporaries.is_empty(), "{recovery:?}");
+}
+
 /// Fix round 5 (point 15): a path with no exact Unicode text is refused in
 /// the plan, because the store keeps paths as text and a lossy text can
 /// name a different file.
