@@ -352,4 +352,10 @@ describe("stylesheet contract", () => {
       /\.restore-grid-header\s*,\s*\.restore-row\s*\{[^}]*grid-template-columns\s*:\s*[^;]+;/,
     );
   });
+
+  it("uses an inner focus ring on Restore rows so all four edges stay visible", () => {
+    expect(cleaned).toMatch(
+      /\.restore-row:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--color-focus\)\s*;[^}]*outline-offset\s*:\s*-2px\s*;/i,
+    );
+  });
 });

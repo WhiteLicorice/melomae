@@ -427,7 +427,20 @@
   min-width: 0;
 }
 
+.restore-row-reason-folder {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label-size);
+  line-height: 14px;
+  color: var(--color-ink-muted);
+}
+
 .restore-row-reason {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -509,10 +522,15 @@
   z-index: 10;
 }
 
+.restore-row:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
 .restore-row:focus .restore-file-name,
 .restore-row:focus-visible .restore-file-name {
   position: absolute;
-  top: 0;
+  top: 2px;
   left: 0;
   width: max(100%, min(460px, 50vw));
   padding: 4px 6px;
@@ -757,6 +775,29 @@
   font-weight: var(--text-label-weight);
   color: var(--color-danger);
   white-space: nowrap;
+}
+
+.restore-disabled-reason-link {
+  position: relative;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.restore-disabled-reason-link::after {
+  content: "";
+  position: absolute;
+  top: -14px;
+  bottom: -14px;
+  left: -4px;
+  right: -4px;
+}
+
+.restore-disabled-reason-link:hover {
+  color: var(--color-focus);
 }
 
 .restore-batch-details {

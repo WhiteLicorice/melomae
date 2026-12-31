@@ -221,6 +221,7 @@ function renderScreen(overrides: {
   onSaveSettings?: (patch: SettingsPatch) => Promise<SettingsView>;
   onValidateOutputFolder?: (path: string) => Promise<{ path: string; ok: boolean }>;
   onNavigateQueue?: () => void;
+  onNavigateSettings?: () => void;
   onRefreshTriage?: () => Promise<TriageView[]>;
   initialRoots?: string[];
   triageError?: { code: "store_error"; message: string; detail: string } | null;
@@ -243,6 +244,7 @@ function renderScreen(overrides: {
     overrides.onValidateOutputFolder ??
     vi.fn(async (path: string) => ({ path, ok: true }));
   const onNavigateQueue = overrides.onNavigateQueue ?? vi.fn();
+  const onNavigateSettings = overrides.onNavigateSettings ?? vi.fn();
   const onRefreshTriage =
     overrides.onRefreshTriage ??
     vi.fn(async () => overrides.triageItems ?? []);
@@ -259,6 +261,7 @@ function renderScreen(overrides: {
       onSaveSettings={onSaveSettings}
       onValidateOutputFolder={onValidateOutputFolder}
       onNavigateQueue={onNavigateQueue}
+      onNavigateSettings={onNavigateSettings}
       onRefreshTriage={onRefreshTriage}
       initialRoots={overrides.initialRoots}
     />,
@@ -272,6 +275,7 @@ function renderScreen(overrides: {
     onSaveSettings,
     onValidateOutputFolder,
     onNavigateQueue,
+    onNavigateSettings,
     onRefreshTriage,
   };
 }
@@ -570,6 +574,7 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
     expect(screen.getByText("No output folder")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "No output folder" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Output folder" })).toHaveTextContent(
       "Output folder",
     );
@@ -601,6 +606,7 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByRole("button", { name: "Restore 0" })).toBeDisabled();
     expect(screen.getByText("No files selected")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "No files selected" })).not.toBeInTheDocument();
   });
 
   it("sends only paths and restore choice on Start and navigates to Queue", async () => {
@@ -736,7 +742,7 @@ describe("RestoreScreen", () => {
     expect(row.querySelector(".restore-cell-format")).toBeNull();
     expect(row.querySelector(".restore-cell-cutoff")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Details for broken.mp3" }));
     expect(
       screen.getByText("unsupported feature: core (probe): no suitable format reader found"),
     ).toBeInTheDocument();
@@ -900,15 +906,17 @@ describe("RestoreScreen", () => {
     expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
 
-  it("disables Start for missing and wrong_hash models only when Restore switch is on", () => {
+  it("disables Start for missing and wrong_hash models with Settings link buttons only when Restore switch is on", () => {
     const cases: Array<{ state: "missing" | "wrong_hash"; reason: string }> = [
       { state: "missing", reason: "Model missing" },
-      { state: "wrong_hash", reason: "Model hash mismatch" },
+      { state: "wrong_hash", reason: "Model damaged" },
     ];
 
     for (const { state, reason } of cases) {
+      const onNavigateSettings = vi.fn();
       const rendered = renderScreen({
         triageItems: FIVE_VERDICT_FIXTURES,
+        onNavigateSettings,
         appState: makeAppState({
           model: {
             state,
@@ -920,11 +928,14 @@ describe("RestoreScreen", () => {
       });
 
       expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
-      expect(screen.getByText(reason)).toBeInTheDocument();
+      expect(screen.queryByText("Model hash mismatch")).not.toBeInTheDocument();
+      const reasonBtn = screen.getByRole("button", { name: reason });
+      fireEvent.click(reasonBtn);
+      expect(onNavigateSettings).toHaveBeenCalledOnce();
 
       fireEvent.click(screen.getByRole("switch", { name: "Restore" }));
       expect(screen.getByRole("button", { name: "Encode 3" })).toBeEnabled();
-      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: reason })).not.toBeInTheDocument();
 
       rendered.unmount();
     }
@@ -1244,5 +1255,633 @@ describe("RestoreScreen", () => {
     });
     expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
     expect(screen.getByText("Batch running")).toBeInTheDocument();
+  });
+
+  it("derives focused row index from path across removal, insertion, sort, and filter (F1)", () => {
+    const a = makeRow({ path: "D:\\Music\\a.mp3", verdict: "lossless" });
+    const b = makeRow({ path: "D:\\Music\\b.mp3", verdict: "lossless" });
+    const c = makeRow({ path: "D:\\Music\\c.mp3", verdict: "restore" });
+    const d = makeRow({ path: "D:\\Music\\d.mp3", verdict: "lossless" });
+    const z0 = makeRow({ path: "D:\\Music\\z0.mp3", verdict: "lossless" });
+    const makeProps = (items: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems: items,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(items),
+    });
+
+    const { rerender } = render(<RestoreScreenView {...makeProps([a, b, c, d])} />);
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const rowC = () =>
+      screen.getByRole("checkbox", { name: "Select c.mp3" }).closest("[role='row']") as HTMLElement;
+    const box = (name: string) =>
+      screen.getByRole("checkbox", { name: `Select ${name}` }) as HTMLInputElement;
+
+    // Focus c.mp3 (index 2, checked by default).
+    act(() => {
+      rowC().focus();
+    });
+    expect(box("c.mp3").checked).toBe(true);
+
+    // 1. Remove a.mp3 before focused c.mp3 -> Space toggles c.mp3 (NOT d.mp3).
+    rerender(<RestoreScreenView {...makeProps([b, c, d])} />);
+    expect(document.activeElement).toBe(rowC());
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("d.mp3").checked).toBe(false);
+
+    // Shift+ArrowDown from c.mp3 selects c.mp3 and d.mp3 (NOT b.mp3).
+    fireEvent.keyDown(rowC(), { key: "ArrowDown", shiftKey: true });
+    expect(box("c.mp3").checked).toBe(true);
+    expect(box("d.mp3").checked).toBe(true);
+    expect(box("b.mp3").checked).toBe(false);
+
+    // 2. Insert a.mp3 and z0.mp3 before c.mp3 -> Space toggles c.mp3 (NOT b.mp3).
+    rerender(<RestoreScreenView {...makeProps([a, z0, b, c, d])} />);
+    act(() => {
+      rowC().focus();
+    });
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("b.mp3").checked).toBe(false);
+
+    // Shift+ArrowUp from c.mp3 selects b.mp3 and c.mp3 (NOT a.mp3 or z0.mp3).
+    fireEvent.keyDown(rowC(), { key: "ArrowUp", shiftKey: true });
+    expect(box("b.mp3").checked).toBe(true);
+    expect(box("c.mp3").checked).toBe(true);
+    expect(box("a.mp3").checked).toBe(false);
+    expect(box("z0.mp3").checked).toBe(false);
+
+    // 3. Re-sort list ([d, c, b, a, z0]) while c.mp3 is focused -> focus stays on c.mp3 and Space toggles c.mp3.
+    act(() => {
+      rowC().focus();
+    });
+    rerender(<RestoreScreenView {...makeProps([d, c, b, a, z0])} />);
+    expect(document.activeElement).toBe(rowC());
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(false);
+    expect(box("b.mp3").checked).toBe(true);
+    expect(box("d.mp3").checked).toBe(true);
+
+    // 4. Filter to "Can restore" (c.mp3 moves to index 0) -> Space toggles c.mp3, Ctrl+A selects visible only.
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    act(() => {
+      rowC().focus();
+    });
+    fireEvent.keyDown(rowC(), { key: " " });
+    expect(box("c.mp3").checked).toBe(true);
+    fireEvent.keyDown(grid, { key: "a", ctrlKey: true });
+    expect(box("c.mp3").checked).toBe(true);
+    expect(screen.getByText("3 of 5")).toBeInTheDocument(); // c + b (hidden) + d (hidden)
+  });
+
+  it("moves focus to Add folder when a rescan leaves zero rows (F2)", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const makeProps = (items: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems: items,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(items),
+    });
+
+    const { rerender } = render(<RestoreScreenView {...makeProps([only])} />);
+    const row0 = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    expect(document.activeElement).toBe(row0);
+
+    rerender(<RestoreScreenView {...makeProps([])} />);
+    const addFolderBtn = await screen.findByRole("button", {
+      name: "Add folder",
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(addFolderBtn);
+    });
+  });
+
+  it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus (F3)", () => {
+    renderScreen({
+      triageItems: [
+        makeRow({
+          path: "D:\\Music\\first.mp3",
+          verdict: "unreadable",
+          reason: "unsupported feature: core (probe): no suitable format reader found",
+        }),
+        makeRow({
+          path: "D:\\Music\\second.mp3",
+          verdict: "unreadable",
+          reason: "unsupported feature: core (probe): no suitable format reader found",
+        }),
+      ],
+    });
+
+    const firstBtn = screen.getByRole("button", { name: "Details for first.mp3" });
+    const secondBtn = screen.getByRole("button", { name: "Details for second.mp3" });
+    expect(firstBtn).toHaveAttribute("tabindex", "-1");
+    expect(secondBtn).toHaveAttribute("tabindex", "-1");
+
+    const row0 = firstBtn.closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    fireEvent.keyDown(row0, { key: "Enter" });
+    expect(screen.getByRole("region", { name: "Details for first.mp3" })).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Details for first.mp3" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(row0);
+  });
+
+  it("moves focus to the row on checkbox click so arrows, Home, End, and Page keys work (F4)", async () => {
+    const rows = Array.from({ length: 20 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(2, "0")}.mp3`,
+        verdict: "lossless",
+      }),
+    );
+    renderScreen({ triageItems: rows });
+
+    const box1 = screen.getByRole("checkbox", { name: "Select track-01.mp3" });
+    const row1 = box1.closest("[role='row']") as HTMLElement;
+    fireEvent.click(box1);
+    expect(document.activeElement).toBe(row1);
+
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("data-row-index")).toBe("2");
+
+    fireEvent.keyDown(document.activeElement!, { key: "PageDown" });
+    await waitFor(() => {
+      expect(Number(document.activeElement?.getAttribute("data-row-index"))).toBeGreaterThan(2);
+    });
+
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement?.getAttribute("data-row-index")).toBe("0");
+
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-row-index")).toBe("19");
+    });
+  });
+
+  it("focuses target row via effect after End renders a far virtual row (F5)", async () => {
+    const rows = Array.from({ length: 5000 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(4, "0")}.mp3`,
+        verdict: "lossless",
+      }),
+    );
+    renderScreen({ triageItems: rows });
+
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row0 = grid.querySelector("[data-row-index='0']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    // Press End without scrolling yet; row 4999 is not mounted on the first frame.
+    fireEvent.keyDown(row0, { key: "End" });
+    expect(grid.querySelector("[data-row-index='4999']")).toBeNull();
+
+    // Wait past one animation frame, then scroll so row 4999 mounts (no manual focus call).
+    await new Promise((r) => setTimeout(r, 60));
+    const viewport = grid.querySelector(".restore-grid-viewport") as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 5000 * 36 } });
+
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-row-index")).toBe("4999");
+    });
+  });
+
+  it("disambiguates duplicate file names when one row is in a known root and one is not (F6)", () => {
+    const matched = makeRow({ path: "D:\\Root\\01.mp3", verdict: "restore" });
+    const unmatched = makeRow({ path: "E:\\Other\\01.mp3", verdict: "restore" });
+
+    // Order 1: matched first, unmatched second.
+    const first = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [matched, unmatched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other" }),
+    ).toBeInTheDocument();
+    first.unmount();
+
+    // Order 2: unmatched first, matched second.
+    const second = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [unmatched, matched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root" }),
+    ).toBeInTheDocument();
+    second.unmount();
+
+    // Subfolder collision where matched label matches unmatched parent name.
+    const subMatched = makeRow({
+      path: "D:\\Root\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const subUnmatched = makeRow({
+      path: "E:\\Other\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const third = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [subMatched, subUnmatched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root\\Rock" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other\\Rock" }),
+    ).toBeInTheDocument();
+    third.unmount();
+  });
+
+  it("shows short outcome words instead of Cannot decode and keeps raw detail behind Details (F7)", () => {
+    const droppedRow = makeRow({
+      path: "D:\\Music\\dropped.mp3",
+      verdict: "restore",
+    });
+    const droppedManyRow = makeRow({
+      path: "D:\\Music\\dropped-many.mp3",
+      verdict: "restore",
+    });
+    const fallbackRow = makeRow({
+      path: "D:\\Music\\fallback.mp3",
+      verdict: "restore",
+    });
+    const tagWarnRow = makeRow({
+      path: "D:\\Music\\tagwarn.mp3",
+      verdict: "restore",
+    });
+    const outcomes: JobOutcomeView[] = [
+      {
+        jobId: 1,
+        inputPath: droppedRow.path,
+        outputPath: "D:\\Output\\dropped.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "gpu",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 2,
+        inputPath: droppedManyRow.path,
+        outputPath: "D:\\Output\\dropped-many.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC", "REPLAYGAIN_TRACK_GAIN", "MUSICBRAINZ_TRACKID"],
+        clamped: 0,
+        device: "gpu",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 3,
+        inputPath: fallbackRow.path,
+        outputPath: "D:\\Output\\fallback.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: [],
+        clamped: 0,
+        device: "cpu",
+        fallbackReason: "CPU fallback: CUDA out of memory while loading weights",
+        tagWarning: null,
+      },
+      {
+        jobId: 4,
+        inputPath: tagWarnRow.path,
+        outputPath: "D:\\Output\\tagwarn.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: [],
+        clamped: 0,
+        device: "gpu",
+        fallbackReason: null,
+        tagWarning: "Could not copy embedded cover art frame from source header",
+      },
+    ];
+
+    renderScreen({
+      triageItems: [droppedRow, droppedManyRow, fallbackRow, tagWarnRow],
+      bridge: makeBatchFinishedBridge(outcomes),
+    });
+
+    expect(screen.queryByText("Cannot decode")).not.toBeInTheDocument();
+    expect(screen.getByText("Dropped tags: ISRC")).toBeInTheDocument();
+    expect(screen.getByText("Dropped 3 tags")).toBeInTheDocument();
+    expect(screen.getByText("Ran on CPU")).toBeInTheDocument();
+    expect(screen.getByText("Tag warning")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for dropped-many.mp3" }),
+    );
+    expect(
+      screen.getByText("Dropped tags: ISRC, REPLAYGAIN_TRACK_GAIN, MUSICBRAINZ_TRACKID"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for fallback.mp3" }),
+    );
+    expect(
+      screen.getByText("CPU fallback: CUDA out of memory while loading weights"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for tagwarn.mp3" }),
+    );
+    expect(
+      screen.getByText("Could not copy embedded cover art frame from source header"),
+    ).toBeInTheDocument();
+  });
+
+  it("replaces folder line with outcome reason and keeps folder inline for duplicate names with reasons (F8)", () => {
+    const singleSub = makeRow({
+      path: "D:\\Music\\Album\\solo.mp3",
+      verdict: "restore",
+    });
+    const dupA = makeRow({
+      path: "D:\\Music\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const dupB = makeRow({
+      path: "D:\\Music\\Jazz\\01.mp3",
+      verdict: "restore",
+    });
+    const outcomes: JobOutcomeView[] = [
+      {
+        jobId: 1,
+        inputPath: singleSub.path,
+        outputPath: "D:\\Output\\Album\\solo.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "gpu",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 2,
+        inputPath: dupA.path,
+        outputPath: "D:\\Output\\Rock\\01.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "gpu",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 3,
+        inputPath: dupB.path,
+        outputPath: "D:\\Output\\Jazz\\01.flac",
+        result: "skipped",
+        error: null,
+        skipReason: "Output already exists",
+        unsupportedFields: [],
+        clamped: 0,
+        device: null,
+        fallbackReason: null,
+        tagWarning: null,
+      },
+    ];
+
+    renderScreen({
+      initialRoots: ["D:\\Music"],
+      triageItems: [singleSub, dupA, dupB],
+      bridge: makeBatchFinishedBridge(outcomes),
+    });
+
+    // Solo subfolder row with reason: never 3 lines; folder stays in title and checkbox name.
+    const soloCheckbox = screen.getByRole("checkbox", {
+      name: "Select solo.mp3 in Album",
+    });
+    const soloRow = soloCheckbox.closest("[role='row']") as HTMLElement;
+    const soloNameCell = soloRow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(soloNameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(soloNameCell.querySelector(".restore-file-name")).toHaveAttribute(
+      "title",
+      singleSub.path,
+    );
+    expect(soloNameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Dropped tags: ISRC",
+    );
+    expect(soloNameCell.querySelector(".restore-row-reason-folder")).toBeNull();
+
+    // Duplicate-name rows both with reasons: still 2 lines, short folder shown before reason on same line.
+    const dupACheckbox = screen.getByRole("checkbox", {
+      name: "Select 01.mp3 in Rock",
+    });
+    const dupARow = dupACheckbox.closest("[role='row']") as HTMLElement;
+    const dupANameCell = dupARow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(dupANameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(dupANameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Rock · Dropped tags: ISRC",
+    );
+
+    const dupBCheckbox = screen.getByRole("checkbox", {
+      name: "Select 01.mp3 in Jazz",
+    });
+    const dupBRow = dupBCheckbox.closest("[role='row']") as HTMLElement;
+    const dupBNameCell = dupBRow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(dupBNameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(dupBNameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Jazz · Output already exists",
+    );
+  });
+
+  it("updates untouched rows to new verdict defaults on rescan while preserving all four touch kinds (F9)", () => {
+    const mkProps = (triageItems: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(triageItems),
+    });
+
+    // 1. Untouched rows follow new verdict defaults in both directions; single toggle persists.
+    const uToRestore = makeRow({ path: "D:\\Music\\a.mp3", verdict: "lossless" });
+    const uToLossless = makeRow({ path: "D:\\Music\\b.mp3", verdict: "restore" });
+    const singleOn = makeRow({ path: "D:\\Music\\c.mp3", verdict: "lossless" });
+    const singleOff = makeRow({ path: "D:\\Music\\d.mp3", verdict: "restore" });
+
+    const r1 = render(
+      <RestoreScreenView
+        {...mkProps([uToRestore, uToLossless, singleOn, singleOff])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select a.mp3" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select b.mp3" })).toBeChecked();
+    // Single toggles: turn c.mp3 ON and d.mp3 OFF.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select c.mp3" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select d.mp3" }));
+    expect(screen.getByRole("checkbox", { name: "Select c.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select d.mp3" })).not.toBeChecked();
+
+    r1.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\a.mp3", verdict: "restore" }),
+          makeRow({ path: "D:\\Music\\b.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\c.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\d.mp3", verdict: "restore" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select a.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select b.mp3" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select c.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select d.mp3" })).not.toBeChecked();
+    r1.unmount();
+
+    // 2. Range selection counts as a touch.
+    const r2 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\r1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\r2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const r1Box = screen.getByRole("checkbox", { name: "Select r1.mp3" });
+    fireEvent.click(r1Box); // anchor + toggle r1 ON
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown", shiftKey: true });
+    expect(screen.getByRole("checkbox", { name: "Select r2.mp3" })).toBeChecked();
+    r2.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\r1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\r2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select r2.mp3" })).toBeChecked();
+    r2.unmount();
+
+    // 3. Header checkbox counts as a touch.
+    const r3 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\h1.mp3", verdict: "restore" }),
+          makeRow({ path: "D:\\Music\\h2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    // First click selects all visible (partial -> all).
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select visible files" }));
+    expect(screen.getByRole("checkbox", { name: "Select h2.mp3" })).toBeChecked();
+    // Rescan flips h1 to lossless and h2 to restore, then back; header-touched rows keep ON.
+    r3.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\h1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\h2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select h1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select h2.mp3" })).toBeChecked();
+    r3.unmount();
+
+    // 4. Ctrl+A counts as a touch.
+    const r4 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\k1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\k2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row0 = grid.querySelector("[data-row-index='0']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    fireEvent.keyDown(row0, { key: "a", ctrlKey: true });
+    expect(screen.getByRole("checkbox", { name: "Select k1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select k2.mp3" })).toBeChecked();
+    r4.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\k1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\k2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select k1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select k2.mp3" })).toBeChecked();
+    r4.unmount();
+  });
+
+  it("ignores a drop while a scan is running or starting so no second scan or error occurs", async () => {
+    let dropCb: ((event: { payload: unknown }) => void) | null = null;
+    mockOnDragDropEvent.mockImplementationOnce(async (cb) => {
+      dropCb = cb;
+      return () => {};
+    });
+
+    const onStartScan = vi.fn().mockRejectedValue({
+      code: "scan_already_running",
+      message: "A scan is already running. Wait for it to finish or cancel it first.",
+    });
+
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 100),
+      onStartScan,
+    });
+
+    await waitFor(() => {
+      expect(dropCb).not.toBeNull();
+    });
+
+    // Drop while scan is active: must not call onStartScan or show an error alert.
+    act(() => {
+      dropCb!({ payload: { type: "drop", paths: ["D:\\Extra"] } });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onStartScan).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add folder" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add files" })).toBeDisabled();
   });
 });

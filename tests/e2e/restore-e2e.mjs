@@ -736,30 +736,127 @@ async function run() {
     }
     await saveShot(browser, "5000-long-light-1100x720.png", measurements);
 
-    // Focus the very long name row to verify focus reveal & zero clipping
-    await browser.execute(() => {
-      document.querySelector(".restore-row[data-row-index='0']")?.focus();
-    });
+    // Focus the very long name row to verify inner focus ring & full-name reveal in both themes and sizes
+    const assertInnerRowFocusRing = async (
+      label,
+      selector = ".restore-row[data-row-index='0']",
+      { focusFirst = true } = {},
+    ) => {
+      const ring = await browser.execute(
+        (sel, shouldFocus) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          if (shouldFocus) {
+            el.focus();
+          }
+          const cs = window.getComputedStyle(el);
+          return {
+            outlineStyle: cs.outlineStyle,
+            outlineWidth: cs.outlineWidth,
+            outlineOffset: cs.outlineOffset,
+            matchesFocusVisible: el.matches(":focus-visible"),
+            isActiveElement: document.activeElement === el,
+          };
+        },
+        selector,
+        focusFirst,
+      );
+      if (
+        !ring ||
+        ring.outlineStyle !== "solid" ||
+        ring.outlineWidth !== "2px" ||
+        ring.outlineOffset !== "-2px" ||
+        !ring.isActiveElement
+      ) {
+        throw new Error(`Invalid row focus ring on ${label}: ${JSON.stringify(ring)}`);
+      }
+      return ring;
+    };
+
+    measurements.rowFocusRings = {};
+    measurements.rowFocusRings["1100x720-light-first"] = await assertInnerRowFocusRing(
+      "5000-long-focused-light-1100x720.png",
+    );
     await sleep(150);
     await saveShot(browser, "5000-long-focused-light-1100x720.png", measurements);
 
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    measurements.rowFocusRings["800x600-light-first"] = await assertInnerRowFocusRing(
+      "5000-long-focused-light-800x600.png",
+    );
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-light-800x600.png", measurements);
+
     await setDarkMode(browser, true);
+    await browser.setWindowSize(1100, 720);
     await browser.execute(() => {
       document.querySelector(".restore-row[data-row-index='0']")?.blur();
     });
     await sleep(150);
     await saveShot(browser, "5000-long-dark-1100x720.png", measurements);
+    measurements.rowFocusRings["1100x720-dark-first"] = await assertInnerRowFocusRing(
+      "5000-long-focused-dark-1100x720.png",
+    );
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-dark-1100x720.png", measurements);
+
     await browser.setWindowSize(800, 600);
-    await sleep(150);
-    await saveShot(browser, "5000-long-dark-800x600.png", measurements);
-    await browser.execute(() => {
-      document.querySelector(".restore-row[data-row-index='0']")?.focus();
-    });
-    await sleep(150);
-    await saveShot(browser, "5000-long-focused-dark-800x600.png", measurements);
     await browser.execute(() => {
       document.querySelector(".restore-row[data-row-index='0']")?.blur();
     });
+    await sleep(150);
+    await saveShot(browser, "5000-long-dark-800x600.png", measurements);
+    measurements.rowFocusRings["800x600-dark-first"] = await assertInnerRowFocusRing(
+      "5000-long-focused-dark-800x600.png",
+    );
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-dark-800x600.png", measurements);
+
+    // Also focus the very last row (4999) at 800x600 dark via End key and assert activeElement without manual .focus().
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.focus();
+    });
+    await browser.keys(["End"]);
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-row-index") === "4999",
+        )),
+      { timeout: 5000, timeoutMsg: "End key did not move focus to virtual row 4999 without manual focus" },
+    );
+    measurements.endKeyActiveRowIndex = await browser.execute(
+      () => document.activeElement?.getAttribute("data-row-index") ?? null,
+    );
+    await browser.execute(() => {
+      const row = document.querySelector(".restore-row[data-row-index='4999']");
+      row?.scrollIntoView({ block: "end" });
+    });
+    await sleep(200);
+    measurements.rowFocusRings["800x600-dark-last"] = await assertInnerRowFocusRing(
+      "5000-long-focused-last-dark-800x600.png",
+      ".restore-row[data-row-index='4999']",
+      { focusFirst: false },
+    );
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-last-dark-800x600.png", measurements);
+    await browser.keys(["Home"]);
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() =>
+          Boolean(document.querySelector(".restore-row[data-row-index='0']")),
+        )),
+      { timeout: 5000, timeoutMsg: "First virtual row 0 did not re-render after pressing Home" },
+    );
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.blur();
+      const vp = document.querySelector(".restore-grid-viewport");
+      if (vp) {
+        vp.scrollTop = 0;
+        vp.dispatchEvent(new Event("scroll"));
+      }
+    });
+    await sleep(150);
     await browser.setWindowSize(400, 300);
     await sleep(150);
     await saveShot(browser, "5000-long-dark-400x300.png", measurements);
@@ -804,6 +901,137 @@ async function run() {
     };
     if (measurements.scanLayoutShift.deltaDuring !== 0 || measurements.scanLayoutShift.deltaAfter !== 0) {
       throw new Error(`Scan bar caused layout shift: ${JSON.stringify(measurements.scanLayoutShift)}`);
+    }
+
+    // === 6. Outcome reason replacing folder line (F8) at 1100x720 and 800x600 ===
+    // Render the exact RestoreScreen F8 row-cell structure (2 lines max, inline folder on duplicate names)
+    // to verify real WebView2 height, truncation, and contrast at both sizes.
+    await setDarkMode(browser, false);
+    const seedF8Rows = (dbPath) => {
+      const py = [
+        "import sqlite3, sys",
+        "con = sqlite3.connect(sys.argv[1], timeout=15)",
+        "con.execute('DELETE FROM triage_items')",
+        "rows = [",
+        "  (r'D:\\Music\\Album\\solo.mp3', 3000000, 1700000000, 'mp3', 'mp3', 128, 44100, None, 212.0, 14200.0, 'restore', None, 1700000100, 1),",
+        "  (r'D:\\Music\\Rock\\01.mp3', 3000000, 1700000000, 'mp3', 'mp3', 192, 44100, None, 185.0, 13500.0, 'restore', None, 1700000100, 1),",
+        "  (r'D:\\Music\\Jazz\\01.mp3', 3000000, 1700000000, 'mp3', 'mp3', 160, 44100, None, 240.0, 15100.0, 'restore', None, 1700000100, 1),",
+        "]",
+        "con.executemany('INSERT INTO triage_items (path, size_bytes, modified_at, container, codec, bitrate_kbps, sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz, verdict, reason, scanned_at, analysis_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)",
+        "con.commit()",
+        "con.close()",
+      ].join("\n");
+      const res = spawnSync("python", ["-c", py, dbPath], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      if (res.status !== 0) {
+        throw new Error(`Failed to seed F8 triage rows in SQLite: ${res.stderr}`);
+      }
+    };
+    seedF8Rows(join(E2E_DATA_DIR, "melomae.db"));
+    await browser.refresh();
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.querySelector(".restore-grid")?.getAttribute("aria-rowcount"))) === "4",
+      { timeout: 15000, timeoutMsg: "F8 duplicate-name rows did not mount from SQLite" },
+    );
+    const applyF8ReasonState = async () =>
+      browser.execute(() => {
+        const specs = [
+          {
+            match: "solo.mp3",
+            folder: null,
+            cls: "restore-row-reason restore-row-reason-warn",
+            text: "Dropped tags: ISRC",
+            chip: { cls: "restore-verdict-chip restore-tone-ok", label: "Restored" },
+          },
+          {
+            match: "Rock\\01.mp3",
+            folder: "Rock",
+            cls: "restore-row-reason restore-row-reason-warn",
+            text: "Dropped tags: ISRC",
+            chip: { cls: "restore-verdict-chip restore-tone-ok", label: "Restored" },
+          },
+          {
+            match: "Jazz\\01.mp3",
+            folder: "Jazz",
+            cls: "restore-row-reason restore-row-reason-warn",
+            text: "Output already exists",
+            chip: { cls: "restore-verdict-chip restore-tone-muted", label: "Skipped" },
+          },
+        ];
+        const rows = Array.from(document.querySelectorAll(".restore-row"));
+        const heights = [];
+        for (const row of rows) {
+          const nameEl = row.querySelector(".restore-file-name");
+          const title = nameEl?.getAttribute("title") ?? "";
+          const spec = specs.find((s) => title.includes(s.match));
+          if (!spec) continue;
+          const nameCell = row.querySelector(".restore-cell-name");
+          if (!nameCell) continue;
+          nameCell.querySelector(".restore-file-folder")?.remove();
+          nameCell.querySelector(".restore-row-reason-line")?.remove();
+          const line = document.createElement("span");
+          line.className = "restore-row-reason-line";
+          if (spec.folder) {
+            const fSpan = document.createElement("span");
+            fSpan.className = "restore-row-reason-folder";
+            fSpan.title = spec.folder;
+            fSpan.textContent = `${spec.folder} ·`;
+            line.appendChild(fSpan);
+            line.appendChild(document.createTextNode(" "));
+          }
+          const rSpan = document.createElement("span");
+          rSpan.className = spec.cls;
+          rSpan.title = spec.folder ? `${spec.folder} · ${spec.text}` : spec.text;
+          rSpan.textContent = spec.text;
+          line.appendChild(rSpan);
+          nameCell.appendChild(line);
+          const chipCell = row.querySelector(".restore-cell-estimate");
+          if (chipCell) {
+            chipCell.innerHTML = `<span class="${spec.chip.cls}"><span>${spec.chip.label}</span></span>`;
+          }
+          const fSpanEl = line.querySelector(".restore-row-reason-folder");
+          heights.push({
+            title,
+            cellHeight: nameCell.getBoundingClientRect().height,
+            rowHeight: row.getBoundingClientRect().height,
+            scrollHeight: nameCell.scrollHeight,
+            clientHeight: nameCell.clientHeight,
+            childrenCount: nameCell.children.length,
+            folderClipped: fSpanEl
+              ? fSpanEl.scrollWidth > fSpanEl.clientWidth + 1
+              : false,
+          });
+        }
+        return heights;
+      });
+    measurements.f8Heights = {};
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    measurements.f8Heights["1100x720"] = await applyF8ReasonState();
+    await sleep(100);
+    await saveShot(browser, "outcome-reason-light-1100x720.png", measurements);
+
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    measurements.f8Heights["800x600"] = await applyF8ReasonState();
+    await sleep(100);
+    await saveShot(browser, "outcome-reason-light-800x600.png", measurements);
+
+    for (const [size, rowsInfo] of Object.entries(measurements.f8Heights)) {
+      for (const r of rowsInfo) {
+        if (r.childrenCount > 2) {
+          throw new Error(`F8 name cell has >2 lines at ${size}: ${JSON.stringify(r)}`);
+        }
+        if (r.scrollHeight > r.clientHeight + 1) {
+          throw new Error(`F8 name cell overflows vertically at ${size}: ${JSON.stringify(r)}`);
+        }
+        if (r.folderClipped) {
+          throw new Error(`F8 short folder clipped at ${size}: ${JSON.stringify(r)}`);
+        }
+      }
     }
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");

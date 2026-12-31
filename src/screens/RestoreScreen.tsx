@@ -47,6 +47,7 @@ import {
   formatDuration,
   humanizeRowReason,
   isSelectable,
+  isWindowsPath,
   pickAudioFiles,
   pickFolders,
   pickOutputFolder,
@@ -81,24 +82,74 @@ function toCommandError(caught: unknown, fallback: string): CommandError {
   };
 }
 
-function outcomeReason(outcome: JobOutcomeView): string | null {
+function outcomeReasonInfo(outcome: JobOutcomeView): {
+  summary: string;
+  detail: string | null;
+} | null {
   if (outcome.result === "failed") {
-    return outcome.error ?? null;
+    const trimmed = outcome.error?.trim() ?? "";
+    if (!trimmed) {
+      return null;
+    }
+    return trimmed.length <= 36
+      ? { summary: trimmed, detail: null }
+      : { summary: "Failed", detail: trimmed };
   }
   if (outcome.result === "skipped") {
-    return outcome.skipReason ?? null;
+    const trimmed = outcome.skipReason?.trim() ?? "";
+    if (!trimmed) {
+      return null;
+    }
+    return trimmed.length <= 36
+      ? { summary: trimmed, detail: null }
+      : { summary: "Skipped", detail: trimmed };
   }
   if (outcome.fallbackReason) {
-    return outcome.fallbackReason;
+    const trimmed = outcome.fallbackReason.trim();
+    if (trimmed) {
+      if (trimmed.length <= 36 && !/[():]/.test(trimmed)) {
+        return { summary: trimmed, detail: null };
+      }
+      return {
+        summary: /cpu/i.test(trimmed) ? "Ran on CPU" : "Fallback used",
+        detail: trimmed,
+      };
+    }
   }
   if (outcome.unsupportedFields.length > 0) {
-    return `Dropped tags: ${outcome.unsupportedFields.join(", ")}`;
+    const raw = `Dropped tags: ${outcome.unsupportedFields.join(", ")}`;
+    if (raw.length <= 36) {
+      return { summary: raw, detail: null };
+    }
+    const count = outcome.unsupportedFields.length;
+    return {
+      summary: count === 1 ? "Dropped 1 tag" : `Dropped ${formatCount(count)} tags`,
+      detail: raw,
+    };
   }
   if (outcome.tagWarning) {
-    return outcome.tagWarning;
+    const trimmed = outcome.tagWarning.trim();
+    if (trimmed) {
+      return trimmed.length <= 36
+        ? { summary: trimmed, detail: null }
+        : { summary: "Tag warning", detail: trimmed };
+    }
   }
   if (outcome.clamped > 0) {
-    return `${formatCount(outcome.clamped)} clamped`;
+    return { summary: `${formatCount(outcome.clamped)} clamped`, detail: null };
+  }
+  return null;
+}
+
+function rowReasonInfo(
+  row: TriageView,
+  outcome: JobOutcomeView | undefined,
+): { summary: string; detail: string | null } | null {
+  if (row.verdict === "unreadable") {
+    return humanizeRowReason(row.reason ?? "Cannot decode");
+  }
+  if (outcome) {
+    return outcomeReasonInfo(outcome);
   }
   return null;
 }
@@ -226,6 +277,7 @@ export interface RestoreScreenViewProps {
     path: string,
   ) => Promise<{ path: string; ok: boolean }>;
   onNavigateQueue: () => void;
+  onNavigateSettings?: () => void;
   onRefreshTriage: () => Promise<TriageView[]>;
   initialRoots?: string[];
 }
@@ -241,6 +293,7 @@ export function RestoreScreenView({
   onSaveSettings,
   onValidateOutputFolder,
   onNavigateQueue,
+  onNavigateSettings,
   onRefreshTriage,
   initialRoots = [],
 }: RestoreScreenViewProps) {
@@ -254,9 +307,7 @@ export function RestoreScreenView({
     }
     return initial;
   });
-  const seenPathsRef = useRef<Set<string>>(
-    new Set(triageItems.map((row) => row.path)),
-  );
+  const touchedPathsRef = useRef<Set<string>>(new Set());
   const [verdictFilter, setVerdictFilter] = useState<VerdictView | null>(null);
   const [resultFilter, setResultFilter] = useState<JobResultView | null>(null);
   const [openDetailPath, setOpenDetailPath] = useState<string | null>(null);
@@ -272,16 +323,20 @@ export function RestoreScreenView({
   const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
-  const [focusedIndex, setFocusedIndex] = useState<number>(0);
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const [fallbackFocusIndex, setFallbackFocusIndex] = useState<number>(0);
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
+  const scanActiveRef = useRef<boolean>(false);
+  const scanStartingRef = useRef<boolean>(false);
 
   const anchorPathRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const addFolderBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastProgressRefreshRef = useRef<number>(0);
-  const pendingFocusIndexRef = useRef<number | null>(null);
+  const [pendingFocusPath, setPendingFocusPath] = useState<string | null>(null);
   const gridRowFocusedRef = useRef<boolean>(false);
   const focusedPathRef = useRef<string | null>(null);
 
@@ -291,24 +346,37 @@ export function RestoreScreenView({
     }
   }, [appState, restoreTouched]);
 
-  // Apply SRS §4.5 defaults only to newly discovered rows; never overwrite user toggles.
+  // Apply SRS §4.5 defaults to untouched rows on every rescan; keep user choices for touched rows.
   useEffect(() => {
-    const additions: string[] = [];
     const present = new Set<string>();
     for (const row of triageItems) {
       present.add(row.path);
-      if (!seenPathsRef.current.has(row.path)) {
-        seenPathsRef.current.add(row.path);
-        if (isSelectable(row) && defaultSelectedForVerdict(row.verdict)) {
-          additions.push(row.path);
-        }
+    }
+    for (const p of touchedPathsRef.current) {
+      if (!present.has(p)) {
+        touchedPathsRef.current.delete(p);
       }
     }
     setSelectedPaths((prev) => {
-      let changed = additions.length > 0;
+      let changed = false;
       const next = new Set(prev);
-      for (const p of additions) {
-        next.add(p);
+      for (const row of triageItems) {
+        if (!isSelectable(row)) {
+          if (next.delete(row.path)) {
+            changed = true;
+          }
+          continue;
+        }
+        if (!touchedPathsRef.current.has(row.path)) {
+          const shouldSelect = defaultSelectedForVerdict(row.verdict);
+          if (shouldSelect && !next.has(row.path)) {
+            next.add(row.path);
+            changed = true;
+          } else if (!shouldSelect && next.has(row.path)) {
+            next.delete(row.path);
+            changed = true;
+          }
+        }
       }
       for (const p of prev) {
         if (!present.has(p)) {
@@ -326,6 +394,7 @@ export function RestoreScreenView({
   }, [onRefreshTriage]);
 
   const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
+  scanActiveRef.current = scanState.active;
   const batchState = useMemo(
     () => deriveBatchReport(bridge, appState),
     [bridge, appState],
@@ -360,24 +429,31 @@ export function RestoreScreenView({
 
   const runScan = useCallback(
     async (roots: string[]) => {
-      if (roots.length === 0) {
+      if (
+        roots.length === 0 ||
+        scanActiveRef.current ||
+        scanStartingRef.current
+      ) {
         return;
       }
+      scanStartingRef.current = true;
       setActionError(null);
       setResultFilter(null);
-      setKnownRoots((prev) => {
-        const next = new Set(prev);
-        for (const root of roots) {
-          next.add(root);
-        }
-        return [...next];
-      });
       try {
         await onStartScan(roots);
+        setKnownRoots((prev) => {
+          const next = new Set(prev);
+          for (const root of roots) {
+            next.add(root);
+          }
+          return [...next];
+        });
       } catch (caught: unknown) {
         setActionError(
           toCommandError(caught, "Melomae could not start the scan."),
         );
+      } finally {
+        scanStartingRef.current = false;
       }
     },
     [onStartScan],
@@ -455,24 +531,69 @@ export function RestoreScreenView({
     });
   }, [triageItems, verdictFilter, resultFilter, outcomesByPath]);
 
-  // Clamp focus safely whenever the visible list shrinks or becomes empty.
-  const safeFocusedIndex =
-    visibleRows.length === 0
-      ? -1
-      : Math.min(Math.max(0, focusedIndex), visibleRows.length - 1);
+  // Derive focused index from focusedPath so removal, insertion, sort, or filter
+  // changes before the active row never drift Space/Shift+Arrow/Ctrl+A targets.
+  const safeFocusedIndex = useMemo(() => {
+    if (visibleRows.length === 0) {
+      return -1;
+    }
+    if (focusedPath !== null) {
+      const matchIndex = visibleRows.findIndex(
+        (row) => row.path === focusedPath,
+      );
+      if (matchIndex !== -1) {
+        return matchIndex;
+      }
+    }
+    return Math.min(Math.max(0, fallbackFocusIndex), visibleRows.length - 1);
+  }, [visibleRows, focusedPath, fallbackFocusIndex]);
+
+  const setFocusedRow = useCallback(
+    (index: number) => {
+      setFallbackFocusIndex(index);
+      const path = visibleRows[index]?.path ?? null;
+      focusedPathRef.current = path;
+      setFocusedPath(path);
+    },
+    [visibleRows],
+  );
 
   useEffect(() => {
-    if (safeFocusedIndex !== focusedIndex && safeFocusedIndex >= 0) {
-      setFocusedIndex(safeFocusedIndex);
-    } else if (visibleRows.length === 0 && focusedIndex !== 0) {
-      setFocusedIndex(0);
+    if (safeFocusedIndex >= 0 && safeFocusedIndex !== fallbackFocusIndex) {
+      setFallbackFocusIndex(safeFocusedIndex);
+    } else if (visibleRows.length === 0 && fallbackFocusIndex !== 0) {
+      setFallbackFocusIndex(0);
     }
-  }, [safeFocusedIndex, focusedIndex, visibleRows.length]);
+  }, [safeFocusedIndex, fallbackFocusIndex, visibleRows.length]);
 
   const folderLabels = useMemo(
     () => buildFolderLabels(triageItems, knownRoots),
     [triageItems, knownRoots],
   );
+
+  // When two rows share a file name and both have an outcome reason, keep the
+  // short folder prefix inline on the reason line so the rows stay distinguishable.
+  const duplicateReasonNameKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of triageItems) {
+      if (row.verdict === "unreadable") {
+        continue;
+      }
+      if (!rowReasonInfo(row, outcomesByPath.get(row.path))) {
+        continue;
+      }
+      const name = fileNameOf(row.path);
+      const key = isWindowsPath(row.path) ? name.toLowerCase() : name;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [key, count] of counts) {
+      if (count >= 2) {
+        dups.add(key);
+      }
+    }
+    return dups;
+  }, [triageItems, outcomesByPath]);
 
   const visibleSelectable = useMemo(
     () => visibleRows.filter(isSelectable),
@@ -524,36 +645,30 @@ export function RestoreScreenView({
 
   const focusRowElement = useCallback(
     (index: number) => {
-      if (index < 0 || index >= visibleRows.length) {
+      const targetRow = visibleRows[index];
+      if (!targetRow) {
         return;
       }
-      setFocusedIndex(index);
+      setFocusedRow(index);
       virtualizer.scrollToIndex(index);
-      pendingFocusIndexRef.current = index;
-      const attemptFocus = () => {
-        if (pendingFocusIndexRef.current !== index) {
-          return;
-        }
-        const el = scrollRef.current?.querySelector<HTMLElement>(
-          `[data-row-index="${index}"]`,
-        );
-        if (el) {
-          pendingFocusIndexRef.current = null;
-          el.focus();
-        }
-      };
-      attemptFocus();
-      if (pendingFocusIndexRef.current === index) {
-        requestAnimationFrame(attemptFocus);
+      const el = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-row-index="${index}"]`,
+      );
+      if (el) {
+        setPendingFocusPath(null);
+        el.focus();
+      } else {
+        setPendingFocusPath(targetRow.path);
       }
     },
-    [virtualizer, visibleRows.length],
+    [virtualizer, visibleRows, setFocusedRow],
   );
 
   const toggleSingleRow = useCallback((row: TriageView) => {
     if (!isSelectable(row)) {
       return;
     }
+    touchedPathsRef.current.add(row.path);
     anchorPathRef.current = row.path;
     setSelectedPaths((prev) => {
       const next = new Set(prev);
@@ -578,6 +693,12 @@ export function RestoreScreenView({
       const startIndex = anchorIndex === -1 ? targetIndex : anchorIndex;
       const lo = Math.min(startIndex, targetIndex);
       const hi = Math.max(startIndex, targetIndex);
+      for (let i = lo; i <= hi; i++) {
+        const row = visibleRows[i];
+        if (row && isSelectable(row)) {
+          touchedPathsRef.current.add(row.path);
+        }
+      }
       setSelectedPaths((prev) => {
         const next = new Set(prev);
         for (let i = lo; i <= hi; i++) {
@@ -611,6 +732,9 @@ export function RestoreScreenView({
     if (visibleSelectable.length === 0) {
       return;
     }
+    for (const row of visibleSelectable) {
+      touchedPathsRef.current.add(row.path);
+    }
     setSelectedPaths((prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
@@ -632,15 +756,27 @@ export function RestoreScreenView({
         return;
       }
       const target = event.target as HTMLElement | null;
+      const isNavKey =
+        event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "PageDown" ||
+        event.key === "PageUp" ||
+        event.key === "Home" ||
+        event.key === "End";
+      const inDataRow = Boolean(target?.closest("[data-row-index]"));
       if (
-        target?.tagName === "INPUT" ||
-        target?.tagName === "SELECT" ||
-        target?.tagName === "BUTTON"
+        (target?.tagName === "INPUT" ||
+          target?.tagName === "SELECT" ||
+          target?.tagName === "BUTTON") &&
+        !(isNavKey && inDataRow)
       ) {
         return;
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
         event.preventDefault();
+        for (const row of visibleSelectable) {
+          touchedPathsRef.current.add(row.path);
+        }
         setSelectedPaths((prev) => {
           const next = new Set(prev);
           for (const row of visibleSelectable) {
@@ -731,12 +867,23 @@ export function RestoreScreenView({
         if (row) {
           toggleSingleRow(row);
         }
+      } else if (event.key === "Enter") {
+        const row = visibleRows[current];
+        if (!row) {
+          return;
+        }
+        const info = rowReasonInfo(row, outcomesByPath.get(row.path));
+        if (info?.detail) {
+          event.preventDefault();
+          setOpenDetailPath((prev) => (prev === row.path ? null : row.path));
+        }
       }
     },
     [
       visibleRows,
       visibleSelectable,
       safeFocusedIndex,
+      outcomesByPath,
       focusRowElement,
       selectRangeTo,
       toggleSingleRow,
@@ -872,7 +1019,7 @@ export function RestoreScreenView({
       return "Model missing";
     }
     if (restoreEnabled && modelState === "wrong_hash") {
-      return "Model hash mismatch";
+      return "Model damaged";
     }
     return null;
   }, [
@@ -925,7 +1072,14 @@ export function RestoreScreenView({
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        const closedPath = openDetailPath;
         setOpenDetailPath(null);
+        const rowIdx = visibleRows.findIndex((row) => row.path === closedPath);
+        if (rowIdx !== -1) {
+          scrollRef.current
+            ?.querySelector<HTMLElement>(`[data-row-index="${rowIdx}"]`)
+            ?.focus();
+        }
       }
     };
     const onMouseDown = (event: MouseEvent) => {
@@ -940,7 +1094,7 @@ export function RestoreScreenView({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("mousedown", onMouseDown);
     };
-  }, [openDetailPath]);
+  }, [openDetailPath, visibleRows]);
 
   const hasRows = triageItems.length > 0;
   const scanPercent =
@@ -957,9 +1111,36 @@ export function RestoreScreenView({
 
   const virtualRows = virtualizer.getVirtualItems();
 
+  // Wait for a scrolled-to virtual row to mount before moving focus (no timer).
+  useEffect(() => {
+    if (pendingFocusPath === null) {
+      return;
+    }
+    const active = document.activeElement;
+    const grid = scrollRef.current?.closest("[role='grid']");
+    if (active && active !== document.body && grid && !grid.contains(active)) {
+      setPendingFocusPath(null);
+      return;
+    }
+    const targetIdx = visibleRows.findIndex(
+      (row) => row.path === pendingFocusPath,
+    );
+    if (targetIdx === -1) {
+      setPendingFocusPath(null);
+      return;
+    }
+    const el = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-row-index="${targetIdx}"]`,
+    );
+    if (el) {
+      el.focus();
+      setPendingFocusPath(null);
+    }
+  }, [pendingFocusPath, visibleRows, virtualRows]);
+
   // Recover focus when the active row leaves the DOM (filter, rescan, or scroll-out).
   useEffect(() => {
-    if (pendingFocusIndexRef.current !== null || !gridRowFocusedRef.current) {
+    if (pendingFocusPath !== null || !gridRowFocusedRef.current) {
       return;
     }
     const active = document.activeElement;
@@ -969,7 +1150,12 @@ export function RestoreScreenView({
     if (visibleRows.length === 0) {
       gridRowFocusedRef.current = false;
       focusedPathRef.current = null;
-      headerCheckboxRef.current?.focus();
+      setFocusedPath(null);
+      if (triageItems.length === 0) {
+        addFolderBtnRef.current?.focus();
+      } else {
+        headerCheckboxRef.current?.focus();
+      }
       return;
     }
     const currentIndex = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
@@ -996,12 +1182,21 @@ export function RestoreScreenView({
         `[data-row-index="${nearestIdx}"]`,
       );
       if (nearestEl) {
-        focusedPathRef.current = visibleRows[nearestIdx]?.path ?? null;
-        setFocusedIndex(nearestIdx);
+        setFocusedRow(nearestIdx);
         nearestEl.focus();
       }
     }
-  }, [visibleRows, virtualRows, safeFocusedIndex]);
+  }, [
+    visibleRows,
+    virtualRows,
+    safeFocusedIndex,
+    setFocusedRow,
+    triageItems.length,
+    pendingFocusPath,
+  ]);
+
+  const isModelError =
+    disabledReason === "Model missing" || disabledReason === "Model damaged";
 
   const startLabel = restoreEnabled
     ? `Restore ${formatCount(selectedTotalCount)}`
@@ -1053,7 +1248,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen}
+              disabled={pickerOpen || scanState.active}
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -1061,7 +1256,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen}
+              disabled={pickerOpen || scanState.active}
               onClick={() => void handleAddFiles()}
             >
               Add files
@@ -1137,6 +1332,7 @@ export function RestoreScreenView({
           <p className="restore-empty-status">Drop music here</p>
           <div className="restore-empty-actions">
             <button
+              ref={addFolderBtnRef}
               type="button"
               className="btn btn-primary"
               disabled={pickerOpen}
@@ -1324,35 +1520,51 @@ export function RestoreScreenView({
                         const batchMeta = outcome
                           ? BATCH_RESULT_META[outcome.result]
                           : null;
-                        const rawReason =
-                          row.verdict === "unreadable"
-                            ? row.reason ?? "Cannot decode"
-                            : outcome
-                              ? outcomeReason(outcome)
-                              : null;
-                        const reasonInfo = rawReason
-                          ? humanizeRowReason(rawReason)
-                          : null;
+                        const reasonInfo = rowReasonInfo(row, outcome);
                         const isUnreadable = row.verdict === "unreadable";
+                        const hasOutcomeReason = !isUnreadable && reasonInfo !== null;
+                        const nameKey = isWindowsPath(row.path)
+                          ? name.toLowerCase()
+                          : name;
+                        const showReasonFolder =
+                          hasOutcomeReason &&
+                          folderLabel !== null &&
+                          duplicateReasonNameKeys.has(nameKey);
                         const detailOpen =
                           reasonInfo?.detail != null &&
                           openDetailPath === row.path;
                         const reasonNode = reasonInfo ? (
                           <span className="restore-row-reason-line">
+                            {showReasonFolder ? (
+                              <>
+                                <span
+                                  className="restore-row-reason-folder"
+                                  title={folderLabel}
+                                >
+                                  {`${folderLabel} ·`}
+                                </span>{" "}
+                              </>
+                            ) : null}
                             <span
                               className={
                                 isUnreadable || outcome?.result === "failed"
                                   ? "restore-row-reason"
                                   : "restore-row-reason restore-row-reason-warn"
                               }
-                              title={reasonInfo.summary}
+                              title={
+                                showReasonFolder
+                                  ? `${folderLabel} · ${reasonInfo.summary}`
+                                  : reasonInfo.summary
+                              }
                             >
                               {reasonInfo.summary}
                             </span>
                             {reasonInfo.detail ? (
                               <button
                                 type="button"
+                                tabIndex={-1}
                                 className="restore-row-details-btn"
+                                aria-label={`Details for ${name}`}
                                 aria-expanded={detailOpen}
                                 onClick={(event) => {
                                   event.stopPropagation();
@@ -1406,8 +1618,7 @@ export function RestoreScreenView({
                             }}
                             onFocus={() => {
                               gridRowFocusedRef.current = true;
-                              focusedPathRef.current = row.path;
-                              setFocusedIndex(index);
+                              setFocusedRow(index);
                             }}
                             onBlur={(event) => {
                               const next = event.relatedTarget as Node | null;
@@ -1428,7 +1639,7 @@ export function RestoreScreenView({
                               ) {
                                 return;
                               }
-                              setFocusedIndex(index);
+                              setFocusedRow(index);
                               if (selectable) {
                                 handleRowSelection(index, event.shiftKey);
                               }
@@ -1447,7 +1658,10 @@ export function RestoreScreenView({
                                 disabled={!selectable}
                                 onClick={(event) => {
                                   event.stopPropagation();
-                                  setFocusedIndex(index);
+                                  setFocusedRow(index);
+                                  event.currentTarget
+                                    .closest<HTMLElement>("[role='row']")
+                                    ?.focus();
                                   handleRowSelection(index, event.shiftKey);
                                 }}
                                 onChange={() => {}}
@@ -1465,7 +1679,7 @@ export function RestoreScreenView({
                                   </span>
                                 ) : null}
                               </span>
-                              {folderLabel ? (
+                              {folderLabel && !hasOutcomeReason ? (
                                 <span
                                   className="restore-file-folder"
                                   title={folderLabel}
@@ -1473,7 +1687,7 @@ export function RestoreScreenView({
                                   {folderLabel}
                                 </span>
                               ) : null}
-                              {!isUnreadable ? reasonNode : null}
+                              {hasOutcomeReason ? reasonNode : null}
                             </div>
                             <div
                               role="gridcell"
@@ -1601,9 +1815,19 @@ export function RestoreScreenView({
 
             <div className="restore-start-group">
               {disabledReason ? (
-                <span className="restore-disabled-reason" role="status">
-                  {disabledReason}
-                </span>
+                isModelError && onNavigateSettings ? (
+                  <button
+                    type="button"
+                    className="restore-disabled-reason restore-disabled-reason-link"
+                    onClick={onNavigateSettings}
+                  >
+                    {disabledReason}
+                  </button>
+                ) : (
+                  <span className="restore-disabled-reason" role="status">
+                    {disabledReason}
+                  </span>
+                )
               ) : null}
               <button
                 type="button"
@@ -1640,6 +1864,10 @@ export function RestoreScreen() {
     [],
   );
   const handleNavigateQueue = useCallback(() => navigate("queue"), [navigate]);
+  const handleNavigateSettings = useCallback(
+    () => navigate("settings"),
+    [navigate],
+  );
 
   return (
     <RestoreScreenView
@@ -1653,6 +1881,7 @@ export function RestoreScreen() {
       onSaveSettings={saveSettings}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
+      onNavigateSettings={handleNavigateSettings}
       onRefreshTriage={refreshTriage}
     />
   );
