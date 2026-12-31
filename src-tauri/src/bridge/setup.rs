@@ -563,7 +563,19 @@ impl super::BridgeService {
 
         let mut gpu_minutes = None;
         let mut gpu_failed = None;
-        if self.gpu_available() {
+        // The probe carries the same panic guard as both device tries.
+        // A panic in it reads as a GPU failure and keeps the CPU
+        // figure. Without the guard it would unwind past the GPU
+        // stage and lose the CPU result with it.
+        let gpu_available =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gpu_available())) {
+                Ok(available) => available,
+                Err(_) => {
+                    gpu_failed = Some(GPU_FAILED_MESSAGE.to_string());
+                    false
+                }
+            };
+        if gpu_available {
             on_stage(BenchmarkStage::Gpu);
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancel_error());
@@ -834,9 +846,17 @@ mod tests {
     }
 
     fn seed_gpu(service: &BridgeService, available: bool) {
+        let model_path = service.resolve_model_path();
+        let runtime_path = service.batch_runtime_path();
         *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
-            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-            runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
+            model: (
+                model_path.clone(),
+                crate::bridge::file_fingerprint(&model_path),
+            ),
+            runtime: (
+                runtime_path.clone(),
+                crate::bridge::file_fingerprint(&runtime_path),
+            ),
             available,
         });
     }
@@ -1275,6 +1295,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_panic_in_the_gpu_probe_keeps_the_cpu_figure() {
+        let work = TempDir::new("bench-probe-panic");
+        let service = service_in(&work);
+        service.set_gpu_availability_for_test(Arc::new(|| panic!("fake gpu probe panic")));
+        let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(200)));
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect("a probe panic keeps the cpu figure");
+        assert!(view.cpu_minutes > 0.0, "the cpu figure survives");
+        assert_eq!(view.cpu_failed, None);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(
+            view.gpu_failed.as_deref(),
+            Some(GPU_FAILED_MESSAGE),
+            "the probe panic reads as a gpu failure"
+        );
+        assert_eq!(
+            *opener.devices.lock().expect("devices"),
+            vec![Device::Cpu],
+            "no gpu open follows the probe panic"
+        );
+        let stored = service.get_setup().expect("setup reads").benchmark;
+        assert_eq!(stored, Some(view), "the cpu figure is stored");
+        assert!(
+            !service.benchmark_running(),
+            "slot must clear after the probe panic"
+        );
+    }
+
     /// An opener that counts resume-parts reads. The benchmark must
     /// never ask, so it can never write a resume file.
     struct CountingResumeOpener {
@@ -1400,9 +1451,16 @@ mod tests {
         fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
         let cuda_runtime = lib_dir.join(crate::bridge::runtime_library_name());
         fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        let model_path = service.resolve_model_path();
         *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
-            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-            runtime: crate::bridge::file_fingerprint(&cuda_runtime),
+            model: (
+                model_path.clone(),
+                crate::bridge::file_fingerprint(&model_path),
+            ),
+            runtime: (
+                cuda_runtime.clone(),
+                crate::bridge::file_fingerprint(&cuda_runtime),
+            ),
             available: true,
         });
         let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));

@@ -230,6 +230,10 @@ impl BridgeService {
             CudaConsent::Declined
         };
         self.store_retry(|store| record_consent(store, consent))?;
+        // The choice swaps the runtime the probe answer belongs to.
+        // Forget the cached answer in both directions, so no state
+        // read or speed test serves the other runtime's answer.
+        self.clear_gpu_cache();
         if !accepted {
             let slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
