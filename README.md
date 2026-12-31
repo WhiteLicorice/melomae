@@ -4,7 +4,9 @@ Your songs are missing strings.
 
 Brighter, fuller versions of the songs you already own. Melomae restores your music collection on your own machine. No audio leaves the house.
 
-<img src="docs/images/landing.png" alt="The Melomae hero: strings run across a lute under the words Your songs are missing strings." width="840">
+<a href="https://whitelicorice.github.io/melomae/#hear"><img src="docs/images/sound.jpg" alt="Sound pictures of the same 25 seconds. As it is: the top half is empty. Restrung: the top half is full of new detail." width="840"></a>
+
+“Tell My Ma” by Hanging Stones · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) · [archive.org](https://archive.org/details/HangingStonesDemoCuts). Excerpt, changed.
 
 ## Why you want it
 
@@ -45,6 +47,9 @@ Files in this repository use these licenses:
 | `tools/export/vendor/` | CC BY-SA 4.0 |
 | `fixtures/ori_wav.wav` | CC BY-SA 4.0 |
 | `tools/parity/input_wav.wav` | CC BY-SA 4.0 |
+| `web/audio/tellmyma-*.m4a` ("Tell My Ma" by Hanging Stones), `web/audio/karjala-*.m4a` ("Karjala" by Valkyrend Variete) | CC BY-SA 3.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
+| `web/audio/barthelasse-*.m4a` ("La Barthelasse" by Stefano Baldan) | CC BY 4.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
+| `web/audio/willow-*.m4a` ("The Willow Tree" by Fern Vale) | CC BY-SA 4.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
 | `.vendored/impeccable` and the `impeccable` skill copies | Apache-2.0 |
 | `.vendored/ponytail` and the `ponytail*` skill copies | MIT |
 
