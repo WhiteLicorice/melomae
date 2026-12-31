@@ -778,6 +778,9 @@ export function RestoreScreenView({
   }, [onCancelScan]);
 
   const outputFolder = appState?.settings.outputFolder ?? null;
+  const outputFolderLabel = outputFolder
+    ? `Output: ${fileNameOf(outputFolder)}`
+    : "Output folder";
   const outputFormat: OutputFormatView =
     appState?.settings.outputFormat ?? "flac";
   const modelState = appState?.model.state ?? "ready";
@@ -1407,22 +1410,21 @@ export function RestoreScreenView({
                 />
               </label>
 
-              <div className="restore-output-folder">
-                <span
-                  className="restore-output-path mono"
-                  title={outputFolder ?? undefined}
-                >
-                  {outputFolder ?? "No folder"}
+              <button
+                type="button"
+                className="btn restore-output-btn"
+                title={outputFolder ?? undefined}
+                aria-label={
+                  outputFolder
+                    ? `Output folder: ${outputFolder}`
+                    : "Output folder"
+                }
+                onClick={() => void handlePickOutputFolder()}
+              >
+                <span className="restore-output-btn-text">
+                  {outputFolderLabel}
                 </span>
-                <button
-                  type="button"
-                  className="btn"
-                  title={outputFolder ?? undefined}
-                  onClick={() => void handlePickOutputFolder()}
-                >
-                  Output folder
-                </button>
-              </div>
+              </button>
             </div>
 
             <div className="restore-start-group">

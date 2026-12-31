@@ -568,10 +568,16 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
     expect(screen.getByText("No output folder")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Output folder" })).toHaveTextContent(
+      "Output folder",
+    );
+    expect(document.querySelector(".restore-output-path")).toBeNull();
 
     rerender(
       <RestoreScreenView
-        appState={makeAppState()}
+        appState={makeAppState({
+          settings: makeSettings({ outputFolder: "D:\\Creative\\My Output" }),
+        })}
         bridge={createBridgeState()}
         triageItems={[makeRow({ verdict: "lossless", spectralCutoffHz: 22050 })]}
         onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
@@ -583,6 +589,13 @@ describe("RestoreScreen", () => {
         onRefreshTriage={vi.fn().mockResolvedValue([])}
       />,
     );
+
+    const outputBtn = screen.getByRole("button", {
+      name: "Output folder: D:\\Creative\\My Output",
+    });
+    expect(outputBtn).toHaveTextContent("Output: My Output");
+    expect(outputBtn).toHaveAttribute("title", "D:\\Creative\\My Output");
+    expect(document.querySelector(".restore-output-path")).toBeNull();
 
     expect(screen.getByRole("button", { name: "Restore 0" })).toBeDisabled();
     expect(screen.getByText("No files selected")).toBeInTheDocument();
