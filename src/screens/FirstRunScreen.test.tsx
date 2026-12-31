@@ -484,6 +484,72 @@ describe("FirstRunScreen", () => {
     expect(document.activeElement).toBe(backBtn);
   });
 
+  it("keeps a resolved result when the benchmark finishes after Cancel was pressed", async () => {
+    let resolveBench!: (value: BenchmarkView) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((resolve) => {
+          resolveBench = resolve;
+        }),
+    );
+    render(
+      <FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveBench({
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+    });
+
+    expect(await screen.findByText("12.0 min")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+  });
+
+  it("shows the error when a cancelling run ends with a failure instead of cancelled", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
+    );
+    render(
+      <FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      rejectBench({
+        code: "internal",
+        message: "Benchmark failed hard. Try again.",
+        detail: "boom",
+      });
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Benchmark failed hard. Try again.",
+    );
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("keeps Cancelling and hides Retry across leaving step 3 and returning until the run ends", async () => {
     let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
