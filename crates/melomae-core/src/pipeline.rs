@@ -266,18 +266,19 @@ impl BatchHandle {
         }
     }
 
-    /// Cancels one job. The cancel is recorded even when the worker has
-    /// not reached the job yet. Registration later inherits the set
-    /// flag. Returns `true` once the flag is recorded.
+    /// Cancels one job of this batch. Every job registers before the
+    /// run loop starts, so a cancel for a waiting job records on its
+    /// flag. A job outside the batch has no registration. The cancel
+    /// then returns `false` and records nothing. Returns `true` once
+    /// the flag is set.
     pub fn cancel_job(&self, job_id: JobId) -> bool {
-        let mut jobs = match self.job_cancels.lock() {
+        let jobs = match self.job_cancels.lock() {
             Ok(jobs) => jobs,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let flag = jobs
-            .entry(job_id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
+        let Some(flag) = jobs.get(&job_id) else {
+            return false;
+        };
         flag.store(true, Ordering::Relaxed);
         true
     }
@@ -1548,6 +1549,9 @@ pub fn run_pending_jobs(
             restore_enabled: job.restore_enabled,
         })
         .collect();
+    for spec in &specs {
+        handle.register_job(spec.job_id);
+    }
     let (outcomes, stopped) = run_specs(store, config, specs, opener, handle, events);
     Ok(batch_report(outcomes, stopped))
 }
@@ -1886,6 +1890,22 @@ mod tests {
         assert!(
             handle.cancel_job(7),
             "cancel_job also recovers from the poison"
+        );
+    }
+
+    #[test]
+    fn pipeline_cancel_job_refuses_an_unregistered_job() {
+        let handle = BatchHandle::new();
+        assert!(!handle.cancel_job(7), "no registration, no cancel");
+        assert!(
+            handle.job_flag(7).is_none(),
+            "a refused cancel leaves no entry"
+        );
+        let flag = handle.register_job(7);
+        assert!(handle.cancel_job(7), "a registered job cancels");
+        assert!(
+            flag.load(std::sync::atomic::Ordering::Relaxed),
+            "the registered flag is set"
         );
     }
 

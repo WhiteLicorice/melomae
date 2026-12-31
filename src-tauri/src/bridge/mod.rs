@@ -3004,6 +3004,38 @@ mod tests {
     }
 
     #[test]
+    fn cancel_of_a_job_outside_the_running_batch_says_not_running() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-outside-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let outsider = input_dir.join("outsider.wav");
+        fs::copy(&first, &outsider).expect("outsider fixture copies");
+        let outsider_id =
+            insert_queued_job(&service, &input_dir, &outsider, &output_dir, false);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &first)],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || entered.load(Ordering::SeqCst));
+        let error = service
+            .cancel_job(outsider_id)
+            .expect_err("a job outside the batch cannot cancel");
+        assert_eq!(error.code, ErrorCode::JobNotRunning);
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+    }
+
+    #[test]
     fn cancel_reaches_a_waiting_resumed_job() {
         let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-resume");
         let service = service_in(&work);
