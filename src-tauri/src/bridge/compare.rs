@@ -1760,14 +1760,18 @@ impl BridgeService {
         });
         let (device_state, device_info, failure) = match std::panic::catch_unwind(device_work) {
             Ok(done) => done,
-            Err(_) => (
-                CompareDeviceState::Error,
-                None,
-                Some(CommandError::new(
+            Err(_) => {
+                // The code keeps the batch-shaped default text. This
+                // is a compare, so the message speaks of playback.
+                let mut error = CommandError::new(
                     ErrorCode::WorkerFailed,
                     "the device open or stream start panicked",
-                )),
-            ),
+                );
+                error.message =
+                    "Melomae stopped unexpectedly while starting playback. Press Play again."
+                        .to_string();
+                (CompareDeviceState::Error, None, Some(error))
+            }
         };
         let view = {
             let mut state = self.compare.lock_state();
@@ -3937,6 +3941,16 @@ mod tests {
             .expect("play ends after the panic");
         let error = played.expect_err("the panic fails the play");
         assert_eq!(error.code, ErrorCode::WorkerFailed);
+        assert!(
+            error.message.contains("starting playback"),
+            "the message speaks of the compare: {}",
+            error.message
+        );
+        assert!(
+            !error.message.to_lowercase().contains("batch"),
+            "no batch advice reaches the compare page: {}",
+            error.message
+        );
         let paused = pause_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the waiting pause returns after the panic")

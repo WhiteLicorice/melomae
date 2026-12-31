@@ -439,10 +439,7 @@ fn output_folder_message(
     use melomae_core::output_folder::OutputFolderReason;
     let sentence = match check.reason {
         Some(OutputFolderReason::Missing) => {
-            format!(
-                "the output directory does not exist: {}.",
-                parent.display()
-            )
+            format!("the output directory does not exist: {}.", parent.display())
         }
         Some(OutputFolderReason::NotAFolder) => {
             format!(
