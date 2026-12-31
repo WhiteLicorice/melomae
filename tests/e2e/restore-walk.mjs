@@ -493,12 +493,18 @@ async function runRestoreAndObserve(browser, targetFileName, options) {
   const percentSamples = [];
   const etaSamples = [];
   const progressTrace = [];
+  const unmatchedActive = [];
+  const diagnostics = [];
+  const startedAt = Date.now();
+  let pollCount = 0;
   let sawActiveShot = false;
   let sawMidShot = false;
+  let sawStuckShot = false;
   let activeDeviceChip = null;
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    pollCount += 1;
     const snap = await browser.execute((fname) => {
       const active = document.querySelector(".queue-active-card");
       const activeName = active?.querySelector(".queue-filename")?.textContent?.trim() ?? null;
@@ -506,6 +512,13 @@ async function runRestoreAndObserve(browser, targetFileName, options) {
       const nowRaw = bar?.getAttribute("aria-valuenow");
       const pct = nowRaw !== null && nowRaw !== undefined ? Number(nowRaw) : null;
       const etaText = active?.querySelector('[aria-label="Time left"]')?.textContent?.trim() ?? null;
+      const metricEls = active ? [...active.querySelectorAll(".queue-active-metrics .queue-metric")] : [];
+      const chunkLabel =
+        metricEls
+          .filter((el) => el.getAttribute("aria-label") !== "Time left")
+          .map((el) => el.textContent?.trim() ?? "")
+          .filter(Boolean)
+          .join(" ") || null;
       const chips = active
         ? [...active.querySelectorAll(".status-chip")].map((c) => c.textContent?.trim() ?? "")
         : [];
@@ -517,28 +530,97 @@ async function runRestoreAndObserve(browser, targetFileName, options) {
         : [];
       const rowText = doneRow?.textContent?.trim() ?? null;
       return {
+        visibilityState: document.visibilityState,
+        hasFocus: document.hasFocus(),
+        heading: document.querySelector("h1")?.textContent?.trim() ?? null,
+        hasAnyActiveCard: Boolean(active),
         hasActive: Boolean(active && activeName?.includes(fname)),
         activeName,
         pct,
         etaText,
+        chunkLabel,
         activeChips: chips,
         doneChips,
         rowText,
       };
     }, targetFileName);
 
+    const elapsedMs = Date.now() - startedAt;
+    if (snap.hasAnyActiveCard && !snap.hasActive && unmatchedActive.length < 5) {
+      unmatchedActive.push({ elapsedMs, activeName: snap.activeName, chips: snap.activeChips });
+    }
+
+    if (!snap.hasActive && (pollCount === 1 || pollCount === 15 || pollCount === 40 || (elapsedMs > 10000 && !sawStuckShot))) {
+      const probe = await browser.execute(async (fname) => {
+        const jobs = await window.__TAURI_INTERNALS__.invoke("list_jobs");
+        const job = jobs.find((j) => j.inputPath.includes(fname)) ?? null;
+        const appState = await window.__TAURI_INTERNALS__.invoke("get_app_state");
+        const rafFired = await new Promise((resolve) => {
+          let done = false;
+          const id = requestAnimationFrame(() => {
+            if (!done) {
+              done = true;
+              resolve(true);
+            }
+          });
+          setTimeout(() => {
+            if (!done) {
+              done = true;
+              cancelAnimationFrame(id);
+              resolve(false);
+            }
+          }, 400);
+        });
+        return {
+          backendState: job?.state ?? null,
+          backendJobId: job?.id ?? null,
+          running: appState?.running ?? [],
+          rafFired,
+        };
+      }, targetFileName);
+      const diag = {
+        elapsedMs,
+        pollCount,
+        visibilityState: snap.visibilityState,
+        hasFocus: snap.hasFocus,
+        heading: snap.heading,
+        hasAnyActiveCard: snap.hasAnyActiveCard,
+        activeName: snap.activeName,
+        doneChips: snap.doneChips,
+        ...probe,
+      };
+      diagnostics.push(diag);
+      console.log(`[${shotPrefix}] DIAG ${JSON.stringify(diag)}`);
+      if (elapsedMs > 10000 && !sawStuckShot && probe.backendState === "restoring") {
+        await saveShot(browser, `${shotPrefix}-stuck.png`, measurements);
+        sawStuckShot = true;
+        throw new Error(`UI stuck without active card while backend is restoring: ${JSON.stringify(diag)}`);
+      }
+    }
+
     if (snap.hasActive) {
-      const traceKey = `${snap.pct}|${snap.etaText}`;
+      const traceKey = `${snap.pct}|${snap.chunkLabel}|${snap.etaText}|${snap.activeChips.join(",")}`;
       const lastTrace = progressTrace[progressTrace.length - 1];
-      if (!lastTrace || `${lastTrace.pct}|${lastTrace.etaText}` !== traceKey) {
-        progressTrace.push({ pct: snap.pct, etaText: snap.etaText, chips: snap.activeChips });
+      if (!lastTrace || lastTrace.key !== traceKey) {
+        const entry = {
+          elapsedMs,
+          pct: snap.pct,
+          chunkLabel: snap.chunkLabel,
+          etaText: snap.etaText,
+          chips: snap.activeChips,
+          key: traceKey,
+        };
+        progressTrace.push(entry);
+        console.log(
+          `[${shotPrefix}] +${elapsedMs}ms pct=${snap.pct} chunk=${snap.chunkLabel ?? "-"} eta=${snap.etaText ?? "-"} chips=${snap.activeChips.join("/")}`,
+        );
       }
       if (snap.pct !== null && (percentSamples.length === 0 || percentSamples[percentSamples.length - 1] !== snap.pct)) {
         percentSamples.push(snap.pct);
       }
       const etaSec = parseEtaTextToSeconds(snap.etaText);
       if (etaSec !== null && (etaSamples.length === 0 || etaSamples[etaSamples.length - 1].text !== snap.etaText)) {
-        etaSamples.push({ text: snap.etaText, seconds: etaSec, pct: snap.pct });
+        etaSamples.push({ elapsedMs, text: snap.etaText, seconds: etaSec, pct: snap.pct, chunkLabel: snap.chunkLabel });
       }
       if (!activeDeviceChip) {
         activeDeviceChip = snap.activeChips.find((c) => /GPU|CPU/.test(c)) ?? null;
@@ -555,14 +637,21 @@ async function runRestoreAndObserve(browser, targetFileName, options) {
       const doneChip = snap.doneChips.find((c) => /Done|Failed|Cancelled|Skipped/.test(c));
       if (doneChip) {
         await saveShot(browser, `${shotPrefix}-done.png`, measurements);
+        console.log(
+          `[${shotPrefix}] DONE +${elapsedMs}ms polls=${pollCount} status=${doneChip} chips=${snap.doneChips.join("/")}`,
+        );
         return {
           status: doneChip,
           doneChips: snap.doneChips,
           activeDeviceChip,
           rowText: snap.rowText,
+          durationMs: elapsedMs,
+          pollCount,
+          unmatchedActive,
+          diagnostics,
           percentSamples,
           etaSamples,
-          progressTrace,
+          progressTrace: progressTrace.map(({ key: _k, ...rest }) => rest),
           expectedDevice,
         };
       }
@@ -659,9 +748,9 @@ async function main() {
   const cpuInput = join(INPUT_DIR, "cpu-track.wav");
   const gpuInput = join(INPUT_DIR, "gpu-track.wav");
   const cancelInput = join(INPUT_DIR, "cancel-track.wav");
-  generateCutoffWav(ffmpeg, cpuInput, 20);
-  copyFileSync(cpuInput, gpuInput);
-  generateCutoffWav(ffmpeg, cancelInput, 20);
+  generateCutoffWav(ffmpeg, cpuInput, 40);
+  generateCutoffWav(ffmpeg, gpuInput, 120);
+  copyFileSync(cpuInput, cancelInput);
   const inputRmsAbove12kDb = measureRmsAbove12kDb(ffmpeg, cpuInput);
 
   const measurements = {
@@ -749,12 +838,29 @@ async function main() {
     );
     await sleep(500);
     await saveShot(browser, "01-benchmark-running.png", measurements);
-    await browser.execute(() => {
+    // Click Cancel and immediately verify Cancelling shows with no Retry while winding down.
+    const immediatelyAfterCancel = await browser.execute(async () => {
       const btn = [...document.querySelectorAll("button")].find(
         (b) => b.textContent?.trim() === "Cancel",
       );
       btn?.click();
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+      return {
+        text: document.body.innerText,
+        chips: [...document.querySelectorAll(".status-chip")].map((c) => c.textContent?.trim() ?? ""),
+        hasRetry: [...document.querySelectorAll("button")].some(
+          (b) => b.textContent?.trim() === "Retry",
+        ),
+        hasCancelling: [...document.querySelectorAll(".status-chip")].some(
+          (c) => c.textContent?.trim().includes("Cancelling"),
+        ),
+      };
     });
+    measurements.benchmark.cancellingStateSeen = immediatelyAfterCancel.hasCancelling;
+    measurements.benchmark.retryHiddenWhileCancelling = !immediatelyAfterCancel.hasRetry;
+    measurements.benchmark.chipsAfterCancelClick = immediatelyAfterCancel.chips;
     await browser.waitUntil(
       async () =>
         browser.execute(() =>
@@ -765,15 +871,13 @@ async function main() {
               ),
           ),
         ),
-      { timeout: 30000, timeoutMsg: "Benchmark did not settle as Cancelled with Retry button" },
+      { timeout: 60000, timeoutMsg: "Benchmark did not settle as Cancelled with Retry button" },
     );
     measurements.benchmark.cancelled = true;
     await checkTelemetry(browser, "benchmark-cancelled", measurements);
 
-    // Re-run speed test to completion and read both figures.
-    // Wait briefly if the backend reports benchmark_running right after Cancel;
-    // record whether that happens in measurements so we report it honestly.
-    let benchRetries = 0;
+    // Re-run speed test to completion immediately on Retry; must never hit "already running".
+    measurements.benchmark.retryErrors = [];
     const benchDeadline = Date.now() + 240000;
     let benchDone = false;
     await browser.execute(() => {
@@ -786,17 +890,9 @@ async function main() {
       const state = await browser.execute(() => {
         const results = document.querySelector(".setup-bench-results");
         const errorBanner = document.querySelector(".panel.error-banner");
-        const stage = document.querySelector(".progress-stage")?.textContent?.trim() ?? null;
-        const elapsed = document.querySelector(".setup-elapsed")?.textContent?.trim() ?? null;
-        const retryBtn = [...document.querySelectorAll("button")].find(
-          (b) => b.textContent?.trim() === "Retry",
-        );
         return {
           hasResults: Boolean(results),
           errorText: errorBanner ? errorBanner.innerText.trim() : null,
-          stage,
-          elapsed,
-          hasRetry: Boolean(retryBtn),
         };
       });
       if (state.hasResults) {
@@ -804,21 +900,9 @@ async function main() {
         break;
       }
       if (state.errorText) {
-        measurements.benchmark.retryErrors = measurements.benchmark.retryErrors ?? [];
         measurements.benchmark.retryErrors.push(state.errorText);
-        if (/already running|running/i.test(state.errorText) && state.hasRetry && benchRetries < 20) {
-          benchRetries += 1;
-          await sleep(1000);
-          await browser.execute(() => {
-            const btn = [...document.querySelectorAll("button")].find(
-              (b) => b.textContent?.trim() === "Retry",
-            );
-            btn?.click();
-          });
-          continue;
-        }
         await saveShot(browser, "02-benchmark-error.png", measurements);
-        throw new Error(`Benchmark failed with error banner: ${state.errorText}`);
+        throw new Error(`Benchmark failed after Retry: ${state.errorText}`);
       }
       await sleep(500);
     }
@@ -826,7 +910,6 @@ async function main() {
       await saveShot(browser, "02-benchmark-timeout.png", measurements);
       throw new Error("Benchmark did not finish within 240s");
     }
-    measurements.benchmark.retryAttemptsAfterCancel = benchRetries;
     const benchFigures = await browser.execute(() => {
       const tiles = [...document.querySelectorAll(".setup-metric-tile")];
       const out = {};
@@ -917,7 +1000,7 @@ async function main() {
     }
     const cpuRun = await runRestoreAndObserve(browser, "cpu-track.wav", {
       expectedDevice: "CPU",
-      timeoutMs: 600000,
+      timeoutMs: 900000,
       shotPrefix: "04-cpu",
       measurements,
     });
@@ -968,18 +1051,22 @@ async function main() {
         throw new Error(`GPU output file missing: ${JSON.stringify(gpuJob)}`);
       }
       const gpuOutRmsAbove12kDb = measureRmsAbove12kDb(ffmpeg, gpuJob.outputPath);
+      const gpuInRmsAbove12kDb = measureRmsAbove12kDb(ffmpeg, gpuInput);
       measurements.gpuRestore = {
         offered: true,
         ...gpuRun,
         outputPath: gpuJob.outputPath,
         outputSizeBytes: statSync(gpuJob.outputPath).size,
         provenance: gpuJob.provenance,
-        inputRmsAbove12kDb,
+        inputRmsAbove12kDb: gpuInRmsAbove12kDb,
         outputRmsAbove12kDb: gpuOutRmsAbove12kDb,
-        deltaAbove12kDb: gpuOutRmsAbove12kDb - inputRmsAbove12kDb,
+        deltaAbove12kDb: gpuOutRmsAbove12kDb - gpuInRmsAbove12kDb,
       };
       if (!gpuRun.status.includes("Done")) {
         throw new Error(`GPU restore did not end Done: ${JSON.stringify(gpuRun)}`);
+      }
+      if (gpuRun.percentSamples.length < 2 || gpuRun.percentSamples[gpuRun.percentSamples.length - 1] <= gpuRun.percentSamples[0]) {
+        throw new Error(`GPU progress bar did not advance: ${JSON.stringify(gpuRun.percentSamples)}`);
       }
       const saysGpu =
         gpuRun.doneChips.some((c) => /\bGPU\b/.test(c) && !/instead of GPU/i.test(c)) ||
@@ -987,9 +1074,9 @@ async function main() {
       if (!saysGpu) {
         throw new Error(`GPU job did not report running on GPU: ${JSON.stringify({ gpuRun, provenance: gpuJob.provenance })}`);
       }
-      if (gpuOutRmsAbove12kDb <= inputRmsAbove12kDb + 3) {
+      if (gpuOutRmsAbove12kDb <= gpuInRmsAbove12kDb + 3) {
         throw new Error(
-          `GPU output did not gain energy above 12 kHz (in=${inputRmsAbove12kDb.toFixed(2)} dB, out=${gpuOutRmsAbove12kDb.toFixed(2)} dB)`,
+          `GPU output did not gain energy above 12 kHz (in=${gpuInRmsAbove12kDb.toFixed(2)} dB, out=${gpuOutRmsAbove12kDb.toFixed(2)} dB)`,
         );
       }
       await checkTelemetry(browser, "gpu-restore-done", measurements);
@@ -1101,9 +1188,13 @@ async function main() {
     await saveShot(browser, "08-restart-queue.png", measurements);
     await checkTelemetry(browser, "restart-queue", measurements);
 
-    writeFileSync(REPORT_FILE, JSON.stringify(measurements, null, 2), "utf8");
     console.log(JSON.stringify(measurements, null, 2));
   } finally {
+    try {
+      writeFileSync(REPORT_FILE, JSON.stringify(measurements, null, 2), "utf8");
+    } catch {
+      // ignore report write failure during cleanup
+    }
     if (browser) {
       await browser.deleteSession().catch(() => {});
     }
