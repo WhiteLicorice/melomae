@@ -1,5 +1,4 @@
 <div align="center">
-  <!-- temporary proof commit -->
   <img src="https://whitelicorice.github.io/melomae/icon.svg" alt="Melomae app icon" width="96" height="96">
 
   <h1>Melomae</h1>
