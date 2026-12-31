@@ -505,4 +505,27 @@ describe("FirstRunScreen", () => {
     expect(steps[1]).toHaveAttribute("aria-current", "step");
     expect(steps[2]).toHaveAttribute("data-state", "pending");
   });
+
+  it("ignores a second click on Browse while the dialog is open (R58 F3)", async () => {
+    let resolveDialog!: (value: string | null) => void;
+    mockOpenDialog.mockReset();
+    mockOpenDialog.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveDialog = resolve;
+        }),
+    );
+
+    render(<FirstRunScreen {...makeProps({ initialStep: "outputFolder" })} />);
+    const browseBtn = screen.getByRole("button", { name: "Browse" });
+    fireEvent.click(browseBtn);
+    fireEvent.click(browseBtn);
+
+    expect(mockOpenDialog).toHaveBeenCalledTimes(1);
+
+    resolveDialog("E:\\Picked");
+    await waitFor(() => {
+      expect(screen.getByLabelText("Output folder")).toHaveValue("E:\\Picked");
+    });
+  });
 });

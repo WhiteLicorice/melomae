@@ -415,6 +415,40 @@ describe("SettingsForm", () => {
     expect(screen.getByRole("button", { name: "Save folder" })).toBeDisabled();
   });
 
+  it("ignores a second click on Browse while the dialog is open (R58 F3)", async () => {
+    let resolveDialog!: (value: string | null) => void;
+    mockOpenDialog.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveDialog = resolve;
+        }),
+    );
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      outputFolder: patch.outputFolder ?? "D:\\Music\\Initial",
+    } as SettingsView));
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const browseBtn = screen.getByRole("button", { name: "Browse" });
+    fireEvent.click(browseBtn);
+    fireEvent.click(browseBtn);
+
+    expect(mockOpenDialog).toHaveBeenCalledTimes(1);
+
+    resolveDialog("E:\\Picked");
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFolder: "E:\\Picked" });
+    });
+  });
+
   it("renders GPU setup and About entry buttons with CUDA status chips", () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,

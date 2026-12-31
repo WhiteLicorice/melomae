@@ -237,6 +237,7 @@ export function FirstRunScreen({
   const [folderDraft, setFolderDraft] = useState(initialOutputFolder);
   const [stepError, setStepError] = useState<SetupCommandError | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
 
   const [benchStage, setBenchStage] = useState<BenchmarkStage>("opening");
   const [benchRunning, setBenchRunning] = useState(false);
@@ -259,6 +260,7 @@ export function FirstRunScreen({
   const wasBenchResultOpenRef = useRef(false);
   const benchRunIdRef = useRef(0);
   const benchAutoStartedRef = useRef(false);
+  const pickerOpenRef = useRef(false);
 
   const stepIndex = SETUP_STEP_ORDER.indexOf(step);
 
@@ -418,9 +420,11 @@ export function FirstRunScreen({
   };
 
   const handleBrowseFolder = async () => {
-    if (submitting) {
+    if (submitting || pickerOpenRef.current) {
       return;
     }
+    pickerOpenRef.current = true;
+    setPickingFolder(true);
     try {
       const picked = await pickOutputFolder(folderDraft.trim() || null);
       if (picked !== null) {
@@ -434,6 +438,9 @@ export function FirstRunScreen({
           "Melomae could not open the folder picker. Try again.",
         ),
       );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickingFolder(false);
     }
   };
 
@@ -612,6 +619,7 @@ export function FirstRunScreen({
                     type="button"
                     className="btn"
                     disabled={submitting}
+                    aria-disabled={pickingFolder ? "true" : undefined}
                     onClick={() => void handleBrowseFolder()}
                   >
                     Browse

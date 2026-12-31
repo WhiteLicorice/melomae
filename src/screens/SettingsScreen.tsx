@@ -122,9 +122,11 @@ export function SettingsForm({
   const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
   const [folderError, setFolderError] = useState<CommandError | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
+  const [pickingFolder, setPickingFolder] = useState(false);
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const folderEditRef = useRef<{ draft: string } | null>(null);
+  const pickerOpenRef = useRef(false);
 
   const current =
     localOverride !== null && localOverride.base === settings
@@ -191,9 +193,11 @@ export function SettingsForm({
   };
 
   const handleBrowseFolder = async () => {
-    if (isSaving) {
+    if (isSaving || pickerOpenRef.current) {
       return;
     }
+    pickerOpenRef.current = true;
+    setPickingFolder(true);
     try {
       const picked = await pickOutputFolder(folderDraft.trim() || null);
       if (picked === null) {
@@ -211,6 +215,9 @@ export function SettingsForm({
             detail: String(caught),
           };
       setFolderError(error);
+    } finally {
+      pickerOpenRef.current = false;
+      setPickingFolder(false);
     }
   };
 
@@ -313,7 +320,7 @@ export function SettingsForm({
                 <button
                   type="button"
                   className="btn"
-                  aria-disabled={isSaving ? "true" : undefined}
+                  aria-disabled={isSaving || pickingFolder ? "true" : undefined}
                   onClick={() => void handleBrowseFolder()}
                 >
                   Browse
