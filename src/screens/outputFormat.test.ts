@@ -8,8 +8,8 @@ import {
 
 describe("outputFormat labels", () => {
   it("marks Ogg Vorbis bitrates as approximate and keeps MP3 and Opus exact", () => {
-    expect(bitrateChoiceLabel("ogg", 128)).toBe("~128 kb/s");
-    expect(bitrateChoiceLabel("ogg", 500)).toBe("~500 kb/s");
+    expect(bitrateChoiceLabel("ogg", 128)).toBe("~128");
+    expect(bitrateChoiceLabel("ogg", 500)).toBe("~500");
     expect(bitrateChoiceAriaLabel("ogg", 500)).toBe("about 500 kb/s");
     expect(bitrateChoiceLabel("mp3", 320)).toBe("320");
     expect(bitrateChoiceLabel("opus", 256)).toBe("256");

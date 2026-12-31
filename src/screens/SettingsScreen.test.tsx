@@ -174,13 +174,13 @@ describe("SettingsForm", () => {
       within(oggBitrate)
         .getAllByRole("radio")
         .map((radio) => radio.textContent),
-    ).toEqual(["~128 kb/s", "~192 kb/s", "~256 kb/s", "~320 kb/s", "~500 kb/s"]);
+    ).toEqual(["~128", "~192", "~256", "~320", "~500"]);
     expect(
       within(oggBitrate).getByRole("radio", { name: "about 320 kb/s" }),
     ).toHaveAttribute("aria-checked", "true");
     expect(
       within(oggBitrate).getByRole("radio", { name: "about 500 kb/s" }),
-    ).toHaveTextContent("~500 kb/s");
+    ).toHaveTextContent("~500");
 
     fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
     await waitFor(() => {

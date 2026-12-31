@@ -2461,13 +2461,7 @@ describe("RestoreScreen", () => {
     const bitrate = bitrates[bitrates.length - 1] as HTMLSelectElement;
     expect(
       Array.from(bitrate.querySelectorAll("option")).map((option) => option.textContent),
-    ).toEqual([
-      "~128 kb/s",
-      "~192 kb/s",
-      "~256 kb/s",
-      "~320 kb/s",
-      "~500 kb/s",
-    ]);
+    ).toEqual(["~128", "~192", "~256", "~320", "~500"]);
     expect(bitrate).toHaveValue("500");
     expect(bitrate.querySelector('option[value="500"]')).toHaveAttribute(
       "aria-label",
