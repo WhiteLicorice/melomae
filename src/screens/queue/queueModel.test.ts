@@ -79,6 +79,15 @@ describe("queueModel", () => {
     expect(remainingSecondsFromEnd(adopted, wake)).toBe(240);
   });
 
+  it("adopts a small wake report at once after a long sleep", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 300, t0, false);
+    const wake = t0 + 3_600_000;
+    const adopted = smoothEtaEndMs(end, 30, wake, false, t0);
+    expect(adopted).toBe(wake + 30_000);
+    expect(remainingSecondsFromEnd(adopted, wake)).toBe(30);
+  });
+
   it("shows a dash in the clock-back gap and adopts the next report at once", () => {
     const t0 = 1_000_000;
     const end = smoothEtaEndMs(null, 300, t0, false);

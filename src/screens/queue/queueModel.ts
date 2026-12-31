@@ -166,10 +166,7 @@ export function smoothEtaEndMs(
   ) {
     return reportedEndMs;
   }
-  if (
-    prevEndMs < nowMs - STALE_END_TOLERANCE_MS &&
-    etaSeconds > 60
-  ) {
+  if (prevEndMs < nowMs - STALE_END_TOLERANCE_MS) {
     return reportedEndMs;
   }
   if (reportedEndMs > prevEndMs) {
