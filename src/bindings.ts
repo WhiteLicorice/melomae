@@ -97,9 +97,9 @@ export const commands = {
 	closeCompare: (options?: InvokeOptions) => __TAURI_INVOKE<null>("close_compare", undefined, options),
 	/**
 	 * Attach a new Channel to the open compare after a page reload.
-	 * Returns the session ID, or null when no compare is open.
+	 * Returns the session ID and source, or null when no compare is open.
 	 */
-	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_compare", { onEvent }, options),
+	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<{ sessionId: number; source: CompareSource } | null>("attach_compare", { onEvent }, options),
 	/** The current compare state, or null when no compare is open. */
 	getCompareState: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView | null>("get_compare_state", undefined, options),
 	/** Play the open compare. */
@@ -397,6 +397,8 @@ history_id: number };
 export type CompareStateView = {
 	/**  The session ID. It rises with every open in one process. */
 	sessionId: number,
+	/**  The revision number. It rises with each state across all sessions. */
+	revision: number,
 	/**  Whether playback runs. */
 	playing: boolean,
 	/**  Whether playback reached the end of the longer version. */
