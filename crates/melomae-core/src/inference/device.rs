@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::{InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings};
 
 /// The execution device of a restore (SRS §6.9).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Device {
     /// Choose the device automatically.
     Auto,
@@ -52,6 +52,17 @@ pub trait BackendOpener {
     /// It returns [`InferenceError::ProviderStart`] when the GPU provider is not
     /// present or fails to start, so the caller can fall back to the CPU.
     fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError>;
+    /// The free VRAM of the GPU execution device, in bytes, or `None` when it
+    /// cannot be read through this opener.
+    ///
+    /// The pipeline GPU chunk chooser reads it through the opener it was
+    /// given, so an opener that wraps another one must pass the value on. A
+    /// caching wrapper returns the figure it read right before the session
+    /// opened, for every file of that session (fix round 4, Q8). The
+    /// default is `None`. The chooser then uses its fixed conservative chunk.
+    fn gpu_vram_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Why a GPU restore fell back to the CPU (SRS §6.3).

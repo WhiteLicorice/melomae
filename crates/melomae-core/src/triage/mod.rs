@@ -33,7 +33,7 @@ use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::decode::{decode_file_with_cancel, DecodeErrorKind};
+use crate::decode::{decode_file_native_with_cancel, DecodeErrorKind};
 use crate::store::{Store, StoreError, TriageItem, Verdict};
 
 pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
@@ -44,7 +44,7 @@ pub use cutoff::{measure_cutoff_hz, measure_cutoff_hz_at};
 /// changes, or when a decoder change alters the decoded samples. A row with a different number
 /// reads again at the next scan, even when the file did not change. The test
 /// `the_pinned_signals_match_the_analysis_version` pins the number to three generated signals.
-pub const ANALYSIS_VERSION: i64 = 1;
+pub const ANALYSIS_VERSION: i64 = 2;
 
 /// A lossy source whose cutoff is below this value gets `restore`. A lossy source at or above it
 /// gets `low-benefit` (SRS §4.3).
@@ -195,6 +195,22 @@ pub struct ScanSkip {
     pub not_found: bool,
 }
 
+/// The reason a scan gives for a name that is not valid Unicode.
+pub(crate) const INVALID_NAME_REASON: &str =
+    "The name of this file is not valid Unicode. Rename it and scan again.";
+
+/// The skip for a path whose name is not valid Unicode.
+///
+/// The path holds the lossy spelling for display only. No row ever stores it. A
+/// stored lossy row could name a different file, so the scan stores no changed path.
+fn invalid_unicode_skip(path: &Path) -> ScanSkip {
+    ScanSkip {
+        path: PathBuf::from(path.to_string_lossy().into_owned()),
+        reason: INVALID_NAME_REASON.to_string(),
+        not_found: false,
+    }
+}
+
 /// What one scan did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScanReport {
@@ -208,6 +224,7 @@ pub struct ScanReport {
     /// Of `scanned`, the files that did not decode or could not be read.
     pub unreadable: usize,
     /// The paths the walk could not open, with the reason. The scan continues past each one.
+    /// A file or folder whose name is not valid Unicode stands here too. It gets no row.
     ///
     /// The skips of a cancelled scan are not complete. A cancel caught in the candidate
     /// pass or before the held writes returns before the root check, so a root that went
@@ -225,9 +242,10 @@ pub fn triage_file(path: &Path) -> Result<TriageItem, TriageError> {
 
 /// Triage one file, unless `cancel` is set during the read.
 ///
-/// The flag reaches the decode packet loop and the resample chunks. A set flag returns
-/// [`TriageError::Cancelled`] and no row. The cutoff measurement holds at most 128
-/// positions, so it needs no check of its own.
+/// The file decodes at its native rate. The scan resamples nothing. The flag
+/// reaches the decode packet loops. A set flag returns [`TriageError::Cancelled`]
+/// and no row. The cutoff measurement holds at most 128 positions, so it needs no
+/// check of its own.
 fn triage_file_with(
     path: &Path,
     cancel: &AtomicBool,
@@ -243,11 +261,20 @@ fn triage_file_with(
     let size_bytes = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
     let modified_at = modified_at_nanos(&metadata);
     let scanned_at = now_unix();
-    let path_string = path.to_string_lossy().into_owned();
+    if path.to_str().is_none() {
+        return Err(TriageError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, INVALID_NAME_REASON),
+        });
+    }
+    let path_string = path
+        .to_str()
+        .expect("the invalid-name check above passed")
+        .to_owned();
 
     let source = probe_source(path);
 
-    Ok(match decode_file_with_cancel(path, cancel) {
+    Ok(match decode_file_native_with_cancel(path, cancel) {
         Ok(audio) => {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TriageError::Cancelled);
@@ -261,10 +288,14 @@ fn triage_file_with(
                 container: source.as_ref().and_then(|s| s.container.clone()),
                 codec: source.as_ref().and_then(|s| s.codec.clone()),
                 bitrate_kbps: bitrate_kbps(size_bytes, duration_seconds),
-                sample_rate_hz: source
-                    .as_ref()
-                    .and_then(|s| s.sample_rate_hz)
-                    .or_else(|| Some(i64::from(audio.sample_rate()))),
+                // The stored rate is the higher of the decoded rate and the container
+                // rate. HE-AAC decodes at its core rate under a container rate twice as
+                // high. A 96 kHz AAC track probes low while it decodes at 96 kHz. The
+                // duration and the measurement use the decoded rate.
+                sample_rate_hz: Some(match source.as_ref().and_then(|s| s.sample_rate_hz) {
+                    Some(probe_rate) => i64::from(audio.sample_rate()).max(probe_rate),
+                    None => i64::from(audio.sample_rate()),
+                }),
                 bit_depth: source.as_ref().and_then(|s| s.bit_depth),
                 duration_seconds,
                 spectral_cutoff_hz: Some(spectral_cutoff_hz),
@@ -302,8 +333,8 @@ fn triage_file_with(
 /// Walk `roots` and triage every audio file into `store`.
 ///
 /// `progress` receives the walk count and then the visit count. `cancel` stops the scan at
-/// the next root, folder entry, file visit, candidate row, held write, decode packet, or
-/// resample chunk. A cancelled
+/// the next root, folder entry, file visit, candidate row, held write, or
+/// decode packet. A cancelled
 /// scan returns a [`ScanReport`] with `cancelled` set, not an error. It keeps each row it
 /// already wrote. It writes no held row and deletes no row, so the next scan finishes the
 /// work and skips each file with a current row. A panic in `progress` unwinds the scan. Each
@@ -320,7 +351,8 @@ fn triage_file_with(
 /// in one transaction. A root that no longer answers keeps its rows and adds a skip.
 ///
 /// One file that cannot be read gets an `unreadable` row, and one folder that cannot be opened is
-/// a recorded skip. Either way the scan continues (SRS §4.3). The scan returns an error only when
+/// a recorded skip. Either way the scan continues (SRS §4.3). A file or folder whose name is
+/// not valid Unicode gets no row and a recorded skip. The scan returns an error only when
 /// no root can be opened. Known limit: a mount or share below a root that goes away during the
 /// visits can leave unreadable rows over good rows, and the next scan after it comes back repairs
 /// them.
@@ -478,12 +510,15 @@ fn scan_roots_with_hooks(
     // fails that question (N1, task 56). A skip that is `NotFound` holds back only the rows
     // strictly under its path. An unplugged drive and a deleted folder look the same, so a stale
     // row stays and costs less than a lost library. Only the row at the missing path itself can
-    // go, and the proof rule below decides for it.
+    // go, and the proof rule below decides for it. A name that is not valid Unicode holds back
+    // no row. The scan saw that file. The proof rule below decides an old row under it. A lossy
+    // row goes away unless a real file has that name.
     let protected: Vec<Vec<String>> = report
         .skipped_paths
         .iter()
         .filter(|skip| !skip.not_found)
         .map(|skip| path_key(&skip.path))
+        .filter(|key| !collected.invalid_names.contains(key))
         .collect();
     let missing: Vec<Vec<String>> = report
         .skipped_paths
@@ -662,6 +697,12 @@ fn visit_counted(
     cancel: &AtomicBool,
     reads: Option<&AtomicUsize>,
 ) -> Visit {
+    // A name that is not valid Unicode gets no row. The collect pass filters these paths.
+    // This guard covers a rename between the collect pass and the visit. The candidate pass
+    // then decides any old row by the proof rule.
+    if path.to_str().is_none() {
+        return Visit::Gone;
+    }
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(source) => {
@@ -1059,8 +1100,26 @@ fn has_audio_extension(path: &Path) -> bool {
 struct Collected {
     files: Vec<PathBuf>,
     skipped: Vec<ScanSkip>,
+    /// Path keys of names that are not valid Unicode. Their skips hold back no row.
+    invalid_names: Vec<Vec<String>>,
     /// Whether the caller cancelled the walk. The file list is partial then.
     cancelled: bool,
+}
+
+/// Record one root whose name is not valid Unicode. The root opens no file and holds no row.
+/// A sole such root fails the collect pass, like a root that does not answer.
+fn invalid_root_failure(
+    root: &Path,
+    skipped: &mut Vec<ScanSkip>,
+    invalid_names: &mut Vec<Vec<String>>,
+    first_failure: &mut Option<TriageError>,
+) {
+    skipped.push(invalid_unicode_skip(root));
+    invalid_names.push(path_key(root));
+    first_failure.get_or_insert_with(|| TriageError::Io {
+        path: root.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, INVALID_NAME_REASON),
+    });
 }
 
 /// Collect the files under `roots`, deduplicated and sorted.
@@ -1076,6 +1135,7 @@ fn collect_files(
 ) -> Result<Collected, TriageError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let mut invalid_names: Vec<Vec<String>> = Vec::new();
     let mut seen = HashSet::new();
     let mut opened = 0usize;
     let mut first_failure: Option<TriageError> = None;
@@ -1088,31 +1148,52 @@ fn collect_files(
         }
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_file() => {
-                opened += 1;
-                if seen.insert(root.clone()) {
-                    files.push(root.clone());
-                    let elapsed = state.last_report.elapsed();
-                    state.maybe_report_found(files.len(), elapsed, progress);
+                if root.to_str().is_none() {
+                    invalid_root_failure(
+                        root,
+                        &mut skipped,
+                        &mut invalid_names,
+                        &mut first_failure,
+                    );
+                } else {
+                    opened += 1;
+                    if seen.insert(root.clone()) {
+                        files.push(root.clone());
+                        let elapsed = state.last_report.elapsed();
+                        state.maybe_report_found(files.len(), elapsed, progress);
+                    }
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
-                match walk(
-                    root,
-                    &mut files,
-                    &mut seen,
-                    &mut skipped,
-                    progress,
-                    cancel,
-                    &mut state,
-                ) {
-                    Ok(()) => opened += 1,
-                    Err(error) => {
-                        first_failure.get_or_insert(error);
+                if root.to_str().is_none() {
+                    invalid_root_failure(
+                        root,
+                        &mut skipped,
+                        &mut invalid_names,
+                        &mut first_failure,
+                    );
+                } else {
+                    match walk(
+                        root,
+                        &mut files,
+                        &mut seen,
+                        &mut skipped,
+                        progress,
+                        cancel,
+                        &mut state,
+                    ) {
+                        Ok(walk_invalid_names) => {
+                            invalid_names.extend(walk_invalid_names);
+                            opened += 1;
+                        }
+                        Err(error) => {
+                            first_failure.get_or_insert(error);
+                        }
                     }
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -1135,6 +1216,7 @@ fn collect_files(
     if cancelled {
         return Ok(Collected {
             files,
+            invalid_names,
             skipped,
             cancelled: true,
         });
@@ -1149,12 +1231,14 @@ fn collect_files(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Collected {
             files,
+            invalid_names,
             skipped,
             cancelled: true,
         });
     }
     Ok(Collected {
         files,
+        invalid_names,
         skipped,
         cancelled: false,
     })
@@ -1164,7 +1248,8 @@ fn collect_files(
 ///
 /// A folder that cannot be opened is one recorded skip: this function records it and returns the
 /// error, so the caller decides whether the failure is fatal. A subfolder that cannot be opened is
-/// recorded too, and the walk continues with the other entries.
+/// recorded too, and the walk continues with the other entries. The return holds the path
+/// keys of the invalid names in this subtree.
 fn walk(
     dir: &Path,
     files: &mut Vec<PathBuf>,
@@ -1173,7 +1258,8 @@ fn walk(
     progress: &mut dyn FnMut(ScanProgress),
     cancel: &AtomicBool,
     state: &mut ProgressState,
-) -> Result<(), TriageError> {
+) -> Result<Vec<Vec<String>>, TriageError> {
+    let mut invalid_names: Vec<Vec<String>> = Vec::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(source) => {
@@ -1192,7 +1278,7 @@ fn walk(
     };
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(invalid_names);
         }
         let entry = match entry {
             Ok(entry) => entry,
@@ -1218,10 +1304,22 @@ fn walk(
         // not `stat` without a row and without a skip, and lets the removal pass delete its stored
         // row (B1).
         let entry_is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if path.to_str().is_none() {
+            // A folder with an invalid name holds no reachable valid path. A file with an
+            // invalid name stores no row. Both report here and the walk goes on. A file with
+            // no audio extension makes no row in any case, so it passes in silence.
+            if entry_is_dir || has_audio_extension(&path) {
+                skipped.push(invalid_unicode_skip(&path));
+                invalid_names.push(path_key(&path));
+            }
+            continue;
+        }
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
-                let _ = walk(&path, files, seen, skipped, progress, cancel, state);
+                if let Ok(child_keys) = walk(&path, files, seen, skipped, progress, cancel, state) {
+                    invalid_names.extend(child_keys);
+                }
             }
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
@@ -1295,7 +1393,7 @@ fn walk(
             state.maybe_report_found(files.len(), elapsed, progress);
         }
     }
-    Ok(())
+    Ok(invalid_names)
 }
 
 /// The duration of decoded audio in seconds.
@@ -1410,11 +1508,47 @@ mod tests {
         ));
     }
 
+    /// A temporary folder that removes itself on drop.
+    ///
+    /// Tests declare this guard before the store. The store drops first and closes its
+    /// database, then this guard drops and removes the folder. An explicit removal during
+    /// a test can still fail on Windows while the database stands open. It stays harmless.
+    /// A failed removal on drop stays silent, so it never hides a test failure.
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            // A just-closed database can hold its file lock for a moment on
+            // Windows. Retry briefly. A removal that still fails stays silent,
+            // so it never hides a test failure.
+            for _ in 0..20 {
+                if fs::remove_dir_all(&self.0).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
     /// A temporary folder that the test removes when it ends.
     ///
     /// The folder has the long path form. The scan stores paths in that form, so a helper that
     /// returns a short temp path makes a lookup miss the stored row on a short temp root.
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> TestDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1430,7 +1564,7 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create the temporary folder");
-        path
+        TestDir(path)
     }
 
     /// Write a short tone WAV that triage decodes to a real verdict.
@@ -1460,6 +1594,43 @@ mod tests {
             fs::create_dir_all(parent).expect("create the folder");
         }
         fs::write(path, out).expect("write the tone WAV");
+    }
+
+    /// Fix round 4: a root over the classic Windows path limit.
+    ///
+    /// `GetLongPathNameW` gets the path as written. Over the limit it cannot
+    /// answer, so `long_path_form` keeps the spelling, and the walk still
+    /// finds the file through the standard library.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_over_the_windows_path_limit_keeps_its_spelling_and_scans() {
+        let base = temp_dir("longroot");
+        let mut deep = base.clone();
+        let mut step = 0;
+        while deep.to_string_lossy().len() < 300 {
+            step += 1;
+            deep.push(format!("segment-{step}-{}", "x".repeat(28)));
+        }
+        write_tone_wav(&deep.join("song.wav"));
+        assert!(deep.to_string_lossy().len() > 300, "the root is long");
+
+        assert_eq!(
+            long_path_form(&deep),
+            deep,
+            "over the limit the helper keeps the written spelling"
+        );
+
+        let store = Store::open(base.join("rows.db")).expect("open the store");
+        let report = scan_roots(
+            &store,
+            &[deep.clone()],
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan runs over the long root");
+        assert!(report.skipped_paths.is_empty(), "{report:?}");
+        assert_eq!(store.triage_items().expect("read the rows").len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2276,6 +2447,254 @@ mod tests {
     }
 
     #[test]
+    fn the_scan_does_not_resample_a_file_at_48k() {
+        let dir = temp_dir("nativeresample");
+        let path = dir.join("noise48.wav");
+        // 48001 frames make the native duration differ from the resampled duration.
+        write_guard_wav(&path, &guard_noise(48_001, 0x5eed_0001));
+        let before = crate::decode::resample_calls_for_test();
+        let item =
+            triage_file_with(&path, &AtomicBool::new(false), None).expect("triage the 48 kHz file");
+        assert_eq!(
+            crate::decode::resample_calls_for_test(),
+            before,
+            "the scan resampled the file"
+        );
+        assert_eq!(
+            item.duration_seconds,
+            Some(48_001.0 / 48_000.0),
+            "duration comes from the native frames"
+        );
+        assert_eq!(item.sample_rate_hz, Some(48_000));
+        // Control: the counter moves when a resample really runs.
+        let _ = crate::decode::decode_file(&path).expect("decode with a resample");
+        assert!(
+            crate::decode::resample_calls_for_test() > before,
+            "the counter missed a real resample"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preset_cancel_stops_the_native_decode() {
+        let dir = temp_dir("nativecancel");
+        let path = dir.join("noise48.wav");
+        write_guard_wav(&path, &guard_noise(48_000, 0x5eed_0002));
+        let error =
+            triage_file_with(&path, &AtomicBool::new(true), None).expect_err("a cancelled scan");
+        assert!(matches!(error, TriageError::Cancelled), "got {error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_row_with_version_1_is_read_again() {
+        assert_eq!(ANALYSIS_VERSION, 2, "the native scan writes version 2");
+        let dir = temp_dir("version1row");
+        let file = dir.join("one.wav");
+        write_tone_wav(&file);
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        let roots = vec![dir.clone()];
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).expect("the first scan");
+        let mut old = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        old.analysis_version = 1;
+        store
+            .upsert_triage_item(&old)
+            .expect("store the version 1 row");
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let reads = AtomicUsize::new(0);
+        let report = scan_roots_with(&store, &roots, |path, stored| {
+            visit_counted(path, stored, &AtomicBool::new(false), Some(&reads))
+        })
+        .expect("the rescan");
+        assert_eq!(
+            reads.load(AtomicOrdering::Relaxed),
+            1,
+            "a version 1 row reads again"
+        );
+        assert_eq!(report.scanned, 1);
+        let row = store
+            .triage_item(&file.to_string_lossy())
+            .expect("read the row")
+            .expect("the file has a row");
+        assert_eq!(row.analysis_version, ANALYSIS_VERSION);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file name that is not valid Unicode, with `suffix` on it.
+    #[cfg(any(windows, unix))]
+    fn invalid_unicode_name(suffix: &str) -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_wide(&[0xD800]);
+            name.push(suffix);
+            name
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_vec(vec![0xFF]);
+            name.push(suffix);
+            name
+        }
+    }
+
+    /// The bytes of one tone WAV, written and read back, then removed.
+    #[cfg(any(windows, unix))]
+    fn tone_bytes(dir: &Path) -> Vec<u8> {
+        let tone = dir.join("tone-source.wav");
+        write_tone_wav(&tone);
+        let bytes = fs::read(&tone).expect("read the tone");
+        let _ = fs::remove_file(&tone);
+        bytes
+    }
+
+    /// An old row for the invalid-name file, as an earlier scan stored it. Its
+    /// stored path is the lossy spelling. Size and time match the real file.
+    #[cfg(any(windows, unix))]
+    fn store_old_lossy_row(store: &Store, file: &Path) {
+        let metadata = fs::metadata(file).expect("stat the file");
+        store
+            .upsert_triage_item(&TriageItem {
+                path: file.to_string_lossy().into_owned(),
+                size_bytes: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+                modified_at: modified_at_nanos(&metadata),
+                container: None,
+                codec: None,
+                bitrate_kbps: None,
+                sample_rate_hz: None,
+                bit_depth: None,
+                duration_seconds: None,
+                spectral_cutoff_hz: None,
+                verdict: Verdict::SuspectLossless,
+                reason: None,
+                scanned_at: 0,
+                analysis_version: ANALYSIS_VERSION,
+            })
+            .expect("store the old row");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_file_gets_no_row_and_reports_a_skip() {
+        let dir = temp_dir("invalidname");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        let neighbour = dir.join("\u{FFFD}.wav");
+        fs::write(&invalid, tone_bytes(&dir)).expect("write the invalid-name file");
+        fs::write(&neighbour, b"not audio").expect("write the neighbour file");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &invalid);
+
+        assert!(
+            matches!(triage_file(&invalid), Err(TriageError::Io { .. })),
+            "direct triage of an invalid name makes no row"
+        );
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(
+            report.skipped_paths[0].reason,
+            "The name of this file is not valid Unicode. Rename it and scan again."
+        );
+        assert_eq!(
+            report.skipped_paths[0].path, neighbour,
+            "the skip shows the lossy name"
+        );
+        let row = store
+            .triage_item(&neighbour.to_string_lossy())
+            .expect("read the row")
+            .expect("the neighbour row stands");
+        assert_eq!(
+            row.verdict,
+            Verdict::Unreadable,
+            "the row now describes the neighbour file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_old_row_for_an_invalid_unicode_file_goes_by_proof() {
+        let dir = temp_dir("invalidalone");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        fs::write(&invalid, tone_bytes(&dir)).expect("write the invalid-name file");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &invalid);
+
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(
+            store
+                .triage_item(&invalid.to_string_lossy())
+                .expect("read the row"),
+            None,
+            "the old lossy row goes away"
+        );
+        assert_eq!(report.removed, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_folder_gets_no_rows_and_its_old_row_goes() {
+        let dir = temp_dir("invalidfolder");
+        let folder = dir.join(invalid_unicode_name(""));
+        fs::create_dir_all(&folder).expect("create the invalid-name folder");
+        let file = folder.join("tone.wav");
+        fs::write(&file, tone_bytes(&dir)).expect("write the file in the folder");
+        let store = Store::open(dir.join("rows.db")).expect("open the store");
+        store_old_lossy_row(&store, &file);
+
+        let report = scan_roots(
+            &store,
+            std::slice::from_ref(&dir),
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan");
+        assert_eq!(
+            report.skipped_paths.len(),
+            1,
+            "one skip: {:?}",
+            report.skipped_paths
+        );
+        assert_eq!(report.skipped_paths[0].path, dir.join("\u{FFFD}"));
+        assert_eq!(
+            store
+                .triage_item(&file.to_string_lossy())
+                .expect("read the row"),
+            None,
+            "the old lossy row goes away"
+        );
+        assert_eq!(report.removed, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_old_version_row_survives_when_its_root_goes_away_mid_scan() {
         let dir = temp_dir("versiondeadroot");
         let drive = dir.join("a-drive");
@@ -2372,7 +2791,7 @@ mod tests {
         output
     }
 
-    /// Write mono float WAV at 48 kHz, so triage decodes and resamples the signal.
+    /// Write mono float WAV at 48 kHz, so triage measures it at its native rate.
     fn write_guard_wav(path: &Path, samples: &[f32]) {
         let rate = 48_000u32;
         let data_len = (samples.len() * 4) as u32;
@@ -2398,7 +2817,7 @@ mod tests {
     #[test]
     fn the_pinned_signals_match_the_analysis_version() {
         assert_eq!(
-            ANALYSIS_VERSION, 1,
+            ANALYSIS_VERSION, 2,
             "update the three pins in this test when the version number rises"
         );
         // Each verdict threshold stands one Hz on each side of its pinned value. The pinned
@@ -2431,9 +2850,9 @@ mod tests {
                 "slope1500.wav",
                 Some(1_500.0),
                 Verdict::SuspectLossless,
-                13_312.9,
+                13_546.9,
             ),
-            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_622.1),
+            ("slope2200.wav", Some(2_200.0), Verdict::Lossless, 19_787.1),
         ];
         for (name, tau, verdict, cutoff) in cases {
             let path = dir.join(name);
@@ -2444,10 +2863,10 @@ mod tests {
                 "{name} verdict changed. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             let measured = item.spectral_cutoff_hz.expect("a cutoff");
-            // The window holds 8192 samples at 44.1 kHz, so one bin is 5.3833 Hz wide.
+            // The window holds 8192 samples at the native 48 kHz, so one bin is 5.8594 Hz wide.
             // The tolerance admits five bins of platform drift.
             assert!(
-                (measured - cutoff).abs() < 27.0,
+                (measured - cutoff).abs() < 30.0,
                 "{name} cutoff measured {measured} Hz, pinned {cutoff} Hz. Raise ANALYSIS_VERSION in triage/mod.rs and update this pin."
             );
             assert_eq!(

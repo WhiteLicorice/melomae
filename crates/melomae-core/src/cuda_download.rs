@@ -1657,10 +1657,12 @@ fn extract_archive(
                 archive_path.display()
             )));
         };
+        // A part that is not valid UTF-8 drops out here. The count check below
+        // rejects the member, so no lossy name reaches a file path.
         let parts: Vec<String> = enclosed
             .components()
             .filter_map(|component| match component {
-                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                std::path::Component::Normal(part) => part.to_str().map(str::to_owned),
                 _ => None,
             })
             .collect();
