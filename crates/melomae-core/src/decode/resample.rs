@@ -13,23 +13,23 @@ use rubato::{
 
 /// The sinc filter length. 256 taps with the Blackman-Harris window is rubato's high-quality
 /// setting and matches the `filter_size=256` of the ffmpeg swr reference.
-const SINC_LEN: usize = 256;
+pub(crate) const SINC_LEN: usize = 256;
 
 /// The number of precomputed sinc phases between two input samples.
-const OVERSAMPLING_FACTOR: usize = 256;
+pub(crate) const OVERSAMPLING_FACTOR: usize = 256;
 
 /// The near-Nyquist cutoff the owner's old pipeline used (`cutoff=0.98`).
-const CUTOFF: f32 = 0.98;
+pub(crate) const CUTOFF: f32 = 0.98;
 
 /// The largest ratio change the resampler may make between chunks. The ratio is fixed here, so
 /// the value only sets the construction range.
-const MAX_RATIO_RELATIVE: f64 = 1.1;
+pub(crate) const MAX_RATIO_RELATIVE: f64 = 1.1;
 
 /// The number of frames the resampler processes per chunk.
-const CHUNK_FRAMES: usize = 1024;
+pub(crate) const CHUNK_FRAMES: usize = 1024;
 
 /// The half-length of the fractional-delay correction filter, in samples.
-const CORRECTION_HALF_LEN: i64 = 64;
+pub(crate) const CORRECTION_HALF_LEN: i64 = 64;
 
 #[cfg(test)]
 thread_local! {

@@ -5,11 +5,13 @@
 //! the blend and calls the model only for the rest. The blend sees the same numbers, so
 //! the output equals the output of a run without a stop.
 //!
-//! Format version 1 layout. The header holds the magic, the format version, the chunk,
-//! overlap, and pad sizes, the sample rate, the thread count, six key strings, and a
-//! CRC32 over all of it. The key strings are the input hash, the model hash, the ONNX
-//! Runtime version, the execution provider options, the device, and the decode
-//! fingerprint. Each record holds its channel, its chunk number, its length in samples,
+//! Format version 2 layout. The header holds the magic, the format version, the chunk,
+//! overlap, and pad sizes, the sample rate, the thread count, the channel count and
+//! frame counts, eleven key strings, and a CRC32 over all of it. The key strings are
+//! the input hash, the model hash, the ONNX Runtime version, the execution provider
+//! options, the GPU name, the driver version, the cuDNN version, the TF32 outcome,
+//! the device, the decode fingerprint, and the app version. Each record holds its
+//! channel, its chunk number, its length in samples,
 //! a CRC32 over the record header and the payload, and the raw little-endian `f32`
 //! kept samples. The scan at open stops at the first torn or bad record and keeps the
 //! good prefix. Every record write ends with a sync, because a chunk takes seconds and
@@ -40,11 +42,26 @@ use super::{ChunkSizes, Device, SAMPLE_RATE};
 /// The magic at the start of every resume file.
 const MAGIC: &[u8; 4] = b"MLRS";
 /// The format version of the header and the records. Bump it on any layout change.
-pub const FORMAT_VERSION: u32 = 1;
-/// The decode and resample fingerprint. Bump it when a decode or resample change can
-/// alter the samples that go into the model, because the input hash covers the file bytes
-/// only and not the decoded signal.
-const DECODE_FINGERPRINT: &str = "decode1";
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The decode and resample fingerprint, built from the resample constants and the
+/// pinned decoder and resampler versions. The input hash covers the file bytes only,
+/// so a decode change that alters the samples under an unchanged file must change
+/// this string. The literal versions stay in step with `Cargo.toml`. The app version
+/// in the key also starts every file again at each app update, which covers a
+/// forgotten bump here.
+fn decode_fingerprint() -> String {
+    use crate::decode::resample;
+    format!(
+        "decode2-sinc{}-over{}-cut{}-ratio{}-chunk{}-corr{}-rubato5.0.1-symphonia0.6.1",
+        resample::SINC_LEN,
+        resample::OVERSAMPLING_FACTOR,
+        resample::CUTOFF,
+        resample::MAX_RATIO_RELATIVE,
+        resample::CHUNK_FRAMES,
+        resample::CORRECTION_HALF_LEN,
+    )
+}
 /// The fixed record header: channel, chunk, length, and CRC32, four bytes each.
 const RECORD_HEADER_LEN: usize = 16;
 /// The longest key string the reader accepts. Longer means corrupt, not a real key.
@@ -63,6 +80,19 @@ pub struct ResumeParts {
     pub ort_version: String,
     /// The execution provider options that can change a result, in one word string.
     pub ep_options: String,
+    /// The GPU model name, or empty when no GPU query answers. A GPU swap changes
+    /// the kernels under an unchanged device label (R50 F1).
+    pub gpu_name: String,
+    /// The CUDA driver version as reported by the runtime, or empty when no GPU
+    /// query answers. A driver update can change the CUDA kernels (R50 F1).
+    pub driver_version: String,
+    /// The cuDNN version as reported by the loaded library, or empty when no GPU
+    /// query answers (R50 F1).
+    pub cudnn_version: String,
+    /// The TF32 outcome for this machine, `on` or `off`. The loader enables TF32
+    /// only for one tested compute capability, so the outcome belongs in the key
+    /// next to the rule (R50 F1).
+    pub tf32: String,
 }
 
 /// What a caller asks the device layer to store: one file for one restore.
@@ -79,6 +109,15 @@ pub struct ResumeRequest {
     pub threads: u32,
     /// The sample rate of the decoded audio.
     pub sample_rate: u32,
+    /// The channel count of the decoded audio. The engine stamps the true count of
+    /// the channels it receives, so a caller value only drives the settings peek.
+    pub channels: u32,
+    /// The frame count of each channel, in channel order. The engine stamps the
+    /// true lengths the same way.
+    pub frames: Vec<u64>,
+    /// The app version. An app update always starts the file again, which also
+    /// covers a decode change that forgot its own mark (R50 F2).
+    pub app_version: String,
 }
 
 /// One resume attempt: a request plus the device that runs it.
@@ -97,6 +136,12 @@ pub struct ResumeContext {
     pub threads: u32,
     /// The sample rate of the decoded audio.
     pub sample_rate: u32,
+    /// The channel count of the decoded audio.
+    pub channels: u32,
+    /// The frame count of each channel, in channel order.
+    pub frames: Vec<u64>,
+    /// The app version.
+    pub app_version: String,
 }
 
 impl ResumeContext {
@@ -109,6 +154,9 @@ impl ResumeContext {
             device,
             threads: request.threads,
             sample_rate: request.sample_rate,
+            channels: request.channels,
+            frames: request.frames.clone(),
+            app_version: request.app_version.clone(),
         }
     }
 }
@@ -165,13 +213,20 @@ pub struct ResumeKey {
     model_sha256: String,
     ort_version: String,
     ep_options: String,
+    gpu_name: String,
+    driver_version: String,
+    cudnn_version: String,
+    tf32: String,
     device: String,
     decode: String,
+    app_version: String,
     chunk: u64,
     overlap: u64,
     pad: u64,
     sample_rate: u32,
     threads: u32,
+    channels: u32,
+    frames: Vec<u64>,
     format_version: u32,
 }
 
@@ -183,13 +238,20 @@ impl ResumeKey {
             model_sha256: context.parts.model_sha256.clone(),
             ort_version: context.parts.ort_version.clone(),
             ep_options: context.parts.ep_options.clone(),
+            gpu_name: context.parts.gpu_name.clone(),
+            driver_version: context.parts.driver_version.clone(),
+            cudnn_version: context.parts.cudnn_version.clone(),
+            tf32: context.parts.tf32.clone(),
             device: context.device.label().to_string(),
-            decode: DECODE_FINGERPRINT.to_string(),
+            decode: decode_fingerprint(),
+            app_version: context.app_version.clone(),
             chunk: sizes.chunk as u64,
             overlap: sizes.overlap as u64,
             pad: sizes.pad as u64,
             sample_rate: context.sample_rate,
             threads: context.threads,
+            channels: context.channels,
+            frames: context.frames.clone(),
             format_version: FORMAT_VERSION,
         }
     }
@@ -201,12 +263,19 @@ impl ResumeKey {
             && self.model_sha256 == other.model_sha256
             && self.ort_version == other.ort_version
             && self.ep_options == other.ep_options
+            && self.gpu_name == other.gpu_name
+            && self.driver_version == other.driver_version
+            && self.cudnn_version == other.cudnn_version
+            && self.tf32 == other.tf32
             && self.device == other.device
             && self.decode == other.decode
+            && self.app_version == other.app_version
             && self.overlap == other.overlap
             && self.pad == other.pad
             && self.sample_rate == other.sample_rate
             && self.threads == other.threads
+            && self.channels == other.channels
+            && self.frames == other.frames
             && self.format_version == other.format_version
     }
 
@@ -236,13 +305,22 @@ impl ResumeKey {
         out.extend_from_slice(&self.pad.to_le_bytes());
         out.extend_from_slice(&self.sample_rate.to_le_bytes());
         out.extend_from_slice(&self.threads.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        for frame_count in &self.frames {
+            out.extend_from_slice(&frame_count.to_le_bytes());
+        }
         for value in [
             &self.input_sha256,
             &self.model_sha256,
             &self.ort_version,
             &self.ep_options,
+            &self.gpu_name,
+            &self.driver_version,
+            &self.cudnn_version,
+            &self.tf32,
             &self.device,
             &self.decode,
+            &self.app_version,
         ] {
             out.extend_from_slice(&(value.len() as u32).to_le_bytes());
             out.extend_from_slice(value.as_bytes());
@@ -276,8 +354,13 @@ impl ResumeKey {
         let sizes = words(&mut at, 3)?;
         let sample_rate = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
         let threads = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
-        let mut strings = Vec::with_capacity(6);
-        for _ in 0..6 {
+        let channels = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
+        if channels > 64 {
+            return None;
+        }
+        let frames = words(&mut at, channels as usize)?;
+        let mut strings = Vec::with_capacity(11);
+        for _ in 0..11 {
             let len = u32::from_le_bytes(take(&mut at, 4)?.try_into().ok()?);
             if len > MAX_STRING_LEN {
                 return None;
@@ -296,13 +379,20 @@ impl ResumeKey {
                 model_sha256: strings.next()?,
                 ort_version: strings.next()?,
                 ep_options: strings.next()?,
+                gpu_name: strings.next()?,
+                driver_version: strings.next()?,
+                cudnn_version: strings.next()?,
+                tf32: strings.next()?,
                 device: strings.next()?,
                 decode: strings.next()?,
+                app_version: strings.next()?,
                 chunk: sizes[0],
                 overlap: sizes[1],
                 pad: sizes[2],
                 sample_rate,
                 threads,
+                channels,
+                frames,
                 format_version,
             },
             at,
@@ -392,6 +482,16 @@ fn scan_records(file: &mut File, header_len: usize) -> (ChunkIndex, u64) {
                 break;
             }
             crc = crc_feed(crc, &block[..want]);
+            // A non-finite sample under a valid CRC marks the record damaged. The
+            // scan stops there, so the record and its tail drop and the caller
+            // computes those chunks again (R50 F3).
+            if block[..want]
+                .chunks_exact(4)
+                .any(|part| !f32::from_le_bytes(part.try_into().expect("four bytes")).is_finite())
+            {
+                intact = false;
+                break;
+            }
             remaining -= want as u64;
         }
         if !intact || crc != !stored_crc {
@@ -568,25 +668,66 @@ impl ChunkStore {
 /// The recorded chunk sizes to reuse for a fresh choice, when they still fit.
 ///
 /// A settings step calls this with the fresh choice in hand. The recorded sizes stand
-/// when every key field but the chunk length matches and the recorded chunk is not
-/// larger than the fresh one. The peak model grows with the chunk length, so a chunk
-/// at or below the fresh choice still fits the memory budget that produced the fresh
-/// choice. A larger recorded chunk means the free memory dropped below its peak, and
-/// the fresh choice stands instead. The header check at store open then starts the
-/// file again.
+/// when every key field but the chunk length matches. A recorded chunk at or below
+/// the fresh one fits the budget behind the fresh choice, because the peak model
+/// grows with the chunk length. A recorded chunk larger than the fresh one also
+/// stands under the tolerance rule of R50 check 4, per pool: the total (whole-file
+/// reserve plus predicted peak) may exceed the pool budget by at most one step of
+/// predicted peak at the recorded length, and it must keep a spare floor under the
+/// real free memory (1 GiB on the host pool, 256 MiB on the video pool). One step
+/// of free memory noise at a restart therefore keeps the stored work. For the 60 s
+/// stereo proof file the recorded 16 s total of 10 016 732 117 bytes exceeds a
+/// fresh 15 s half budget by at most 541 471 232 bytes and stays at least
+/// 8 933 789 653 bytes under the real free memory. Anything beyond the rule takes
+/// the fresh choice, and the header check at store open then starts the file again.
 pub fn reusable_sizes(
     request: &ResumeRequest,
     device: Device,
     fresh: ChunkSizes,
+    fresh_choice: &ChunkChoice,
 ) -> Option<ChunkSizes> {
     let context = ResumeContext::from_request(request, device);
     let key = ResumeKey::from_context(&context, fresh);
     let recorded = key.recorded_sizes_if_matches(&request.file)?;
     if recorded.chunk <= fresh.chunk {
-        Some(recorded)
-    } else {
-        None
+        return Some(recorded);
     }
+    let ChunkChoice::Chosen(budget) = fresh_choice else {
+        return None;
+    };
+    if !recorded.chunk.is_multiple_of(SAMPLE_RATE as usize)
+        || !fresh.chunk.is_multiple_of(SAMPLE_RATE as usize)
+    {
+        return None;
+    }
+    let recorded_secs = (recorded.chunk / SAMPLE_RATE as usize) as u64;
+    let fresh_secs = (fresh.chunk / SAMPLE_RATE as usize) as u64;
+    if recorded_secs != fresh_secs + 1 {
+        return None;
+    }
+    let reserve = budget.reserve_bytes;
+    let host_peak = |secs: u64| match device {
+        Device::Gpu => predicted_gpu_host_peak_bytes(secs),
+        _ => predicted_peak_bytes(secs),
+    };
+    let host_step = host_peak(recorded_secs) - host_peak(recorded_secs - 1);
+    let host_total = reserve + host_peak(recorded_secs);
+    if host_total > budget.host_budget_bytes + host_step
+        || host_total > budget.host_available_bytes.saturating_sub(1_073_741_824)
+    {
+        return None;
+    }
+    if device == Device::Gpu && budget.kind == super::chunk_budget::ChunkBudgetKind::VideoMemory {
+        let video_step =
+            predicted_gpu_peak_bytes(recorded_secs) - predicted_gpu_peak_bytes(recorded_secs - 1);
+        let video_peak = predicted_gpu_peak_bytes(recorded_secs);
+        if reserve + video_peak > budget.budget_bytes + video_step
+            || video_peak > budget.available_bytes.saturating_sub(268_435_456)
+        {
+            return None;
+        }
+    }
+    Some(recorded)
 }
 
 /// The budget line for a choice that reuses the recorded chunk. The fresh budget
@@ -706,10 +847,17 @@ mod tests {
                 model_sha256: "model-hash".to_string(),
                 ort_version: "1.31.1".to_string(),
                 ep_options: "cpu-default".to_string(),
+                gpu_name: "Test GPU".to_string(),
+                driver_version: "55.10".to_string(),
+                cudnn_version: "91000".to_string(),
+                tf32: "off".to_string(),
             },
             device: Device::Cpu,
             threads: 8,
             sample_rate: 44_100,
+            channels: 1,
+            frames: vec![100],
+            app_version: "0.0.0-test".to_string(),
         }
     }
 
@@ -733,6 +881,73 @@ mod tests {
             reopened.stored(1, 7, kept.len()),
             Some(kept),
             "the appended chunk replays after a reopen"
+        );
+    }
+
+    #[test]
+    fn nonfinite_record_drops_itself_and_the_tail() {
+        let folder = TempFolder::new("nonfinite");
+        let file = folder.path.join("job-1.bin");
+        let context = test_context(file.clone());
+        let sizes = ChunkSizes {
+            chunk: 11_025,
+            overlap: 4_410,
+            pad: 0,
+        };
+        let good: Vec<f32> = (0..100).map(|i| i as f32 * 0.25).collect();
+        let good_len = good.len();
+        let damaged: Vec<f32> = vec![1.0, f32::NAN, 3.0];
+        {
+            let mut store = ChunkStore::open(&context, sizes, 0).expect("the store opens");
+            store.append(0, 0, &good);
+            store.append(0, 1, &damaged);
+            store.append(0, 2, &good);
+        }
+        let mut reopened = ChunkStore::open(&context, sizes, 0).expect("the store reopens");
+        assert_eq!(
+            reopened.stored(0, 0, good.len()),
+            Some(good),
+            "the record before the damaged record replays"
+        );
+        assert_eq!(
+            reopened.stored(0, 1, damaged.len()),
+            None,
+            "the non-finite record does not replay"
+        );
+        assert_eq!(
+            reopened.stored(0, 2, good_len),
+            None,
+            "records after the damaged record drop with it"
+        );
+    }
+
+    #[test]
+    fn app_version_change_starts_the_file_again() {
+        let folder = TempFolder::new("app-version");
+        let file = folder.path.join("job-1.bin");
+        let context = test_context(file.clone());
+        let sizes = ChunkSizes {
+            chunk: 11_025,
+            overlap: 4_410,
+            pad: 0,
+        };
+        {
+            let mut store = ChunkStore::open(&context, sizes, 0).expect("the store opens");
+            store.append(0, 0, &[1.0, 2.0]);
+        }
+        let mut updated = context.clone();
+        updated.app_version = "0.0.1-test".to_string();
+        let key = ResumeKey::from_context(&updated, sizes);
+        assert_eq!(
+            key.recorded_sizes_if_matches(&file),
+            None,
+            "a new app version must not match the recorded header"
+        );
+        let mut reopened = ChunkStore::open(&updated, sizes, 0).expect("the store reopens");
+        assert_eq!(
+            reopened.stored(0, 0, 2),
+            None,
+            "the old version chunks start again"
         );
     }
 

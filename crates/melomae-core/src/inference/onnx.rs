@@ -297,6 +297,75 @@ pub fn cuda_device_info(cuda_folder: &Path) -> Option<CudaDeviceInfo> {
     })
 }
 
+/// The name of device 0 from the CUDA runtime library in `cuda_folder`.
+///
+/// The query uses the same runtime library as [`cuda_device_info`]. Any failed call
+/// gives `None`. The resume key records the name, because a GPU swap changes the
+/// kernels under an unchanged device label (R50 F1).
+pub fn cuda_device_name(cuda_folder: &Path) -> Option<String> {
+    let cudart = CUDA_DYLIBS.iter().find(|name| name.contains("cudart"))?;
+    let library = unsafe { libloading::Library::new(cuda_folder.join(cudart)) }.ok()?;
+    let get_name: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> i32> =
+        unsafe { library.get(b"cudaDeviceGetName") }.ok()?;
+    let mut buffer = vec![0 as std::ffi::c_char; 256];
+    if unsafe { get_name(buffer.as_mut_ptr(), buffer.len() as i32, 0) } != 0 {
+        return None;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// The driver version encoded by the CUDA runtime in `cuda_folder`, as the runtime
+/// reports it. Any failed call gives `None`. The resume key records the number,
+/// because a driver update can change the CUDA kernels (R50 F1).
+pub fn cuda_driver_version(cuda_folder: &Path) -> Option<i32> {
+    let cudart = CUDA_DYLIBS.iter().find(|name| name.contains("cudart"))?;
+    let library = unsafe { libloading::Library::new(cuda_folder.join(cudart)) }.ok()?;
+    let get_version: libloading::Symbol<unsafe extern "C" fn(*mut i32) -> i32> =
+        unsafe { library.get(b"cudaDriverGetVersion") }.ok()?;
+    let mut version = 0i32;
+    if unsafe { get_version(&mut version) } != 0 {
+        return None;
+    }
+    Some(version)
+}
+
+/// The cuDNN version reported by the first loadable cuDNN library in `cuda_folder`.
+/// Any failure gives `None`. The resume key records the number (R50 F1).
+pub fn cudnn_version(cuda_folder: &Path) -> Option<usize> {
+    for name in ort::ep::cuda::CUDNN_DYLIBS {
+        let Ok(library) = (unsafe { libloading::Library::new(cuda_folder.join(name)) }) else {
+            continue;
+        };
+        let Ok(get_version) =
+            (unsafe { library.get::<unsafe extern "C" fn() -> usize>(b"cudnnGetVersion") })
+        else {
+            continue;
+        };
+        return Some(unsafe { get_version() });
+    }
+    None
+}
+
+/// Whether a session on the device in `cuda_folder` runs with TF32. The answer
+/// applies the same [`tf32_enabled`] rule as the loader, so the resume key records
+/// the outcome this machine runs with (R50 F1).
+pub(crate) fn tf32_outcome(cuda_folder: &Path) -> bool {
+    cuda_device_info(cuda_folder).is_some_and(|info| {
+        tf32_enabled(Some((
+            info.compute_capability_major,
+            info.compute_capability_minor,
+        )))
+    })
+}
+
 /// Put `folder` on the DLL search path, once per process (Windows).
 ///
 /// [`preload_cuda_dylibs`] loads every library of [`CUDA_DYLIBS`] and `CUDNN_DYLIBS` by
@@ -629,6 +698,15 @@ mod tests {
     #[test]
     fn cuda_device_info_is_none_without_a_cudart_library() {
         assert!(cuda_device_info(Path::new("no-such-cuda-folder")).is_none());
+    }
+
+    #[test]
+    fn gpu_identity_queries_are_none_without_a_cuda_library() {
+        let folder = Path::new("no-such-cuda-folder");
+        assert!(cuda_device_name(folder).is_none());
+        assert!(cuda_driver_version(folder).is_none());
+        assert!(cudnn_version(folder).is_none());
+        assert!(!tf32_outcome(folder));
     }
 
     #[test]

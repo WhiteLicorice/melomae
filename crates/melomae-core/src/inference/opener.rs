@@ -15,10 +15,12 @@ use super::chunk_budget::{
     file_reserve_bytes, predicted_gpu_host_peak_bytes, predicted_gpu_peak_bytes,
     predicted_peak_bytes, ChunkBudget, FileShape, MAX_CHUNK_SECONDS, MIN_CHUNK_SECONDS,
 };
+use super::onnx::tf32_outcome;
 use super::resume::ResumeParts;
 use super::{
-    cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
-    runtime_version, BackendOpener, Device, InferenceError, RestoreBackend, RestoreSettings,
+    cuda_device_info, cuda_device_name, cuda_driver_version, cudnn_version, gpu_provider_available,
+    load_onnx_backend, load_onnx_backend_on_device, runtime_version, BackendOpener, Device,
+    InferenceError, RestoreBackend, RestoreSettings,
 };
 
 /// The execution provider option facts a resume key records (ticket 71). The loader
@@ -39,8 +41,9 @@ pub struct OnnxOpener {
     pub runtime: PathBuf,
     /// The Apollo ONNX model.
     pub model: PathBuf,
-    /// The model file hash, read once and kept for every job of the batch.
-    model_hash: Mutex<Option<String>>,
+    /// The resume parts, read once and kept for every job of the batch. The model
+    /// file hash and the GPU queries cost real work, so no job pays them twice.
+    parts_cache: Mutex<Option<ResumeParts>>,
 }
 
 impl OnnxOpener {
@@ -49,24 +52,42 @@ impl OnnxOpener {
         Self {
             runtime,
             model,
-            model_hash: Mutex::new(None),
+            parts_cache: Mutex::new(None),
         }
     }
 
-    /// The SHA-256 of the model file, computed on first use and then kept. A hash
-    /// read that fails gives an empty string, because the model load that follows
-    /// fails on its own and no chunk gets stored under a wrong key.
-    fn model_sha256(&self) -> String {
+    /// The resume parts, computed on first use and then kept. A model hash read
+    /// that fails gives an empty string, because the model load that follows fails
+    /// on its own and no chunk gets stored under a wrong key. GPU queries that fail
+    /// give empty strings and a TF32 outcome of off, which is also the loader
+    /// fallback. The GPU facts describe the machine, so they ride in the key of
+    /// CPU attempts too (R50 F1).
+    fn resume_parts_cached(&self) -> ResumeParts {
         let mut held = self
-            .model_hash
+            .parts_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if held.is_none() {
-            *held = Some(
-                crate::decode::hash_file(&self.model, &AtomicBool::new(false)).unwrap_or_default(),
-            );
+            let folder = self
+                .cuda_folder()
+                .map(|path| path.to_path_buf())
+                .unwrap_or_default();
+            *held = Some(ResumeParts {
+                model_sha256: crate::decode::hash_file(&self.model, &AtomicBool::new(false))
+                    .unwrap_or_default(),
+                ort_version: runtime_version(&self.runtime).unwrap_or_default(),
+                ep_options: EP_OPTIONS.to_string(),
+                gpu_name: cuda_device_name(&folder).unwrap_or_default(),
+                driver_version: cuda_driver_version(&folder)
+                    .map(|version| version.to_string())
+                    .unwrap_or_default(),
+                cudnn_version: cudnn_version(&folder)
+                    .map(|version| version.to_string())
+                    .unwrap_or_default(),
+                tf32: if tf32_outcome(&folder) { "on" } else { "off" }.to_string(),
+            });
         }
-        held.clone().expect("the hash slot was just filled")
+        held.clone().expect("the parts slot was just filled")
     }
 
     /// The folder that holds the CUDA and cuDNN libraries, or `None` when the library has no
@@ -86,11 +107,7 @@ impl BackendOpener for OnnxOpener {
     }
 
     fn resume_parts(&self) -> ResumeParts {
-        ResumeParts {
-            model_sha256: self.model_sha256(),
-            ort_version: runtime_version(&self.runtime).unwrap_or_default(),
-            ep_options: EP_OPTIONS.to_string(),
-        }
+        self.resume_parts_cached()
     }
 
     fn gpu_available(&self) -> bool {

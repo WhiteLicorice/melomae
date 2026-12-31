@@ -29,7 +29,10 @@ use std::sync::Mutex;
 pub use device::{
     restore_on_device, restore_on_device_with_resume, BackendOpener, Device, DeviceReport, Fallback,
 };
-pub use onnx::{cuda_device_info, runtime_version, CudaDeviceInfo, OnnxModel, OnnxOptions};
+pub use onnx::{
+    cuda_device_info, cuda_device_name, cuda_driver_version, cudnn_version, runtime_version,
+    CudaDeviceInfo, OnnxModel, OnnxOptions,
+};
 pub use opener::{
     chunk_choice, chunk_override_error, chunk_settings, vram_bytes, ChunkChoice, OnnxOpener,
     CHUNK_PAD_SECONDS, OVERLAP_SECONDS,
@@ -484,7 +487,20 @@ impl<M: Model> ChunkedInference<M> {
             }
         };
         let pending = resume.and_then(|context| {
-            sizes.map(|chunk_sizes| (context.clone(), chunk_sizes, expected_store_bytes(channels)))
+            sizes.map(|chunk_sizes| {
+                // The engine stamps the true dimensions and its own app version, so
+                // a caller slip cannot store chunks under a wrong key (R50 F2). The
+                // caller values still drive the settings peek, where the pipeline
+                // and the CLI pass the same truths.
+                let mut stamped = context.clone();
+                stamped.channels = channels.len() as u32;
+                stamped.frames = channels
+                    .iter()
+                    .map(|channel| channel.len() as u64)
+                    .collect();
+                stamped.app_version = crate::VERSION.to_string();
+                (stamped, chunk_sizes, expected_store_bytes(channels))
+            })
         });
         let mut slot: StoreSlot = None;
         let mut state = StoreState {
@@ -694,6 +710,8 @@ fn restore_chunked<M: Model>(
     let mut output = vec![0.0f32; input.len()];
     let mut weight_sum = vec![0.0f32; input.len()];
     let mut store = state.store();
+    let mut replayed = 0usize;
+    let mut replay_reported = false;
     for (index, window) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
@@ -701,8 +719,11 @@ fn restore_chunked<M: Model>(
         let kept = window.keep_end - window.keep_start;
         let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
         let crop = window.keep_start - window.segment_start;
-        // A stored chunk skips the progress report and the model call. Progress and
-        // the ETA start at the first chunk that is not stored yet (ticket 71 scope 9).
+        // A stored chunk skips the model call. When the stored prefix of this
+        // channel ends, one progress report carries the stored position, so a bar
+        // derived from the indices jumps there at once and never shows an empty
+        // bar after a restart (R50 check 7). The live report for the same chunk
+        // follows it.
         if let Some(stored) = store
             .as_deref_mut()
             .and_then(|held| held.stored(channel, index, kept))
@@ -716,7 +737,16 @@ fn restore_chunked<M: Model>(
                 0,
                 channel,
             )?;
+            replayed += 1;
             continue;
+        }
+        if replayed > 0 && !replay_reported {
+            progress(RestoreProgress {
+                chunk: index,
+                chunks: count,
+                channel,
+            });
+            replay_reported = true;
         }
         progress(RestoreProgress {
             chunk: index,
@@ -746,6 +776,16 @@ fn restore_chunked<M: Model>(
         if let Some(held) = store.as_deref_mut() {
             held.append(channel, index, &rendered[crop..crop + kept]);
         }
+    }
+    if replayed == count && count > 0 {
+        // Every chunk of this channel came from the store. Report the stored
+        // position once more at the last chunk, so the bar reaches the end of the
+        // channel even though no model call ran (R50 check 7).
+        progress(RestoreProgress {
+            chunk: count - 1,
+            chunks: count,
+            channel,
+        });
     }
     for (sample, sum) in output.iter_mut().zip(weight_sum.iter()) {
         if *sum <= 0.0 {
