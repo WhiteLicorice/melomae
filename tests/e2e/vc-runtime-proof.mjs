@@ -20,7 +20,13 @@
 // PAYLOAD_REPORT, WV2_UDF.
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { remote } from "webdriverio";
 
@@ -214,6 +220,28 @@ async function run() {
     note("preview planned: 1");
 
     runRedist("/uninstall");
+    // The runner image services the same files through Visual
+    // Studio. Its uninstall exits 0 and can leave the files in
+    // place. Wait briefly, then move what stays into quarantine
+    // on this throwaway runner. The loaded modules stay mapped.
+    // The reinstall below brings the files back.
+    const quarantine = join(
+      process.env.RUNNER_TEMP ?? process.env.TEMP ?? SYSTEM32,
+      "vc-quarantine",
+    );
+    measurements.quarantined = [];
+    const goneDeadline = Date.now() + 15000;
+    for (const name of RUNTIME_FILES) {
+      while (existsSync(join(SYSTEM32, name)) && Date.now() < goneDeadline) {
+        await sleep(500);
+      }
+      if (existsSync(join(SYSTEM32, name))) {
+        mkdirSync(quarantine, { recursive: true });
+        renameSync(join(SYSTEM32, name), join(quarantine, name));
+        measurements.quarantined.push(name);
+        note(`moved to quarantine after uninstall left it: ${name}`);
+      }
+    }
     for (const name of RUNTIME_FILES) {
       if (existsSync(join(SYSTEM32, name))) {
         throw new Error(`runtime file still in System32 after uninstall: ${name}`);
@@ -268,6 +296,14 @@ async function run() {
     note("no job row changed while the runtime was missing");
 
     runRedist("/install");
+    for (const name of measurements.quarantined) {
+      const target = join(SYSTEM32, name);
+      const held = join(quarantine, name);
+      if (!existsSync(target) && existsSync(held)) {
+        renameSync(held, target);
+        note(`restored from quarantine: ${name}`);
+      }
+    }
     for (const name of RUNTIME_FILES) {
       if (!existsSync(join(SYSTEM32, name))) {
         throw new Error(`runtime file missing after install: ${name}`);
