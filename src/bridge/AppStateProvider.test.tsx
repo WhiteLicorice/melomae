@@ -1215,6 +1215,90 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("pending-jobs")).toHaveTextContent("");
   });
 
+  it.each([
+    {
+      label: "scan",
+      button: "Start Scan",
+      command: "start_scan",
+      attemptId: 7,
+      kind: "scan",
+    },
+    {
+      label: "CUDA download",
+      button: "Start CUDA",
+      command: "start_cuda_download",
+      attemptId: 5,
+      kind: "cuda",
+    },
+    {
+      label: "new batch",
+      button: "Start Batch",
+      command: "start_batch",
+      attemptId: 9,
+      kind: "batch",
+    },
+  ] as const)(
+    "drops a finished batch from running when a $label starts during the finish reload",
+    async ({ button, command, attemptId, kind }) => {
+      let stateCalls = 0;
+      let resolveReload!: (value: unknown) => void;
+      invokeMock.mockImplementation((name: string) => {
+        if (name === "get_app_state") {
+          stateCalls++;
+          if (stateCalls === 1) {
+            return Promise.resolve({
+              ...readyState,
+              running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+            });
+          }
+          return new Promise((resolve) => {
+            resolveReload = resolve;
+          });
+        }
+        if (name === "get_setup") {
+          return Promise.resolve({
+            completedSteps: ["caveat", "outputFolder", "benchmark"],
+            benchmark: null,
+          });
+        }
+        if (name === "list_jobs" || name === "list_triage_items") {
+          return Promise.resolve([]);
+        }
+        if (name === "attach_batch") return Promise.resolve(1);
+        if (name === command) return Promise.resolve({ attemptId });
+        return Promise.reject(new Error(`Unexpected command: ${name}`));
+      });
+      render(
+        <AppStateProvider>
+          <Probe />
+        </AppStateProvider>,
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+          "caveat,outputFolder,benchmark",
+        ),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("running")).toHaveTextContent("batch:1"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+      await waitFor(() => expect(stateCalls).toBe(2));
+      fireEvent.click(screen.getByRole("button", { name: button }));
+      await waitFor(() =>
+        expect(screen.getByTestId("running")).toHaveTextContent(
+          `${kind}:${attemptId}`,
+        ),
+      );
+      await act(async () => {
+        resolveReload({ ...readyState, running: [], pendingJobs: [] });
+        await Promise.resolve();
+      });
+      const runningText = screen.getByTestId("running").textContent ?? "";
+      expect(runningText).toBe(`${kind}:${attemptId}`);
+      expect(runningText).not.toContain("batch:1");
+    },
+  );
+
   it("keeps the newest CUDA consent answer when two consent calls overlap", async () => {
     const cudaCalls: Array<{ resolve: (value: unknown) => void }> = [];
     invokeMock.mockImplementation((command: string) => {

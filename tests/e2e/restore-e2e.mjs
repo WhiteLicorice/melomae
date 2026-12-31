@@ -226,8 +226,8 @@ async function setWideFont(browser, on) {
   await sleep(120);
 }
 
-async function checkLayout(browser, label) {
-  const info = await browser.execute(() => {
+async function checkLayout(browser, label, options = {}) {
+  const info = await browser.execute((opts) => {
     const doc = document.documentElement;
     const h1 = document.querySelector("h1");
     const grid = document.querySelector(".restore-grid");
@@ -324,6 +324,47 @@ async function checkLayout(browser, label) {
       }
       return r.width > 0 && r.height > 0;
     };
+    const viewportFitIssues = [];
+    let viewportScrollbarWidth = null;
+    let viewportBoundRight = null;
+    if (viewport) {
+      const vr = viewport.getBoundingClientRect();
+      viewportScrollbarWidth = viewport.offsetWidth - viewport.clientWidth;
+      const clientRight = vr.left + viewport.clientLeft + viewport.clientWidth;
+      const horizontalScroll = viewport.scrollWidth > viewport.clientWidth + 1;
+      // Below 640px Restore intentionally scrolls sideways; the reachable
+      // content edge is the scrollable area, not the first client window.
+      const allowHorizontal = window.innerWidth < 640 && horizontalScroll;
+      viewportBoundRight = allowHorizontal
+        ? vr.left + viewport.clientLeft - viewport.scrollLeft + viewport.scrollWidth
+        : clientRight;
+      if (opts?.requireScrollbar && viewportScrollbarWidth <= 0) {
+        viewportFitIssues.push(
+          `expected a vertical scrollbar, got width ${viewportScrollbarWidth}`,
+        );
+      }
+      const checkFit = (el, kind) => {
+        if (!isVisible(el)) return;
+        const r = el.getBoundingClientRect();
+        if (r.right > viewportBoundRight + 0.5) {
+          viewportFitIssues.push(
+            `${kind} "${(el.textContent ?? "").trim().slice(0, 40)}" right ${r.right.toFixed(1)} > viewport right ${viewportBoundRight.toFixed(1)} (scrollbar ${viewportScrollbarWidth})`,
+          );
+        }
+      };
+      if (header && !allowHorizontal && header.scrollWidth > header.clientWidth + 1) {
+        viewportFitIssues.push(
+          `restore grid header scrollWidth ${header.scrollWidth} > clientWidth ${header.clientWidth}`,
+        );
+      }
+      for (const hc of visibleHeaderCells) checkFit(hc, "heading");
+      for (const row of document.querySelectorAll(".restore-row")) {
+        checkFit(row, "row");
+        for (const cell of row.querySelectorAll("[role='gridcell']")) {
+          checkFit(cell, "cell");
+        }
+      }
+    }
     if (header) {
       const headerRect = header.getBoundingClientRect();
       const headerBoxes = visibleHeaderCells
@@ -448,6 +489,9 @@ async function checkLayout(browser, label) {
       viewportOverflowX,
       viewportScrollWidth,
       viewportClientWidth,
+      viewportScrollbarWidth,
+      viewportBoundRight,
+      viewportFitIssues,
       h1Text: h1?.textContent ?? null,
       hasGrid: Boolean(grid),
       headerRect: header ? header.getBoundingClientRect().toJSON() : null,
@@ -473,7 +517,12 @@ async function checkLayout(browser, label) {
       tableBottom: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().bottom ?? null,
       textIssues,
     };
-  });
+  }, options);
+  if (info.viewportFitIssues.length > 0) {
+    throw new Error(
+      `Restore viewport fit check failed on ${label}: ${info.viewportFitIssues.join("; ")}`,
+    );
+  }
   if (info.textIssues.length > 0) {
     throw new Error(`Restore heading/cell check failed on ${label}: ${info.textIssues.join("; ")}`);
   }
@@ -909,6 +958,32 @@ async function run() {
       throw new Error(`Expected virtualization (<100 DOM rows), got ${renderedCount}`);
     }
     await saveShot(browser, "5000-long-light-1100x720.png", measurements);
+    measurements.longListViewportChecks = [];
+    for (const wide of [false, true]) {
+      await setWideFont(browser, wide);
+      for (const [width, height, sizeName] of [
+        [1100, 720, "1100x720"],
+        [800, 600, "800x600"],
+        [400, 300, "400x300"],
+      ]) {
+        await browser.setWindowSize(width, height);
+        await sleep(200);
+        const info = await checkLayout(
+          browser,
+          `restore-5000-${wide ? "wide" : "normal"}-${sizeName}`,
+          { requireScrollbar: true },
+        );
+        measurements.longListViewportChecks.push({
+          size: sizeName,
+          font: wide ? "wide" : "normal",
+          scrollbar: info.viewportScrollbarWidth,
+          boundRight: info.viewportBoundRight,
+        });
+      }
+    }
+    await setWideFont(browser, false);
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
 
     // Focus the very long name row to verify inner focus ring & full-name reveal in both themes and sizes
     const assertInnerRowFocusRing = async (

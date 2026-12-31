@@ -167,6 +167,8 @@ CLOSED_SIGNATURES = (
     ("gz", b"\x1f\x8b"),
     ("xz", bytes.fromhex("fd377a585a00")),
     ("zst", bytes.fromhex("28b52ffd")),
+    ("bz2", b"BZh"),
+    ("cpio", b"07070"),
 )
 
 NSIS_MARKERS = (b"Nullsoft Install System", b"NullsoftInst")
@@ -227,7 +229,23 @@ def nsis_is_container(data: bytes) -> bool:
 
 def closed_kind(data: bytes) -> str | None:
     """The container kind from the first bytes, or None for a plain file."""
+    if data[:8] == b"!<thin>\n":
+        # A thin archive names external files. The bytes of the
+        # members stand outside the archive. No check can see
+        # them here. The archive fails closed.
+        return "thin ar"
+    if data[:8] == b"!<arch>\n":
+        # A .deb and a static library archive share the ar form.
+        # The first member name separates them. A .deb starts
+        # with the debian-binary member. A static archive starts
+        # with a symbol table or an object member. The check
+        # opens static archives member by member. It never
+        # treats one as a plain file.
+        first = data[8:24].decode("ascii", errors="ignore").strip().rstrip("/")
+        return "deb" if first == "debian-binary" else "ar"
     for kind, signature in CLOSED_SIGNATURES:
+        if kind == "deb":
+            continue
         if data[: len(signature)] == signature:
             return kind
     if len(data) >= 262 and data[257:262] == b"ustar":
@@ -255,6 +273,67 @@ def is_zip_data(data: bytes) -> bool:
 MAX_ZIP_DEPTH = 4
 
 
+def ar_member_findings(label: str, data: bytes, depth: int) -> list[str]:
+    """The findings for the members of a static ar archive.
+
+    A malformed member table fails closed. Each member gets file
+    treatment, as with zip members.
+    """
+    fail = [f"{label}: cannot look inside this ar archive. Extract it first"]
+    if depth >= MAX_ZIP_DEPTH:
+        return fail
+    raw_members: list[tuple[str, bytes]] = []
+    offset = 8
+    while offset < len(data):
+        if offset + 60 > len(data) or data[offset + 58 : offset + 60] != b"`\n":
+            return fail
+        raw_name = data[offset : offset + 16].decode("ascii", errors="ignore")
+        try:
+            size = int(data[offset + 48 : offset + 58].decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError):
+            return fail
+        body_start = offset + 60
+        body = data[body_start : body_start + size]
+        if len(body) < size:
+            return fail
+        if size % 2 and body_start + size >= len(data):
+            # An odd member at the end needs its pad byte. A cut
+            # file that lacks it fails closed.
+            return fail
+        raw_members.append((raw_name.strip(), body))
+        offset = body_start + size + (size % 2)
+    long_names = b""
+    for name, body in raw_members:
+        if name == "//":
+            long_names = body
+            break
+    findings = []
+    for name, body in raw_members:
+        display = name.rstrip("/")
+        if name.startswith("/") and name[1:].isdigit():
+            start = int(name[1:])
+            end = long_names.find(b"/\n", start)
+            if end < 0:
+                end = long_names.find(b"\n", start)
+            if end < 0:
+                end = long_names.find(b"/", start)
+            if end < 0:
+                end = len(long_names)
+            display = long_names[start:end].decode("ascii", errors="ignore")
+        elif name.startswith("#1/"):
+            try:
+                name_len = int(name[3:])
+            except ValueError:
+                return fail
+            display = body[:name_len].decode("ascii", errors="ignore")
+            body = body[name_len:]
+        member_label = f"{label}!{display}"
+        if name_hit(Path(display)):
+            findings.append(f"{member_label}: NVIDIA file name")
+        findings.extend(check_bytes(member_label, body, depth + 1))
+    return findings
+
+
 def check_bytes(label: str, data: bytes, depth: int) -> list[str]:
     """The content findings for one byte string under a label."""
     if is_zip_data(data):
@@ -262,6 +341,8 @@ def check_bytes(label: str, data: bytes, depth: int) -> list[str]:
             return [f"{label}: zip archive nested too deep. Extract it first"]
         return zip_member_findings(label, data, depth)
     kind = closed_kind(data)
+    if kind == "ar":
+        return ar_member_findings(label, data, depth)
     if kind is not None:
         return [f"{label}: cannot look inside this {kind} archive or installer. Extract it first"]
     if company_hit_data(data):
@@ -292,18 +373,27 @@ def zip_member_findings(label: str, data: bytes, depth: int) -> list[str]:
     return findings
 
 
-def check_file(path: Path) -> list[str]:
-    """The findings for one file. An empty list means clean."""
+def payload_file_findings(path: Path, label: str) -> list[str]:
+    """The findings for one payload file under one label.
+
+    Other payload checks share this code. The label names the file
+    in the findings. The path gives the name and the content.
+    """
     findings = []
     if name_hit(path):
-        findings.append(f"{path}: NVIDIA file name")
+        findings.append(f"{label}: NVIDIA file name")
     try:
         data = path.read_bytes()
     except OSError:
-        findings.append(f"{path}: cannot read this file")
+        findings.append(f"{label}: cannot read this file")
         return findings
-    findings.extend(check_bytes(str(path), data, 0))
+    findings.extend(check_bytes(label, data, 0))
     return findings
+
+
+def check_file(path: Path) -> list[str]:
+    """The findings for one file. An empty list means clean."""
+    return payload_file_findings(path, str(path))
 
 
 def is_link(path: Path) -> bool:
