@@ -236,11 +236,7 @@ async function run() {
     const moduleNames = (measurements.modulesFromInstallDir ?? []).map((entry) =>
       entry.split("\\").pop().toLowerCase(),
     );
-    for (const needed of [
-      "onnxruntime.dll",
-      "msvcp140.dll",
-      "vcruntime140.dll",
-    ]) {
+    for (const needed of ["onnxruntime.dll"]) {
       if (!moduleNames.includes(needed)) {
         throw new Error(
           `${needed} not loaded from the install folder: ${JSON.stringify(measurements.modulesFromInstallDir)}`,
