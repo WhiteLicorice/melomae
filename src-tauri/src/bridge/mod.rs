@@ -16,9 +16,9 @@ pub mod types;
 
 pub use self::batch::batch_report_view;
 pub use self::compare::{
-    CompareAttachView, CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent,
-    CompareLoadStage, CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView,
-    CompareVersion,
+    CompareAttachView, CompareBlindResult, CompareBlindSlot, CompareBlindView, CompareClosedReason,
+    CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage, CompareOpenAck,
+    CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
 };
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};
@@ -27,8 +27,8 @@ pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -85,70 +85,30 @@ pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
     Ok(path)
 }
 
-/// Counter for probe file names. One check in one process gets one
-/// name. Two checks at the same time never meet one probe file.
-static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// The path form the probe uses. A Windows path longer than the old
-/// limit needs the verbatim form. Short paths stay unchanged.
-#[cfg(windows)]
-fn probe_base(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if text.len() <= 240 || text.starts_with(r"\\?\") {
-        return path.to_path_buf();
-    }
-    if let Some(rest) = text.strip_prefix(r"\\") {
-        return PathBuf::from(format!(r"\\?\UNC\{rest}"));
-    }
-    PathBuf::from(format!(r"\\?\{text}"))
-}
-
-#[cfg(not(windows))]
-fn probe_base(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
-/// True when the drive or network share of the path is there. A
-/// relative path has no drive. It counts as there, so the answer for
-/// it stays `missing`.
-fn drive_root_exists(path: &Path) -> bool {
-    let mut root = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
-            Component::RootDir => root.push(component.as_os_str()),
-            _ => break,
+fn map_reason(reason: melomae_core::output_folder::OutputFolderReason) -> OutputFolderReason {
+    match reason {
+        melomae_core::output_folder::OutputFolderReason::Missing => OutputFolderReason::Missing,
+        melomae_core::output_folder::OutputFolderReason::NotAFolder => {
+            OutputFolderReason::NotAFolder
+        }
+        melomae_core::output_folder::OutputFolderReason::NoWriteAccess => {
+            OutputFolderReason::NoWriteAccess
+        }
+        melomae_core::output_folder::OutputFolderReason::DriveMissing => {
+            OutputFolderReason::DriveMissing
+        }
+        melomae_core::output_folder::OutputFolderReason::DiskFull => OutputFolderReason::DiskFull,
+        melomae_core::output_folder::OutputFolderReason::CleanupFailed => {
+            OutputFolderReason::CleanupFailed
         }
     }
-    root.as_os_str().is_empty() || root.exists()
 }
 
-/// The typed reason for a missing path: the drive is gone, or only
-/// the folder is gone.
-fn missing_reason(path: &Path) -> OutputFolderReason {
-    if drive_root_exists(path) {
-        OutputFolderReason::Missing
-    } else {
-        OutputFolderReason::DriveMissing
-    }
-}
-
-/// Map one probe write error to its typed reason.
+#[cfg(test)]
 fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
-    match error.kind() {
-        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
-            OutputFolderReason::DiskFull
-        }
-        std::io::ErrorKind::NotFound => missing_reason(path),
-        _ => OutputFolderReason::NoWriteAccess,
-    }
+    map_reason(melomae_core::output_folder::write_error_reason(error, path))
 }
 
-/// The one short message for one check answer. It names the folder.
-/// A waiting job keeps its folder. Its message therefore ends with
-/// an action on that folder and `then try again`. Nothing there can
-/// be picked. A save, a check, and a fresh start keep the advice to
-/// pick a folder instead.
 fn folder_check_message(
     path: &Path,
     reason: Option<OutputFolderReason>,
@@ -216,63 +176,34 @@ fn folder_view(
 }
 
 /// Check one output folder by writing one probe file and deleting it.
+/// The check lives in the core. This wrapper adds the page message.
 /// The check leaves no file in the folder, also after an error on the
 /// write. The check never creates the folder. A missing folder fails
-/// with `missing`, also below an existing folder. Attributes of the
+/// with missing, also below an existing folder. Attributes of the
 /// folder never decide the answer; the probe write does. Ticket 41
 /// reuses this one check in settings, setup, and the batch start.
 pub fn check_output_folder(path: &Path) -> OutputFolderView {
-    check_output_folder_inner(path, false)
+    check_folder_with_system(path, false).0
 }
 
 /// Check the output root of a waiting job. The answer carries the
 /// try-again endings, because the job keeps its folder.
 pub fn check_waiting_output_folder(path: &Path) -> OutputFolderView {
-    check_output_folder_inner(path, true)
+    check_folder_with_system(path, true).0
 }
 
-fn check_output_folder_inner(path: &Path, waiting: bool) -> OutputFolderView {
-    let base = probe_base(path);
-    match fs::metadata(&base) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return folder_view(path, Some(OutputFolderReason::NotAFolder), "", waiting),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return folder_view(path, Some(OutputFolderReason::NoWriteAccess), "", waiting);
-        }
-        Err(_) => return folder_view(path, Some(missing_reason(path)), "", waiting),
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let probe_name = format!(
-        ".melomae-write-check-{}-{stamp}-{counter}",
-        std::process::id()
+/// Run the core check and build the page view with it. The second
+/// value is the system text for a refusal detail. It stands empty
+/// when the system words say nothing past the typed message.
+fn check_folder_with_system(path: &Path, waiting: bool) -> (OutputFolderView, String) {
+    let checked = melomae_core::output_folder::check_output_folder(path);
+    let view = folder_view(
+        path,
+        checked.reason.map(map_reason),
+        &checked.probe_name,
+        waiting,
     );
-    let probe = base.join(&probe_name);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(b"melomae")
-        });
-    if let Err(error) = written {
-        let _ = fs::remove_file(&probe);
-        let reason = write_error_reason(&error, path);
-        return folder_view(path, Some(reason), &probe_name, waiting);
-    }
-    match fs::remove_file(&probe) {
-        Ok(()) => folder_view(path, None, &probe_name, waiting),
-        Err(_) => folder_view(
-            path,
-            Some(OutputFolderReason::CleanupFailed),
-            &probe_name,
-            waiting,
-        ),
-    }
+    (view, checked.system_text)
 }
 
 /// The text form of a path for views. The result is exact when the path
@@ -587,6 +518,8 @@ pub struct BridgeService {
     test_prereq_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     test_nvidia_gpu: Mutex<Option<bool>>,
+    #[cfg(test)]
+    folder_check_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -625,6 +558,32 @@ fn file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
     fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
+}
+
+/// A held run claim with a release on drop. Every starter holds
+/// one from its claim until its worker thread takes the run. An
+/// early return, a refusal, and a panic all drop the guard and
+/// release. `disarm` stands only at the handover to a worker, so
+/// the worker alone releases at its end.
+pub(crate) struct RunClaimGuard<'a> {
+    service: &'a BridgeService,
+    attempt_id: i64,
+    armed: bool,
+}
+
+impl RunClaimGuard<'_> {
+    /// Hand the claim to the worker that releases it at its end.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service.release_run(self.attempt_id);
+        }
+    }
 }
 
 impl BridgeService {
@@ -674,6 +633,8 @@ impl BridgeService {
             test_prereq_hook: Mutex::new(None),
             #[cfg(test)]
             test_nvidia_gpu: Mutex::new(None),
+            #[cfg(test)]
+            folder_check_seam: Mutex::new(None),
         })
     }
 
@@ -794,11 +755,58 @@ impl BridgeService {
         Ok(())
     }
 
+    /// Claim the run slot and bind its release to a guard. The
+    /// guard releases on drop, panic included. It disarms only
+    /// when a worker thread took the run and releases the claim
+    /// at its own end. No early return can forget the release.
+    fn claim_run_guarded(
+        &self,
+        attempt_id: i64,
+        kind: ClaimKind,
+    ) -> Result<RunClaimGuard<'_>, CommandError> {
+        self.claim_run(attempt_id, kind)?;
+        Ok(RunClaimGuard {
+            service: self,
+            attempt_id,
+            armed: true,
+        })
+    }
+
     /// Release the run claim of `attempt_id` when it still holds it.
     fn release_run(&self, attempt_id: i64) {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if held.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
             *held = None;
+        }
+    }
+
+    /// Run the output folder check for one command path. The seam
+    /// hook, when a test sets one, runs before the probe.
+    fn folder_check(&self, path: &Path, waiting: bool) -> (OutputFolderView, String) {
+        #[cfg(test)]
+        self.folder_check_hook();
+        check_folder_with_system(path, waiting)
+    }
+
+    /// Install the output folder check seam for tests. The hook
+    /// runs at the start of every folder check of this service.
+    #[cfg(test)]
+    pub fn set_folder_check_seam(&self, seam: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .folder_check_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
+
+    #[cfg(test)]
+    fn folder_check_hook(&self) {
+        let seam = self
+            .folder_check_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            seam();
         }
     }
 
@@ -1756,6 +1764,69 @@ mod tests {
     }
 
     #[test]
+    fn folder_refusal_detail_holds_the_system_text_when_it_says_more() {
+        let refusal = CommandError::folder_refusal(
+            ErrorCode::OutputFolderUnusable,
+            "Melomae cannot write in the output folder X. Pick a folder with write access.",
+            "Access is denied. (os error 5)",
+        );
+        assert_eq!(
+            refusal.detail, "Access is denied. (os error 5)",
+            "the detail holds the system text"
+        );
+
+        let same = CommandError::folder_refusal(
+            ErrorCode::OutputFolderInvalid,
+            "The output folder X does not exist.",
+            "The output folder X does not exist.",
+        );
+        assert!(same.detail.is_empty(), "the same text holds no detail");
+
+        let empty = CommandError::folder_refusal(
+            ErrorCode::OutputFolderInvalid,
+            "The output folder X does not exist.",
+            "",
+        );
+        assert!(empty.detail.is_empty(), "no system text holds no detail");
+    }
+
+    #[test]
+    fn output_folder_save_detail_holds_the_system_text_for_a_denied_folder() {
+        let work = TempWorkspace::new("outfolder-save-denied");
+        let service = service_in(&work);
+        let folder = work.dir("denied");
+        let deny = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/deny")
+            .arg("*S-1-1-0:(OI)(CI)(W)")
+            .output()
+            .expect("icacls runs");
+        assert!(deny.status.success(), "icacls deny must succeed");
+        let patch = serde_json::json!({ "output_folder": folder.to_string_lossy().into_owned() });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("a folder without write access refuses the save");
+        let restore = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .output()
+            .expect("icacls runs again");
+        assert!(restore.status.success(), "icacls restore must succeed");
+        assert_eq!(error.code, ErrorCode::OutputFolderUnusable);
+        assert!(
+            error.message.contains("cannot write"),
+            "the typed message stands: {}",
+            error.message
+        );
+        assert!(
+            error.detail.contains("os error"),
+            "the detail holds the system text: {}",
+            error.detail
+        );
+    }
+
+    #[test]
     fn output_folder_save_refuses_a_bad_folder_and_keeps_the_last_good_value() {
         let work = TempWorkspace::new("outfolder-save-bad");
         let service = service_in(&work);
@@ -1933,6 +2004,93 @@ mod tests {
             service.list_jobs().expect("jobs list").len(),
             0,
             "no job may be created"
+        );
+    }
+
+    #[test]
+    fn folder_check_holds_no_run_claim_and_a_second_press_gets_the_right_answer() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("folder-check-claim");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_folder_check_seam(Some(Arc::new(move || {
+            seam_entered.fetch_add(1, Ordering::SeqCst);
+            while !seam_release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })));
+        let claim_is_none = |service: &Arc<BridgeService>| {
+            service
+                .run_claim
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        };
+        let spawn_resume = |service: &Arc<BridgeService>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = service.clone();
+            std::thread::spawn(move || {
+                let result = worker.resume_batch_with_opener(
+                    Arc::new(SlowOpener {
+                        delay: Duration::ZERO,
+                    }),
+                    Arc::new(CollectSink::default()),
+                );
+                let _ = tx.send(result.map(|ack| ack.attempt_id).map_err(|e| e.code));
+            });
+            rx
+        };
+        let wait_entered = |count: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while entered.load(Ordering::SeqCst) < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "the folder check seam reached {count} entries"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let first = spawn_resume(&service);
+        wait_entered(1);
+        assert!(
+            claim_is_none(&service),
+            "no run claim stands while the folder check runs"
+        );
+        let second = spawn_resume(&service);
+        wait_entered(2);
+        assert!(
+            claim_is_none(&service),
+            "still no run claim while both checks run"
+        );
+
+        release.store(true, Ordering::Relaxed);
+        let first_result = first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first press answers");
+        let second_result = second
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second press answers");
+        let results = [first_result, second_result];
+        let started = results.iter().filter(|result| result.is_ok()).count();
+        let refused = results
+            .iter()
+            .filter(|result| **result == Err(ErrorCode::BatchAlreadyRunning))
+            .count();
+        assert_eq!(started, 1, "one batch runs: {results:?}");
+        assert_eq!(
+            refused, 1,
+            "the other press gets the running answer: {results:?}"
         );
     }
 
@@ -3183,6 +3341,143 @@ mod tests {
         service
             .open_cuda_licenses()
             .expect("the licenses folder opens for a complete install");
+    }
+
+    #[test]
+    fn run_claim_guard_releases_on_drop_and_on_panic_and_stays_when_disarmed() {
+        let work = TempWorkspace::new("run-claim-guard");
+        let service = service_in(&work);
+        let claim_free = |service: &Arc<BridgeService>| {
+            let claimed = service.claim_run(9100, ClaimKind::Batch);
+            if claimed.is_ok() {
+                service.release_run(9100);
+            }
+            claimed.is_ok()
+        };
+        assert!(claim_free(&service), "no claim stands at the start");
+        {
+            let _guard = service
+                .claim_run_guarded(9200, ClaimKind::Batch)
+                .expect("the guard claims");
+            assert!(!claim_free(&service), "the guard holds the claim");
+        }
+        assert!(claim_free(&service), "the drop released the claim");
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = service
+                .claim_run_guarded(9300, ClaimKind::Batch)
+                .expect("the guard claims");
+            panic!("guard panic probe");
+        }));
+        assert!(outcome.is_err());
+        assert!(claim_free(&service), "the panic drop released the claim");
+
+        {
+            let mut guard = service
+                .claim_run_guarded(9400, ClaimKind::Batch)
+                .expect("the guard claims");
+            guard.disarm();
+        }
+        assert!(
+            !claim_free(&service),
+            "a disarmed guard keeps the claim for its worker"
+        );
+        service.release_run(9400);
+        assert!(claim_free(&service));
+    }
+
+    #[test]
+    fn resume_store_read_failure_releases_the_run_claim() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("resume-claim-release");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        // The folder check seam drops the jobs table during the
+        // check. The store read after the claim then fails.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seam_dropped = dropped.clone();
+        let db_path = work.db_path();
+        service.set_folder_check_seam(Some(Arc::new(move || {
+            if !seam_dropped.swap(true, Ordering::Relaxed) {
+                let connection = rusqlite::Connection::open(&db_path).expect("second connection");
+                connection
+                    .execute_batch("DROP TABLE jobs;")
+                    .expect("drop the jobs table");
+            }
+        })));
+        let error = service
+            .resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("the store read behind resume fails");
+        assert_eq!(error.code, ErrorCode::StoreError);
+        assert!(
+            error.message.contains("could not read"),
+            "the read text stands: {}",
+            error.message
+        );
+        let claimed = service.claim_run(9500, ClaimKind::Batch);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9500);
+    }
+
+    #[test]
+    fn batch_prepare_refusal_releases_the_run_claim() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("prepare-claim-release");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let item = crate::bridge::BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_dir.join("song.wav").to_string_lossy().into_owned(),
+            restore_enabled: false,
+        };
+        let error = service
+            .start_batch_with_opener(
+                vec![item],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("an unscanned item refuses the start");
+        assert_eq!(error.code, ErrorCode::NotScanned);
+        let claimed = service.claim_run(9600, ClaimKind::Batch);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9600);
+    }
+
+    #[test]
+    fn scan_start_refusal_at_the_occupied_slot_releases_the_claim() {
+        let work = TempWorkspace::new("scan-claim-release");
+        let service = service_in(&work);
+        {
+            let mut slot = service.scan_slot.lock().expect("scan slot");
+            *slot = Some(RunningScan {
+                hub: Arc::new(EventHub::new(98, RunKind::Scan)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                attempt_id: 98,
+            });
+        }
+        let root = work.dir("library");
+        let error = service
+            .start_scan(
+                vec![root.to_string_lossy().into_owned()],
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("the occupied slot refuses the scan");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        let claimed = service.claim_run(9700, ClaimKind::Scan);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9700);
     }
 
     #[test]

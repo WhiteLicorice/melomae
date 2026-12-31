@@ -1,0 +1,62 @@
+# 76 — Choose the bitrate of MP3, Ogg, and Opus files
+
+**Status:** TODO
+**Phase:** 3 — Restore pipeline
+**Depends on:** 06, 07, 08
+**SRS:** §7, §8, §9, §11
+**Stack:** §D
+**Assigned to:** Agent
+**Started:** —
+**Outcome:** —
+
+## Goal
+
+The user can choose MP3, Ogg Vorbis, or Opus as the output format, and the bitrate of the file. Every tag and picture of the source goes with it.
+
+## Blocking inputs
+
+- None. The owner decided on 2026-12-31 that MP3 output and a bitrate choice for each lossy format are part of the MVP. The owner uses them often, and users of audio tools expect a format and a quality choice.
+
+## Scope
+
+1. Add two formats: MP3, and Vorbis in Ogg. Both write 44.1 kHz. Opus stays at 48 kHz.
+2. Add a bitrate choice of 128, 192, 256, and 320 kb/s for MP3, Ogg, and Opus. Ogg also offers 500 kb/s, the top quality of the Vorbis encoder. MP3 and Ogg start at 320. Opus starts at 256, as before. FLAC and WAV have no bitrate choice.
+3. Remember the bitrate for each format. A job keeps the format and the bitrate that it started with, also after a stop or a retry.
+4. Compile the encoders from source into the app on Windows and Linux. The app loads no extra library and needs no download.
+5. Write each file so that a player keeps the exact length.
+6. Write tags and all pictures with the same rules as the other formats. Report each field that a format cannot hold. Write the provenance field.
+7. Support the formats and the bitrates in the app settings, the Restore screen, the first run, History, Compare, the queue, and the command line tool.
+8. Keep the input safe. An MP3 input with an MP3 output has the same file name, so the output folder can be the folder of the input.
+9. Add the encoders to the third-party notices and to the license gate.
+10. Update SRS §7 and §8, the stack document, `README.md`, `FEATURES.md`, and `INSTALLING.md` where they list the formats.
+
+## Out of scope
+
+- A free number for the bitrate, and an expert menu for the encoders.
+- AAC in M4A. The common free encoder has a license that does not fit GPL-3.0-only.
+
+## Test-first plan
+
+Write one failing test for each item: the format, the bitrate, and the sample rate of the file, the exact length after decode, the tags and pictures after a round trip, the provenance field, the stored bitrate of each format, the bitrate of a resumed job, the input that stays unchanged when the folders are the same, and a cancel in the middle of an encode.
+
+## Acceptance criteria
+
+- [ ] An independent decoder reads each format at each bitrate, with the exact number of samples of the source.
+- [ ] The decoded file is aligned with the restored audio to the sample.
+- [ ] The mean bitrate of a music fixture is within 10 percent of the choice, or the report states why the encoder needs less.
+- [ ] Every tag and picture of the fixtures survives, or the job report names it.
+- [ ] No setting makes Melomae change, replace, or delete an input file.
+- [ ] A stopped job continues with its own format and bitrate, and a cancel leaves no partial file.
+- [ ] Compare plays each format in step with its source.
+- [ ] A database of an older version opens with its settings unchanged.
+- [ ] The license gate passes, and the notices name each encoder with its full license text.
+
+## Verify
+
+```powershell
+cargo test --workspace
+pnpm test
+python tools/cargo_deny.py check
+python tools/generate_notices.py --check
+python tasks/validate_board.py
+```

@@ -97,6 +97,106 @@ impl From<LoadStage> for CompareLoadStage {
     }
 }
 
+/// One blind listening session. The bridge keeps the secret: the
+/// slot mapping, the per-trial X slot, and the outcomes stand only
+/// here. No view, event, answer, or error reads them out before
+/// `compareBlindEnd` builds the result.
+struct BlindSession {
+    /// What slot A holds in this session.
+    slot_a: VersionId,
+    /// The slot X matches in the current trial. A or B only.
+    x_slot: CompareBlindSlot,
+    /// The slot that plays now, as the page sees it.
+    playing: CompareBlindSlot,
+    /// The current trial. The first trial is 1.
+    trial: i64,
+    /// One outcome per answered trial, in order.
+    outcomes: Vec<bool>,
+    /// The draw source of this session.
+    rng: fastrand::Rng,
+}
+
+impl BlindSession {
+    /// Start a session. One draw maps the slots. One draw per
+    /// trial picks the slot X matches.
+    fn starting(mut rng: fastrand::Rng) -> Self {
+        let slot_a = if rng.bool() {
+            VersionId::A
+        } else {
+            VersionId::B
+        };
+        let mut session = Self {
+            slot_a,
+            x_slot: CompareBlindSlot::A,
+            playing: CompareBlindSlot::X,
+            trial: 1,
+            outcomes: Vec::new(),
+            rng,
+        };
+        session.draw_x();
+        session
+    }
+
+    /// Draw the slot X matches for one trial, A or B with the same
+    /// chance.
+    fn draw_x(&mut self) {
+        self.x_slot = if self.rng.bool() {
+            CompareBlindSlot::A
+        } else {
+            CompareBlindSlot::B
+        };
+    }
+
+    /// The version one slot holds. X holds the version of the slot
+    /// it matches this trial.
+    fn version_of(&self, slot: CompareBlindSlot) -> VersionId {
+        match slot {
+            CompareBlindSlot::A => self.slot_a,
+            CompareBlindSlot::B => other_version(self.slot_a),
+            CompareBlindSlot::X => self.version_of(self.x_slot),
+        }
+    }
+
+    /// The page view of this session. It names no version.
+    fn view(&self) -> CompareBlindView {
+        CompareBlindView {
+            trial: self.trial,
+            slot: self.playing,
+        }
+    }
+}
+
+fn other_version(version: VersionId) -> VersionId {
+    match version {
+        VersionId::A => VersionId::B,
+        VersionId::B => VersionId::A,
+    }
+}
+
+/// The one-sided p-value `P(X >= correct)` for `trials` trials at
+/// one half. Terms anchor at the mode with value 1, so no term
+/// overflows or underflows at 1,000 trials. Both sums share the
+/// anchor, so their ratio needs no binomial coefficient.
+fn blind_p_value(correct: i64, trials: i64) -> f64 {
+    if trials <= 0 {
+        return 1.0;
+    }
+    let n = usize::try_from(trials).unwrap_or(usize::MAX);
+    let k = usize::try_from(correct.clamp(0, trials)).unwrap_or(0);
+    let mode = n.div_ceil(2);
+    let mut terms = vec![0.0; n + 1];
+    terms[mode] = 1.0;
+    for i in (0..mode).rev() {
+        terms[i] = terms[i + 1] * ((i + 1) as f64) / ((n - i) as f64);
+    }
+    for i in (mode + 1)..=n {
+        terms[i] = terms[i - 1] * ((n - i + 1) as f64) / (i as f64);
+    }
+    let total: f64 = terms.iter().sum();
+    let tail: f64 = terms[k..].iter().sum();
+    (tail / total).clamp(0.0, 1.0)
+}
+
 /// The state of the output sound device of a compare session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -144,22 +244,71 @@ pub struct CompareStateView {
     pub position_ms: i64,
     /// The session length, in milliseconds. It is the longer version.
     pub length_ms: i64,
-    /// The selected version.
-    pub version: CompareVersion,
-    /// Whether volume matching is on.
+    /// The selected version. Null in a blind session. The bridge
+    /// keeps the secret: no blind answer names a version.
+    pub version: Option<CompareVersion>,
+    /// Whether volume matching is on. True in a blind session.
     pub volume_matching: bool,
     /// The gain the player applies to version A, in decibels. The
     /// louder version carries the negative offset while matching is
-    /// on. Both values are zero while matching is off.
-    pub gain_a_db: f64,
-    /// The gain the player applies to version B, in decibels.
-    pub gain_b_db: f64,
+    /// on. Both values are zero while matching is off. Null in a
+    /// blind session.
+    pub gain_a_db: Option<f64>,
+    /// The gain the player applies to version B, in decibels. Null
+    /// in a blind session.
+    pub gain_b_db: Option<f64>,
     /// The integrated loudness of version A in LUFS, when measured.
+    /// Null in a blind session.
     pub loudness_a_db: Option<f64>,
     /// The integrated loudness of version B in LUFS, when measured.
+    /// Null in a blind session.
     pub loudness_b_db: Option<f64>,
     /// The output sound device state.
     pub device: CompareDeviceView,
+    /// The blind session state. Null outside a blind session.
+    pub blind: Option<CompareBlindView>,
+}
+
+/// One slot of a blind session. A and B are the two versions behind
+/// the slots. X is the slot that plays until the listener picks A
+/// or B to hear. The page never learns which version a slot holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareBlindSlot {
+    /// Slot A.
+    A,
+    /// Slot B.
+    B,
+    /// The slot that plays now. One random draw per trial picks it.
+    X,
+}
+
+/// The blind session state in one answer or event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareBlindView {
+    /// The current trial. The first trial is 1.
+    pub trial: i64,
+    /// The slot that plays now.
+    pub slot: CompareBlindSlot,
+}
+
+/// The result of one blind session, from `compareBlindEnd` only.
+/// Nothing before the end tells the page any outcome or mapping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareBlindResult {
+    /// The number of trials whose answer matched the slot that held X.
+    pub correct: i64,
+    /// The trials answered. An unanswered trial does not count.
+    pub trials: i64,
+    /// The one-sided p-value, `P(X >= correct)` for `trials` trials
+    /// at one half. Null with no answered trial.
+    pub p_value: Option<f64>,
+    /// One outcome per answered trial, in order. True is correct.
+    pub outcomes: Vec<bool>,
+    /// What slot A was in this session.
+    pub a: CompareVersion,
 }
 
 /// The acknowledgement of a compare open. The load runs on its own
@@ -392,6 +541,7 @@ struct CompareState {
     stage: Option<LoadStage>,
     cancel: Arc<AtomicBool>,
     volume_matching: bool,
+    blind: Option<BlindSession>,
     sink: Option<Arc<SinkGate>>,
     session: Option<Session>,
     device_state: CompareDeviceState,
@@ -410,6 +560,7 @@ impl CompareState {
             stage: None,
             cancel: Arc::new(AtomicBool::new(false)),
             volume_matching: false,
+            blind: None,
             sink: None,
             session: None,
             device_state: CompareDeviceState::Unavailable,
@@ -438,10 +589,10 @@ impl CompareState {
                 ended: false,
                 position_ms: 0,
                 length_ms: 0,
-                version: CompareVersion::A,
+                version: Some(CompareVersion::A),
                 volume_matching: self.volume_matching,
-                gain_a_db: 0.0,
-                gain_b_db: 0.0,
+                gain_a_db: Some(0.0),
+                gain_b_db: Some(0.0),
                 loudness_a_db: None,
                 loudness_b_db: None,
                 device: CompareDeviceView {
@@ -450,16 +601,19 @@ impl CompareState {
                     channels: None,
                     sample_format: None,
                 },
+                blind: None,
             }),
             ComparePhase::Ready => {
                 let revision = i64::try_from(self.take_seq()).unwrap_or(i64::MAX);
                 let session = self.session.as_ref().expect("ready holds a session");
+                let blind_view = self.blind.as_ref().map(BlindSession::view);
                 let view = state_view(
                     self.generation,
                     revision,
                     session,
                     self.device_state,
                     self.device_info.as_ref(),
+                    blind_view,
                 );
                 self.last_view = Some(view.clone());
                 Some(view)
@@ -473,6 +627,7 @@ impl CompareState {
     fn take_closing(&mut self) -> Option<(Arc<SinkGate>, u64)> {
         let gate = self.sink.take()?;
         self.source = None;
+        self.blind = None;
         self.phase = ComparePhase::Empty;
         self.stage = None;
         self.last_view = None;
@@ -495,6 +650,7 @@ pub struct CompareShared {
     load_seam: Mutex<Option<CompareLoadSeam>>,
     load_start_seam: Mutex<Option<CompareLoadStartSeam>>,
     start_seam: Mutex<Option<CompareStartSeam>>,
+    blind_seed: Mutex<Option<u64>>,
 }
 
 /// The parts of one state view the event dedup compares. The ticker
@@ -504,7 +660,7 @@ pub(crate) type StateKey = (
     bool,
     bool,
     i64,
-    CompareVersion,
+    Option<CompareVersion>,
     bool,
     CompareDeviceState,
     Option<u32>,
@@ -525,6 +681,21 @@ impl CompareShared {
             load_seam: Mutex::new(None),
             load_start_seam: Mutex::new(None),
             start_seam: Mutex::new(None),
+            blind_seed: Mutex::new(None),
+        }
+    }
+
+    /// The draw source for one blind session. A test seed makes the
+    /// whole session reproducible. Production draws a fresh source.
+    pub(crate) fn blind_rng(&self) -> fastrand::Rng {
+        let seeded = *self
+            .blind_seed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match seeded {
+            // Tests only. Production holds no seed.
+            Some(seed) => fastrand::Rng::with_seed(seed),
+            None => fastrand::Rng::new(),
         }
     }
 
@@ -600,6 +771,7 @@ impl CompareShared {
             let taken = state.session.take();
             state.sink = None;
             state.source = None;
+            state.blind = None;
             state.phase = ComparePhase::Empty;
             state.stage = None;
             state.last_view = None;
@@ -641,7 +813,7 @@ impl CompareShared {
             return true;
         }
         let taken = self.end_if_same_sink(session_id, &gate);
-        drop(taken);
+        drop_taken_session(taken);
         false
     }
 
@@ -660,11 +832,11 @@ impl CompareShared {
                 (closing, taken)
             }
         };
-        drop(taken);
         self.changed.notify_all();
         if let Some((gate, seq)) = closing {
             let _ = gate.send(seq, CompareEvent::Failed { session_id, error });
         }
+        drop_taken_session(taken);
     }
 
     /// Wait until a session stands ready. Commands wait here while
@@ -834,6 +1006,14 @@ fn no_session() -> CommandError {
     CommandError::new(ErrorCode::CompareNoSession, "no compare session is open")
 }
 
+fn not_blind() -> CommandError {
+    CommandError::new(ErrorCode::CompareNotBlind, "no blind session is running")
+}
+
+fn blind_active() -> CommandError {
+    CommandError::new(ErrorCode::CompareBlindActive, "a blind session is running")
+}
+
 /// Frames to milliseconds on the 44.1 kHz timeline.
 fn frames_to_ms(frames: u64) -> i64 {
     let ms = (u128::from(frames) * 1000) / u128::from(TARGET_SAMPLE_RATE);
@@ -879,6 +1059,7 @@ fn state_view(
     session: &Session,
     device_state: CompareDeviceState,
     device_info: Option<&DeviceInfo>,
+    blind: Option<CompareBlindView>,
 ) -> CompareStateView {
     let state = session.state();
     let device_state = if state.device_error {
@@ -921,18 +1102,41 @@ fn state_view(
         ended: state.ended,
         position_ms: frames_to_ms(state.position_frames),
         length_ms: frames_to_ms(state.length_frames),
-        version: state.active_version.into(),
-        volume_matching: state.volume_matching,
-        gain_a_db,
-        gain_b_db,
-        loudness_a_db: state.loudness_a_db,
-        loudness_b_db: state.loudness_b_db,
+        // A blind session masks every version trace. The bridge
+        // holds the secret, so no field here can carry it out.
+        version: if blind.is_some() {
+            None
+        } else {
+            Some(state.active_version.into())
+        },
+        volume_matching: blind.is_some() || state.volume_matching,
+        gain_a_db: if blind.is_some() {
+            None
+        } else {
+            Some(gain_a_db)
+        },
+        gain_b_db: if blind.is_some() {
+            None
+        } else {
+            Some(gain_b_db)
+        },
+        loudness_a_db: if blind.is_some() {
+            None
+        } else {
+            state.loudness_a_db
+        },
+        loudness_b_db: if blind.is_some() {
+            None
+        } else {
+            state.loudness_b_db
+        },
         device: CompareDeviceView {
             state: device_state,
             sample_rate_hz,
             channels,
             sample_format,
         },
+        blind,
     }
 }
 
@@ -1223,7 +1427,7 @@ fn run_load_inner(
                 },
             ) {
                 let taken = stage_shared.end_if_same_sink(session_id, &gate);
-                drop(taken);
+                drop_taken_session(taken);
             }
         }
     };
@@ -1259,6 +1463,16 @@ fn run_load_inner(
     shared.changed.notify_all();
     shared.emit_state(session_id, &view, true);
     spawn_ticker(shared, session_id);
+}
+
+/// Drop the session taken out of the compare state, outside every
+/// lock. The caller sends Closed first, so no drop can stand ahead
+/// of it. A panic in the drop (a device stream drop can panic) is
+/// caught here. It reaches no caller and loses no event.
+fn drop_taken_session(session: Option<Session>) {
+    if let Some(taken) = session {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(taken)));
+    }
 }
 
 impl BridgeService {
@@ -1309,6 +1523,7 @@ impl BridgeService {
             });
             let old_session = state.session.take();
             state.phase = ComparePhase::Loading;
+            state.blind = None;
             state.source = Some(attach_source);
             state.stage = None;
             state.cancel = fresh.clone();
@@ -1321,7 +1536,6 @@ impl BridgeService {
             (session_id, fresh, closing, old_session)
         };
         self.compare.changed.notify_all();
-        drop(old_session);
         if let Some((gate, seq, old_id)) = closing {
             let _ = gate.send(
                 seq,
@@ -1331,6 +1545,7 @@ impl BridgeService {
                 },
             );
         }
+        drop_taken_session(old_session);
         let shared = self.compare.clone();
         std::thread::spawn(move || {
             run_load(shared, session_id, request, cancel);
@@ -1354,7 +1569,6 @@ impl BridgeService {
             (closing, old_session)
         };
         self.compare.changed.notify_all();
-        drop(old_session);
         if let Some((gate, seq, old_id)) = closing {
             let _ = gate.send(
                 seq,
@@ -1364,6 +1578,7 @@ impl BridgeService {
                 },
             );
         }
+        drop_taken_session(old_session);
         Ok(())
     }
 
@@ -1418,7 +1633,7 @@ impl BridgeService {
                 let seq = u64::try_from(view.revision).unwrap_or(u64::MAX);
                 if !gate.send(seq, CompareEvent::State { state: view }) {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
-                    drop(taken);
+                    drop_taken_session(taken);
                 }
                 Ok(Some(answer))
             }
@@ -1432,7 +1647,7 @@ impl BridgeService {
                     },
                 ) {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
-                    drop(taken);
+                    drop_taken_session(taken);
                 }
                 Ok(Some(answer))
             }
@@ -1555,14 +1770,18 @@ impl BridgeService {
         });
         let (device_state, device_info, failure) = match std::panic::catch_unwind(device_work) {
             Ok(done) => done,
-            Err(_) => (
-                CompareDeviceState::Error,
-                None,
-                Some(CommandError::new(
+            Err(_) => {
+                // The code keeps the batch-shaped default text. This
+                // is a compare, so the message speaks of playback.
+                let mut error = CommandError::new(
                     ErrorCode::WorkerFailed,
                     "the device open or stream start panicked",
-                )),
-            ),
+                );
+                error.message =
+                    "Melomae stopped unexpectedly while starting playback. Press Play again."
+                        .to_string();
+                (CompareDeviceState::Error, None, Some(error))
+            }
         };
         let view = {
             let mut state = self.compare.lock_state();
@@ -1624,15 +1843,33 @@ impl BridgeService {
         })
     }
 
-    /// Select one version at the current position.
+    /// Select one version at the current position. A blind
+    /// session answers `compare_blind_active` and changes nothing.
     pub fn compare_select_version(
         &self,
         version: CompareVersion,
     ) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|session, _state, _info| {
-            session.switch_to(version.into());
-            Ok(())
-        })
+        let generation = self.compare.wait_ready()?;
+        let (outcome, view) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let outcome = if state.blind.is_some() {
+                Err(blind_active())
+            } else {
+                state
+                    .session
+                    .as_mut()
+                    .expect("ready holds a session")
+                    .switch_to(version.into());
+                Ok(())
+            };
+            let view = state.view().expect("ready builds a view");
+            (outcome, view)
+        };
+        self.compare.emit_state(generation, &view, true);
+        outcome.map(|()| view)
     }
 
     /// Turn volume matching on or off. The value persists through
@@ -1642,6 +1879,9 @@ impl BridgeService {
     pub fn compare_set_volume_matching(&self, on: bool) -> Result<CompareStateView, CommandError> {
         {
             let state = self.compare.lock_state();
+            if state.blind.is_some() {
+                return Err(blind_active());
+            }
             if state.phase != ComparePhase::Ready || state.session.is_none() {
                 return Err(no_session());
             }
@@ -1659,6 +1899,168 @@ impl BridgeService {
             session.set_volume_matching(on);
             Ok(())
         })
+    }
+
+    /// Start a blind listening session on the ready compare. The
+    /// slot starts at X. The position and the play state stay. A
+    /// second call returns the present state and changes nothing.
+    /// Volume matching turns on for the session. The stored
+    /// setting stays as it is.
+    pub fn compare_blind_start(&self) -> Result<CompareStateView, CommandError> {
+        let generation = self.compare.wait_ready()?;
+        let rng = self.compare.blind_rng();
+        let (outcome, view) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            if state.blind.is_none() {
+                let session = BlindSession::starting(rng);
+                let first_version = session.version_of(CompareBlindSlot::X);
+                state.blind = Some(session);
+                state.volume_matching = true;
+                let core = state.session.as_mut().expect("ready holds a session");
+                core.set_volume_matching(true);
+                core.switch_to(first_version);
+            }
+            let view = state.view().expect("ready builds a view");
+            (Ok(()), view)
+        };
+        self.compare.emit_state(generation, &view, true);
+        outcome.map(|()| view)
+    }
+
+    /// Play one blind slot at the current position. The switch
+    /// keeps the position.
+    pub fn compare_blind_select(
+        &self,
+        slot: CompareBlindSlot,
+    ) -> Result<CompareStateView, CommandError> {
+        let generation = self.compare.wait_ready()?;
+        let (outcome, view) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let outcome = match state.blind.as_mut() {
+                Some(blind) => {
+                    let version = blind.version_of(slot);
+                    blind.playing = slot;
+                    state
+                        .session
+                        .as_mut()
+                        .expect("ready holds a session")
+                        .switch_to(version);
+                    Ok(())
+                }
+                None => Err(not_blind()),
+            };
+            let view = state.view().expect("ready builds a view");
+            (outcome, view)
+        };
+        self.compare.emit_state(generation, &view, true);
+        outcome.map(|()| view)
+    }
+
+    /// Answer the current blind trial with slot A or slot B. The
+    /// outcome stays in the bridge. The answer moves to the next
+    /// trial and the slot goes back to X. An answer with slot X
+    /// records nothing and returns the present state.
+    pub fn compare_blind_answer(
+        &self,
+        slot: CompareBlindSlot,
+    ) -> Result<CompareStateView, CommandError> {
+        let generation = self.compare.wait_ready()?;
+        let (outcome, view) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let outcome = match state.blind.as_mut() {
+                Some(blind) => {
+                    if slot != CompareBlindSlot::X {
+                        let correct = slot == blind.x_slot;
+                        blind.outcomes.push(correct);
+                        blind.trial += 1;
+                        blind.draw_x();
+                        blind.playing = CompareBlindSlot::X;
+                        let version = blind.version_of(CompareBlindSlot::X);
+                        state
+                            .session
+                            .as_mut()
+                            .expect("ready holds a session")
+                            .switch_to(version);
+                    }
+                    Ok(())
+                }
+                None => Err(not_blind()),
+            };
+            let view = state.view().expect("ready builds a view");
+            (outcome, view)
+        };
+        self.compare.emit_state(generation, &view, true);
+        outcome.map(|()| view)
+    }
+
+    /// End the blind session and read its result. An unanswered
+    /// trial does not count. The state goes back to the stored
+    /// volume matching setting. The state event after the end has
+    /// no blind session.
+    pub fn compare_blind_end(&self) -> Result<CompareBlindResult, CommandError> {
+        // Read the stored setting before the compare lock. The
+        // store lock never stands inside the compare lock.
+        let setting = self
+            .get_settings()
+            .map(|settings| settings.volume_matching)
+            .unwrap_or(true);
+        let generation = self.compare.wait_ready()?;
+        let (outcome, view) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let outcome = match state.blind.take() {
+                Some(finished) => {
+                    state.volume_matching = setting;
+                    let core = state.session.as_mut().expect("ready holds a session");
+                    // Pause in this same lock hold, before the view
+                    // builds. The emitted end state then stands
+                    // paused for every play timing: a play that
+                    // landed before the end, and a page pause that
+                    // failed or never ran. No sound stands behind
+                    // the result panel. R78 finding F1.
+                    let _ = core.pause();
+                    core.set_volume_matching(setting);
+                    let trials = i64::try_from(finished.outcomes.len()).unwrap_or(i64::MAX);
+                    let correct =
+                        i64::try_from(finished.outcomes.iter().filter(|done| **done).count())
+                            .unwrap_or(i64::MAX);
+                    Ok(CompareBlindResult {
+                        correct,
+                        trials,
+                        p_value: (trials > 0).then(|| blind_p_value(correct, trials)),
+                        outcomes: finished.outcomes,
+                        a: finished.slot_a.into(),
+                    })
+                }
+                None => Err(not_blind()),
+            };
+            let view = state.view().expect("ready builds a view");
+            (outcome, view)
+        };
+        self.compare.emit_state(generation, &view, true);
+        outcome
+    }
+
+    /// Install the blind draw seed for tests. One seed gives the
+    /// same mapping and the same X sequence in every start.
+    #[cfg(test)]
+    pub fn set_compare_blind_seed(&self, seed: Option<u64>) {
+        *self
+            .compare
+            .blind_seed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seed;
     }
 
     /// Install a device seam for tests.
@@ -1871,6 +2273,19 @@ pub(crate) mod test_support {
         panic!("timed out waiting for {label}");
     }
 
+    /// A device seam whose stream handle panics when the session
+    /// drops it.
+    pub(crate) fn drop_panicking_attach_seam() -> CompareAttachSeam {
+        Arc::new(|session: &mut Session, _reconnect: bool| {
+            session.attach_drop_panicking_device_for_test();
+            Ok(DeviceInfo {
+                sample_rate: 44_100,
+                channels: 2,
+                sample_format: "F32".to_string(),
+            })
+        })
+    }
+
     /// A device seam that opens no stream and reports one device.
     pub(crate) fn null_attach_seam() -> CompareAttachSeam {
         Arc::new(|_session: &mut Session, _reconnect: bool| {
@@ -2004,7 +2419,7 @@ mod tests {
             ]
         );
         assert!(!state.playing);
-        assert_eq!(state.version, CompareVersion::A);
+        assert_eq!(state.version, Some(CompareVersion::A));
         assert!(state.volume_matching);
         assert!(
             (1900..=2100).contains(&state.length_ms),
@@ -2014,8 +2429,8 @@ mod tests {
         assert_eq!(state.position_ms, 0);
         assert_eq!(state.device.state, CompareDeviceState::Ready);
         assert_eq!(state.device.sample_rate_hz, Some(44_100));
-        assert_eq!(state.gain_a_db, 0.0);
-        assert_eq!(state.gain_b_db, 0.0);
+        assert_eq!(state.gain_a_db, Some(0.0));
+        assert_eq!(state.gain_b_db, Some(0.0));
         service.close_compare().expect("close");
     }
 
@@ -2405,8 +2820,751 @@ mod tests {
         let switched = service
             .compare_select_version(CompareVersion::B)
             .expect("select B");
-        assert_eq!(switched.version, CompareVersion::B);
+        assert_eq!(switched.version, Some(CompareVersion::B));
         assert!((480..=520).contains(&switched.position_ms));
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_blind_session_masks_versions_and_records_outcomes() {
+        let work = TestWorkspace::new("blind-session");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        let normal = wait_for_state(&sink, ack.session_id);
+        assert!(
+            normal.version.is_some(),
+            "the normal player names a version"
+        );
+        let setting_before = service.get_settings().expect("settings").volume_matching;
+
+        let started = service.compare_blind_start().expect("blind starts");
+        assert_eq!(
+            started.blind,
+            Some(CompareBlindView {
+                trial: 1,
+                slot: CompareBlindSlot::X,
+            })
+        );
+        assert_eq!(started.version, None, "no version in a blind session");
+        assert_eq!(started.gain_a_db, None);
+        assert_eq!(started.gain_b_db, None);
+        assert_eq!(started.loudness_a_db, None);
+        assert_eq!(started.loudness_b_db, None);
+        assert!(started.volume_matching, "volume matching stays on");
+
+        let again = service
+            .compare_blind_start()
+            .expect("a second start returns the present state");
+        assert_eq!(again.blind, started.blind);
+
+        let select_error = service
+            .compare_select_version(CompareVersion::A)
+            .expect_err("the normal select stays off in a blind session");
+        assert_eq!(select_error.code, ErrorCode::CompareBlindActive);
+        let volume_error = service
+            .compare_set_volume_matching(!started.volume_matching)
+            .expect_err("the volume switch stays off in a blind session");
+        assert_eq!(volume_error.code, ErrorCode::CompareBlindActive);
+        assert_eq!(
+            service.get_settings().expect("settings").volume_matching,
+            setting_before,
+            "the blind session writes no setting"
+        );
+
+        let slot_a = service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect("select slot A");
+        assert_eq!(
+            slot_a.blind,
+            Some(CompareBlindView {
+                trial: 1,
+                slot: CompareBlindSlot::A,
+            })
+        );
+        assert_eq!(slot_a.version, None);
+        let slot_x = service
+            .compare_blind_select(CompareBlindSlot::X)
+            .expect("select slot X");
+        assert_eq!(
+            slot_x.blind,
+            Some(CompareBlindView {
+                trial: 1,
+                slot: CompareBlindSlot::X,
+            })
+        );
+
+        let answered = service
+            .compare_blind_answer(CompareBlindSlot::B)
+            .expect("answer slot B");
+        assert_eq!(
+            answered.blind,
+            Some(CompareBlindView {
+                trial: 2,
+                slot: CompareBlindSlot::X,
+            })
+        );
+        assert_eq!(answered.version, None);
+
+        let result = service.compare_blind_end().expect("the blind session ends");
+        assert_eq!(result.trials, 1);
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(
+            result.correct,
+            i64::from(result.outcomes[0]),
+            "the correct count matches the outcomes"
+        );
+        let p_value = result.p_value.expect("one trial has a p-value");
+        if result.outcomes[0] {
+            assert!((p_value - 0.5).abs() < 1e-12, "p {p_value}");
+        } else {
+            assert!((p_value - 1.0).abs() < 1e-12, "p {p_value}");
+        }
+
+        let after = service
+            .get_compare_state()
+            .expect("the compare stays open after the end");
+        assert_eq!(after.blind, None, "the state after the end is normal");
+        assert!(after.version.is_some(), "the normal player names a version");
+        assert_eq!(
+            after.volume_matching, setting_before,
+            "the state goes back to the stored setting after the end"
+        );
+
+        let select_again = service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect_err("no blind session runs now");
+        assert_eq!(select_again.code, ErrorCode::CompareNotBlind);
+        let answer_again = service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect_err("no blind session runs now");
+        assert_eq!(answer_again.code, ErrorCode::CompareNotBlind);
+        let end_again = service
+            .compare_blind_end()
+            .expect_err("no blind session runs now");
+        assert_eq!(end_again.code, ErrorCode::CompareNotBlind);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_blind_switch_stays_under_50_ms() {
+        let work = TestWorkspace::new("blind-switch-timing");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        service.compare_seek_to(500).expect("seek");
+        service.compare_play().expect("play");
+        let started = Instant::now();
+        service
+            .compare_blind_select(CompareBlindSlot::B)
+            .expect("blind select while playing");
+        let select_elapsed = started.elapsed();
+        let started = Instant::now();
+        service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect("blind answer while playing");
+        let answer_elapsed = started.elapsed();
+        eprintln!("blind switch timings: select {select_elapsed:?}, answer {answer_elapsed:?}");
+        assert!(
+            select_elapsed < Duration::from_millis(50),
+            "blind select took {select_elapsed:?}"
+        );
+        assert!(
+            answer_elapsed < Duration::from_millis(50),
+            "blind answer took {answer_elapsed:?}"
+        );
+        service.compare_blind_end().expect("end");
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn blind_p_value_matches_known_values_and_stays_finite_at_1000_trials() {
+        assert!((blind_p_value(9, 10) - 11.0 / 1024.0).abs() < 1e-12);
+        assert!((blind_p_value(5, 10) - 638.0 / 1024.0).abs() < 1e-12);
+        assert!((blind_p_value(0, 5) - 1.0).abs() < 1e-12);
+        assert!((blind_p_value(1, 1) - 0.5).abs() < 1e-12);
+        assert!((blind_p_value(0, 1) - 1.0).abs() < 1e-12);
+        let middle = blind_p_value(500, 1000);
+        assert!(
+            middle.is_finite() && (0.50..0.55).contains(&middle),
+            "{middle}"
+        );
+        let extreme = blind_p_value(1000, 1000);
+        assert!(
+            extreme.is_finite() && extreme > 0.0 && extreme < 1e-300,
+            "{extreme}"
+        );
+        assert!((blind_p_value(0, 1000) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn blind_draws_match_the_mapping_and_x_draws_about_as_often() {
+        let mut slot_a_is_version_a = 0;
+        for seed in 0..4000 {
+            let session = BlindSession::starting(fastrand::Rng::with_seed(seed));
+            if session.slot_a == VersionId::A {
+                slot_a_is_version_a += 1;
+            }
+        }
+        assert!(
+            (1800..=2200).contains(&slot_a_is_version_a),
+            "slot A held version A {slot_a_is_version_a} times in 4000 starts"
+        );
+        let mut x_slots = BlindSession::starting(fastrand::Rng::with_seed(7));
+        let mut x_is_a = 0;
+        for _ in 0..10_000 {
+            x_slots.draw_x();
+            if x_slots.x_slot == CompareBlindSlot::A {
+                x_is_a += 1;
+            }
+        }
+        assert!(
+            (4500..=5500).contains(&x_is_a),
+            "X was slot A {x_is_a} times in 10000 draws"
+        );
+    }
+
+    #[test]
+    fn blind_seed_reproduces_the_same_session() {
+        let run = |name: &str| {
+            let work = TestWorkspace::new(name);
+            let service = test_service(&work);
+            service.set_compare_attach_seam(Some(null_attach_seam()));
+            service.set_compare_blind_seed(Some(12345));
+            let (input, output) = pair_files(&work, "pair", 0.5);
+            let (job_id, _history_id) =
+                seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+            let sink = Arc::new(CollectCompareSink::default());
+            let ack = service
+                .open_compare(CompareSource::Job { job_id }, sink.clone())
+                .expect("open");
+            wait_for_state(&sink, ack.session_id);
+            service.compare_blind_start().expect("blind starts");
+            for _ in 0..10 {
+                service
+                    .compare_blind_answer(CompareBlindSlot::A)
+                    .expect("answer A");
+            }
+            let result = service.compare_blind_end().expect("end");
+            service.close_compare().expect("close");
+            result
+        };
+        let first = run("blind-seed-a");
+        let second = run("blind-seed-b");
+        assert_eq!(first, second, "one seed gives the same session each time");
+        assert_eq!(first.trials, 10);
+    }
+
+    #[test]
+    fn blind_session_leaks_no_version_in_any_answer_event_or_error() {
+        // Find one seed per mapping by probing the same start path
+        // the commands use.
+        let mut seed_a_version = None;
+        let mut seed_b_version = None;
+        for seed in 0..100 {
+            let probe = BlindSession::starting(fastrand::Rng::with_seed(seed));
+            match probe.slot_a {
+                VersionId::A if seed_a_version.is_none() => seed_a_version = Some(seed),
+                VersionId::B if seed_b_version.is_none() => seed_b_version = Some(seed),
+                _ => {}
+            }
+            if seed_a_version.is_some() && seed_b_version.is_some() {
+                break;
+            }
+        }
+        let seed_a_version = seed_a_version.expect("a seed with A as version A");
+        let seed_b_version = seed_b_version.expect("a seed with A as version B");
+
+        let script = |work_name: &str, sub: &str, seed: u64| {
+            let work = TestWorkspace::new(work_name);
+            let service = test_service(&work);
+            service.set_compare_attach_seam(Some(null_attach_seam()));
+            service.set_compare_blind_seed(Some(seed));
+            let (input, output) = pair_files(&work, sub, 0.5);
+            let (job_id, _history_id) =
+                seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+            let sink = Arc::new(CollectCompareSink::default());
+            let ack = service
+                .open_compare(CompareSource::Job { job_id }, sink.clone())
+                .expect("open");
+            wait_for_state(&sink, ack.session_id);
+            service.compare_seek_to(500).expect("seek");
+            let baseline = sink.events().len();
+            let mut artifacts: Vec<String> = Vec::new();
+            let started = service.compare_blind_start().expect("blind starts");
+            artifacts.push(serde_json::to_string(&started).expect("json"));
+            let sel_a = service
+                .compare_blind_select(CompareBlindSlot::A)
+                .expect("select A");
+            artifacts.push(serde_json::to_string(&sel_a).expect("json"));
+            let sel_b = service
+                .compare_blind_select(CompareBlindSlot::B)
+                .expect("select B");
+            artifacts.push(serde_json::to_string(&sel_b).expect("json"));
+            let sel_x = service
+                .compare_blind_select(CompareBlindSlot::X)
+                .expect("select X");
+            artifacts.push(serde_json::to_string(&sel_x).expect("json"));
+            let answered = service
+                .compare_blind_answer(CompareBlindSlot::A)
+                .expect("answer A");
+            artifacts.push(serde_json::to_string(&answered).expect("json"));
+            let select_error = service
+                .compare_select_version(CompareVersion::A)
+                .expect_err("normal select off");
+            artifacts.push(serde_json::to_string(&select_error).expect("json"));
+            let volume_error = service
+                .compare_set_volume_matching(false)
+                .expect_err("volume switch off");
+            artifacts.push(serde_json::to_string(&volume_error).expect("json"));
+            let current = service.get_compare_state().expect("current");
+            artifacts.push(serde_json::to_string(&current).expect("json"));
+            for event in sink.events().into_iter().skip(baseline) {
+                artifacts.push(serde_json::to_string(&event).expect("json"));
+            }
+            let result = service.compare_blind_end().expect("end");
+            // Sanity: the two mappings really differ.
+            artifacts.push(format!("probe-a-is-{}", result.a == CompareVersion::A));
+            service.close_compare().expect("close");
+            artifacts
+        };
+
+        let normalize = |artifact: &str| {
+            let mut out = String::new();
+            let bytes = artifact.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if artifact[i..].starts_with("\"revision\":") {
+                    out.push_str("\"revision\":0");
+                    i += "\"revision\":".len();
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                } else if artifact[i..].starts_with("\"positionMs\":") {
+                    out.push_str("\"positionMs\":0");
+                    i += "\"positionMs\":".len();
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                } else {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            out
+        };
+
+        let with_a = script("blind-leak-a", "pair-a", seed_a_version);
+        let with_b = script("blind-leak-b", "pair-b", seed_b_version);
+        assert_ne!(
+            with_a.last(),
+            with_b.last(),
+            "the probe seeds hold opposite mappings"
+        );
+        let joined_a: Vec<String> = with_a[..with_a.len() - 1]
+            .iter()
+            .map(|s| normalize(s))
+            .collect();
+        let joined_b: Vec<String> = with_b[..with_b.len() - 1]
+            .iter()
+            .map(|s| normalize(s))
+            .collect();
+        assert_eq!(
+            joined_a, joined_b,
+            "opposite mappings give the same bytes apart from order numbers and positions"
+        );
+        for artifact in &joined_a {
+            assert!(!artifact.contains("\"version\":\"a\""), "{artifact}");
+            assert!(!artifact.contains("\"version\":\"b\""), "{artifact}");
+            assert!(!artifact.contains("\"gainADb\":0"), "{artifact}");
+            assert!(
+                !artifact.contains("\"loudnessADb\":-"),
+                "a loudness value stands in a blind artifact: {artifact}"
+            );
+        }
+    }
+
+    #[test]
+    fn blind_session_survives_a_reload_and_a_close_drops_it() {
+        let work = TestWorkspace::new("blind-reload");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+
+        let reloaded_sink = Arc::new(CollectCompareSink::default());
+        let answer = service
+            .attach_compare(reloaded_sink.clone())
+            .expect("attach");
+        assert_eq!(answer.map(|view| view.session_id), Some(ack.session_id));
+        let resent = wait_for_state(&reloaded_sink, ack.session_id);
+        assert_eq!(
+            resent.blind,
+            Some(CompareBlindView {
+                trial: 1,
+                slot: CompareBlindSlot::X,
+            }),
+            "the reload keeps the blind session"
+        );
+        assert_eq!(resent.version, None);
+
+        let zero = service.compare_blind_end().expect("end at zero trials");
+        assert_eq!(zero.trials, 0);
+        assert!(zero.outcomes.is_empty());
+        assert_eq!(zero.correct, 0);
+        assert_eq!(zero.p_value, None, "no p-value with no trial");
+
+        service.compare_blind_start().expect("blind starts again");
+        service.close_compare().expect("close");
+        let no_session_select = service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect_err("a close drops the blind session");
+        assert_eq!(no_session_select.code, ErrorCode::CompareNoSession);
+    }
+
+    #[test]
+    fn blind_end_pauses_the_player_in_the_emitted_state() {
+        let work = TestWorkspace::new("blind-end-pauses");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        let playing = service.compare_play().expect("play in the blind session");
+        assert!(playing.playing, "the player runs before the end");
+
+        service.compare_blind_end().expect("the blind session ends");
+        let emitted = sink
+            .events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                CompareEvent::State { state } => Some(state),
+                _ => None,
+            })
+            .expect("the end emits one state");
+        assert_eq!(emitted.blind, None, "the emitted state ends the session");
+        assert!(!emitted.playing, "no sound stands behind the result panel");
+        let current = service.get_compare_state().expect("state after the end");
+        assert!(!current.playing);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn close_sends_closed_before_a_panicking_session_drop() {
+        let work = TestWorkspace::new("close-drop-panic");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(drop_panicking_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service
+            .compare_play()
+            .expect("play installs the stream whose drop panics");
+
+        service
+            .close_compare()
+            .expect("a panicking drop reaches no caller");
+        let closed: Vec<(i64, CompareClosedReason)> = sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CompareEvent::Closed { session_id, reason } => Some((session_id, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            vec![(ack.session_id, CompareClosedReason::Closed)],
+            "one Closed event stands before the drop"
+        );
+        assert!(
+            service.get_compare_state().is_none(),
+            "no session stands after the close"
+        );
+    }
+
+    #[test]
+    fn open_sends_closed_before_a_panicking_session_drop() {
+        let work = TestWorkspace::new("open-drop-panic");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(drop_panicking_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let first_sink = Arc::new(CollectCompareSink::default());
+        let first = service
+            .open_compare(CompareSource::Job { job_id }, first_sink.clone())
+            .expect("open");
+        wait_for_state(&first_sink, first.session_id);
+        service
+            .compare_play()
+            .expect("play installs the stream whose drop panics");
+
+        let second_sink = Arc::new(CollectCompareSink::default());
+        let second = service
+            .open_compare(CompareSource::Job { job_id }, second_sink.clone())
+            .expect("a panicking drop reaches no caller");
+        let closed: Vec<(i64, CompareClosedReason)> = first_sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CompareEvent::Closed { session_id, reason } => Some((session_id, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            vec![(first.session_id, CompareClosedReason::Replaced)],
+            "one Closed event stands before the drop"
+        );
+        wait_for_state(&second_sink, second.session_id);
+        service.close_compare().expect("close the new session");
+    }
+
+    #[test]
+    fn blind_start_forces_volume_matching_in_the_core_with_the_setting_off() {
+        let work = TestWorkspace::new("blind-forced-loudness");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let patch = serde_json::json!({ "volume_matching": false });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("the setting saves off");
+        let dir = work.dir("pair");
+        let input = dir.join("loud.wav");
+        let output = dir.join("quiet.wav");
+        write_stereo_wav(&input, 2.0, 0.8);
+        write_stereo_wav(&output, 2.0, 0.2);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        let normal = wait_for_state(&sink, ack.session_id);
+        assert!(!normal.volume_matching, "the stored setting is off");
+        let core_matching = |service: &BridgeService| {
+            service
+                .compare
+                .lock_state()
+                .session
+                .as_ref()
+                .expect("ready holds a session")
+                .state()
+                .volume_matching
+        };
+        assert!(!core_matching(&service), "the core matching starts off");
+
+        let started = service.compare_blind_start().expect("blind starts");
+        assert!(started.volume_matching, "the blind view shows matching on");
+        assert_eq!(started.gain_a_db, None, "the gains stay masked");
+        assert!(
+            core_matching(&service),
+            "the core matching stands on in the blind session"
+        );
+        service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect("select slot A");
+        assert!(
+            core_matching(&service),
+            "the core matching still stands on after a select"
+        );
+
+        service.compare_blind_end().expect("the blind session ends");
+        let after = service.get_compare_state().expect("state after the end");
+        assert!(
+            !after.volume_matching,
+            "the view goes back to the stored setting"
+        );
+        assert!(
+            !core_matching(&service),
+            "the core matching goes back to the stored setting"
+        );
+        assert!(
+            !service.get_settings().expect("settings").volume_matching,
+            "the blind session wrote no setting"
+        );
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn blind_session_clears_on_close_and_on_a_new_open() {
+        let work = TestWorkspace::new("blind-clears");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair-one", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect("answer A");
+
+        service.close_compare().expect("close");
+        assert!(
+            service.compare.lock_state().blind.is_none(),
+            "the close clears the blind session itself"
+        );
+
+        // A new open during a blind session drops it at once. This
+        // path has no second clear: only the open clears here.
+        let (input2, output2) = pair_files(&work, "pair-two", 0.5);
+        let (job_id2, _history_id2) =
+            seed_finished_job(&service, &input2, &output2, true, Some(CPU_LINE));
+        let sink2 = Arc::new(CollectCompareSink::default());
+        let ack2 = service
+            .open_compare(CompareSource::Job { job_id: job_id2 }, sink2.clone())
+            .expect("second open");
+        wait_for_state(&sink2, ack2.session_id);
+        service.compare_blind_start().expect("blind starts again");
+        service
+            .compare_blind_answer(CompareBlindSlot::B)
+            .expect("answer B");
+
+        let (input3, output3) = pair_files(&work, "pair-three", 0.5);
+        let (job_id3, _history_id3) =
+            seed_finished_job(&service, &input3, &output3, true, Some(CPU_LINE));
+        let sink3 = Arc::new(CollectCompareSink::default());
+        let ack3 = service
+            .open_compare(CompareSource::Job { job_id: job_id3 }, sink3.clone())
+            .expect("third open during the blind session");
+        let current = wait_for_state(&sink3, ack3.session_id);
+        assert_eq!(
+            current.blind, None,
+            "the new open dropped the blind session"
+        );
+        assert!(
+            current.version.is_some(),
+            "the new session names its version"
+        );
+        assert!(current.gain_a_db.is_some(), "the gains stand again");
+        assert!(
+            service.compare.lock_state().blind.is_none(),
+            "the open clears the blind session itself"
+        );
+        let select_error = service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect_err("no blind session runs on the new compare");
+        assert_eq!(select_error.code, ErrorCode::CompareNotBlind);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn blind_session_survives_a_panic_in_play() {
+        let work = TestWorkspace::new("blind-panic-play");
+        let service = test_service(&work);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let seam_panicked = panicked.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect && !seam_panicked.swap(true, Ordering::Relaxed) {
+                    panic!("device open boom");
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        let answered = service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect("answer A");
+        assert_eq!(
+            answered.blind,
+            Some(CompareBlindView {
+                trial: 2,
+                slot: CompareBlindSlot::X,
+            })
+        );
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends after the panic");
+        assert_eq!(
+            played.expect_err("the panic fails the play").code,
+            ErrorCode::WorkerFailed
+        );
+
+        let recovered = service
+            .get_compare_state()
+            .expect("the session stands after the panic");
+        assert_eq!(
+            recovered.blind,
+            Some(CompareBlindView {
+                trial: 2,
+                slot: CompareBlindSlot::X,
+            }),
+            "the panic loses no trial"
+        );
+        assert_eq!(recovered.version, None, "the view stays masked");
+        assert_eq!(recovered.device.state, CompareDeviceState::Error);
+
+        let result = service
+            .compare_blind_end()
+            .expect("the blind session still ends");
+        assert_eq!(result.trials, 1, "the answered trial still counts");
+        assert_eq!(result.outcomes.len(), 1);
         service.close_compare().expect("close");
     }
 
@@ -2431,18 +3589,18 @@ mod tests {
         let loud_b = state.loudness_b_db.expect("loudness of B");
         assert!(loud_a > loud_b + 5.0, "loudness {loud_a} vs {loud_b}");
         assert!(
-            (state.gain_a_db + 12.04).abs() < 1.5,
-            "gain A {}",
+            (state.gain_a_db.expect("gain A") + 12.04).abs() < 1.5,
+            "gain A {:?}",
             state.gain_a_db
         );
-        assert_eq!(state.gain_b_db, 0.0);
+        assert_eq!(state.gain_b_db, Some(0.0));
 
         let off = service
             .compare_set_volume_matching(false)
             .expect("matching off");
         assert!(!off.volume_matching);
-        assert_eq!(off.gain_a_db, 0.0);
-        assert_eq!(off.gain_b_db, 0.0);
+        assert_eq!(off.gain_a_db, Some(0.0));
+        assert_eq!(off.gain_b_db, Some(0.0));
 
         let second = test_service(&work);
         assert!(!second.get_settings().expect("settings").volume_matching);
@@ -2925,6 +4083,16 @@ mod tests {
             .expect("play ends after the panic");
         let error = played.expect_err("the panic fails the play");
         assert_eq!(error.code, ErrorCode::WorkerFailed);
+        assert!(
+            error.message.contains("starting playback"),
+            "the message speaks of the compare: {}",
+            error.message
+        );
+        assert!(
+            !error.message.to_lowercase().contains("batch"),
+            "no batch advice reaches the compare page: {}",
+            error.message
+        );
         let paused = pause_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the waiting pause returns after the panic")

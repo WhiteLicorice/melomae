@@ -418,8 +418,8 @@ screen instead of adding tooltips.
 
 - **Don't** use album art as a hero image or as a browsing surface.
 - **Don't** use a waveform or an equalizer as decoration.
-- **Don't** describe the output as "AI restored", "lossless", "original
-  quality", or "recovered" (SRS §1.4).
+- **Don't** describe the sound as "AI restored", "lossless", "original
+  quality", or "recovered" (SRS §1.4). A FLAC or WAV file is lossless.
 - **Don't** use a shadow to lift a control or a panel.
 - **Don't** show a state in color alone.
 - **Don't** animate a transform when the OS asks for reduced motion.

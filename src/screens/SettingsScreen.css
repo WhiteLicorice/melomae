@@ -37,6 +37,11 @@
   gap: var(--space-xs);
 }
 
+.setting-field-error-row > .field-error-text {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .setting-folder-control {
   flex: 1 1 280px;
   justify-content: flex-end;
@@ -68,6 +73,10 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-xs);
+}
+
+.setting-control > [aria-live="polite"]:empty {
+  display: contents;
 }
 
 .disclosure-inline-btn {

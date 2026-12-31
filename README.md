@@ -1,16 +1,29 @@
-# Melomae
+<div align="center">
+  <img src="https://whitelicorice.github.io/melomae/icon.svg" alt="Melomae app icon" width="96" height="96">
 
-Your songs are missing strings.
+  <h1>Melomae</h1>
 
-Brighter, fuller versions of the songs you already own. Melomae restores your music collection on your own machine. No audio leaves the house.
+  <p><strong>Your songs are missing strings.</strong></p>
 
-<a href="https://whitelicorice.github.io/melomae/#hear"><img src="docs/images/sound.jpg" alt="Sound pictures of the same 25 seconds. As it is: the top half is empty. Restrung: the top half is full of new detail." width="840"></a>
+  <p>Melomae puts them back, in lossless FLAC. It all happens on your own machine. No audio leaves the house.</p>
 
-“Tell My Ma” by Hanging Stones · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) · [archive.org](https://archive.org/details/HangingStonesDemoCuts) · [Excerpt, changed](web/audio/LICENSES.md).
+  <p>
+    <a href="https://github.com/WhiteLicorice/melomae/releases">Download</a> ·
+    <a href="https://whitelicorice.github.io/melomae/#hear">Hear it</a> ·
+    <a href="FEATURES.md">Features</a> ·
+    <a href="CONTRIBUTING.md">Contributing</a>
+  </p>
+
+  <a href="https://whitelicorice.github.io/melomae/#hear"><img src="docs/images/sound.jpg" alt="Sound pictures of the same 25 seconds. As it is: the top half is empty. Restrung: the top half is full of new detail." width="840"></a>
+
+  *Click this. Go on.*
+
+  “Tell My Ma” by Hanging Stones · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) · [archive.org](https://archive.org/details/HangingStonesDemoCuts) · [Excerpt, changed](web/audio/LICENSES.md).
+</div>
 
 ## Why you want it
 
-- **Brighter, fuller sound.** The songs you own get their top end back.
+- **Lossless files.** Your songs come out as 24-bit FLAC, with new highs where the old file went quiet.
 - **See the missing top end.** Each file shows its cutoff and verdict before you choose.
 - **Same names, same covers, same shelves.** Tags, pictures, and folders stay as they are.
 - **Nothing leaves the house.** Restore runs offline on your machine.

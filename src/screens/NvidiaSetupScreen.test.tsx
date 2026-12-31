@@ -562,4 +562,34 @@ describe("NvidiaSetupView", () => {
     expect(screen.queryByRole("button", { name: "Accept and download" })).not.toBeInTheDocument();
     expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
   });
+
+  it("hides Details when error detail is empty, whitespace, or duplicates message (F4)", async () => {
+    const onOpenAgreement = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This agreement link is not available yet.",
+        detail: "",
+      })
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This agreement link is not available yet.",
+        detail: "   ",
+      })
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This agreement link is not available yet.",
+        detail: "This agreement link is not available yet.",
+      });
+    render(<NvidiaSetupView {...makeProps({ onOpenAgreement })} />);
+
+    const viewBtn = screen.getAllByRole("button", { name: /view agreement/i })[0];
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(viewBtn);
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "This agreement link is not available yet.",
+      );
+      expect(screen.queryByText("Details")).not.toBeInTheDocument();
+    }
+  });
 });

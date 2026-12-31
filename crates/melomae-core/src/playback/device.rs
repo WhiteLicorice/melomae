@@ -386,6 +386,39 @@ impl Session {
         self.shared.device_error.store(false, Ordering::Relaxed);
     }
 
+    /// Test seam: install a stream handle whose drop panics. Bridge
+    /// tests use it to prove that a panicking session drop loses no
+    /// Closed event and reaches no caller.
+    pub fn attach_drop_panicking_device_for_test(&mut self) {
+        struct PanickingHandle {
+            info: DeviceInfo,
+        }
+        impl OutputStreamHandle for PanickingHandle {
+            fn start(&self) -> Result<(), DeviceError> {
+                Ok(())
+            }
+            fn info(&self) -> &DeviceInfo {
+                &self.info
+            }
+        }
+        impl Drop for PanickingHandle {
+            fn drop(&mut self) {
+                panic!("the stream drop panics");
+            }
+        }
+        self.device = Some(AttachedDevice {
+            handle: Box::new(PanickingHandle {
+                info: DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                },
+            }),
+            started: AtomicBool::new(true),
+        });
+        self.shared.device_error.store(false, Ordering::Relaxed);
+    }
+
     /// Close the stream and open the current default device again.
     pub fn reconnect_device(&mut self) -> Result<DeviceInfo, DeviceError> {
         self.detach_device();

@@ -1,6 +1,6 @@
 # Bootstrap handoff
 
-**Status:** TODO
+**Status:** DONE
 **Assigned to:** Owner
 
 The owner supplies these inputs. Agents give current instructions through the human-input protocol in `tasks/README.md`. Agents do not perform these actions.
@@ -19,3 +19,9 @@ The owner supplies these inputs. Agents give current instructions through the hu
 For each item, record the non-secret evidence here: the repository URL, the confirmed identifier, the signing decision, and the name-check result with its date. Never record a secret in this file.
 
 Signing decision (item 4), recorded on 2026-12-31. Code signing comes later. The first Windows release ships unsigned. The release publishes a SHA-256 checksum for the installer. The release docs tell the user about the Windows warning for an unsigned installer.
+
+Repository (item 2): https://github.com/WhiteLicorice/melomae, public.
+
+App identifier (item 3), confirmed by the owner on 2026-12-31: `io.github.whitelicorice.melomae`.
+
+Name check (item 6), stated by the owner on 2026-12-31: the name is unique. A Google search shows only this repository. The owner did this check before the owner chose the name. No trademark database search is recorded.

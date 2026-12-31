@@ -421,13 +421,57 @@ fn preflight_output(input: &Path, output: &Path) -> Result<(), String> {
         ));
     }
     let parent = output.parent().unwrap_or_else(|| Path::new(""));
-    if !parent.as_os_str().is_empty() && !parent.is_dir() {
-        return Err(format!(
-            "the output directory does not exist: `{}`.",
-            parent.display()
-        ));
+    if !parent.as_os_str().is_empty() {
+        let check = melomae_core::output_folder::check_output_folder(parent);
+        if !check.ok {
+            return Err(output_folder_message(parent, &check));
+        }
     }
     Ok(())
+}
+
+/// The refusal sentence for one failed output folder check. The
+/// system text follows when it says more than the sentence.
+fn output_folder_message(
+    parent: &Path,
+    check: &melomae_core::output_folder::OutputFolderCheck,
+) -> String {
+    use melomae_core::output_folder::OutputFolderReason;
+    let sentence = match check.reason {
+        Some(OutputFolderReason::Missing) => {
+            format!("the output directory does not exist: {}.", parent.display())
+        }
+        Some(OutputFolderReason::NotAFolder) => {
+            format!(
+                "the output directory {} is a file, not a folder.",
+                parent.display()
+            )
+        }
+        Some(OutputFolderReason::NoWriteAccess) => {
+            format!(
+                "Melomae cannot write in the output directory {}.",
+                parent.display()
+            )
+        }
+        Some(OutputFolderReason::DriveMissing) => {
+            format!("the output drive for {} does not exist.", parent.display())
+        }
+        Some(OutputFolderReason::DiskFull) => {
+            format!("the disk holding {} is full.", parent.display())
+        }
+        Some(OutputFolderReason::CleanupFailed) => {
+            format!(
+                "Melomae could not clean its write check in {}.",
+                parent.display()
+            )
+        }
+        None => format!("the output directory {} is not usable.", parent.display()),
+    };
+    if check.system_text.is_empty() || check.system_text == sentence {
+        sentence
+    } else {
+        format!("{sentence} {}", check.system_text)
+    }
 }
 
 /// Whether `output` resolves to the same file as `input`.
@@ -609,6 +653,51 @@ mod tests {
     /// The crate directory, which holds files a test can resolve.
     fn crate_directory() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    #[test]
+    fn preflight_checks_the_output_folder_with_the_core_check() {
+        let root =
+            std::env::temp_dir().join(format!("melomae-cli-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("test root");
+        let input = root.join("input.wav");
+        std::fs::write(&input, b"not audio").expect("input file");
+
+        // A file as the output parent is not a folder.
+        let file_parent = root.join("a-file.txt");
+        std::fs::write(&file_parent, b"text").expect("file parent");
+        let output = file_parent.join("out.flac");
+        let error = preflight_output(&input, &output).expect_err("a file parent refuses");
+        assert!(
+            error.contains("is a file, not a folder"),
+            "the refusal names the file parent: {error}"
+        );
+
+        // A missing parent does not exist.
+        let missing_parent = root.join("missing");
+        let output = missing_parent.join("out.flac");
+        let error = preflight_output(&input, &output).expect_err("a missing parent refuses");
+        assert!(
+            error.contains("does not exist") && error.contains("missing"),
+            "the refusal names the missing parent: {error}"
+        );
+
+        // A writable parent passes and leaves no probe behind.
+        let output = root.join("out.flac");
+        preflight_output(&input, &output).expect("a writable parent passes");
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".melomae-write-check-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "no probe file stays: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -446,7 +446,7 @@ impl super::BridgeService {
         opener: Option<Arc<dyn BackendOpener + Send + Sync>>,
     ) -> Result<BenchmarkView, CommandError> {
         let claim_id = self.mint_attempt();
-        self.claim_run(claim_id, ClaimKind::Benchmark)?;
+        let _claim_guard = self.claim_run_guarded(claim_id, ClaimKind::Benchmark)?;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self
@@ -455,7 +455,6 @@ impl super::BridgeService {
                 .unwrap_or_else(|p| p.into_inner());
             if slot.is_some() {
                 drop(slot);
-                self.release_run(claim_id);
                 return Err(CommandError::new(
                     ErrorCode::BenchmarkRunning,
                     "a setup benchmark is running",
@@ -493,7 +492,6 @@ impl super::BridgeService {
             .benchmark_slot
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        self.release_run(claim_id);
         result
     }
 
