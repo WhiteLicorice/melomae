@@ -356,9 +356,7 @@ fn classify_probe_result(
             None => RuntimeFileState::WithoutVersion,
         },
         Ok(_) => RuntimeFileState::Missing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            RuntimeFileState::Missing
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RuntimeFileState::Missing,
         // An access error on the file or its folder does not prove the file
         // absent. Count it as present and let ONNX Runtime report its own error.
         Err(_) => RuntimeFileState::WithoutVersion,

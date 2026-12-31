@@ -206,7 +206,11 @@ fn a_file_without_a_version_counts_as_present() {
 #[test]
 fn an_unreadable_file_on_a_long_path_counts_as_present() {
     let folders = vec![
-        PathBuf::from("C:\\a-very-long-folder-name\\".repeat(12).trim_end_matches('\\')),
+        PathBuf::from(
+            "C:\\a-very-long-folder-name\\"
+                .repeat(12)
+                .trim_end_matches('\\'),
+        ),
         system_folder(),
     ];
     let check = probe(&folders, |_, _| RuntimeFileState::WithoutVersion);
