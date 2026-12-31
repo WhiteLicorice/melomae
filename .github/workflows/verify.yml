@@ -158,6 +158,10 @@ jobs:
       - name: Lint the landing page
         run: pnpm exec eslint web
 
+      # Both tests import DESIGN.md with Vite's ?raw query.
+      - name: Test Markdown design readers
+        run: pnpm exec vitest run tests/design.test.ts tests/stylesheet.test.ts
+
       # test_web.py reads web/ and README.md. The README test of
       # test_license_exception.py reads README.md. The rest of that file reads
       # license pins and needs the Cargo registry.
