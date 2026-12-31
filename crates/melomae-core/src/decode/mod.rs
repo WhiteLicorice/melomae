@@ -56,6 +56,8 @@ pub enum DecodeErrorKind {
     NoAudioTrack,
     /// The caller cancelled the decode.
     Cancelled,
+    /// The caller set a frame limit and the decode passed it.
+    FrameLimit,
 }
 
 /// An error from decoding an input file.
@@ -66,6 +68,7 @@ pub struct DecodeError {
     kind: DecodeErrorKind,
     path: PathBuf,
     reason: String,
+    frames_seen_at_target_rate: Option<u64>,
 }
 
 impl DecodeError {
@@ -74,7 +77,16 @@ impl DecodeError {
             kind,
             path: path.to_path_buf(),
             reason: reason.into(),
+            frames_seen_at_target_rate: None,
         }
+    }
+
+    /// The frames decoded when a frame limit stopped the decode, at the target rate.
+    ///
+    /// `Some` only for a [`DecodeErrorKind::FrameLimit`] error. A caller with a byte budget
+    /// turns the count into bytes with its channel count.
+    pub fn frames_seen_at_target_rate(&self) -> Option<u64> {
+        self.frames_seen_at_target_rate
     }
 
     /// The class of failure.
@@ -295,6 +307,63 @@ fn cancelled_error(path: &Path) -> DecodeError {
     DecodeError::new(DecodeErrorKind::Cancelled, path, "cancelled by the caller")
 }
 
+/// The native frame count a target-rate frame limit allows at one sample rate.
+///
+/// The count never passes the target count itself. At a higher native rate that second
+/// bound holds the native buffer inside the byte share the target count implies, so the
+/// decode peak (native buffer plus resampled buffer) stays under twice that share.
+fn native_frame_limit(max_target_frames: Option<u64>, sample_rate: u32) -> Option<usize> {
+    let target = max_target_frames?;
+    let scaled = u128::from(target) * u128::from(sample_rate) / u128::from(TARGET_SAMPLE_RATE);
+    let native = scaled.min(u128::from(target));
+    Some(usize::try_from(native).unwrap_or(usize::MAX))
+}
+
+/// Grow one capped plane toward the next packet in large steps.
+///
+/// One step is one sixteenth of the native frame limit, never less than the packet and
+/// never past the limit. A plane therefore copies about 16 times in one capped decode of
+/// a song, instead of once for every packet. The count reaches 31 only when the limit is
+/// below 32 packets. The limit counts decoded frames before any trim, because the plane
+/// holds those frames too. Callers compare the length plus the packet with the
+/// limit before this reserve, so the packet always fits under the clamp and the append
+/// never grows by doubling. The decode still shrinks the plane at the end, so retained
+/// capacity past the decoded length leaves with the shrink.
+fn reserve_capped_step(channel: &mut Vec<f32>, packet_len: usize, limit: usize) {
+    let needed = channel.len().saturating_add(packet_len);
+    if channel.capacity() >= needed {
+        return;
+    }
+    if limit == 0 {
+        channel.reserve_exact(packet_len);
+        return;
+    }
+    let step = (limit / 16).max(packet_len);
+    let target = channel.len().saturating_add(step).max(needed).min(limit);
+    channel.reserve_exact(target.saturating_sub(channel.len()));
+}
+
+/// The error for a decode that stopped at a frame limit.
+fn frame_limit_error(
+    path: &Path,
+    seen_native: u64,
+    sample_rate: u32,
+    max_target_frames: u64,
+) -> DecodeError {
+    let seen_target = (u128::from(seen_native) * u128::from(TARGET_SAMPLE_RATE)
+        / u128::from(sample_rate.max(1)))
+    .min(u128::from(u64::MAX)) as u64;
+    let mut error = DecodeError::new(
+        DecodeErrorKind::FrameLimit,
+        path,
+        format!(
+            "frame limit exceeded: {seen_native} frames at {sample_rate} Hz passed a limit of {max_target_frames} frames at {TARGET_SAMPLE_RATE} Hz"
+        ),
+    );
+    error.frames_seen_at_target_rate = Some(seen_target);
+    error
+}
+
 /// Decode a file and resample it to [`TARGET_SAMPLE_RATE`].
 pub fn decode_file(path: impl AsRef<Path>) -> Result<AudioBuffer, DecodeError> {
     decode_file_with_cancel(path, &AtomicBool::new(false))
@@ -325,7 +394,7 @@ pub fn decode_file_with_cancel(
 pub fn decode_file_with_sha256(
     path: impl AsRef<Path>,
 ) -> Result<(AudioBuffer, String), DecodeWithHashError> {
-    decode_file_with_sha256_cancel(path, &AtomicBool::new(false))
+    decode_file_with_sha256_and_cancel(path, &AtomicBool::new(false), None)
 }
 
 /// Decode a file, resample it, hash it, unless `cancel` is set (fix round 3, F1).
@@ -333,10 +402,27 @@ pub fn decode_file_with_sha256(
 /// The flag is checked between packets and between resample chunks. A set
 /// flag returns a [`DecodeErrorKind::Cancelled`] error with no hash. Any
 /// other failed decode still finishes the hash when the file was read to
-/// its end.
+/// its end. This name carries no frame limit.
 pub fn decode_file_with_sha256_cancel(
     path: impl AsRef<Path>,
     cancel: &AtomicBool,
+) -> Result<(AudioBuffer, String), DecodeWithHashError> {
+    decode_file_with_sha256_and_cancel(path, cancel, None)
+}
+
+/// Decode a file with its SHA-256, a cancel flag, and an optional frame limit.
+///
+/// The hash covers the bytes this decode reads, so the audio and the hash always belong to
+/// the same open file. `max_target_frames` counts frames after the resample to
+/// [`TARGET_SAMPLE_RATE`]. The decode stops inside its packet loop with a
+/// [`DecodeErrorKind::FrameLimit`] error once the decoded count passes the limit. Callers
+/// with no limit pass `None` and keep the old behavior. A cancelled decode returns no hash.
+/// A resample cancel returns the finished hash. Any other failed decode still finishes the
+/// hash when the file was read to its end.
+pub fn decode_file_with_sha256_and_cancel(
+    path: impl AsRef<Path>,
+    cancel: &AtomicBool,
+    max_target_frames: Option<u64>,
 ) -> Result<(AudioBuffer, String), DecodeWithHashError> {
     let path = path.as_ref();
     let no_hash = |error: DecodeError| DecodeWithHashError::new(error, None);
@@ -344,7 +430,7 @@ pub fn decode_file_with_sha256_cancel(
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
     let (source, hash) = hash::hashing(file)
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
-    let native = match decode_source(path, Box::new(source), cancel) {
+    let native = match decode_source(path, Box::new(source), cancel, max_target_frames) {
         Ok(native) => native,
         Err(error) => {
             // A cancelled decode skips the finish (fix round 5, point 3). The
@@ -367,6 +453,12 @@ pub fn decode_file_with_sha256_cancel(
             format!("hash the input: {e}"),
         ))
     })?;
+    // At the target rate the native buffer moves into the result. A resample call there
+    // would clone a cap-sized buffer while the native one stays alive, and the pair peak
+    // would pass the budget by a full buffer.
+    if native.sample_rate() == TARGET_SAMPLE_RATE {
+        return Ok((native, sha256));
+    }
     let audio = native
         .resample_into_with_cancel(TARGET_SAMPLE_RATE, cancel)
         .ok_or_else(|| DecodeWithHashError::new(cancelled_error(path), Some(sha256.clone())))?;
@@ -436,7 +528,7 @@ pub(crate) fn resample_calls_for_test() -> usize {
 fn decode_native_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<AudioBuffer, DecodeError> {
     let file =
         File::open(path).map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
-    decode_source(path, Box::new(file), cancel)
+    decode_source(path, Box::new(file), cancel, None)
 }
 
 /// Decode the open `source` of the file at `path`, keeping its native sample rate.
@@ -447,6 +539,7 @@ fn decode_source(
     path: &Path,
     source: Box<dyn MediaSource>,
     cancel: &AtomicBool,
+    max_target_frames: Option<u64>,
 ) -> Result<AudioBuffer, DecodeError> {
     let stream = MediaSourceStream::new(source, Default::default());
 
@@ -465,7 +558,7 @@ fn decode_source(
         Err(error) => return Err(probe_failure(path, error)),
     };
 
-    decode_format(path, format, cancel)
+    decode_format(path, format, cancel, max_target_frames)
 }
 
 /// The error for a failed probe. An Ogg Opus stream whose header the container probe rejects still
@@ -519,6 +612,7 @@ fn decode_format(
     path: &Path,
     mut format: Box<dyn FormatReader>,
     cancel: &AtomicBool,
+    max_target_frames: Option<u64>,
 ) -> Result<AudioBuffer, DecodeError> {
     let (track_id, codec_params, track_time_base, track_duration, track_frames) = {
         let track = format.default_track(TrackType::Audio).ok_or_else(|| {
@@ -567,6 +661,7 @@ fn decode_format(
             channel_count,
             audio.extra_data.as_deref(),
             cancel,
+            max_target_frames,
         );
     }
 
@@ -616,6 +711,7 @@ fn decode_format(
             valid_frames,
             declared_frames,
             gapless,
+            max_target_frames,
         },
         cancel,
     )
@@ -756,6 +852,8 @@ struct Length {
     declared_frames: Option<u64>,
     /// Whether the decoder trims the encoder delay and padding that the count excludes.
     gapless: bool,
+    /// The frame limit at the target rate, when the caller set one.
+    max_target_frames: Option<u64>,
 }
 
 fn decode_with_symphonia(
@@ -767,6 +865,7 @@ fn decode_with_symphonia(
     length: Length,
     cancel: &AtomicBool,
 ) -> Result<AudioBuffer, DecodeError> {
+    let max_target_frames = length.max_target_frames;
     let options = AudioDecoderOptions::default().gapless(length.gapless);
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &options)
@@ -775,6 +874,9 @@ fn decode_with_symphonia(
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut planes: Vec<Vec<f32>> = Vec::new();
     let mut rate = sample_rate;
+    // An edit list can keep frames past the stated track length, so a mid-loop trim to the
+    // stated length runs only where no edit list applies.
+    let edit_may_keep_more = needs_edit_list(format.format_info().short_name);
 
     // An unknown-size Matroska Segment runs to the end of the file, which the demuxer reports as
     // an unexpected EOF. A structural scan proves that end is valid. Every other format, and a
@@ -817,9 +919,56 @@ fn decode_with_symphonia(
                 buffer.copy_to_vecs_planar::<f32>(&mut planes);
                 if channels.is_empty() {
                     channels = vec![Vec::new(); planes.len()];
+                    // Reserve the stated length once, capped by the frame limit. Exact
+                    // capacity from the start keeps growth copies and retained overshoot
+                    // out of the capped pair peak. A stated length never reserves alone:
+                    // without a limit the reserve stays at the old growth behavior.
+                    if let (Some(valid), Some(limit)) = (
+                        length.valid_frames,
+                        native_frame_limit(max_target_frames, rate),
+                    ) {
+                        let want = valid.min(limit);
+                        for channel in &mut channels {
+                            channel.reserve_exact(want);
+                        }
+                    }
+                }
+                // Compare with the limit before the reserve. A packet that passes the limit
+                // refuses here with the same frame count the old append-then-check order
+                // reported. Grow in steps of one sixteenth of the limit whenever the capacity
+                // cannot hold the next packet. This holds when the container states no length,
+                // and also when it states too small a length. Exact growth per packet would
+                // copy the plane for every packet. The end shrink releases the overshoot.
+                if let Some(limit) = native_frame_limit(max_target_frames, rate) {
+                    let packet_frames = planes.first().map_or(0, Vec::len);
+                    let seen = channels[0].len() + packet_frames;
+                    if seen > limit {
+                        return Err(frame_limit_error(
+                            path,
+                            seen as u64,
+                            rate,
+                            max_target_frames.unwrap_or(0),
+                        ));
+                    }
+                    for (channel, plane) in channels.iter_mut().zip(&planes) {
+                        reserve_capped_step(channel, plane.len(), limit);
+                    }
                 }
                 for (channel, plane) in channels.iter_mut().zip(&planes) {
                     channel.extend_from_slice(plane);
+                }
+                // On the capped path, trim back to the stated length as soon as the decode
+                // passes it. A too-small stated length then retains only the stated frames.
+                // The final trim below still applies the same bound, so this changes only
+                // what stays allocated during the loop.
+                if max_target_frames.is_some() && !edit_may_keep_more {
+                    if let Some(valid) = length.valid_frames {
+                        if channels[0].len() > valid {
+                            for channel in &mut channels {
+                                channel.truncate(valid);
+                            }
+                        }
+                    }
                 }
             }
             // A single bad packet is skipped; the rest of the file still decodes.
@@ -881,9 +1030,25 @@ fn decode_with_symphonia(
     };
     let end = valid_frames.unwrap_or(decoded_frames).min(decoded_frames);
     let start_trim = start_trim.min(end);
+    // A stated length of zero, or a trim that removes every frame, yields no audio. Refuse
+    // it instead of returning a silent buffer that callers mistake for a real track.
+    if end == start_trim {
+        return Err(DecodeError::new(
+            DecodeErrorKind::Malformed,
+            path,
+            "the decoded stream holds no valid audio frames",
+        ));
+    }
     for channel in &mut channels {
         channel.truncate(end);
         channel.drain(..start_trim);
+    }
+    if max_target_frames.is_some() {
+        // Release any growth overshoot before the caller holds this buffer through the
+        // next file decode.
+        for channel in &mut channels {
+            channel.shrink_to_fit();
+        }
     }
     Ok(AudioBuffer::new(rate, channels))
 }
@@ -895,6 +1060,7 @@ fn decode_opus(
     channel_count: usize,
     extra_data: Option<&[u8]>,
     cancel: &AtomicBool,
+    max_target_frames: Option<u64>,
 ) -> Result<AudioBuffer, DecodeError> {
     let head = parse_opus_head(path, extra_data)?;
     if head.channels != channel_count {
@@ -979,8 +1145,26 @@ fn decode_opus(
         if matroska_trim.is_none() {
             trailing_padding += packet.trim_end.get() as usize;
         }
+        // Compare with the limit before the reserve and the append. A packet that passes
+        // the limit refuses here with the same frame count the old append-then-check order
+        // reported, and no doubling growth happens on the crossing packet.
+        if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
+            let seen = channels[0].len() + decoded;
+            if seen > limit {
+                return Err(frame_limit_error(
+                    path,
+                    seen as u64,
+                    OPUS_SAMPLE_RATE,
+                    max_target_frames.unwrap_or(0),
+                ));
+            }
+        }
         for (channel, plane) in channels.iter_mut().enumerate() {
-            plane.reserve(decoded);
+            if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
+                reserve_capped_step(plane, decoded, limit);
+            } else {
+                plane.reserve(decoded);
+            }
             for frame in 0..decoded {
                 plane.push(block[frame * channel_count + channel]);
             }
@@ -1033,6 +1217,13 @@ fn decode_opus(
         plane.truncate(end);
         plane.drain(..pre_skip);
     }
+    if channels[0].is_empty() {
+        return Err(DecodeError::new(
+            DecodeErrorKind::Malformed,
+            path,
+            "the decoded Opus stream holds no valid audio frames",
+        ));
+    }
 
     // The `OpusHead` output gain is a signed Q7.8 decibel value. Apply it once as a float scale,
     // in both the single-stream and the multistream path; neither binding applies it for us. Keep
@@ -1043,6 +1234,11 @@ fn decode_opus(
             for sample in plane.iter_mut() {
                 *sample *= scale;
             }
+        }
+    }
+    if max_target_frames.is_some() {
+        for plane in &mut channels {
+            plane.shrink_to_fit();
         }
     }
     Ok(AudioBuffer::new(OPUS_SAMPLE_RATE, channels))
@@ -1390,6 +1586,109 @@ mod tests {
         let error = decode_file_with_cancel(&path, &AtomicBool::new(true))
             .expect_err("a set flag cancels the decode");
         assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_frame_limit_stops_the_decode_and_names_the_seen_count() {
+        let path = std::env::temp_dir().join(format!(
+            "melomae-decode-limit-{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames = 4_410usize;
+        let data_len = (frames * 2) as u32;
+        let mut out = Vec::with_capacity(44 + frames * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&44_100u32.to_le_bytes());
+        out.extend_from_slice(&(44_100u32 * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let sample = (0.2
+                * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 44_100.0).sin()
+                * 32767.0) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&path, out).expect("write the limit probe wav");
+
+        let error = decode_file_with_sha256_and_cancel(&path, &AtomicBool::new(false), Some(1_000))
+            .expect_err("the limit must stop the decode");
+        assert_eq!(error.error().kind(), DecodeErrorKind::FrameLimit);
+        assert!(
+            error.error().frames_seen_at_target_rate().unwrap_or(0) > 1_000,
+            "seen count: {:?}",
+            error.error().frames_seen_at_target_rate()
+        );
+        assert!(
+            error.input_sha256().is_some(),
+            "the hash still covers the whole file"
+        );
+        let (audio, sha256) =
+            decode_file_with_sha256_and_cancel(&path, &AtomicBool::new(false), None)
+                .expect("no limit decodes the whole file");
+        assert_eq!(audio.frames(), frames);
+        assert_eq!(Some(sha256.as_str()), error.input_sha256());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_restore_path_and_the_capped_path_agree_on_samples_and_hash() {
+        let path = std::env::temp_dir().join(format!(
+            "melomae-decode-agree-{}.wav",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let frames = 48_000usize;
+        let data_len = (frames * 2 * 4) as u32;
+        let mut out = Vec::with_capacity(44 + frames * 2 * 4);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48_000u32.to_le_bytes());
+        out.extend_from_slice(&(48_000u32 * 8).to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for n in 0..frames {
+            let sample =
+                (0.3 * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 48_000.0).sin()) as f32;
+            out.extend_from_slice(&sample.to_le_bytes());
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&path, out).expect("write the agree probe wav");
+
+        let restored = decode_file(&path).expect("the restore path decodes");
+        let (capped, hash_capped) =
+            decode_file_with_sha256_and_cancel(&path, &AtomicBool::new(false), None)
+                .expect("the capped path decodes");
+        let (_, hash_plain) = decode_file_with_sha256(&path).expect("the hash path decodes");
+        assert_eq!(hash_capped, hash_plain);
+        assert_eq!(capped.frames(), restored.frames());
+        assert_eq!(capped.channel_count(), restored.channel_count());
+        for (left, right) in capped
+            .channels()
+            .iter()
+            .zip(restored.channels())
+            .flat_map(|(a, b)| a.iter().zip(b))
+        {
+            assert_eq!(left.to_bits(), right.to_bits(), "samples must not change");
+        }
         let _ = std::fs::remove_file(&path);
     }
 

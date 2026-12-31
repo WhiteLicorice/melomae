@@ -81,9 +81,13 @@ Melomae does not acquire audio (SRS §1.5). On 2026-10-10 the owner removed YouT
 
 ## §H — Playback
 
-- Before/after playback is native Rust (cpal or rodio). It does not use the webview.
+- Before/after playback is native Rust with cpal. It does not use the webview.
 - Reason: Linux WebKitGTK plays audio through GStreamer, and its codec support depends on installed plugins. Native playback behaves the same on both platforms.
-- Volume matching uses EBU R128 integrated loudness (SRS §10.4). Task 23 picks the crate. The `ebur128` crate is the candidate. Confirm it at execution time. The conda ffmpeg `ebur128` filter is a dev-only oracle.
+- Crate pick, checked on the crates.io registry on 2026-12-31. Melomae uses `cpal` 0.18.2 (license Apache-2.0, crate size 233947 bytes, rust-version 1.85). The pick rejects `rodio` 0.23.0 (license MIT OR Apache-2.0, crate size 167872 bytes). Rodio sits on cpal and adds its own decoders. Its Sink hides the sample position and the callback. The compare player needs the exact sample index at a switch and a lock-free callback, so Melomae calls cpal directly and keeps the render core device-free for tests.
+- Linux needs for cpal: the `alsa` and `alsa-sys` crates bind libasound at build time. CI installs the `libasound2-dev` system package for that reason (`.github/workflows/verify.yml`). Windows needs no system package.
+- Volume matching uses EBU R128 integrated loudness (SRS §10.4). Task 23 picks the `ebur128` crate 0.1.11 (license MIT, crate size 97834 bytes, rust-version 1.60), checked on the crates.io registry on 2026-12-31. Its normal dependencies are `bitflags`, `dasp_frame`, `dasp_sample`, and `smallvec`. Its build builds the bundled C library with `cc`, so Linux needs no new system package. The pinned ffmpeg `ebur128` filter is a dev-only oracle.
+- Memory budget for a compare session: the default cap is one quarter of the free memory at load time, clamped between 128 MiB and 2 GiB. One quarter leaves room for the operating system and for a restore that runs beside the player. The 2 GiB cap refuses a pair of 60-minute stereo signals (about 2.5 GB as f32 at 44.1 kHz) as over-limit instead of paging. A 10-minute stereo pair needs about 423 MB and fits.
+- Alignment rule: the session length is the longer version. The shorter version plays silence past its end. Playback stops at the end of the longer version.
 
 ## §I — Gate
 

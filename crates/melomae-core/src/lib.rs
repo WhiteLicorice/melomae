@@ -9,6 +9,7 @@ pub mod decode;
 pub mod encode;
 pub mod inference;
 pub mod pipeline;
+pub mod playback;
 pub mod provenance;
 pub mod store;
 pub mod tag_copy;
