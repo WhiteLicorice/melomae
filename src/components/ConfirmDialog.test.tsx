@@ -219,4 +219,36 @@ describe("ConfirmDialog", () => {
     expect(firstCancel).not.toHaveBeenCalled();
     expect(secondCancel).toHaveBeenCalledTimes(1);
   });
+
+  it("falls back to the screen heading when opened with focus on body (F30)", () => {
+    const { rerender } = render(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <ConfirmDialog
+          open
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    rerender(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <ConfirmDialog
+          open={false}
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(document.activeElement).toBe(document.getElementById("heading-queue"));
+  });
 });

@@ -32,7 +32,13 @@ export function restoreFocus(
   target: HTMLElement | null | undefined,
   fallbackSelector?: string,
 ): HTMLElement | null {
-  if (target && target.isConnected && !isDisabledControl(target)) {
+  if (
+    target &&
+    target !== document.body &&
+    target !== document.documentElement &&
+    target.isConnected &&
+    !isDisabledControl(target)
+  ) {
     target.focus();
     if (document.activeElement === target) {
       return target;
