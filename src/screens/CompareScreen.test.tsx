@@ -1274,4 +1274,133 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     ).toBeInTheDocument();
     expect(detailCalls).toBe(2);
   });
+
+  it("ignores late reject of open A so leaving open B still closes B", async () => {
+    const calls: string[] = [];
+    let rejectOpenA!: (err: unknown) => void;
+    let resolveMetaB!: (row: HistoryRowView) => void;
+    let rejectMetaA!: (err: unknown) => void;
+    let metaBCalls = 0;
+
+    const { useApp, AppStateProvider } = await import("../bridge/AppStateProvider");
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+
+    invokeMock.mockImplementation(
+      (
+        cmd: string,
+        args?: {
+          source?: { kind: string; job_id?: number; history_id?: number };
+          historyId?: number;
+        },
+      ) => {
+        if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+        if (cmd === "list_jobs" || cmd === "list_triage_items") return Promise.resolve([]);
+        if (cmd === "close_compare") {
+          calls.push("close");
+          return Promise.resolve(null);
+        }
+        if (cmd === "get_history_detail") {
+          if (args?.historyId === 101) {
+            calls.push("meta:A");
+            return new Promise<HistoryRowView>((_, reject) => {
+              rejectMetaA = reject;
+            });
+          }
+          if (args?.historyId === 102) {
+            metaBCalls += 1;
+            calls.push("meta:B");
+            return new Promise<HistoryRowView>((resolve) => {
+              resolveMetaB = resolve;
+            });
+          }
+        }
+        if (cmd === "open_compare") {
+          const id =
+            args?.source?.kind === "job"
+              ? args.source.job_id
+              : args?.source?.history_id;
+          calls.push(`open:${id}`);
+          if (id === 101) {
+            return new Promise((_, reject) => {
+              rejectOpenA = reject;
+            });
+          }
+          return Promise.resolve({ sessionId: 202 });
+        }
+        return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+      },
+    );
+
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+
+    // Open A (history 101), leave A.
+    act(() => {
+      api.openCompare({ kind: "history", history_id: 101 }, "history");
+    });
+    await waitFor(() => expect(calls).toContain("open:101"));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    const closesAfterLeaveA = calls.filter((c) => c === "close").length;
+
+    // Open B (history 102).
+    act(() => {
+      api.openCompare({ kind: "history", history_id: 102 }, "history");
+    });
+    await waitFor(() => expect(calls).toContain("open:102"));
+
+    // Late rejection of A's open and meta must NOT clear B's open or meta-in-flight flags.
+    await act(async () => {
+      rejectOpenA({ code: "compare_input_missing", message: "gone", detail: "d" });
+      rejectMetaA(new Error("late meta A fail"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Triggering a ready state for B while meta B is still in flight must NOT start a second meta B fetch.
+    const chB = createdChannels[createdChannels.length - 1];
+    act(() => {
+      chB.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 202, revision: 10, playing: true }),
+      });
+    });
+    expect(metaBCalls).toBe(1);
+
+    // Resolve meta B cleanly.
+    await act(async () => {
+      resolveMetaB({
+        id: 102,
+        recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
+        fileName: "Track B.mp3",
+        verdict: "restore",
+        outputFormat: "flac",
+        device: "gpu",
+        result: "restored",
+        inputPath: "D:\\Music\\Track B.mp3",
+        outputPath: "D:\\Out\\Track B.flac",
+        inputSha256: "abc",
+        settings: null,
+        provenance: null,
+        comparePossible: true,
+        compareReason: null,
+      });
+      await Promise.resolve();
+    });
+
+    // Leaving B must send exactly one close for B.
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    expect(calls.filter((c) => c === "close")).toHaveLength(closesAfterLeaveA + 1);
+  });
 });

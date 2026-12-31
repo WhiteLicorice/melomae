@@ -345,17 +345,17 @@ export function AppStateProvider({
       }
       compareMetaFetchInFlightRef.current = true;
       const onMeta = (fetchedMeta: CompareMeta) => {
-        compareMetaFetchInFlightRef.current = false;
         if (!aliveRef.current || compareTokenRef.current !== token) {
           return;
         }
+        compareMetaFetchInFlightRef.current = false;
         setCompare((prev) => ({ ...prev, meta: fetchedMeta }));
       };
       const onFail = () => {
-        compareMetaFetchInFlightRef.current = false;
         if (!aliveRef.current || compareTokenRef.current !== token) {
           return;
         }
+        compareMetaFetchInFlightRef.current = false;
         if (
           compareRef.current.status === "ready" &&
           compareRef.current.meta === null &&
@@ -575,10 +575,10 @@ export function AppStateProvider({
         try {
           await commands.openCompare(source, channel);
         } catch (caught: unknown) {
-          compareSessionMayBeOpenRef.current = false;
           if (!aliveRef.current || compareTokenRef.current !== token) {
             return;
           }
+          compareSessionMayBeOpenRef.current = false;
           detachCompareChannel();
           setCompare((prev) => ({
             ...prev,
@@ -807,7 +807,7 @@ export function AppStateProvider({
         }
         return nextState.revision;
       } catch (caught: unknown) {
-        if (!aliveRef.current || compareTokenRef.current !== token) {
+        if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
           return null;
         }
         setCompare((prev) => ({
