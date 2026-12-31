@@ -6,8 +6,8 @@ use std::sync::Arc;
 use melomae_core::encode::OutputFormat;
 use melomae_core::inference::{BackendOpener, Device, OnnxOpener};
 use melomae_core::pipeline::{
-    plan_batch, retry_failed_job, run_batch, run_pending_jobs, validate_roots, BatchHandle,
-    BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
+    plan_batch, resume_file_for_db, retry_failed_job, run_batch, run_pending_jobs, validate_roots,
+    BatchHandle, BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
 };
 use melomae_core::store::{JobState, Store, Verdict};
 
@@ -561,13 +561,15 @@ impl BridgeService {
     }
 
     /// The claim for a waiting job. One conditional store write ends a
-    /// queued job cancelled. The hub then emits its one cancelled
-    /// event, in the same shape the run loop emits for a job it ends
-    /// itself. A job in any other state keeps its loop ending, and
-    /// this helper emits nothing for it.
+    /// queued job cancelled. Its resume file from an earlier stop goes
+    /// with the claim. The hub then emits its one cancelled event, in
+    /// the same shape the run loop emits for a job it ends itself. A
+    /// job in any other state keeps its loop ending, and this helper
+    /// emits nothing for it.
     fn finish_queued_cancelled(&self, hub: &EventHub, job_id: i64) -> Result<(), CommandError> {
         let claimed = self.store_retry(|store| store.finish_cancelled_if_queued(job_id))?;
         if claimed {
+            let _ = std::fs::remove_file(resume_file_for_db(&self.db_path, job_id));
             hub.emit(
                 Some(job_id),
                 EventStage::Cancelled,

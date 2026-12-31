@@ -962,7 +962,19 @@ fn resume_dir_for(store: &Store) -> PathBuf {
 /// The resume file of one job (ticket 71). The name carries the job ID, so recovery
 /// finds the file, and a retry under a new ID starts from zero.
 fn resume_file_for(store: &Store, job_id: JobId) -> PathBuf {
-    resume_dir_for(store).join(format!("job-{job_id}.bin"))
+    resume_file_for_db(store.path(), job_id)
+}
+
+/// The resume file of one job for a database path (ticket 71). The
+/// folder beside the database holds it, as in `resume_file_for`. A
+/// caller outside the pipeline (the bridge cancel claim) computes the
+/// same path to remove the file when the claim ends the job.
+pub fn resume_file_for_db(db_path: &Path, job_id: JobId) -> PathBuf {
+    let parent = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("resume").join(format!("job-{job_id}.bin"))
 }
 
 fn now_unix() -> i64 {

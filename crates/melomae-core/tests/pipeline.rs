@@ -3499,6 +3499,113 @@ fn pipeline_cancel_deletes_the_resume_file() {
     );
 }
 
+/// An opener over the counting chunk model that records the device
+/// of every open. It stands in for the two runtime picks a consent
+/// change makes: the CUDA runtime while consent stands, the exe
+/// runtime after a decline.
+struct DeviceChunkOpener {
+    state: Arc<ChunkState>,
+    gpu: bool,
+    devices: Arc<Mutex<Vec<Device>>>,
+}
+
+impl BackendOpener for DeviceChunkOpener {
+    fn gpu_available(&self) -> bool {
+        self.gpu
+    }
+
+    fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        self.devices.lock().expect("device list").push(device);
+        Ok(Box::new(ChunkedInference::new(ChunkModel {
+            state: Arc::clone(&self.state),
+        })))
+    }
+}
+
+#[test]
+fn pipeline_a_job_stopped_on_the_gpu_restarts_from_zero_on_the_cpu() {
+    let dir = TempDir::new("melomae-pipeline-resume-device-change");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_ten_second_wav(&input);
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let state = Arc::new(ChunkState::new());
+    *state.panic_at.lock().expect("the panic switch") = Some(2);
+    let gpu_devices = Arc::new(Mutex::new(Vec::new()));
+    let gpu_opener = DeviceChunkOpener {
+        state: Arc::clone(&state),
+        gpu: true,
+        devices: Arc::clone(&gpu_devices),
+    };
+
+    let mut gpu_config = config(output_root.clone());
+    gpu_config.device = Device::Auto;
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_batch(
+            &store,
+            &gpu_config,
+            &[item(&input_root, input)],
+            &gpu_opener,
+            &BatchHandle::new(),
+            &mut |_| {},
+        )
+    }));
+    assert!(
+        crashed.is_err(),
+        "the simulated crash must unwind the batch"
+    );
+    assert_eq!(
+        gpu_devices.lock().expect("device list").as_slice(),
+        [Device::Gpu],
+        "the stopped run used the GPU"
+    );
+    let job_id = store.jobs().expect("read the jobs")[0].id;
+    let file = resume_file(dir.path(), job_id);
+    assert!(file.is_file(), "the crash keeps the GPU resume file");
+    assert_eq!(state.calls(), 2, "two chunks finished before the crash");
+
+    let recovery = recover_and_clean(&store).expect("recovery runs");
+    assert_eq!(recovery.requeued, 1, "the crashed job returns to the queue");
+    assert!(file.is_file(), "recovery keeps the file of a live job row");
+
+    // The consent decline between the stop and the start makes the
+    // bridge pick the exe (CPU) runtime. The CPU attempt stamps its
+    // own device, so the stored GPU chunks do not match and the job
+    // starts from zero. No GPU chunk is used.
+    *state.panic_at.lock().expect("the panic switch") = None;
+    let cpu_devices = Arc::new(Mutex::new(Vec::new()));
+    let cpu_opener = DeviceChunkOpener {
+        state: Arc::clone(&state),
+        gpu: false,
+        devices: Arc::clone(&cpu_devices),
+    };
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &cpu_opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("the pending jobs run");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(
+        cpu_devices.lock().expect("device list").as_slice(),
+        [Device::Cpu],
+        "the restarted run opens only the CPU"
+    );
+    assert_eq!(
+        state.calls(),
+        6,
+        "the CPU run computes every chunk from zero (2 before the crash, 4 after)"
+    );
+    assert!(
+        !file.exists(),
+        "the restored ending deletes the resume file"
+    );
+}
+
 #[test]
 fn pipeline_failed_job_deletes_the_resume_file() {
     let dir = TempDir::new("melomae-pipeline-resume-failed");

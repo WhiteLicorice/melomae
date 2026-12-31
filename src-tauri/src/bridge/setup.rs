@@ -1275,6 +1275,64 @@ mod tests {
         );
     }
 
+    /// An opener that counts resume-parts reads. The benchmark must
+    /// never ask, so it can never write a resume file.
+    struct CountingResumeOpener {
+        resume_calls: Arc<AtomicUsize>,
+        backend: FakeBackend,
+    }
+
+    impl BackendOpener for CountingResumeOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(self.backend.clone()))
+        }
+
+        fn resume_parts(&self) -> melomae_core::inference::ResumeParts {
+            self.resume_calls.fetch_add(1, Ordering::Relaxed);
+            melomae_core::inference::ResumeParts::default()
+        }
+    }
+
+    #[test]
+    fn the_speed_test_writes_no_resume_file() {
+        let work = TempDir::new("bench-no-resume");
+        let service = service_in(&work);
+        let resume_calls = Arc::new(AtomicUsize::new(0));
+        let opener = Arc::new(CountingResumeOpener {
+            resume_calls: resume_calls.clone(),
+            backend: FakeBackend {
+                calls: Arc::new(AtomicUsize::new(0)),
+                chunks: 1,
+                delay: Duration::from_millis(10),
+                first_delay: Duration::ZERO,
+                fail: false,
+                panic: false,
+            },
+        });
+        let (_, sink) = stage_sink();
+        service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("the benchmark succeeds");
+        assert_eq!(
+            resume_calls.load(Ordering::Relaxed),
+            0,
+            "the benchmark never reads resume parts"
+        );
+        let resume_dir = work.root.join("resume");
+        assert!(
+            !resume_dir.exists()
+                || fs::read_dir(&resume_dir)
+                    .expect("resume dir reads")
+                    .next()
+                    .is_none(),
+            "the speed test writes no resume file"
+        );
+    }
+
     /// The production benchmark against the real model and the pinned
     /// CUDA runtime. Ignored by default: run explicitly in a heavy
     /// slot, for example with `MELOMAE_CUDA_LIB_DIR` pointing at the

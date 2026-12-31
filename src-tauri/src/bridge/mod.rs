@@ -4193,6 +4193,141 @@ mod tests {
         assert_eq!(cancelled_event_count(&sink, waiting_id), 1);
     }
 
+    #[test]
+    fn a_cancelled_waiting_job_with_a_resume_file_loses_the_file_at_once() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        let file = work
+            .root
+            .join("resume")
+            .join(format!("job-{waiting_id}.bin"));
+        fs::create_dir_all(file.parent().expect("resume dir")).expect("resume dir creates");
+        fs::write(&file, b"stored chunks").expect("resume file seeds");
+
+        service.cancel_job(waiting_id).expect("waiting job cancels");
+
+        assert!(
+            !file.exists(),
+            "the resume file goes with the cancel, not at the job turn"
+        );
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(stored.state, JobStateView::Cancelled);
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn cancel_all_deletes_the_resume_files_of_waiting_and_running_jobs() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(HeldOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let jobs = service.list_jobs().expect("jobs list");
+        let running_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Restoring)
+            .expect("first job runs")
+            .id;
+        let waiting_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        let resume_dir = work.root.join("resume");
+        fs::create_dir_all(&resume_dir).expect("resume dir creates");
+        let running_file = resume_dir.join(format!("job-{running_id}.bin"));
+        let waiting_file = resume_dir.join(format!("job-{waiting_id}.bin"));
+        fs::write(&running_file, b"stored chunks").expect("running file seeds");
+        fs::write(&waiting_file, b"stored chunks").expect("waiting file seeds");
+
+        service.cancel_batch().expect("cancel all answers");
+
+        assert!(
+            !waiting_file.exists(),
+            "the waiting resume file goes with cancel all"
+        );
+        assert!(
+            running_file.exists(),
+            "the running job keeps its file until it ends"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        assert!(
+            !running_file.exists(),
+            "the running ending deletes its file"
+        );
+        let report = finished_batch(&sink).expect("finished report");
+        for outcome in &report.outcomes {
+            assert_eq!(outcome.result, JobResultView::Cancelled);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn agreement_versions_match_the_download_plan() {
