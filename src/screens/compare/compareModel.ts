@@ -29,8 +29,6 @@ export interface CompareMeta {
 
 export interface StoredCompareSession {
   origin: CompareOrigin;
-  source: CompareSource | null;
-  meta: CompareMeta | null;
 }
 
 export const COMPARE_SESSION_STORAGE_KEY = "melomae.compare.session";
@@ -62,6 +60,8 @@ export const VOLUME_MATCHING_HELP =
 
 const NON_RETRYABLE_CODES = new Set<ErrorCode>([
   "compare_too_long",
+  "compare_output_missing",
+  "compare_input_changed",
   "compare_encode_only",
   "compare_not_restored",
   "compare_not_finished",
@@ -207,7 +207,10 @@ export function compareSourceKey(source: CompareSource): string {
 
 export function saveCompareSession(session: StoredCompareSession): void {
   try {
-    window.sessionStorage.setItem(COMPARE_SESSION_STORAGE_KEY, JSON.stringify(session));
+    window.sessionStorage.setItem(
+      COMPARE_SESSION_STORAGE_KEY,
+      JSON.stringify({ origin: session.origin }),
+    );
   } catch {
     // Ignore storage quota or restricted context errors.
   }
@@ -220,25 +223,10 @@ export function loadCompareSession(): StoredCompareSession | null {
       return null;
     }
     const parsed = JSON.parse(raw) as Partial<StoredCompareSession>;
-    const origin: CompareOrigin = parsed.origin === "history" ? "history" : "queue";
-    const source =
-      parsed.source &&
-      ((parsed.source.kind === "job" && typeof parsed.source.job_id === "number") ||
-        (parsed.source.kind === "history" && typeof parsed.source.history_id === "number"))
-        ? parsed.source
-        : null;
-    const meta =
-      parsed.meta && typeof parsed.meta.fileName === "string"
-        ? {
-            fileName: parsed.meta.fileName,
-            outputFormat: parsed.meta.outputFormat ?? null,
-            device: parsed.meta.device ?? null,
-            recordedAt: typeof parsed.meta.recordedAt === "number" ? parsed.meta.recordedAt : null,
-            inputPath: typeof parsed.meta.inputPath === "string" ? parsed.meta.inputPath : null,
-            outputPath: typeof parsed.meta.outputPath === "string" ? parsed.meta.outputPath : null,
-          }
-        : null;
-    return { origin, source, meta };
+    if (parsed.origin !== "history" && parsed.origin !== "queue") {
+      return null;
+    }
+    return { origin: parsed.origin };
   } catch {
     return null;
   }
