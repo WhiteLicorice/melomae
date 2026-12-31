@@ -2069,6 +2069,85 @@ describe("RestoreScreen", () => {
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
 
+  it("shows Cancelling after Cancel scan until the scan ends", async () => {
+    let resolveCancel!: (value: null) => void;
+    const onCancelScan = vi.fn(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+    const { rerender } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 20),
+      onCancelScan,
+    });
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveCancel(null);
+    });
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    const finished: Envelope = {
+      jobId: null,
+      runKind: "scan",
+      attemptId: 1,
+      seq: 3,
+      stage: "finished",
+      payload: {
+        kind: "scanFinished",
+        report: {
+          scanned: 2,
+          skipped: 0,
+          removed: 0,
+          unreadable: 0,
+          skips: [],
+          cancelled: true,
+        },
+      },
+    };
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={{
+          processStartId: 1,
+          streams: {
+            scan: {
+              key: "scan",
+              jobId: null,
+              attemptId: 1,
+              lastSeq: 3,
+              latest: finished,
+              latestByStage: { finished },
+              fallbackMessage: null,
+            },
+          },
+        }}
+        triageItems={FIVE_VERDICT_FIXTURES.slice(0, 2)}
+        triageError={null}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={onCancelScan}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+        initialRoots={["D:\\Music"]}
+      />,
+    );
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+    expect(screen.getByText("Scan cancelled")).toBeInTheDocument();
+  });
+
   it("keeps the format select focusable without aria-disabled while saving", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(

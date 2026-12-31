@@ -31,6 +31,7 @@ import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
+import { StatusChip } from "../components/StatusChip";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
 import {
@@ -402,6 +403,12 @@ export function RestoreScreenView({
 
   const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
   scanActiveRef.current = scanState.active;
+
+  useEffect(() => {
+    if (!scanState.active && cancellingScan) {
+      setCancellingScan(false);
+    }
+  }, [scanState.active, cancellingScan]);
   const batchState = useMemo(
     () => deriveBatchReport(bridge, appState),
     [bridge, appState],
@@ -1027,12 +1034,12 @@ export function RestoreScreenView({
     try {
       await onCancelScan();
     } catch (caught: unknown) {
+      setCancellingScan(false);
       setActionError(
         toCommandError(caught, "Melomae could not cancel the scan."),
       );
     } finally {
       cancellingScanRef.current = false;
-      setCancellingScan(false);
     }
   }, [onCancelScan]);
 
@@ -1276,14 +1283,17 @@ export function RestoreScreenView({
                 }}
               />
             </div>
-            <button
-              type="button"
-              className="btn"
-              disabled={cancellingScan}
-              onClick={() => void handleCancelScan()}
-            >
-              Cancel
-            </button>
+            {cancellingScan ? (
+              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleCancelScan()}
+              >
+                Cancel
+              </button>
+            )}
           </div>
         ) : null}
         {hasRows ? (

@@ -1937,4 +1937,101 @@ describe("QueueScreen", () => {
     });
     expect(document.activeElement).toBe(keepRunning);
   });
+
+  it("shows Cancelling on the active card after Cancel until the job ends", async () => {
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\cpu.mp3", state: "restoring" })],
+      cancelJob: async () => null,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 5, 1, "restoring", {
+          chunk: 0,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+          etaSeconds: 60,
+        }),
+      );
+    });
+    const card = await screen.findByRole("article", { name: "cpu.mp3" });
+    expect(within(card).queryByText("Cancelling")).not.toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+
+    await waitFor(() => {
+      expect(
+        within(card).getByText("Cancelling", { selector: ".status-chip" }),
+      ).toBeInTheDocument();
+    });
+    expect(within(card).getByRole("button", { name: "Cancel" })).toBeDisabled();
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 5, 2, "cancelled"));
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector("article.queue-active-card[data-job-id='1']"),
+      ).toBeNull();
+    });
+  });
+
+  it("shows Cancelling on the active card after Cancel all until the job ends", async () => {
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\cpu.mp3", state: "restoring" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\wait.mp3", state: "queued" }),
+      ],
+      cancelBatch: async () => null,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 5, 1, "restoring", {
+          chunk: 0,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+          etaSeconds: 60,
+        }),
+      );
+    });
+    const card = await screen.findByRole("article", { name: "cpu.mp3" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel all" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel all" }));
+
+    await waitFor(() => {
+      expect(
+        within(card).getByText("Cancelling", { selector: ".status-chip" }),
+      ).toBeInTheDocument();
+    });
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 5, 2, "cancelled"));
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector("article.queue-active-card[data-job-id='1']"),
+      ).toBeNull();
+    });
+  });
 });

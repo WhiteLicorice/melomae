@@ -68,6 +68,9 @@ export function QueueScreen() {
   const [stalledJobIds, setStalledJobIds] = useState<Set<number>>(() => new Set());
   const [focusedJobId, setFocusedJobId] = useState<number | null>(null);
   const [busyJobIds, setBusyJobIds] = useState<Set<number>>(() => new Set());
+  const [cancellingJobIds, setCancellingJobIds] = useState<Set<number>>(
+    () => new Set(),
+  );
   const [cancellingAll, setCancellingAll] = useState(false);
   const [continuePending, setContinuePending] = useState(false);
   const [continueStarted, setContinueStarted] = useState(false);
@@ -84,6 +87,7 @@ export function QueueScreen() {
   const refreshedMissingJobsRef = useRef<Set<string>>(new Set());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
   const busyJobIdsRef = useRef<Set<number>>(new Set());
+  const cancellingJobIdsRef = useRef<Set<number>>(new Set());
   const cancellingAllRef = useRef(false);
   const continuePendingRef = useRef(false);
   const observedBatchRunningRef = useRef(false);
@@ -555,12 +559,25 @@ export function QueueScreen() {
     setBusyJobIds(new Set(busyJobIdsRef.current));
   }, []);
 
+  const setJobCancelling = useCallback((jobId: number, cancelling: boolean) => {
+    if (cancelling) {
+      cancellingJobIdsRef.current.add(jobId);
+    } else {
+      cancellingJobIdsRef.current.delete(jobId);
+    }
+    setCancellingJobIds(new Set(cancellingJobIdsRef.current));
+  }, []);
+
   const handleCancelJob = useCallback(
     async (jobId: number) => {
-      if (busyJobIdsRef.current.has(jobId)) {
+      if (
+        busyJobIdsRef.current.has(jobId) ||
+        cancellingJobIdsRef.current.has(jobId)
+      ) {
         return;
       }
       setJobBusy(jobId, true);
+      setJobCancelling(jobId, true);
       setBannerError(null);
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
@@ -575,12 +592,13 @@ export function QueueScreen() {
       } catch (caught: unknown) {
         pendingFocusJobRef.current = null;
         pendingFallbackJobRef.current = null;
+        setJobCancelling(jobId, false);
         setBannerError(toCommandError(caught, "Could not cancel this job."));
       } finally {
         setJobBusy(jobId, false);
       }
     },
-    [visibleItems, refreshJobs, setJobBusy],
+    [visibleItems, refreshJobs, setJobBusy, setJobCancelling],
   );
 
   const handleCancelAll = useCallback(async () => {
@@ -591,16 +609,23 @@ export function QueueScreen() {
     cancellingAllRef.current = true;
     setCancellingAll(true);
     setBannerError(null);
+    const activeIds = activeItems.map((item) => item.id);
+    for (const id of activeIds) {
+      setJobCancelling(id, true);
+    }
     try {
       await commands.cancelBatch();
       await refreshJobs();
     } catch (caught: unknown) {
+      for (const id of activeIds) {
+        setJobCancelling(id, false);
+      }
       setBannerError(toCommandError(caught, "Could not cancel all jobs."));
     } finally {
       cancellingAllRef.current = false;
       setCancellingAll(false);
     }
-  }, [refreshJobs]);
+  }, [refreshJobs, activeItems, setJobCancelling]);
 
   const handleRetry = useCallback(
     async (jobId: number) => {
@@ -702,6 +727,20 @@ export function QueueScreen() {
 
   const hasCancellable = counts.active + counts.waiting > 0;
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
+
+  useEffect(() => {
+    if (cancellingJobIdsRef.current.size === 0) {
+      return;
+    }
+    const activeIds = new Set(activeItems.map((item) => item.id));
+    const next = new Set(
+      [...cancellingJobIdsRef.current].filter((id) => activeIds.has(id)),
+    );
+    if (next.size !== cancellingJobIdsRef.current.size) {
+      cancellingJobIdsRef.current = next;
+      setCancellingJobIds(next);
+    }
+  }, [activeItems]);
 
   useEffect(() => {
     if (!canContinue && pendingContinueFocusRef.current) {
@@ -807,6 +846,7 @@ export function QueueScreen() {
                 item={item}
                 isConnecting={batchRunning && !hasStream}
                 isBusy={busyJobIds.has(item.id)}
+                isCancelling={cancellingJobIds.has(item.id)}
                 onCancel={(id) => void handleCancelJob(id)}
                 onReconnect={() => void handleReconnect()}
                 onOpenLocation={(id) => void handleOpenLocation(id)}

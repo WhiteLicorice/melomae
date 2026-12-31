@@ -16,6 +16,7 @@ interface ActiveJobCardProps {
   item: QueueJobItem;
   isConnecting: boolean;
   isBusy?: boolean;
+  isCancelling?: boolean;
   onCancel: (jobId: number) => void;
   onReconnect: () => void;
   onOpenLocation: (jobId: number) => void;
@@ -26,6 +27,7 @@ export function ActiveJobCard({
   item,
   isConnecting,
   isBusy = false,
+  isCancelling = false,
   onCancel,
   onReconnect,
   onOpenLocation,
@@ -81,6 +83,8 @@ export function ActiveJobCard({
             ) : null}
             {isConnecting ? (
               <StatusChip tone="muted" shape="open-dot" label="Connecting" />
+            ) : isCancelling ? (
+              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
             ) : null}
           </div>
         </div>
@@ -98,7 +102,7 @@ export function ActiveJobCard({
           <button
             type="button"
             className="btn btn-danger"
-            disabled={isBusy}
+            disabled={isBusy || isCancelling}
             onClick={() => onCancel(item.id)}
           >
             Cancel

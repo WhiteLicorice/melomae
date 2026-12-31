@@ -185,6 +185,65 @@ describe("NvidiaSetupView", () => {
     expect(props.onCancelDownload).toHaveBeenCalledTimes(1);
   });
 
+  it("shows Cancelling after Cancel until the last download event arrives", async () => {
+    const progressEvent = (seq: number, bytesDone: number): Envelope => ({
+      jobId: null,
+      runKind: "cuda",
+      attemptId: 2,
+      seq,
+      stage: "downloading",
+      payload: {
+        kind: "cudaProgress",
+        progress: {
+          stage: "downloading",
+          archiveIndex: 2,
+          archiveCount: 6,
+          bytesDone,
+          bytesTotal: 100 * 1024 * 1024,
+        },
+      },
+    });
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      latestEvent: progressEvent(1, 10 * 1024 * 1024),
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(props.onCancelDownload).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView {...props} latestEvent={progressEvent(2, 20 * 1024 * 1024)} />,
+    );
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 3,
+          stage: "finished",
+          payload: {
+            kind: "cudaFinished",
+            outcome: { kind: "ready", libDir: "C:\\cuda\\lib", reason: null },
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { level: 2, name: "Result" })).toBeInTheDocument();
+  });
+
   it("shows ready end state with Open licenses folder and use_cpu reason end state", () => {
     const props = makeProps({
       cuda: { ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" },
