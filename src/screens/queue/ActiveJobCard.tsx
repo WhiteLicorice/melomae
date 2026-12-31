@@ -109,6 +109,7 @@ export function ActiveJobCard({
           label={`${item.fileName} progress`}
           value={item.percent}
           stage={item.stageLabel}
+          showStageText={false}
         />
         <div className="queue-active-metrics">
           {item.chunkLabel ? (

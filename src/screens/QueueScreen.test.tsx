@@ -316,6 +316,8 @@ describe("QueueScreen", () => {
     const barReading = await screen.findByRole("progressbar");
     expect(barReading).not.toHaveAttribute("aria-valuenow");
     expect(barReading).toHaveAttribute("aria-valuetext", "Reading");
+    const activeCard = screen.getByRole("article", { name: "track-01.mp3" });
+    expect(within(activeCard).getAllByText("Reading")).toHaveLength(1);
     expect(screen.getByText("MP3 128 kb/s")).toBeInTheDocument();
     expect(screen.getByText("Can restore")).toBeInTheDocument();
 

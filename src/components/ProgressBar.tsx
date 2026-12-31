@@ -3,10 +3,17 @@ interface ProgressBarProps {
   value: number | null | undefined;
   /** Shown in place of percent when value is unknown. */
   stage?: string;
+  /** Show the stage word beside the bar when value is unknown. */
+  showStageText?: boolean;
   label: string;
 }
 
-export function ProgressBar({ value, stage = "Working", label }: ProgressBarProps) {
+export function ProgressBar({
+  value,
+  stage = "Working",
+  showStageText = true,
+  label,
+}: ProgressBarProps) {
   const known = typeof value === "number" && Number.isFinite(value);
   const clamped = known ? Math.min(100, Math.max(0, Math.round(value))) : 0;
 
@@ -28,9 +35,9 @@ export function ProgressBar({ value, stage = "Working", label }: ProgressBarProp
       </div>
       {known ? (
         <span className="progress-value tabular">{clamped}%</span>
-      ) : (
+      ) : showStageText ? (
         <span className="progress-stage">{stage}</span>
-      )}
+      ) : null}
     </div>
   );
 }
