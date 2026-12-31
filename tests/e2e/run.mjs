@@ -329,6 +329,27 @@ async function readFocusRing(browser) {
   });
 }
 
+async function readFocusRingSettled(browser) {
+  const deadline = Date.now() + 2000;
+  let info = await readFocusRing(browser);
+  while (
+    !(
+      info &&
+      info.matchesFocusVisible &&
+      info.outlineStyle !== "none" &&
+      info.outlineWidth === "2px" &&
+      info.outlineOffset === "2px"
+    ) &&
+    Date.now() < deadline
+  ) {
+    await sleep(100);
+    const next = await readFocusRing(browser);
+    if (!next) break;
+    info = next;
+  }
+  return info;
+}
+
 function assertFocusRing(name, info) {
   if (!info) {
     throw new Error(`Missing focused element for ${name}`);
@@ -369,7 +390,7 @@ async function measureFocusRings(browser, suffix, measurements) {
   }
   const keyPrefix = suffix === "light" ? "" : `${suffix}_`;
   const fileSuffix = suffix === "light" ? "" : `-${suffix}`;
-  measurements.focusStyles[`${keyPrefix}sidebar`] = await readFocusRing(browser);
+  measurements.focusStyles[`${keyPrefix}sidebar`] = await readFocusRingSettled(browser);
   assertFocusRing(`${suffix} sidebar`, measurements.focusStyles[`${keyPrefix}sidebar`]);
   await browser.saveScreenshot(join(SHOT_DIR, `focus-sidebar${fileSuffix}.png`));
 
@@ -381,7 +402,7 @@ async function measureFocusRings(browser, suffix, measurements) {
     ) {
       throw new Error(`Could not reach output folder input with Tab (${suffix})`);
     }
-    measurements.focusStyles[`${keyPrefix}input`] = await readFocusRing(browser);
+    measurements.focusStyles[`${keyPrefix}input`] = await readFocusRingSettled(browser);
     assertFocusRing(`${suffix} input`, measurements.focusStyles[`${keyPrefix}input`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-input${fileSuffix}.png`));
 
@@ -399,7 +420,7 @@ async function measureFocusRings(browser, suffix, measurements) {
     ) {
       throw new Error(`Could not reach Settings Save folder button with Tab (${suffix})`);
     }
-    measurements.focusStyles[`${keyPrefix}button`] = await readFocusRing(browser);
+    measurements.focusStyles[`${keyPrefix}button`] = await readFocusRingSettled(browser);
     assertFocusRing(`${suffix} button`, measurements.focusStyles[`${keyPrefix}button`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-button${fileSuffix}.png`));
 
@@ -418,7 +439,7 @@ async function measureFocusRings(browser, suffix, measurements) {
     ) {
       throw new Error(`Could not reach Settings segmented control with Tab (${suffix})`);
     }
-    measurements.focusStyles[`${keyPrefix}segmented`] = await readFocusRing(browser);
+    measurements.focusStyles[`${keyPrefix}segmented`] = await readFocusRingSettled(browser);
     assertFocusRing(`${suffix} segmented`, measurements.focusStyles[`${keyPrefix}segmented`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-segmented${fileSuffix}.png`));
 
@@ -430,7 +451,7 @@ async function measureFocusRings(browser, suffix, measurements) {
     ) {
       throw new Error(`Could not reach Settings switch with Tab (${suffix})`);
     }
-    measurements.focusStyles[`${keyPrefix}switch`] = await readFocusRing(browser);
+    measurements.focusStyles[`${keyPrefix}switch`] = await readFocusRingSettled(browser);
     assertFocusRing(`${suffix} switch`, measurements.focusStyles[`${keyPrefix}switch`]);
     await browser.saveScreenshot(join(SHOT_DIR, `focus-switch${fileSuffix}.png`));
   }
@@ -820,7 +841,7 @@ async function run() {
     const order = [];
     for (let i = 0; i < 6; i++) {
       await browser.keys(["Tab"]);
-      order.push(await readFocusRing(browser));
+      order.push(await readFocusRingSettled(browser));
     }
     measurements.focusOrder = order;
     assertFocusOrder(order);

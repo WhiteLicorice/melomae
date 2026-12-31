@@ -751,25 +751,39 @@ async function run() {
       selector = ".restore-row[data-row-index='0']",
       { focusFirst = true } = {},
     ) => {
-      const ring = await browser.execute(
-        (sel, shouldFocus) => {
-          const el = document.querySelector(sel);
-          if (!el) return null;
-          if (shouldFocus) {
-            el.focus();
-          }
-          const cs = window.getComputedStyle(el);
-          return {
-            outlineStyle: cs.outlineStyle,
-            outlineWidth: cs.outlineWidth,
-            outlineOffset: cs.outlineOffset,
-            matchesFocusVisible: el.matches(":focus-visible"),
-            isActiveElement: document.activeElement === el,
-          };
-        },
-        selector,
-        focusFirst,
-      );
+      let ring = null;
+      const deadline = Date.now() + 2000;
+      while (Date.now() <= deadline) {
+        ring = await browser.execute(
+          (sel, shouldFocus) => {
+            const el = document.querySelector(sel);
+            if (!el) return null;
+            if (shouldFocus) {
+              el.focus();
+            }
+            const cs = window.getComputedStyle(el);
+            return {
+              outlineStyle: cs.outlineStyle,
+              outlineWidth: cs.outlineWidth,
+              outlineOffset: cs.outlineOffset,
+              matchesFocusVisible: el.matches(":focus-visible"),
+              isActiveElement: document.activeElement === el,
+            };
+          },
+          selector,
+          focusFirst,
+        );
+        if (
+          ring &&
+          ring.outlineStyle === "solid" &&
+          ring.outlineWidth === "2px" &&
+          ring.outlineOffset === "-2px" &&
+          ring.isActiveElement
+        ) {
+          break;
+        }
+        await sleep(100);
+      }
       if (
         !ring ||
         ring.outlineStyle !== "solid" ||

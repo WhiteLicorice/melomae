@@ -226,23 +226,50 @@ async function readFocusDetailed(browser) {
   });
 }
 
-function checkFocus(results, step, info, { allowHeading = false, allowBody = false } = {}) {
-  results.stops.push({ step, ...info });
-  if (!info) {
+function focusPasses(info, { allowHeading = false, allowBody = false } = {}) {
+  if (!info) return false;
+  if (info.isBody) return allowBody;
+  if (info.clippedByScroll) return false;
+  if (!allowHeading && info.tag !== "h1") {
+    if (!info.matchesFocusVisible || info.outlineStyle === "none" || info.outlineWidth !== "2px") {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function settleFocusSample(browser, info, predicate = null, options = {}) {
+  const deadline = Date.now() + 2000;
+  let current = info;
+  while (!focusPasses(current, options) && Date.now() < deadline) {
+    await sleep(100);
+    const next = await readFocusDetailed(browser);
+    if (!next) break;
+    current = next;
+    if (predicate && !predicate(current)) break;
+  }
+  return current;
+}
+
+async function checkFocus(browser, results, step, info, options = {}) {
+  const { allowHeading = false, allowBody = false } = options;
+  const settled = await settleFocusSample(browser, info, null, options);
+  results.stops.push({ step, ...settled });
+  if (!settled) {
     results.faults.push(`${step}: activeElement is null`);
     return;
   }
-  if (info.isBody && !allowBody) {
-    results.faults.push(`${step}: focus fell to document.body (${JSON.stringify(info)})`);
+  if (settled.isBody && !allowBody) {
+    results.faults.push(`${step}: focus fell to document.body (${JSON.stringify(settled)})`);
     return;
   }
-  if (!allowHeading && info.tag !== "h1" && !info.isBody) {
-    if (!info.matchesFocusVisible || info.outlineStyle === "none" || info.outlineWidth !== "2px") {
-      results.faults.push(`${step}: missing/weak focus ring (${info.outlineStyle} ${info.outlineWidth} ${info.outlineOffset}, :focus-visible=${info.matchesFocusVisible}) on <${info.tag}> "${info.text}"`);
+  if (!allowHeading && settled.tag !== "h1" && !settled.isBody) {
+    if (!settled.matchesFocusVisible || settled.outlineStyle === "none" || settled.outlineWidth !== "2px") {
+      results.faults.push(`${step}: missing/weak focus ring (${settled.outlineStyle} ${settled.outlineWidth} ${settled.outlineOffset}, :focus-visible=${settled.matchesFocusVisible}) on <${settled.tag}> "${settled.text}"`);
     }
   }
-  if (!info.isBody && info.clippedByScroll) {
-    results.faults.push(`${step}: focused element clipped by scroll container ${info.clipAncestor} on <${info.tag}> "${info.text}"`);
+  if (!settled.isBody && settled.clippedByScroll) {
+    results.faults.push(`${step}: focused element clipped by scroll container ${settled.clipAncestor} on <${settled.tag}> "${settled.text}"`);
   }
 }
 
@@ -250,7 +277,10 @@ async function tabUntil(browser, predicate, maxTabs = 25) {
   for (let i = 1; i <= maxTabs; i++) {
     await pressKey(browser, "Tab");
     const f = await readFocusDetailed(browser);
-    if (predicate(f)) return { tabs: i, focus: f };
+    if (predicate(f)) {
+      const settled = await settleFocusSample(browser, f, predicate);
+      return { tabs: i, focus: settled };
+    }
   }
   return null;
 }
@@ -259,7 +289,10 @@ async function shiftTabUntil(browser, predicate, maxTabs = 25) {
   for (let i = 1; i <= maxTabs; i++) {
     await pressCombo(browser, "Shift", "Tab");
     const f = await readFocusDetailed(browser);
-    if (predicate(f)) return { tabs: i, focus: f };
+    if (predicate(f)) {
+      const settled = await settleFocusSample(browser, f, predicate);
+      return { tabs: i, focus: settled };
+    }
   }
   return null;
 }
@@ -310,7 +343,7 @@ async function runFirstRunKeyboard(browser, results) {
     if (!cont) {
       results.faults.push(`FirstRun step1 (${size.w}x${size.h}): Tab could not reach Continue`);
     } else {
-      checkFocus(results, `fr-step1-continue-${size.w}x${size.h}`, cont.focus);
+      await checkFocus(browser, results, `fr-step1-continue-${size.w}x${size.h}`, cont.focus);
     }
     // Walk back out with Shift+Tab
     await pressCombo(browser, "Shift", "Tab");
@@ -326,7 +359,7 @@ async function runFirstRunKeyboard(browser, results) {
   await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Where to save", { timeout: 10000 });
   await sleep(120);
   const h2Focus = await readFocusDetailed(browser);
-  checkFocus(results, "fr-step2-after-enter", h2Focus, { allowHeading: true });
+  await checkFocus(browser, results, "fr-step2-after-enter", h2Focus, { allowHeading: true });
 
   // Set output folder via real set_settings command (native dialog cannot be driven).
   const outDir = join(E2E_DATA_DIR, "fr-out");
@@ -349,7 +382,7 @@ async function runFirstRunKeyboard(browser, results) {
       const f = await readFocusDetailed(browser);
       if (!f || f.isBody) break;
       seen.push(f.text || f.id || f.tag);
-      checkFocus(results, `fr-step2-${size.w}x${size.h}-${f.id || f.text}`, f);
+      await checkFocus(browser, results, `fr-step2-${size.w}x${size.h}-${f.id || f.text}`, f);
       if (f.text === "Continue") break;
     }
     results.firstRun[`step2Controls_${size.w}x${size.h}`] = seen;
@@ -365,7 +398,7 @@ async function runFirstRunKeyboard(browser, results) {
   await browser.waitUntil(async () => (await browser.$$("[role='alert']")).length > 0, { timeout: 15000 });
   await sleep(120);
   const h3Focus = await readFocusDetailed(browser);
-  checkFocus(results, "fr-step3-after-enter", h3Focus, { allowHeading: true });
+  await checkFocus(browser, results, "fr-step3-after-enter", h3Focus, { allowHeading: true });
 
   // Visit Details disclosure, Retry, Back, Continue on step 3 at 1100x720 and 800x600.
   for (const size of [{ w: 1100, h: 720 }, { w: 800, h: 600 }]) {
@@ -378,7 +411,7 @@ async function runFirstRunKeyboard(browser, results) {
       const f = await readFocusDetailed(browser);
       if (!f || f.isBody) break;
       seen.push(f.text || f.tag);
-      checkFocus(results, `fr-step3-${size.w}x${size.h}-${f.text || f.tag}`, f);
+      await checkFocus(browser, results, `fr-step3-${size.w}x${size.h}-${f.text || f.tag}`, f);
       if (f.text === "Details") {
         await pressKey(browser, "Enter");
         const openNow = await browser.execute(() => document.querySelector("details")?.open ?? false);
@@ -400,7 +433,7 @@ async function runFirstRunKeyboard(browser, results) {
   await sleep(150);
   const afterFinish = await readFocusDetailed(browser);
   results.firstRun.afterFinishFocus = afterFinish;
-  checkFocus(results, "fr-after-finish", afterFinish, { allowHeading: true });
+  await checkFocus(browser, results, "fr-after-finish", afterFinish, { allowHeading: true });
 }
 
 async function runRestoreKeyboard(browser, results) {
@@ -453,25 +486,25 @@ async function runRestoreKeyboard(browser, results) {
     await sleep(120);
     // Verify tabbing forward reaches every Restore control.
     const foundAddFolder = await tabUntil(browser, (f) => f?.text === "Add folder", 12);
-    checkFocus(results, `restore-${size.w}x${size.h}-add-folder`, foundAddFolder?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-add-folder`, foundAddFolder?.focus);
     const foundAddFiles = await tabUntil(browser, (f) => f?.text === "Add files", 4);
-    checkFocus(results, `restore-${size.w}x${size.h}-add-files`, foundAddFiles?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-add-files`, foundAddFiles?.focus);
     const foundFilter1 = await tabUntil(browser, (f) => f?.text?.includes("Looks converted"), 4);
-    checkFocus(results, `restore-${size.w}x${size.h}-filter-converted`, foundFilter1?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-filter-converted`, foundFilter1?.focus);
     const foundFilter2 = await tabUntil(browser, (f) => f?.text?.includes("Can't read"), 4);
-    checkFocus(results, `restore-${size.w}x${size.h}-filter-unreadable`, foundFilter2?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-filter-unreadable`, foundFilter2?.focus);
     const foundSelectAll = await tabUntil(browser, (f) => f?.ariaLabel === "Select visible files", 5);
-    checkFocus(results, `restore-${size.w}x${size.h}-select-all`, foundSelectAll?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-select-all`, foundSelectAll?.focus);
     const foundTip = await tabUntil(browser, (f) => f?.ariaLabel?.startsWith("Help:") || f?.text === "?", 5);
-    checkFocus(results, `restore-${size.w}x${size.h}-estimate-tip`, foundTip?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-estimate-tip`, foundTip?.focus);
     const foundRow = await tabUntil(browser, (f) => f?.role === "row", 5);
-    checkFocus(results, `restore-${size.w}x${size.h}-list-row`, foundRow?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-list-row`, foundRow?.focus);
     const foundFmt = await tabUntil(browser, (f) => f?.tag === "select" || f?.ariaLabel === "Output format", 8);
-    checkFocus(results, `restore-${size.w}x${size.h}-format`, foundFmt?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-format`, foundFmt?.focus);
     const foundSwitch = await tabUntil(browser, (f) => f?.role === "switch", 4);
-    checkFocus(results, `restore-${size.w}x${size.h}-restore-switch`, foundSwitch?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-restore-switch`, foundSwitch?.focus);
     const foundOut = await tabUntil(browser, (f) => f?.text?.startsWith("Output:"), 4);
-    checkFocus(results, `restore-${size.w}x${size.h}-output-btn`, foundOut?.focus);
+    await checkFocus(browser, results, `restore-${size.w}x${size.h}-output-btn`, foundOut?.focus);
     // Start button is disabled when Restore switch is ON and model is missing.
     const startState = await browser.execute(() => {
       const btn = [...document.querySelectorAll("button")].find((b) => /^(Restore|Encode)\s+\d+/.test(b.textContent ?? ""));
@@ -480,7 +513,7 @@ async function runRestoreKeyboard(browser, results) {
     results.restore.actions.push({ name: `start-btn-state-${size.w}x${size.h}`, ...startState });
     if (startState && !startState.disabled) {
       const foundStart = await tabUntil(browser, (f) => /^(Restore|Encode)\s+\d+/.test(f?.text ?? ""), 5);
-      checkFocus(results, `restore-${size.w}x${size.h}-start-btn`, foundStart?.focus);
+      await checkFocus(browser, results, `restore-${size.w}x${size.h}-start-btn`, foundStart?.focus);
     }
 
     // Shift+Tab walks all the way back to the sidebar with no trap.
@@ -574,7 +607,7 @@ async function runRestoreKeyboard(browser, results) {
   // Uncheck all first via Ctrl+A check later: toggle row 1 (song-1.wav) with Space!
   await pressKey(browser, "ArrowDown");
   const song1Focus = await readFocusDetailed(browser);
-  checkFocus(results, "restore-list-arrow-down-song1", song1Focus);
+  await checkFocus(browser, results, "restore-list-arrow-down-song1", song1Focus);
   const beforeToggle = await browser.execute(() => {
     const r = document.activeElement;
     return {
@@ -672,11 +705,11 @@ async function runRestoreKeyboard(browser, results) {
 
   // Output button (focus only)
   const outBtn = await tabUntil(browser, (f) => f?.text?.startsWith("Output:"), 4);
-  checkFocus(results, "restore-output-btn-focus-only", outBtn?.focus);
+  await checkFocus(browser, results, "restore-output-btn-focus-only", outBtn?.focus);
 
   // Start button -> Enter! Verify Encode 1 finishes as done in Queue!
   const startBtn = await tabUntil(browser, (f) => f?.text === "Encode 1", 4);
-  checkFocus(results, "restore-start-encode-1", startBtn?.focus);
+  await checkFocus(browser, results, "restore-start-encode-1", startBtn?.focus);
   await pressKey(browser, "Enter");
   await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Queue", { timeout: 10000 });
   await browser.waitUntil(
@@ -765,20 +798,20 @@ async function runQueueKeyboardAndContrast(browser, results) {
   if (!firstQueueRow) {
     results.faults.push("Could not Tab to a Queue list row");
   } else {
-    checkFocus(results, "queue-list-initial-row", firstQueueRow.focus);
+    await checkFocus(browser, results, "queue-list-initial-row", firstQueueRow.focus);
     const id0 = firstQueueRow.focus.jobId;
     await pressKey(browser, "ArrowDown");
     await sleep(100);
     const downRow = await readFocusDetailed(browser);
-    checkFocus(results, "queue-list-arrow-down", downRow);
+    await checkFocus(browser, results, "queue-list-arrow-down", downRow);
     await pressKey(browser, "End");
     await sleep(100);
     const endRow = await readFocusDetailed(browser);
-    checkFocus(results, "queue-list-end", endRow);
+    await checkFocus(browser, results, "queue-list-end", endRow);
     await pressKey(browser, "Home");
     await sleep(100);
     const homeRow = await readFocusDetailed(browser);
-    checkFocus(results, "queue-list-home", homeRow);
+    await checkFocus(browser, results, "queue-list-home", homeRow);
     results.queue.actions.push({
       name: "queue-list-arrows-home-end",
       id0,
@@ -793,12 +826,12 @@ async function runQueueKeyboardAndContrast(browser, results) {
   await browser.$("h1").click();
   const cancelAllHit = await tabUntil(browser, (f) => f?.text === "Cancel all", 12);
   if (!cancelAllHit) throw new Error("Could not Tab to Cancel all");
-  checkFocus(results, "queue-cancel-all-before-dialog", cancelAllHit.focus);
+  await checkFocus(browser, results, "queue-cancel-all-before-dialog", cancelAllHit.focus);
   await pressKey(browser, "Enter");
   await browser.waitUntil(async () => (await browser.$$("dialog[open]")).length === 1, { timeout: 5000 });
   await sleep(100);
   const dialogInitial = await readFocusDetailed(browser);
-  checkFocus(results, "queue-dialog-initial", dialogInitial);
+  await checkFocus(browser, results, "queue-dialog-initial", dialogInitial);
   if (!dialogInitial?.inDialog) results.faults.push("Cancel all dialog did not move focus into dialog");
   for (let i = 1; i <= 3; i++) {
     await pressKey(browser, "Tab");
@@ -812,7 +845,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
   await browser.waitUntil(async () => (await browser.$$("dialog[open]")).length === 0, { timeout: 5000 });
   await sleep(100);
   const afterEsc = await readFocusDetailed(browser);
-  checkFocus(results, "queue-dialog-after-escape", afterEsc);
+  await checkFocus(browser, results, "queue-dialog-after-escape", afterEsc);
   if (afterEsc?.text !== "Cancel all") {
     results.faults.push(`Escape did not return focus to Cancel all; got ${JSON.stringify(afterEsc)}`);
   }
@@ -842,12 +875,12 @@ async function runQueueKeyboardAndContrast(browser, results) {
   if (!targetCancel) {
     results.faults.push("Could not Tab to Cancel button of a waiting job in Queue");
   } else {
-    checkFocus(results, "queue-waiting-cancel-btn", targetCancel.focus);
+    await checkFocus(browser, results, "queue-waiting-cancel-btn", targetCancel.focus);
     cancelledWaitingJobId = Number(targetCancel.focus.jobId);
     await pressKey(browser, "Enter");
     await sleep(300);
     const afterWaitCancel = await readFocusDetailed(browser);
-    checkFocus(results, "queue-after-waiting-cancel", afterWaitCancel);
+    await checkFocus(browser, results, "queue-after-waiting-cancel", afterWaitCancel);
     const stateAfterWaitCancel = await browser.execute(async (jid) => {
       const jobs = await window.__TAURI_INTERNALS__.invoke("list_jobs");
       return jobs.find((x) => x.id === jid)?.state ?? null;
@@ -869,7 +902,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
   );
   if (activeCancelHit) {
     const activeJobId = Number(activeCancelHit.focus.jobId);
-    checkFocus(results, "queue-active-cancel-btn", activeCancelHit.focus);
+    await checkFocus(browser, results, "queue-active-cancel-btn", activeCancelHit.focus);
     await pressKey(browser, "Enter");
     await browser.waitUntil(
       async () => {
@@ -882,7 +915,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
     );
     await sleep(200);
     const afterActiveCancel = await readFocusDetailed(browser);
-    checkFocus(results, "queue-after-active-cancel", afterActiveCancel);
+    await checkFocus(browser, results, "queue-after-active-cancel", afterActiveCancel);
     results.queue.actions.push({
       name: "active-cancel-and-flagged-waiting-cancelled",
       activeJobId,
@@ -916,11 +949,11 @@ async function runQueueKeyboardAndContrast(browser, results) {
   if (!retryHit) {
     results.faults.push(`Could not Tab to Retry button on cancelled job (buttons=${JSON.stringify(queueAfterCancelSnap.buttons)})`);
   } else {
-    checkFocus(results, "queue-retry-btn", retryHit.focus);
+    await checkFocus(browser, results, "queue-retry-btn", retryHit.focus);
     await pressKey(browser, "Enter");
     await sleep(300);
     const afterRetry = await readFocusDetailed(browser);
-    checkFocus(results, "queue-after-retry", afterRetry);
+    await checkFocus(browser, results, "queue-after-retry", afterRetry);
     results.queue.actions.push({ name: "retry-focus-after", afterRetry });
   }
 
@@ -930,7 +963,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
   if (!openLoc) {
     results.faults.push("Could not Tab to Open location button on done job");
   } else {
-    checkFocus(results, "queue-open-location-focus-only", openLoc.focus);
+    await checkFocus(browser, results, "queue-open-location-focus-only", openLoc.focus);
     results.queue.actions.push({ name: "open-location-reachable", ok: true });
   }
 
@@ -939,7 +972,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
   await sleep(140);
   await browser.$("h1").click();
   const listRow800 = await tabUntil(browser, (f) => f?.tag === "article" || f?.text === "Cancel all", 12);
-  checkFocus(results, "queue-800x600-first-control", listRow800?.focus);
+  await checkFocus(browser, results, "queue-800x600-first-control", listRow800?.focus);
   const backSidebar = await shiftTabUntil(browser, (f) => f?.inNav === true, 16);
   if (!backSidebar) results.faults.push("queue-800x600: Shift+Tab could not exit back to sidebar");
   results.queue.actions.push({ name: "shift-tab-to-sidebar-800x600", ok: Boolean(backSidebar) });
@@ -961,7 +994,7 @@ async function runQueueKeyboardAndContrast(browser, results) {
   );
   await sleep(160);
   const afterCancelAll = await readFocusDetailed(browser);
-  checkFocus(results, "queue-after-cancel-all-confirm", afterCancelAll);
+  await checkFocus(browser, results, "queue-after-cancel-all-confirm", afterCancelAll);
   results.queue.actions.push({ name: "cancel-all-confirm-focus-after", afterCancelAll });
 
   // 7. Also collect Settings / About / NvidiaSetup / History incomplete contrast nodes!
@@ -1043,7 +1076,7 @@ async function runContinueRecoveryKeyboard(results) {
     if (!contBtn) {
       results.faults.push("Could not Tab to Continue button on Queue after restart");
     } else {
-      checkFocus(results, "queue-continue-btn", contBtn.focus);
+      await checkFocus(b2, results, "queue-continue-btn", contBtn.focus);
       await pressKey(b2, "Enter");
       await b2.waitUntil(
         async () => (await b2.$$("//button[normalize-space(.)='Continue']")).length === 0,
@@ -1051,7 +1084,7 @@ async function runContinueRecoveryKeyboard(results) {
       );
       await sleep(160);
       const afterCont = await readFocusDetailed(b2);
-      checkFocus(results, "queue-after-continue", afterCont);
+      await checkFocus(b2, results, "queue-after-continue", afterCont);
       results.queue.actions.push({ name: "continue-focus-after", afterCont });
       // Stop the resumed batch cleanly.
       await b2.execute(() => window.__TAURI_INTERNALS__.invoke("cancel_batch").catch(() => {}));

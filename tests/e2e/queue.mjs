@@ -58,6 +58,23 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
+async function waitActiveLabelChange(browser, previousLabel, timeoutMsg) {
+  const deadline = Date.now() + 2000;
+  let label = await browser.execute(
+    () => document.activeElement?.getAttribute("aria-label") ?? null,
+  );
+  while ((label === null || label === previousLabel) && Date.now() < deadline) {
+    await sleep(100);
+    label = await browser.execute(
+      () => document.activeElement?.getAttribute("aria-label") ?? null,
+    );
+  }
+  if (label === null || label === previousLabel) {
+    throw new Error(timeoutMsg);
+  }
+  return label;
+}
+
 function writeSineWav(filePath, seconds, sampleRate = 44100, channels = 2) {
   const numFrames = Math.floor(seconds * sampleRate);
   const bytesPerSample = 2;
@@ -556,18 +573,24 @@ async function run() {
         await browser.execute((el) => el.focus(), firstRow);
         await browser.keys("ArrowDown");
         await sleep(150);
-        const afterDown = await browser.execute(
-          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        const afterDown = await waitActiveLabelChange(
+          browser,
+          startLabel,
+          "ArrowDown did not move focus to the next row within 2000ms",
         );
         await browser.keys("PageDown");
         await sleep(150);
-        const afterPageDown = await browser.execute(
-          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        const afterPageDown = await waitActiveLabelChange(
+          browser,
+          afterDown,
+          "PageDown did not move focus within 2000ms",
         );
         await browser.keys("PageUp");
         await sleep(150);
-        const afterPageUp = await browser.execute(
-          () => document.activeElement?.getAttribute("aria-label") ?? null,
+        const afterPageUp = await waitActiveLabelChange(
+          browser,
+          afterPageDown,
+          "PageUp did not move focus within 2000ms",
         );
         await browser.keys("End");
         await browser.waitUntil(
