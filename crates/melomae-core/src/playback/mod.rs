@@ -90,7 +90,12 @@ pub enum LoadError {
         budget_bytes: u64,
     },
     /// One file did not decode. The reason comes from the decoder.
-    DecodeFailed { path: PathBuf, reason: String },
+    /// The stage names the side: DecodingInput or DecodingOutput.
+    DecodeFailed {
+        path: PathBuf,
+        stage: LoadStage,
+        reason: String,
+    },
     /// The caller cancelled at this stage.
     Cancelled { stage: LoadStage },
     /// The request itself is invalid, without a file to blame.
@@ -133,7 +138,7 @@ impl fmt::Display for LoadError {
                     )
                 }
             }
-            LoadError::DecodeFailed { path, reason } => {
+            LoadError::DecodeFailed { path, reason, .. } => {
                 write!(formatter, "decode failed for {}: {reason}", path.display())
             }
             LoadError::Cancelled { stage } => write!(formatter, "load cancelled at {stage:?}"),
@@ -560,12 +565,15 @@ impl Session {
     /// [`Session::attach_device`] for sound. A stream start failure returns
     /// [`DeviceError::StartFailed`] and sets the device error flag in the state.
     pub fn play(&self) -> Result<(), DeviceError> {
-        if self.shared.ended.load(Ordering::Relaxed)
-            || self.shared.position_frames.load(Ordering::Relaxed) >= self.shared.length_frames
-        {
-            self.seek_to(0);
-        }
-        self.shared.set_control_bit(CONTROL_PLAYING, true);
+        self.mark_playing();
+        self.start_stream()
+    }
+
+    /// Start the attached stream with no motion of the playing bit.
+    /// The stream renders silence while the bit reads paused, so a
+    /// caller can start early and set the bit later, in one lock hold
+    /// with its own state check.
+    pub fn start_stream(&self) -> Result<(), DeviceError> {
         if let Some(device) = &self.device {
             if let Err(error) = device.start_if_needed() {
                 self.shared.device_error.store(true, Ordering::Relaxed);
@@ -573,6 +581,17 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Set the playing bit with no device call. A session at its end
+    /// restarts at zero first, as in [`Session::play`].
+    pub fn mark_playing(&self) {
+        if self.shared.ended.load(Ordering::Relaxed)
+            || self.shared.position_frames.load(Ordering::Relaxed) >= self.shared.length_frames
+        {
+            self.seek_to(0);
+        }
+        self.shared.set_control_bit(CONTROL_PLAYING, true);
     }
 
     /// Pause playback. The render core ramps to silence over 5 ms at the paused position.
@@ -744,6 +763,7 @@ fn decode_one(task: DecodeOne) -> Result<AudioBuffer, LoadError> {
     if buffer.frames() == 0 {
         return Err(LoadError::DecodeFailed {
             path: task.path.to_path_buf(),
+            stage: task.stage,
             reason: "the file decodes to no audio frames".to_string(),
         });
     }
@@ -783,6 +803,7 @@ fn map_decode_error(
         }
         _ => LoadError::DecodeFailed {
             path: path.to_path_buf(),
+            stage,
             reason: error.reason().to_string(),
         },
     }

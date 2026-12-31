@@ -178,7 +178,7 @@ impl BridgeService {
     ) -> Result<HistoryListView, CommandError> {
         let limit = usize::try_from(limit.clamp(1, 500)).unwrap_or(500);
         let filter = name_filter.as_deref().filter(|text| !text.is_empty());
-        let page = self.store_retry(|store| store.history_page(limit, cursor, filter))?;
+        let page = self.store_read_retry(|store| store.history_page(limit, cursor, filter))?;
         Ok(HistoryListView {
             rows: page.entries.iter().map(history_row_view).collect(),
             next_cursor: page.next_cursor,
@@ -190,7 +190,7 @@ impl BridgeService {
     /// availability.
     pub fn get_history_detail(&self, history_id: i64) -> Result<HistoryRowView, CommandError> {
         let entry = self
-            .store_retry(|store| store.history_entry(history_id))?
+            .store_read_retry(|store| store.history_entry(history_id))?
             .ok_or_else(|| {
                 CommandError::new(
                     ErrorCode::HistoryNotFound,
@@ -391,6 +391,31 @@ mod tests {
             .get_history_detail(999_999)
             .expect_err("an unknown row");
         assert_eq!(missing.code, ErrorCode::HistoryNotFound);
+    }
+
+    #[test]
+    fn store_failure_text_says_read_for_a_read_and_save_for_a_write() {
+        use melomae_core::store::StoreError;
+
+        let failure = || StoreError::UnknownValue {
+            column: "device",
+            value: "tape".to_string(),
+        };
+        let read = CommandError::from_store_read(failure());
+        assert_eq!(read.code, ErrorCode::StoreError);
+        assert!(
+            read.message.contains("could not read its database"),
+            "read message: {}",
+            read.message
+        );
+        let write = CommandError::from_store(failure());
+        assert_eq!(write.code, ErrorCode::StoreError);
+        assert!(
+            write.message.contains("could not save to its database"),
+            "write message: {}",
+            write.message
+        );
+        assert_eq!(read.detail, write.detail, "only the text differs");
     }
 
     #[test]

@@ -135,13 +135,14 @@ impl BridgeService {
         let mut errors = Vec::new();
         // One triage query for the whole batch. A lock per item would
         // hold the other commands up behind the item loop.
-        let verdicts: std::collections::HashMap<String, Verdict> = self.store_retry(|store| {
-            Ok(store
-                .triage_items()?
-                .into_iter()
-                .map(|row| (row.path, row.verdict))
-                .collect())
-        })?;
+        let verdicts: std::collections::HashMap<String, Verdict> =
+            self.store_read_retry(|store| {
+                Ok(store
+                    .triage_items()?
+                    .into_iter()
+                    .map(|row| (row.path, row.verdict))
+                    .collect())
+            })?;
         for item in items {
             let input_root = parse_bridge_path(&item.input_root)?;
             let input_path = parse_bridge_path(&item.input_path)?;

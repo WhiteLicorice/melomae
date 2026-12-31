@@ -14,10 +14,10 @@ use tauri::State;
 
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
-    BridgeService, CommandError, CompareEvent, CompareOpenAck, CompareSink, CompareSource,
-    CompareStateView, CompareVersion, CudaAck, CudaView, Envelope, ErrorCode, EventSink,
-    HistoryListView, HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck,
-    ScanAck, SettingsPatch, SettingsView, SetupStep, SetupView, TriageView,
+    BridgeService, CommandError, CompareAttachView, CompareEvent, CompareOpenAck, CompareSink,
+    CompareSource, CompareStateView, CompareVersion, CudaAck, CudaView, Envelope, ErrorCode,
+    EventSink, HistoryListView, HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView,
+    RetryAck, ScanAck, SettingsPatch, SettingsView, SetupStep, SetupView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -277,12 +277,13 @@ async fn close_compare(state: State<'_, AppBridge>) -> Result<(), CommandError> 
 }
 
 /// Attach a new Channel to the open compare after a page reload.
-/// Returns the session ID, or null when no compare is open.
+/// Returns the session ID with its source, or null when no
+/// compare is open.
 #[tauri::command]
 async fn attach_compare(
     state: State<'_, AppBridge>,
     on_event: Channel<CompareEvent>,
-) -> Result<Option<i64>, CommandError> {
+) -> Result<Option<CompareAttachView>, CommandError> {
     let service = state.0.clone();
     blocking(move || service.attach_compare(compare_sink(on_event))).await
 }

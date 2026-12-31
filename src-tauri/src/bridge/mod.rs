@@ -16,8 +16,9 @@ pub mod types;
 
 pub use self::batch::batch_report_view;
 pub use self::compare::{
-    CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage,
-    CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
+    CompareAttachView, CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent,
+    CompareLoadStage, CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView,
+    CompareVersion,
 };
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};
@@ -420,7 +421,7 @@ pub struct BridgeService {
     recovery_gate: RecoveryGate,
     recovery_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     gpu_availability_seam: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    batch_slot: Mutex<Option<RunningBatch>>,
+    batch_slot: Arc<Mutex<Option<RunningBatch>>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
     last_batch_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
@@ -496,6 +497,7 @@ impl BridgeService {
         }
         let _ = fs::create_dir_all(&cache_dir);
         let store = Store::open(&db_path).map_err(CommandError::from_store)?;
+        let batch_slot = Arc::new(Mutex::new(None));
         Ok(Self {
             db_path,
             exe_dir,
@@ -506,7 +508,7 @@ impl BridgeService {
             recovery_gate: RecoveryGate::new(),
             recovery_seam: Mutex::new(None),
             gpu_availability_seam: Mutex::new(None),
-            batch_slot: Mutex::new(None),
+            batch_slot: batch_slot.clone(),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
             last_batch_hub: Mutex::new(None),
@@ -517,7 +519,7 @@ impl BridgeService {
             reveal_opener: Mutex::new(default_reveal_opener()),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
-            compare: Arc::new(compare::CompareShared::new()),
+            compare: Arc::new(compare::CompareShared::new(batch_slot)),
             #[cfg(test)]
             notice_root_for_test: Mutex::new(None),
             run_claim: Mutex::new(None),
@@ -662,7 +664,24 @@ impl BridgeService {
 
     fn store_retry<T>(
         &self,
+        op: impl FnMut(&Store) -> Result<T, StoreError>,
+    ) -> Result<T, CommandError> {
+        self.store_retry_with(op, CommandError::from_store)
+    }
+
+    /// Run one read against the store with the busy retry. A
+    /// failure maps to the read text.
+    fn store_read_retry<T>(
+        &self,
+        op: impl FnMut(&Store) -> Result<T, StoreError>,
+    ) -> Result<T, CommandError> {
+        self.store_retry_with(op, CommandError::from_store_read)
+    }
+
+    fn store_retry_with<T>(
+        &self,
         mut op: impl FnMut(&Store) -> Result<T, StoreError>,
+        map: fn(StoreError) -> CommandError,
     ) -> Result<T, CommandError> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut backoff = Duration::from_millis(2);
@@ -681,7 +700,7 @@ impl BridgeService {
                         backoff = (backoff * 2).min(Duration::from_millis(100));
                         continue;
                     }
-                    return Err(CommandError::from_store(error));
+                    return Err(map(error));
                 }
             }
         }
@@ -689,13 +708,13 @@ impl BridgeService {
 
     /// Every job row in insertion order.
     pub fn list_jobs(&self) -> Result<Vec<JobView>, CommandError> {
-        let jobs = self.store_retry(|store| store.jobs())?;
+        let jobs = self.store_read_retry(|store| store.jobs())?;
         Ok(jobs.iter().map(job_view).collect())
     }
 
     /// Every triage row in insertion order, for a page reload.
     pub fn list_triage_items(&self) -> Result<Vec<TriageView>, CommandError> {
-        let items = self.store_retry(|store| store.triage_items())?;
+        let items = self.store_read_retry(|store| store.triage_items())?;
         Ok(items.iter().map(triage_view).collect())
     }
 
@@ -703,7 +722,7 @@ impl BridgeService {
     /// `HistoryRow` exposes no row ID for a cursor. Ticket 42 adds the
     /// store page query. The limit clamps to 1 to 500 rows.
     pub fn list_history(&self, limit: i64, offset: i64) -> Result<HistoryPageView, CommandError> {
-        let rows = self.store_retry(|store| store.history())?;
+        let rows = self.store_read_retry(|store| store.history())?;
         let total = i64::try_from(rows.len()).unwrap_or(i64::MAX);
         let take = usize::try_from(limit.clamp(1, 500)).unwrap_or(500);
         let skip = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);

@@ -1079,6 +1079,8 @@ fn finish_and_sweep_temp(
 }
 
 /// Ends a job failed in one transaction and builds its outcome.
+/// `restore_attempted` records whether a restore attempt ran before
+/// the failure. A decode failure before the attempt reads false.
 ///
 /// A refused write stops the batch instead. No failed outcome or final
 /// event exists then, because the store holds neither. One refusal
@@ -1086,12 +1088,14 @@ fn finish_and_sweep_temp(
 /// because a cancel claim ended the queued job and emitted its event.
 /// The loop then returns the cancelled outcome for the count and emits
 /// nothing more, as in `finish_cancelled`.
+#[allow(clippy::too_many_arguments)]
 fn finish_failed(
     store: &Store,
     spec: &JobSpec,
     hash: Option<String>,
     settings: Option<String>,
     reason: String,
+    restore_attempted: bool,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
@@ -1101,7 +1105,7 @@ fn finish_failed(
         settings,
         None,
         HistoryResult::Failed,
-        Some(spec.restore_enabled),
+        Some(spec.restore_enabled && restore_attempted),
         None,
     );
     match finish_and_sweep_temp(store, spec.job_id, |keep| {
@@ -1175,6 +1179,8 @@ fn finish_cancelled(
 }
 
 /// Ends a job skipped in one transaction, with its reason on the outcome.
+/// `restore_attempted` records whether a restore attempt ran before
+/// the skip. A skip before the decode reads false.
 ///
 /// A refused write stops the batch instead. One refusal stands down
 /// quietly on a claimed cancel, as in `finish_cancelled`: the
@@ -1184,6 +1190,7 @@ fn finish_skipped(
     spec: &JobSpec,
     hash: String,
     reason: String,
+    restore_attempted: bool,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
@@ -1193,7 +1200,7 @@ fn finish_skipped(
         None,
         None,
         HistoryResult::Skipped,
-        Some(spec.restore_enabled),
+        Some(spec.restore_enabled && restore_attempted),
         None,
     );
     match finish_and_sweep_temp(store, spec.job_id, |keep| {
@@ -1290,6 +1297,7 @@ fn run_one_job_inner(
             None,
             None,
             "the job has no recorded output path. Start the batch again.".to_string(),
+            false,
             events,
             &base,
         );
@@ -1308,6 +1316,7 @@ fn run_one_job_inner(
                  The job stops here instead of writing the wrong data into it.",
                 output.display()
             ),
+            false,
             events,
             &base,
         );
@@ -1329,7 +1338,7 @@ fn run_one_job_inner(
             return finish_cancelled(store, spec, events, &base);
         }
         return match hash_file(&spec.input_path, &job_token) {
-            Ok(hash) => finish_skipped(store, spec, hash, reason, events, &base),
+            Ok(hash) => finish_skipped(store, spec, hash, reason, false, events, &base),
             Err(error) if error.kind() == DecodeErrorKind::Cancelled => {
                 finish_cancelled(store, spec, events, &base)
             }
@@ -1339,6 +1348,7 @@ fn run_one_job_inner(
                 None,
                 None,
                 format!("read the input for its hash: {error}"),
+                false,
                 events,
                 &base,
             ),
@@ -1361,6 +1371,7 @@ fn run_one_job_inner(
                 hash,
                 None,
                 decode_error.to_string(),
+                false,
                 events,
                 &base,
             );
@@ -1400,6 +1411,7 @@ fn run_one_job_inner(
                 Some(hash),
                 None,
                 format!("read the tags: {error}"),
+                false,
                 events,
                 &base,
             );
@@ -1616,6 +1628,7 @@ fn run_restored(
                     Some(hash),
                     budget_line,
                     error.to_string(),
+                    true,
                     events,
                     &failed_base,
                 );
@@ -1698,6 +1711,7 @@ fn run_restored(
                 Some(hash),
                 budget_line,
                 error.to_string(),
+                true,
                 events,
                 &encode_base,
             );
@@ -1710,6 +1724,7 @@ fn run_restored(
             spec,
             hash,
             "exists already".to_string(),
+            true,
             events,
             &encode_base,
         ),
@@ -2662,6 +2677,7 @@ mod tests {
             &spec1,
             "abc123".to_string(),
             "exists already".to_string(),
+            false,
             &mut events,
             &base,
         );
@@ -2686,6 +2702,7 @@ mod tests {
             Some("abc123".to_string()),
             None,
             "decode broke".to_string(),
+            false,
             &mut events,
             &base,
         );

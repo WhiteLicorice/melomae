@@ -237,6 +237,19 @@ impl CommandError {
         }
     }
 
+    /// A store failure on a command that only reads. The code and
+    /// the detail stay as in [`CommandError::from_store`]. A generic
+    /// store failure reads as a failed read, not a failed save.
+    pub fn from_store_read(error: StoreError) -> Self {
+        let mut mapped = Self::from_store(error);
+        if mapped.code == ErrorCode::StoreError {
+            mapped.message =
+                "Melomae could not read its database. Close other copies of Melomae and try again."
+                    .to_string();
+        }
+        mapped
+    }
+
     /// A pipeline failure with the same code split as the core error.
     pub fn from_pipeline(error: PipelineError) -> Self {
         match error {

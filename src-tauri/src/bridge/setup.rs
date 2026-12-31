@@ -321,7 +321,7 @@ impl super::BridgeService {
 
     /// Read the stored setup state.
     pub fn get_setup(&self) -> Result<SetupView, CommandError> {
-        let (steps_raw, benchmark_raw) = self.store_retry(|store| {
+        let (steps_raw, benchmark_raw) = self.store_read_retry(|store| {
             Ok((
                 store.setting(SETTING_SETUP_STEPS)?,
                 store.setting(SETTING_SETUP_BENCHMARK)?,

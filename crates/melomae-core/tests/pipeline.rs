@@ -551,6 +551,12 @@ fn pipeline_skips_an_existing_output_before_decode() {
         Some(expected_hash.as_str())
     );
     assert_eq!(
+        history[0].restore_ran,
+        Some(false),
+        "the skip lands before any restore attempt"
+    );
+    assert_eq!(history[0].device, None);
+    assert_eq!(
         store.job(outcome.job_id).expect("read the job").state,
         JobState::Done
     );
@@ -830,6 +836,12 @@ fn pipeline_failure_isolation_truncated_input_fails_with_its_hash_and_batch_goes
         .find(|row| row.result == HistoryResult::Failed)
         .expect("a failed row");
     assert_eq!(bad_row.input_sha256.as_deref(), Some(bad_hash.as_str()));
+    assert_eq!(
+        bad_row.restore_ran,
+        Some(false),
+        "the decode failed before any restore attempt"
+    );
+    assert_eq!(bad_row.device, None);
 }
 
 #[test]
@@ -2736,6 +2748,17 @@ fn pipeline_encode_failure_keeps_device_and_fallback_facts() {
             .is_some_and(|text| text.contains("VRAM full")),
         "the fallback reason survives the encode failure: {outcome:?}"
     );
+    let history = store.history().expect("read the history");
+    let failed_row = history
+        .iter()
+        .find(|row| row.result == HistoryResult::Failed)
+        .expect("a failed row");
+    assert_eq!(
+        failed_row.restore_ran,
+        Some(true),
+        "the restore attempt ran before the encode failed"
+    );
+    assert_eq!(failed_row.device, None, "a failed row has no device");
 }
 
 #[test]
