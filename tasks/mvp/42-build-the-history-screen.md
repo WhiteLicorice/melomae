@@ -6,8 +6,8 @@
 **SRS:** §8, §10
 **Stack:** §A
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31
+**Outcome:** Lane CC added the store page query and the history commands on 2026-12-31. `Store::history_page` reads newest-first pages by cursor. The name filter runs in the query. It ignores upper and lower case, also for `Ä`, `%`, and `_`. The cursor stays stable when a new row arrives between two pages. `Store::history` keeps serving the tests. The commands `list_history_page` and `get_history_detail` carry the date, the file name, the verdict, the output format, the device, the result, both paths, the input hash, the settings, and the provenance value. Each row says whether a compare is possible. The check reads file existence only. The screen stays open for the page lane.
 
 ## Goal
 
@@ -53,7 +53,7 @@ Run the tests. They fail because the screen does not exist.
 
 - [ ] After one restore in the built app, the History screen shows its row.
 - [ ] The Compare action opens the player for that row.
-- [ ] The new tests failed first for the expected reason.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
