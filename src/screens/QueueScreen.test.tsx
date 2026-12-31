@@ -560,6 +560,63 @@ describe("QueueScreen", () => {
     await waitFor(() => expect(retrySpy).toHaveBeenCalledWith(8));
   });
 
+  it("shows Copy failed briefly in row and active card copy buttons when clipboard rejects (F22)", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error("clipboard denied");
+    });
+    Object.assign(navigator, { clipboard: { writeText } });
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 33, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 30, inputPath: "D:\\Music\\active.mp3", state: "restoring" }),
+        makeJob({
+          id: 31,
+          inputPath: "D:\\Music\\broken.mp3",
+          state: "failed",
+          error: "decode error: bad frame",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(30, 33, 1, "restoring", {
+          message: "CUDA out of memory. Falling back to the CPU.",
+        }),
+      );
+    });
+
+    const activeCard = await screen.findByRole("article", { name: "active.mp3" });
+    fireEvent.click(await within(activeCard).findByRole("button", { name: "Details" }));
+    fireEvent.click(within(activeCard).getByRole("button", { name: "Copy" }));
+    expect(await within(activeCard).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+
+    const failedRow = screen.getByRole("article", { name: "broken.mp3" });
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Details" }));
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Copy" }));
+    expect(await within(failedRow).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+
+    writeText.mockResolvedValueOnce(undefined);
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Copy failed" }));
+    expect(await within(failedRow).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    await waitFor(
+      () => {
+        expect(within(activeCard).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+        expect(within(failedRow).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+      },
+      { timeout: 2500 },
+    );
+  });
+
   it("detects a stalled event stream after 3 minutes and reconnects", async () => {
     vi.useFakeTimers();
     const attachSpy = vi.fn(async () => 11);

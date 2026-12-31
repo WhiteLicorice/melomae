@@ -3,6 +3,7 @@ import { useState, type KeyboardEvent } from "react";
 import { HelpTip } from "../../components/HelpTip";
 import { StatusChip } from "../../components/StatusChip";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
+import { useCopyFeedback } from "./useCopyFeedback";
 
 interface LocationErrorView {
   message: string;
@@ -35,21 +36,11 @@ export function QueueJobRow({
   locationError,
 }: QueueJobRowProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { label: copyLabel, copy } = useCopyFeedback();
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
   const technicalDetail = item.errorDetail ?? locationError?.detail ?? fallbackDetail;
   const detailsId = `queue-details-${item.id}`;
-
-  const handleCopy = () => {
-    if (!technicalDetail || !navigator.clipboard?.writeText) {
-      return;
-    }
-    void navigator.clipboard.writeText(technicalDetail).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
-  };
 
   const isFailed = item.bucket === "failed";
   const isWaiting = item.bucket === "waiting";
@@ -196,8 +187,8 @@ export function QueueJobRow({
         <div id={detailsId} className="queue-row-details" role="region" aria-label="Technical details">
           <pre className="detail-pre mono">{technicalDetail}</pre>
           <div>
-            <button type="button" className="btn" onClick={handleCopy}>
-              {copied ? "Copied" : "Copy"}
+            <button type="button" className="btn" onClick={() => copy(technicalDetail)}>
+              {copyLabel}
             </button>
           </div>
         </div>
