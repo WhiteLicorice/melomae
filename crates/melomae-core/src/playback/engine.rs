@@ -48,6 +48,15 @@ pub(crate) const CONTROL_MATCHING: u32 = 2;
 pub(crate) const CONTROL_PLAYING: u32 = 4;
 
 /// State shared between the control side and the render side. Loads store atomics only.
+///
+/// Publish order for one control request: the seek position bits first, then the seek
+/// generation, then the request generation last (an AcqRel bump). A control word change
+/// (version, matching, playing) stores through `fetch_update` and bumps the request
+/// generation the same way. Read order in `sync_requests`: the request generation first
+/// (Acquire), then the control word, then the seek generation, then the seek position.
+/// A render core that sees a new request generation therefore also sees every store that
+/// request published before it. The block end guards below read the request generation
+/// again before they store, so a press that lands mid-block always wins.
 pub(crate) struct Shared {
     pub(crate) version_a: Arc<Vec<Vec<f32>>>,
     pub(crate) version_b: Arc<Vec<Vec<f32>>>,
@@ -107,6 +116,27 @@ impl Shared {
     /// Store the matching switch and wake the render side.
     pub(crate) fn apply_matching(&self, on: bool) {
         self.set_control_bit(CONTROL_MATCHING, on);
+    }
+
+    /// Clear the playing bit only while the request generation still equals `gen`.
+    ///
+    /// The render side calls this at a natural end. A press that landed since `gen` aborts
+    /// the clear inside the update, so the press keeps its playing bit.
+    pub(crate) fn clear_playing_if_gen(&self, gen: u64) -> bool {
+        let cleared = self
+            .control
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+                if self.request_gen.load(Ordering::Relaxed) == gen {
+                    Some(word & !CONTROL_PLAYING)
+                } else {
+                    None
+                }
+            })
+            .is_ok();
+        if cleared {
+            self.bump_request();
+        }
+        cleared
     }
 
     /// Publish one control request to the render side.
@@ -284,6 +314,7 @@ impl EngineCore {
         if frames == 0 {
             return;
         }
+        let gen_at_start = self.shared.request_gen.load(Ordering::Acquire);
         self.sync_requests();
         let length = self.shared.length_frames as f64;
         let mut ended_now = false;
@@ -334,7 +365,10 @@ impl EngineCore {
                 Some(fade) => fade.to.pos >= length,
                 None => self.pos >= length,
             };
-            if at_end && !self.ended_local {
+            if at_end
+                && !self.ended_local
+                && self.shared.request_gen.load(Ordering::Acquire) == gen_at_start
+            {
                 self.ended_local = true;
                 ended_now = true;
                 self.shared.ended.store(true, Ordering::Relaxed);
@@ -347,18 +381,23 @@ impl EngineCore {
                 }
             }
         }
-        if ended_now {
+        // A request that landed after the block started wins over both stores here. The
+        // next block applies it. Without this guard a Play press at the end moment would
+        // lose its playing bit and its seek to zero to this block end.
+        let request_landed = self.shared.request_gen.load(Ordering::Acquire) != gen_at_start;
+        if ended_now && !request_landed && self.shared.clear_playing_if_gen(gen_at_start) {
             self.playing_cached = false;
-            self.shared.set_control_bit(CONTROL_PLAYING, false);
         }
-        let audible = match &self.fade {
-            Some(fade) => fade.to.pos,
-            None => self.pos,
-        };
-        let position = audible.floor().clamp(0.0, length) as u64;
-        self.shared
-            .position_frames
-            .store(position, Ordering::Relaxed);
+        if !request_landed {
+            let audible = match &self.fade {
+                Some(fade) => fade.to.pos,
+                None => self.pos,
+            };
+            let position = audible.floor().clamp(0.0, length) as u64;
+            self.shared
+                .position_frames
+                .store(position, Ordering::Relaxed);
+        }
     }
 
     /// The blend that sounds right now: the live fade mix, or the settled source.
@@ -411,6 +450,7 @@ impl EngineCore {
         };
         if target.pos < length {
             self.ended_local = false;
+            self.shared.ended.store(false, Ordering::Relaxed);
         }
         let silent = self.envelope == 0.0 && !self.playing_cached;
         if silent {
