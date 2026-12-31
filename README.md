@@ -45,7 +45,7 @@ pnpm install
 4. Frontend typecheck, lint, Vitest, and build
 5. `cargo fmt --check`
 6. `cargo clippy --workspace -- -D warnings`
-7. `cargo test --workspace`
+7. `cargo test --workspace --no-fail-fast`
 8. `python tools/generate_notices.py --check`
 9. `python tools/cargo_deny.py check licenses`
 10. `uv run --project tools pytest`
