@@ -930,9 +930,6 @@ export function HistoryScreenView({
                       const formatLabel = formatOutputFormat(row.outputFormat);
                       const deviceLabel = formatDevice(row.device);
                       const resultMeta = historyResultMeta(row);
-                      const reasonId = !row.comparePossible
-                        ? `history-compare-reason-${row.id}`
-                        : undefined;
 
                       return (
                         <div
@@ -979,10 +976,24 @@ export function HistoryScreenView({
                               <EmptyCell label="No verdict" />
                             )}
                           </div>
-                          <div role="gridcell" className="history-cell history-cell-format">
+                          <div
+                            role="gridcell"
+                            className={
+                              formatLabel
+                                ? "history-cell history-cell-format"
+                                : "history-cell history-cell-format history-cell-empty"
+                            }
+                          >
                             {formatLabel ?? <EmptyCell label="No format" />}
                           </div>
-                          <div role="gridcell" className="history-cell history-cell-device">
+                          <div
+                            role="gridcell"
+                            className={
+                              deviceLabel
+                                ? "history-cell history-cell-device"
+                                : "history-cell history-cell-device history-cell-empty"
+                            }
+                          >
                             {deviceLabel ?? <EmptyCell label="No device" />}
                           </div>
                           <div role="gridcell" className="history-cell history-cell-result">
@@ -994,35 +1005,28 @@ export function HistoryScreenView({
                             </span>
                           </div>
                           <div role="gridcell" className="history-cell history-cell-compare">
-                            <button
-                              type="button"
-                              data-compare-btn="true"
-                              tabIndex={-1}
-                              className="btn history-compare-btn"
-                              aria-label={`Compare ${row.fileName}`}
-                              aria-disabled={row.comparePossible ? undefined : "true"}
-                              aria-describedby={reasonId}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                if (!row.comparePossible) {
-                                  return;
-                                }
-                                onOpenCompare(
-                                  { kind: "history", history_id: row.id },
-                                  "history",
-                                );
-                              }}
-                            >
-                              Compare
-                            </button>
-                            {!row.comparePossible ? (
-                              <span
-                                id={reasonId}
-                                className="history-compare-reason"
+                            {row.comparePossible ? (
+                              <button
+                                type="button"
+                                data-compare-btn="true"
+                                tabIndex={-1}
+                                className="btn history-compare-btn"
+                                aria-label={`Compare ${row.fileName}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  onOpenCompare(
+                                    { kind: "history", history_id: row.id },
+                                    "history",
+                                  );
+                                }}
                               >
+                                Compare
+                              </button>
+                            ) : (
+                              <span className="history-compare-reason">
                                 {compareReasonShort(row.compareReason)}
                               </span>
-                            ) : null}
+                            )}
                           </div>
                         </div>
                       );

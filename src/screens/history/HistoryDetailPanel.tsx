@@ -7,7 +7,6 @@ import { VERDICT_META } from "../restore/triageModel";
 import { BatchResultShape, VerdictShape } from "../restore/VerdictShape";
 import {
   compareReasonMessage,
-  compareReasonShort,
   formatDevice,
   formatOutputFormat,
   formatRecordedAt,
@@ -166,10 +165,22 @@ export function HistoryDetailPanel({
           <div className="history-detail-item">
             <dt className="label-text">Compare</dt>
             <dd className="body-text history-detail-compare-blocked">
-              <span className="history-compare-reason-chip">
-                {compareReasonShort(row.compareReason)}
-              </span>
-              <span className="muted-text">
+              <button
+                type="button"
+                className="btn history-compare-btn"
+                aria-label={`Compare ${row.fileName}`}
+                aria-disabled="true"
+                aria-describedby={`history-detail-compare-reason-${row.id}`}
+                onClick={(event) => {
+                  event.preventDefault();
+                }}
+              >
+                Compare
+              </button>
+              <span
+                id={`history-detail-compare-reason-${row.id}`}
+                className="muted-text"
+              >
                 {compareReasonMessage(row.compareReason)}
               </span>
             </dd>

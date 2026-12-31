@@ -268,6 +268,16 @@ describe("HistoryScreen", () => {
 
     expect(renderedRows[3]).toHaveTextContent("Already full bandwidth");
     expect(renderedRows[3]).toHaveTextContent("Skipped");
+    // Empty format/device cells carry history-cell-empty so compact mode hides "-" visually while keeping sr-only text.
+    expect(renderedRows[3].querySelector(".history-cell-format")).toHaveClass("history-cell-empty");
+    expect(renderedRows[3].querySelector(".history-cell-device")).toHaveClass("history-cell-empty");
+    expect(within(renderedRows[3]).getByText("No format")).toBeInTheDocument();
+    expect(within(renderedRows[3]).getByText("No device")).toBeInTheDocument();
+    expect(renderedRows[0].querySelector(".history-cell-format")).not.toHaveClass("history-cell-empty");
+    expect(renderedRows[0].querySelector(".history-cell-device")).not.toHaveClass("history-cell-empty");
+    // Unavailable compare rows show plain reason text and no button in the list.
+    expect(within(renderedRows[3]).queryByRole("button", { name: /Compare/i })).not.toBeInTheDocument();
+    expect(within(renderedRows[3]).getByText("Not restored")).toBeInTheDocument();
 
     expect(renderedRows[4]).toHaveTextContent("Can't read");
     expect(renderedRows[4]).toHaveTextContent("Failed");
@@ -548,17 +558,38 @@ describe("HistoryScreen", () => {
       "history",
     );
 
-    // Disabled Compare button stays reachable and shows its reason.
-    const compareMissing = screen.getByRole("button", {
+    // Unavailable compare row shows plain reason in the list with no disabled button.
+    const missingRow = (await screen.findByText("missing-src.mp3")).closest(
+      "[role='row']",
+    ) as HTMLElement;
+    expect(
+      within(missingRow).queryByRole("button", { name: "Compare missing-src.mp3" }),
+    ).not.toBeInTheDocument();
+    expect(within(missingRow).getByText("Source missing")).toBeInTheDocument();
+
+    // Details panel keeps the disabled Compare button linked to the full reason.
+    fireEvent.click(missingRow);
+    const missingPanel = await screen.findByRole("region", {
+      name: "Details for missing-src.mp3",
+    });
+    const compareMissing = within(missingPanel).getByRole("button", {
       name: "Compare missing-src.mp3",
     });
     expect(compareMissing).toHaveAttribute("aria-disabled", "true");
     expect(compareMissing).not.toBeDisabled();
     const describedId = compareMissing.getAttribute("aria-describedby");
     expect(describedId).toBeTruthy();
-    expect(document.getElementById(describedId!)).toHaveTextContent("Source missing");
+    expect(document.getElementById(describedId!)).toHaveTextContent(
+      "The source file of that restore is gone. Melomae cannot play a compare without it.",
+    );
     fireEvent.click(compareMissing);
     expect(onOpenCompare).toHaveBeenCalledTimes(1);
+
+    // Re-open good-song details before simulating navigation away to Compare and returning.
+    fireEvent.click(goodRow);
+    expect(
+      await screen.findByRole("region", { name: "Details for good-song.mp3" }),
+    ).toBeInTheDocument();
 
     // Simulate navigating away to Compare and returning.
     unmount();
