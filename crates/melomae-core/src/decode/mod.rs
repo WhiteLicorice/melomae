@@ -322,8 +322,10 @@ fn native_frame_limit(max_target_frames: Option<u64>, sample_rate: u32) -> Optio
 /// Grow one capped plane toward the next packet in large steps.
 ///
 /// One step is one sixteenth of the native frame limit, never less than the packet and
-/// never past the limit. A plane therefore copies at most 16 times in one capped decode,
-/// instead of once for every packet. Callers compare the length plus the packet with the
+/// never past the limit. A plane therefore copies about 16 times in one capped decode of
+/// a song, instead of once for every packet. The count reaches 31 only when the limit is
+/// below 32 packets. The limit counts decoded frames before any trim, because the plane
+/// holds those frames too. Callers compare the length plus the packet with the
 /// limit before this reserve, so the packet always fits under the clamp and the append
 /// never grows by doubling. The decode still shrinks the plane at the end, so retained
 /// capacity past the decoded length leaves with the shrink.
