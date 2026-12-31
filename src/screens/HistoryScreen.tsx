@@ -164,6 +164,7 @@ export function HistoryScreenView({
   const detailGenRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const headRefreshingRef = useRef(false);
+  const firstPageInFlightRef = useRef(false);
   const endJumpGenRef = useRef(0);
   const endJumpActiveRef = useRef(false);
   const [pendingEndFocus, setPendingEndFocus] = useState(false);
@@ -304,6 +305,7 @@ export function HistoryScreenView({
   const fetchFirstPage = useCallback(
     async (filterValue: string | null) => {
       const gen = ++filterGenRef.current;
+      firstPageInFlightRef.current = true;
       endJumpGenRef.current += 1;
       endJumpActiveRef.current = false;
       setPendingEndFocus(false);
@@ -338,6 +340,7 @@ export function HistoryScreenView({
           setUnfilteredTotal(unfilteredPage.total);
         }
         setLoaded(true);
+        loadedRef.current = true;
         setLoadingInitial(false);
         setInitialError(null);
         setFocusedId((prev) => {
@@ -362,6 +365,13 @@ export function HistoryScreenView({
         setInitialError(
           toCommandError(caught, "Melomae could not read history. Try again."),
         );
+      } finally {
+        if (aliveRef.current && gen === filterGenRef.current) {
+          firstPageInFlightRef.current = false;
+          if (pendingSignalRef.current !== lastHandledSignalRef.current) {
+            startHeadRefreshRef.current();
+          }
+        }
       }
     },
     [listHistoryPage],
@@ -370,6 +380,7 @@ export function HistoryScreenView({
   const restoreFromStorage = useCallback(
     async (stored: HistoryStoredSnapshot) => {
       const gen = ++filterGenRef.current;
+      firstPageInFlightRef.current = true;
       const filterValue =
         stored.filterText.length > 0 ? stored.filterText : null;
       const targetCount = Math.max(stored.loadedCount, HISTORY_PAGE_SIZE);
@@ -422,6 +433,7 @@ export function HistoryScreenView({
           setUnfilteredTotal(lastUnfiltered);
         }
         setLoaded(true);
+        loadedRef.current = true;
         setLoadingInitial(false);
         setInitialError(null);
         setFocusedId((prev) => {
@@ -444,6 +456,13 @@ export function HistoryScreenView({
         setInitialError(
           toCommandError(caught, "Melomae could not read history. Try again."),
         );
+      } finally {
+        if (aliveRef.current && gen === filterGenRef.current) {
+          firstPageInFlightRef.current = false;
+          if (pendingSignalRef.current !== lastHandledSignalRef.current) {
+            startHeadRefreshRef.current();
+          }
+        }
       }
     },
     [listHistoryPage],
@@ -528,7 +547,11 @@ export function HistoryScreenView({
   }, [listHistoryPage]);
 
   const refreshHead = useCallback(async () => {
-    if (headRefreshingRef.current || !loadedRef.current) {
+    if (
+      headRefreshingRef.current ||
+      !loadedRef.current ||
+      firstPageInFlightRef.current
+    ) {
       return;
     }
     const gen = filterGenRef.current;
@@ -865,13 +888,24 @@ export function HistoryScreenView({
       return;
     }
     const targetHistoryId = pendingCompareOpener.source.history_id;
-    const listIdx = rows.findIndex((r) => r.id === targetHistoryId);
     const clearMissingTimer = () => {
       if (openerMissingTimerRef.current !== null) {
         window.clearTimeout(openerMissingTimerRef.current);
         openerMissingTimerRef.current = null;
       }
     };
+    if (isOverlayViewport && openDetailId !== null) {
+      const detailHeading = detailHeadingRef.current;
+      if (detailHeading) {
+        clearMissingTimer();
+        lastScrolledOpenerKeyRef.current = null;
+        detailHeading.focus();
+        setFocusedId(targetHistoryId);
+        onConsumeCompareOpener?.();
+        return;
+      }
+    }
+    const listIdx = rows.findIndex((r) => r.id === targetHistoryId);
     const focusTarget = () => {
       const btn = document.querySelector<HTMLElement>(
         `[data-compare-source="history:${targetHistoryId}"]`,
@@ -930,6 +964,8 @@ export function HistoryScreenView({
     virtualRows,
     virtualizer,
     onConsumeCompareOpener,
+    isOverlayViewport,
+    openDetailId,
   ]);
 
   // Prefetch next cursor page before reaching the end.

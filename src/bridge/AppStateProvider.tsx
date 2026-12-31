@@ -400,6 +400,7 @@ export function AppStateProvider({
   const compareChannelRef = useRef<Channel<CompareEvent> | null>(null);
   const compareSessionMayBeOpenRef = useRef(false);
   const comparePendingCloseRef = useRef<Promise<void> | null>(null);
+  const compareOpenInFlightRef = useRef<Promise<void> | null>(null);
   const compareQueuedOpenIdRef = useRef(0);
   const compareLastRevisionRef = useRef(-1);
   const compareMetaRetryDoneRef = useRef(false);
@@ -756,13 +757,28 @@ export function AppStateProvider({
   }, []);
 
   const enqueueCloseCompare = useCallback((): Promise<void> => {
-    compareSessionMayBeOpenRef.current = false;
     const prev = comparePendingCloseRef.current;
-    const startClose = () =>
-      commands.closeCompare().then(
-        () => undefined,
-        () => undefined,
-      );
+    const startClose = async () => {
+      // Wait for any openCompare call to settle before sending the close.
+      // close_compare passes while the state is empty, so a close sent before
+      // the open installs its session lets the late open stay open.
+      const inFlightOpen = compareOpenInFlightRef.current;
+      if (inFlightOpen) {
+        await inFlightOpen;
+      }
+      if (!compareSessionMayBeOpenRef.current) {
+        return;
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await commands.closeCompare();
+          compareSessionMayBeOpenRef.current = false;
+          return;
+        } catch {
+          // A failed close must not block the chain or hide a session.
+        }
+      }
+    };
     const next = (prev ? prev.then(startClose) : startClose()).finally(() => {
       if (comparePendingCloseRef.current === next) {
         comparePendingCloseRef.current = null;
@@ -867,15 +883,36 @@ export function AppStateProvider({
           handleCompareEvent(token, event);
         });
         compareChannelRef.current = channel;
+        const priorSessionMayBeOpen = compareSessionMayBeOpenRef.current;
         compareSessionMayBeOpenRef.current = true;
 
         try {
-          await commands.openCompare(source, channel);
+          const openAttempt = commands.openCompare(source, channel);
+          const openSettled = openAttempt.then(
+            () => undefined,
+            () => undefined,
+          );
+          compareOpenInFlightRef.current = openSettled;
+          try {
+            await openAttempt;
+          } finally {
+            if (compareOpenInFlightRef.current === openSettled) {
+              compareOpenInFlightRef.current = null;
+            }
+          }
         } catch (caught: unknown) {
-          if (!aliveRef.current || compareTokenRef.current !== token) {
+          // A failed open installs no session. If the user already left or
+          // opened another song, keep the idle state and let no close run.
+          if (!priorSessionMayBeOpen) {
+            compareSessionMayBeOpenRef.current = false;
+          }
+          if (
+            !aliveRef.current ||
+            compareTokenRef.current !== token ||
+            compareQueuedOpenIdRef.current !== openId
+          ) {
             return;
           }
-          compareSessionMayBeOpenRef.current = false;
           detachCompareChannel();
           setCompare((prev) => ({
             ...prev,
@@ -888,6 +925,22 @@ export function AppStateProvider({
               "Melomae could not open this compare. Try again.",
             ),
           }));
+          return;
+        }
+
+        if (
+          !aliveRef.current ||
+          compareTokenRef.current !== token ||
+          compareQueuedOpenIdRef.current !== openId
+        ) {
+          // The user left or opened another song while openCompare ran.
+          // Wait for the queued close, or queue one now, so the late session
+          // cannot stay open behind the current screen.
+          if (comparePendingCloseRef.current === null) {
+            await enqueueCloseCompare();
+          } else {
+            await comparePendingCloseRef.current;
+          }
         }
       };
 
@@ -1000,11 +1053,15 @@ export function AppStateProvider({
       handleCompareEvent(token, event);
     });
     compareChannelRef.current = channel;
+    compareSessionMayBeOpenRef.current = true;
 
-    void commands
-      .attachCompare(channel)
+    const attachAttempt = commands.attachCompare(channel);
+    const attachSettled = attachAttempt
       .then((ack) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          if (ack === null) {
+            compareSessionMayBeOpenRef.current = false;
+          }
           return;
         }
         if (ack === null) {
@@ -1045,6 +1102,7 @@ export function AppStateProvider({
       })
       .catch((caught: unknown) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          compareSessionMayBeOpenRef.current = false;
           return;
         }
         compareSessionMayBeOpenRef.current = false;
@@ -1065,6 +1123,12 @@ export function AppStateProvider({
           ),
         }));
       });
+    compareOpenInFlightRef.current = attachSettled;
+    void attachSettled.finally(() => {
+      if (compareOpenInFlightRef.current === attachSettled) {
+        compareOpenInFlightRef.current = null;
+      }
+    });
   }, [detachCompareChannel, fetchCompareMeta, handleCompareEvent]);
 
   useEffect(() => {
@@ -1145,6 +1209,9 @@ export function AppStateProvider({
 
   const comparePlay = useCallback(
     async () => {
+      if (compareBlindEndingRef.current) {
+        return;
+      }
       await runCompareCommand(
         () => commands.comparePlay(),
         "Could not start playback. Check your sound device and try again.",
