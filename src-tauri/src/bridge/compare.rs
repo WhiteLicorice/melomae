@@ -848,6 +848,31 @@ fn run_load(
     request: LoadRequest,
     cancel: Arc<AtomicBool>,
 ) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_load_inner(shared.clone(), session_id, request, cancel);
+    }));
+    if let Err(panic) = outcome {
+        let mut error = CommandError::new(ErrorCode::WorkerFailed, super::panic_detail(panic));
+        error.message =
+            "Melomae stopped unexpectedly while loading the compare. Open the compare again."
+                .to_string();
+        let sink = shared.resolve_sink(session_id);
+        shared.clear_pending(session_id);
+        clear_slot(&shared, session_id);
+        if shared.is_current(session_id) {
+            if let Some(sink) = sink {
+                let _ = sink.send(CompareEvent::Failed { session_id, error });
+            }
+        }
+    }
+}
+
+fn run_load_inner(
+    shared: Arc<CompareShared>,
+    session_id: i64,
+    request: LoadRequest,
+    cancel: Arc<AtomicBool>,
+) {
     let stage_shared = shared.clone();
     let on_stage = move |stage: LoadStage| {
         if stage_shared.is_current(session_id) {
@@ -2175,6 +2200,54 @@ mod tests {
             "the finished session must not arrive on the old channel"
         );
         service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_a_panic_in_the_load_thread_sends_one_failed_event() {
+        let work = TestWorkspace::new("load-panic");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        service.set_compare_load_seam(Some(Arc::new(
+            move |_request: &LoadRequest, _cancel: &AtomicBool, _on_stage: &dyn Fn(LoadStage)| {
+                panic!("fake load panic for compare")
+            },
+        )));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("the load starts");
+        let start = Instant::now();
+        let mut failed = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            for event in sink.events() {
+                if let CompareEvent::Failed { session_id, error } = event {
+                    if session_id == ack.session_id {
+                        failed = Some(error);
+                    }
+                }
+            }
+            if failed.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let failed = failed.expect("one failed event arrives");
+        assert_eq!(failed.code, ErrorCode::WorkerFailed);
+        assert!(
+            failed.detail.contains("fake load panic for compare"),
+            "detail: {}",
+            failed.detail
+        );
+        assert!(service.get_compare_state().is_none());
+        let failed_count = sink
+            .events()
+            .iter()
+            .filter(|event| matches!(event, CompareEvent::Failed { .. }))
+            .count();
+        assert_eq!(failed_count, 1, "events: {:?}", sink.events());
     }
 
     #[test]
