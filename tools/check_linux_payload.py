@@ -133,6 +133,18 @@ FORBIDDEN_PATHS = (
     "C:\\Users\\",
 )
 
+# The AppImage bundler rewrites one resource library. It adds a
+# RUNPATH of $ORIGIN to libonnxruntime_providers_shared.so with
+# patchelf. The file grows and its hash changes. The needed
+# libraries stay the same. The .deb copy keeps the source bytes.
+# This pin holds the AppImage form of that one file. A bundler
+# change breaks the pin on purpose, so a release run sees it.
+APPIMAGE_PINNED_HASHES = {
+    "libonnxruntime_providers_shared.so": (
+        "4e9d0b9ec67af2c6bbe629ae3aef35d20581ca99225d342f6afa21e07113df5a"
+    ),
+}
+
 # The .deb package or one of the packages that provides each shared
 # library. The first entry is the Ubuntu 22.04 name. A later entry
 # is a name from a newer Ubuntu line.
@@ -325,6 +337,7 @@ def payload_findings(
     control: Path | None = None,
     check_source_hashes: bool = True,
     extra_forbidden: tuple[str, ...] = (),
+    pinned_hashes: dict[str, str] | None = None,
 ) -> list[str]:
     """Every finding for one extracted package payload folder."""
     if not payload.is_dir():
@@ -348,7 +361,14 @@ def payload_findings(
                 findings.append(
                     f"{relative}: hash {digest} differs from the pin {MODEL_SHA256}"
                 )
-            if check_source_hashes and source_root is not None:
+            pinned = (pinned_hashes or {}).get(relative)
+            if pinned is not None:
+                if digest != pinned:
+                    findings.append(
+                        f"{relative}: hash {digest} differs from the"
+                        f" pinned hash {pinned}"
+                    )
+            elif check_source_hashes and source_root is not None:
                 source_file = source_root / SOURCE_FILES[relative]
                 if not source_file.is_file():
                     findings.append(f"{source_file}: source file does not exist")
@@ -457,6 +477,7 @@ def package_findings(
             appimage_payload,
             source_root=source_root,
             extra_forbidden=extra_forbidden,
+            pinned_hashes=APPIMAGE_PINNED_HASHES,
         ):
             findings.append(f"appimage: {finding}")
     if deb_payload is not None:

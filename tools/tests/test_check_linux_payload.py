@@ -241,6 +241,24 @@ def test_resource_hash_differs_from_source_fails(tmp_path: Path):
     assert any("onnxruntime/LICENSE" in item and "hash" in item for item in findings)
 
 
+def test_pinned_hash_replaces_the_source_hash(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    target = payload / "usr" / "lib" / "melomae" / "libonnxruntime_providers_shared.so"
+    body = b"bundler rewritten library\n"
+    target.write_bytes(body)
+    pin = hashlib.sha256(body).hexdigest()
+    findings = checker.payload_findings(
+        payload,
+        source_root=source,
+        control=control,
+        pinned_hashes={"libonnxruntime_providers_shared.so": pin},
+    )
+    assert not any("providers_shared" in item for item in findings)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("providers_shared" in item and "hash" in item for item in findings)
+
+
 def test_nvidia_name_fails(tmp_path: Path):
     checker = load_checker()
     payload, source, control = make_payload(tmp_path, checker)
