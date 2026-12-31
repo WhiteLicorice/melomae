@@ -1195,7 +1195,7 @@ fn insufficient_disk_space_refuses_before_any_request() {
     let mut plan = plan_for(&server.base_url, &archives);
     let cache = TempCache::new("disk-full");
     let free = free_space(cache.path()).expect("the temp volume free space");
-    plan.archives[0].size = free + 1_000_000_000;
+    plan.archives[0].size = free + 4_000_000_000;
     plan.stall_limit = std::time::Duration::from_millis(1500);
     let cancel = AtomicBool::new(false);
     let error = ensure_cuda_libraries_with_plan(
@@ -1216,7 +1216,20 @@ fn insufficient_disk_space_refuses_before_any_request() {
                 needed > named_free,
                 "needed {needed} must exceed free {named_free}"
             );
-            assert!(named_free <= free, "free space only shrinks between reads");
+            // The refusal reads free space again. Another process
+            // can free or take space between the two reads. Other
+            // tests in this file write and delete temp files on
+            // the same volume in parallel. The measured drift
+            // passed 1 GB on a busy machine. The tolerance stays
+            // below the 4 GB margin over the measured value. A
+            // drift inside the tolerance alone cannot flip the
+            // refusal.
+            let drift_tolerance: u64 = 2_000_000_000;
+            assert!(
+                free.abs_diff(named_free) <= drift_tolerance,
+                "named free {named_free} drifts more than {drift_tolerance} \
+                 bytes from the measured {free}"
+            );
         }
         other => panic!("expected OutOfDiskSpace, got {other:?}"),
     }
@@ -1531,9 +1544,16 @@ fn kept_bytes_reduce_the_disk_need() {
     plan.archives.truncate(1);
     plan.stall_limit = std::time::Duration::from_millis(1500);
     let cache = TempCache::new("kept-bytes");
-    seed_partial(cache.path(), "ort.zip", &vec![0u8; 60 * 1024 * 1024]);
+    // The archive size sits 1 MiB over the measured free space.
+    // Kept bytes cover that overshoot by about 512 MiB. Free space
+    // can shrink by up to that margin between the two reads, for
+    // instance when another process writes files, and the result
+    // still must not refuse. Without the kept bytes the size
+    // alone refuses, so the test still fails when kept bytes do
+    // not count toward the need.
+    seed_partial(cache.path(), "ort.zip", &vec![0u8; 512 * 1024 * 1024]);
     let free = free_space(cache.path()).expect("the temp volume free space");
-    plan.archives[0].size = free + 10 * 1024 * 1024;
+    plan.archives[0].size = free + 1024 * 1024;
     let cancel = AtomicBool::new(false);
     let result = ensure_cuda_libraries_with_plan(
         cache.path(),
