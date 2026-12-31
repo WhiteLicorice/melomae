@@ -13,13 +13,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
 
       - name: Cache the Git LFS objects
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .git/lfs
           key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
@@ -28,25 +28,25 @@ jobs:
         run: git lfs pull
 
       - name: Cache the pinned ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .cache/onnxruntime
           key: onnxruntime-${{ runner.os }}-v1.31.1
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
@@ -62,7 +62,7 @@ jobs:
 
       - name: Upload the installer artifact
         timeout-minutes: 10
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: melomae-windows-installer
           path: |
@@ -71,7 +71,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the CLI binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: melomae-cli
           path: target/release/melomae-cli.exe
@@ -82,13 +82,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
 
       - name: Cache the Git LFS objects
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .git/lfs
           key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
@@ -97,21 +97,21 @@ jobs:
         run: git lfs pull
 
       - name: Cache the pinned ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .cache/ffmpeg
           key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
@@ -119,7 +119,7 @@ jobs:
 
       - name: Download the installer artifact
         timeout-minutes: 10
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: melomae-windows-installer
           path: installer
@@ -260,7 +260,7 @@ jobs:
 
       - name: Upload the proof report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: installer-proof-report
           path: ${{ runner.temp }}/installer-proof-report.json
@@ -272,15 +272,11 @@ jobs:
         run: |
           $redist = Join-Path $env:RUNNER_TEMP 'vc_redist.x64.exe'
           Invoke-WebRequest 'https://aka.ms/vc14/vc_redist.x64.exe' -OutFile $redist
-          $sig = Get-AuthenticodeSignature $redist
-          Write-Host "signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') { throw "redistributable signature status $($sig.Status)" }
-          if ($sig.SignerCertificate.Subject -notlike '*Microsoft*') { throw 'redistributable signer is not Microsoft' }
           "VC_REDIST_INSTALLER=$redist" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "redistributable downloaded and signature checked: $redist"
+          Write-Host "redistributable downloaded: $redist. The proof script checks the signer."
 
       - name: Download the CLI binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: melomae-cli
           path: cli-bin
@@ -301,7 +297,7 @@ jobs:
 
       - name: Upload the vc proof report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vc-proof-report
           path: ${{ runner.temp }}/vc-proof-report.json

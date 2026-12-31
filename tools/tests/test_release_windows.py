@@ -85,21 +85,58 @@ GOOD_APPDATA_BLOCK = """  ${If} $DeleteAppDataCheckboxState = 1
 """
 
 
+GOOD_HOOK_LINES = (
+    "  !insertmacro NSIS_HOOK_PREUNINSTALL\n"
+    + GOOD_APPDATA_BLOCK
+    + "  !insertmacro NSIS_HOOK_POSTUNINSTALL\n"
+)
+
+
 def test_appdata_block_shape_check(tmp_path: Path):
     tool = load_tool()
     nsi_dir = tmp_path / "x64"
     nsi_dir.mkdir(parents=True)
     script = nsi_dir / "installer.nsi"
     script.write_text(
-        "Section Uninstall\n" + GOOD_APPDATA_BLOCK + "SectionEnd\n",
+        "Section Uninstall\n" + GOOD_HOOK_LINES + "SectionEnd\n",
         encoding="utf-8",
     )
     assert tool.appdata_block_findings(nsi_dir) == []
     script.write_text(
         "Section Uninstall\n"
-        + GOOD_APPDATA_BLOCK.replace(
+        + GOOD_HOOK_LINES.replace(
             "SetShellVarContext current",
             "SetShellVarContext current\n    DeleteRegValue HKCU \"x\" \"y\"",
+        )
+        + "SectionEnd\n",
+        encoding="utf-8",
+    )
+    assert tool.appdata_block_findings(nsi_dir) != []
+    # PREUNINSTALL absent fails the check.
+    script.write_text(
+        "Section Uninstall\n"
+        + GOOD_HOOK_LINES.replace(
+            "  !insertmacro NSIS_HOOK_PREUNINSTALL\n", ""
+        )
+        + "SectionEnd\n",
+        encoding="utf-8",
+    )
+    assert tool.appdata_block_findings(nsi_dir) != []
+    # PREUNINSTALL moved after the block fails the check.
+    script.write_text(
+        "Section Uninstall\n"
+        + GOOD_APPDATA_BLOCK
+        + "  !insertmacro NSIS_HOOK_PREUNINSTALL\n"
+        + "  !insertmacro NSIS_HOOK_POSTUNINSTALL\n"
+        + "SectionEnd\n",
+        encoding="utf-8",
+    )
+    assert tool.appdata_block_findings(nsi_dir) != []
+    # POSTUNINSTALL absent fails the check.
+    script.write_text(
+        "Section Uninstall\n"
+        + GOOD_HOOK_LINES.replace(
+            "  !insertmacro NSIS_HOOK_POSTUNINSTALL\n", ""
         )
         + "SectionEnd\n",
         encoding="utf-8",
@@ -135,6 +172,37 @@ def test_debug_override_scan_finds_ascii_and_utf16(tmp_path: Path):
     assert len(findings) == 2
     assert "a.exe" in findings[0]
     assert "b.exe" in findings[1]
+
+
+def test_signer_rule_refuses_wrong_subjects():
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        import pytest
+
+        pytest.skip("no node on PATH")
+    script = REPO_ROOT / "tests" / "e2e" / "vc-runtime-proof.mjs"
+
+    def accepted(status: str, subject: str) -> bool:
+        run = subprocess.run(
+            [node, str(script), "--check-signer", status, subject],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run.returncode == 0, run.stderr
+        return run.stdout.strip() == "true"
+
+    good = (
+        "CN=Microsoft Corporation, O=Microsoft Corporation, "
+        "L=Redmond, S=Washington, C=US"
+    )
+    assert accepted("Valid", good)
+    assert not accepted("Valid", "CN=NotMicrosoft Inc")
+    assert not accepted("Valid", "CN=Microsoft Partners Ltd")
+    assert not accepted("NotSigned", good)
 
 
 def test_encoded_rustflags_present_is_an_error():

@@ -25,6 +25,8 @@ Open Settings, Apps, Melomae. Click Uninstall.
 
 The uninstaller removes the program files. It also removes the downloaded GPU runtime and the files of stopped restores. Those files can be gigabytes. Your history and your settings stay. Tick "Delete the application data" in the uninstaller to remove them too. Your songs and your output folders stay in every case.
 
+A file that another program holds open stays. Delete the folder by hand: `%APPDATA%\io.github.whitelicorice.melomae` or `%LOCALAPPDATA%\io.github.whitelicorice.melomae`.
+
 ## Linux
 
 Melomae needs a 64-bit Linux system with glibc 2.35 or newer. The Linux walks ran on Ubuntu 22.04 and on Ubuntu 24.04. The `.deb` file is for Ubuntu and Debian. The AppImage file is for other Linux distributions.

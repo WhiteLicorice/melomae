@@ -98,6 +98,47 @@ function listJobs(browser) {
   });
 }
 
+function microsoftSignerAccepted(status, subject) {
+  return (
+    status === "Valid" &&
+    typeof subject === "string" &&
+    subject.startsWith("CN=Microsoft Corporation, O=Microsoft Corporation,")
+  );
+}
+
+function verifyRedistSignature() {
+  const ps = join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe");
+  const run = spawnSync(
+    ps,
+    [
+      "-NoProfile",
+      "-Command",
+      "$s = Get-AuthenticodeSignature -FilePath $env:REDIST_PATH; "
+        + "[pscustomobject]@{ Status = $s.Status.ToString(); Subject = $s.SignerCertificate.Subject } | ConvertTo-Json -Compress",
+    ],
+    {
+      encoding: "utf8",
+      timeout: 120000,
+      windowsHide: true,
+      env: { ...process.env, REDIST_PATH: REDIST },
+    },
+  );
+  let parsed = null;
+  try {
+    parsed = JSON.parse((run.stdout ?? "").trim());
+  } catch {
+    parsed = null;
+  }
+  measurements.redistSignature = parsed;
+  note(`redist signature: ${JSON.stringify(parsed)}`);
+  if (!parsed || !microsoftSignerAccepted(parsed.Status, parsed.Subject)) {
+    throw new Error(
+      `redistributable signer refused: ${JSON.stringify(parsed)}`,
+    );
+  }
+  note("redistributable signer is Microsoft Corporation");
+}
+
 function runRedist(mode) {
   note(`runtime ${mode} starts`);
   const run = spawnSync(REDIST, [mode, "/quiet", "/norestart"], {
@@ -312,6 +353,7 @@ async function run() {
   }
   note("all four runtime files present in System32 before the removal");
 
+  verifyRedistSignature();
   await removeRuntimeFiles();
   printWhereResults();
   coldAppCheck();
@@ -509,6 +551,15 @@ async function run() {
       writeFileSync(REPORT, JSON.stringify(measurements, null, 2));
     }
   }
+}
+
+if (process.argv[2] === "--check-signer") {
+  console.log(
+    microsoftSignerAccepted(process.argv[3], process.argv[4])
+      ? "true"
+      : "false",
+  );
+  process.exit(0);
 }
 
 run().then(

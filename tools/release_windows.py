@@ -190,18 +190,38 @@ def appdata_block_findings(nsi_dir: Path) -> list[str]:
     if start is None:
         return ["app data block: start line not found in the generated script"]
     block: list[str] = []
-    for line in lines[start:]:
-        text = line.strip()
+    end = None
+    for index in range(start, len(lines)):
+        text = lines[index].strip()
         if text.startswith(";") or text == "":
             continue
         block.append(text)
         if text == "${EndIf}":
+            end = index
             break
-    if block == EXPECTED_APPDATA_BLOCK:
-        return []
-    return [
-        "app data block changed. Found: " + " | ".join(block)
-    ]
+    findings: list[str] = []
+    if block != EXPECTED_APPDATA_BLOCK:
+        findings.append("app data block changed. Found: " + " | ".join(block))
+    stripped = [line.strip() for line in lines]
+    pre = (
+        stripped.index("!insertmacro NSIS_HOOK_PREUNINSTALL")
+        if "!insertmacro NSIS_HOOK_PREUNINSTALL" in stripped
+        else None
+    )
+    if pre is None:
+        findings.append("NSIS_HOOK_PREUNINSTALL missing in the generated script")
+    elif pre >= start:
+        findings.append("NSIS_HOOK_PREUNINSTALL stands after the app data block start")
+    post = (
+        stripped.index("!insertmacro NSIS_HOOK_POSTUNINSTALL")
+        if "!insertmacro NSIS_HOOK_POSTUNINSTALL" in stripped
+        else None
+    )
+    if post is None:
+        findings.append("NSIS_HOOK_POSTUNINSTALL missing in the generated script")
+    elif end is not None and post <= end:
+        findings.append("NSIS_HOOK_POSTUNINSTALL stands before the app data block end")
+    return findings
 
 
 def debug_override_env_name(source: Path) -> str | None:
