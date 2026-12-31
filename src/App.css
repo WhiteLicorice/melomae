@@ -356,4 +356,18 @@ textarea {
   .rail-icon-lute {
     forced-color-adjust: none;
   }
+
+  .rail-icon-lute rect {
+    fill: Highlight;
+  }
+
+  .rail-icon-lute path,
+  .rail-icon-lute circle {
+    fill: HighlightText;
+  }
+
+  .rail-icon-lute path:last-child {
+    fill: none;
+    stroke: Highlight;
+  }
 }
