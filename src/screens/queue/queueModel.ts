@@ -93,8 +93,15 @@ const UPWARD_JITTER_FRACTION = 0.15;
 /** A report time more than this far ahead of now means the wall clock moved back. */
 export const CLOCK_BACK_TOLERANCE_MS = 5_000;
 
-/** A gap between display ticks over this size counts as a forward clock jump. Normal one second jitter stays well under it, and a throttled hidden timer only dashes through the end-ahead gate in remainingSecondsFromEnd. */
+/** A gap between display ticks over this size counts as a forward clock jump when the monotonic clock did not advance with it. */
 export const TICK_GAP_TOLERANCE_MS = 5_000;
+
+/**
+ * Hidden WebView timers fire about once per minute. A wall gap above this
+ * bound is not a throttled tick: it is a sleep or a long stall, and it records
+ * a jump even when performance.now advances with the wall clock during sleep.
+ */
+export const HIDDEN_TICK_MAX_GAP_MS = 90_000;
 
 /** An expected end this far in the past with a large new report means the wall clock jumped forward (sleep or a manual change). */
 const STALE_END_TOLERANCE_MS = 60_000;
