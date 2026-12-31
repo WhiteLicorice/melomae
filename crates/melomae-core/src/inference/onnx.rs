@@ -4,7 +4,7 @@
 //! and output are both `(batch, channels, samples)` with dynamic axes, from the
 //! task 01 export. This engine feeds one channel at a time.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
@@ -297,16 +297,24 @@ pub fn cuda_device_info(cuda_folder: &Path) -> Option<CudaDeviceInfo> {
     })
 }
 
-/// The name of device 0 from the CUDA runtime library in `cuda_folder`.
+/// The name of device 0 from the NVIDIA driver library.
 ///
-/// The query uses the same runtime library as [`cuda_device_info`]. Any failed call
-/// gives `None`. The resume key records the name, because a GPU swap changes the
-/// kernels under an unchanged device label (R50 F1).
-pub fn cuda_device_name(cuda_folder: &Path) -> Option<String> {
-    let cudart = CUDA_DYLIBS.iter().find(|name| name.contains("cudart"))?;
-    let library = unsafe { libloading::Library::new(cuda_folder.join(cudart)) }.ok()?;
+/// The pinned `cudart64_12.dll` has no `cudaDeviceGetName` (R53 Finding 2),
+/// so the query uses the driver API `cuDeviceGetName` in the driver
+/// library at [`driver_library_path`], the same load form as the driver
+/// query in lane `commands`. The folder argument stays for the caller, and
+/// the name does not depend on it. Any failed call gives `None`. The resume
+/// key records the name, because a GPU swap changes the kernels under an
+/// unchanged device label (R50 F1).
+pub fn cuda_device_name(_cuda_folder: &Path) -> Option<String> {
+    let library = unsafe { libloading::Library::new(driver_library_path()) }.ok()?;
+    let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> =
+        unsafe { library.get(b"cuInit") }.ok()?;
+    if unsafe { init(0) } != 0 {
+        return None;
+    }
     let get_name: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_char, i32, i32) -> i32> =
-        unsafe { library.get(b"cudaDeviceGetName") }.ok()?;
+        unsafe { library.get(b"cuDeviceGetName") }.ok()?;
     let mut buffer = vec![0 as std::ffi::c_char; 256];
     if unsafe { get_name(buffer.as_mut_ptr(), buffer.len() as i32, 0) } != 0 {
         return None;
@@ -320,6 +328,19 @@ pub fn cuda_device_name(cuda_folder: &Path) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+/// The full system path of the NVIDIA driver library.
+#[cfg(windows)]
+fn driver_library_path() -> PathBuf {
+    let root = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join("nvcuda.dll")
+}
+
+/// The full system path of the NVIDIA driver library.
+#[cfg(not(windows))]
+fn driver_library_path() -> PathBuf {
+    PathBuf::from("libcuda.so.1")
 }
 
 /// The driver version encoded by the CUDA runtime in `cuda_folder`, as the runtime
@@ -715,9 +736,16 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the real NVIDIA driver on this machine"]
+    fn cuda_device_name_reads_the_real_name() {
+        let name = cuda_device_name(Path::new("ignored-folder"));
+        eprintln!("cuda_device_name on this machine: {name:?}");
+        assert!(name.is_some_and(|text| !text.is_empty()));
+    }
+
+    #[test]
     fn gpu_identity_queries_are_none_without_a_cuda_library() {
         let folder = Path::new("no-such-cuda-folder");
-        assert!(cuda_device_name(folder).is_none());
         assert!(cuda_driver_version(folder).is_none());
         assert!(cudnn_version(folder).is_none());
         assert!(!tf32_outcome(folder));
