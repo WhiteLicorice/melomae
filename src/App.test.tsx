@@ -1086,7 +1086,7 @@ describe("App", () => {
     });
   });
 
-  function settingsHarness() {
+  function settingsHarness(triageRows?: unknown[]) {
     const stateWithFolder = {
       ...readyState,
       settings: { ...readyState.settings, outputFolder: "D:\\Output" },
@@ -1100,23 +1100,25 @@ describe("App", () => {
       if (command === "get_app_state") return Promise.resolve(stateWithFolder);
       if (command === "list_jobs") return Promise.resolve([]);
       if (command === "list_triage_items") {
-        return Promise.resolve([
-          {
-            path: "D:\\Music\\a-restore.mp3",
-            sizeBytes: 4000000,
-            modifiedAt: 1700000000,
-            container: "mp3",
-            codec: "mp3",
-            bitrateKbps: 128,
-            sampleRateHz: 44100,
-            bitDepth: null,
-            durationSeconds: 185,
-            spectralCutoffHz: 16200,
-            verdict: "restore",
-            reason: null,
-            scannedAt: 1700000100,
-          },
-        ]);
+        return Promise.resolve(
+          triageRows ?? [
+            {
+              path: "D:\\Music\\a-restore.mp3",
+              sizeBytes: 4000000,
+              modifiedAt: 1700000000,
+              container: "mp3",
+              codec: "mp3",
+              bitrateKbps: 128,
+              sampleRateHz: 44100,
+              bitDepth: null,
+              durationSeconds: 185,
+              spectralCutoffHz: 16200,
+              verdict: "restore",
+              reason: null,
+              scannedAt: 1700000100,
+            },
+          ],
+        );
       }
       if (command === "validate_output_folder") {
         return Promise.resolve({ path: "D:\\Output", ok: true });
@@ -1287,6 +1289,541 @@ describe("App", () => {
         .queryAllByRole("alert")
         .filter((el) => el.textContent?.includes("Disk full"));
       expect(matches).toHaveLength(0);
+    });
+  });
+
+  it("does not let a stuck folder save hold back a format save or a start from Restore (R74 F3)", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall, startBatchCalls } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    fireEvent.change(screen.getByLabelText("Default output folder"), {
+      target: { value: "D:\\Dead\\Out" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    expect(settingsCalls[0].patch).toEqual({ outputFolder: "D:\\Dead\\Out" });
+
+    fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
+    await screen.findByRole("heading", { level: 1, name: "Restore" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    expect(settingsCalls[1].patch).toEqual({ outputFormat: "wav" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(startBatchCalls()).toBe(0);
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() => expect(startBatchCalls()).toBe(1));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Queue" }),
+    ).toBeInTheDocument();
+
+    // The older folder answer still carries the old format; it must not replace the newer choice.
+    await act(async () => {
+      resolveCall(0);
+    });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByLabelText("Default output folder")).toHaveValue(
+      "D:\\Dead\\Out",
+    );
+  });
+
+  it("shows WAV and equal loudness off when overlapping Settings saves answer B then stale A (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    // Save A (format WAV) and save B (equal loudness off) overlap.
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    expect(settingsCalls[0].patch).toEqual({ outputFormat: "wav" });
+    expect(settingsCalls[1].patch).toEqual({ volumeMatching: false });
+
+    // B answers first with the old format.
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+
+    // A answers later with the OLD value of B (volume matching on).
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+    expect(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    ).not.toBeChecked();
+  });
+
+  it("shows WAV and equal loudness off when overlapping Settings saves answer A then stale B (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+
+    // A answers first with the old equal loudness value.
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+
+    // B answers later with the OLD format (FLAC).
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+    expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("keeps equal loudness off when save A fails after save B passed (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+
+    // B passes first.
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+
+    // A fails later.
+    await act(async () => {
+      settingsCalls[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: "FLAC" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("shows a start refused for the output folder once on Queue after leaving Restore, with Open Restore (R74 F4)", async () => {
+    window.location.hash = "#/restore";
+    const folderMsg =
+      "The output folder D:\\Output does not exist. Create the folder, or pick an existing folder.";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "start_batch") {
+        return Promise.reject({
+          code: "output_folder_invalid",
+          message: folderMsg,
+          detail: "",
+        });
+      }
+      return baseImpl(command, args);
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+    await screen.findByRole("heading", { level: 1, name: "Queue" });
+
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes(folderMsg));
+      expect(matches).toHaveLength(1);
+    });
+    expect(settingsCalls).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Open Restore" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes(folderMsg));
+      expect(matches).toHaveLength(1);
+    });
+  });
+
+  it("shows the pressed selection and locks rows while the start waits after returning to Restore (R74 F5)", async () => {
+    window.location.hash = "#/restore";
+    const triageRow = (path: string) => ({
+      path,
+      sizeBytes: 4000000,
+      modifiedAt: 1700000000,
+      container: "mp3",
+      codec: "mp3",
+      bitrateKbps: 128,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      durationSeconds: 185,
+      spectralCutoffHz: 16200,
+      verdict: "restore",
+      reason: null,
+      scannedAt: 1700000100,
+    });
+    const { settingsCalls, resolveCall } = settingsHarness([
+      triageRow("D:\\Music\\song-1.mp3"),
+      triageRow("D:\\Music\\song-2.mp3"),
+    ]);
+    const originalClientHeight = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientHeight",
+    );
+    const originalClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("restore-grid-viewport") ? 460 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("restore-grid-viewport") ? 800 : 0;
+      },
+    });
+    try {
+      render(<App setupClient={makeSetupClient(doneSetup)} />);
+      await screen.findByRole("heading", { level: 1, name: "Restore" });
+      fireEvent.click(
+        await screen.findByRole("checkbox", { name: "Select song-2.mp3" }),
+      );
+      expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+
+      fireEvent.change(
+        screen.getByRole("combobox", { name: "Output format" }),
+        { target: { value: "wav" } },
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+      await waitFor(() => expect(settingsCalls).toHaveLength(1));
+
+      const nav = screen.getByRole("navigation", { name: "Primary" });
+      fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+      await screen.findByRole("heading", { level: 1, name: "Settings" });
+      fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
+      await screen.findByRole("heading", { level: 1, name: "Restore" });
+      expect(await screen.findByText("Starting")).toBeInTheDocument();
+
+      const box1 = screen.getByRole("checkbox", { name: "Select song-1.mp3" });
+      const box2 = screen.getByRole("checkbox", { name: "Select song-2.mp3" });
+      expect(box1).toBeChecked();
+      expect(box2).not.toBeChecked();
+      expect(box1).toBeDisabled();
+      expect(box2).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+      expect(
+        document.querySelector(".restore-selection-count"),
+      ).toHaveTextContent("1 of 2");
+
+      // Rows and the header checkbox cannot change the selection while Starting.
+      fireEvent.click(box2);
+      fireEvent.click(box2.closest("[role='row']") as HTMLElement);
+      fireEvent.click(
+        screen.getByRole("checkbox", { name: "Select visible files" }),
+      );
+      expect(box1).toBeChecked();
+      expect(box2).not.toBeChecked();
+      expect(
+        document.querySelector(".restore-selection-count"),
+      ).toHaveTextContent("1 of 2");
+
+      await act(async () => {
+        resolveCall(0);
+      });
+      await waitFor(() => {
+        const starts = invokeMock.mock.calls.filter(
+          (call) => call[0] === "start_batch",
+        );
+        expect(starts).toHaveLength(1);
+        const items = (starts[0][1] as { items: Array<{ inputPath: string }> })
+          .items;
+        expect(items.map((item) => item.inputPath)).toEqual([
+          "D:\\Music\\song-1.mp3",
+        ]);
+      });
+    } finally {
+      if (originalClientHeight) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientHeight",
+          originalClientHeight,
+        );
+      }
+      if (originalClientWidth) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientWidth",
+          originalClientWidth,
+        );
+      }
+    }
+  });
+
+  it("clears a stale format error when a format save succeeds in Settings (R74 F6)", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    await act(async () => {
+      settingsCalls[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    const alertCount = () =>
+      screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full")).length;
+    await waitFor(() => expect(alertCount()).toBe(1));
+
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    await waitFor(() => expect(alertCount()).toBe(1));
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() => expect(alertCount()).toBe(0));
+  });
+
+  it("keeps a newer saved setting when a state reload from a finished batch resolves later (R74 F7)", async () => {
+    window.location.hash = "#/settings";
+    const stateWithFolder = {
+      ...readyState,
+      running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+      settings: { ...readyState.settings, outputFolder: "D:\\Output" },
+    };
+    const settingsCalls: Array<{
+      patch: Record<string, unknown>;
+      resolve: (value: unknown) => void;
+    }> = [];
+    let stateCalls = 0;
+    let resolveReload!: (value: unknown) => void;
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) return Promise.resolve(stateWithFolder);
+        return new Promise((resolve) => {
+          resolveReload = resolve;
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        return Promise.resolve([
+          {
+            path: "D:\\Music\\a-restore.mp3",
+            sizeBytes: 4000000,
+            modifiedAt: 1700000000,
+            container: "mp3",
+            codec: "mp3",
+            bitrateKbps: 128,
+            sampleRateHz: 44100,
+            bitDepth: null,
+            durationSeconds: 185,
+            spectralCutoffHz: 16200,
+            verdict: "restore",
+            reason: null,
+            scannedAt: 1700000100,
+          },
+        ]);
+      }
+      if (command === "attach_batch") return Promise.resolve(1);
+      if (command === "get_output_folder_status") {
+        return Promise.resolve({
+          path: "D:\\Output",
+          ok: true,
+          reason: null,
+          message: "ok",
+        });
+      }
+      if (command === "set_settings") {
+        const patch =
+          (args as { patch?: Record<string, unknown> } | undefined)?.patch ?? {};
+        return new Promise<unknown>((resolve) => {
+          settingsCalls.push({ patch, resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    fireEvent.click(screen.getByRole("radio", { name: "Opus" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    expect(settingsCalls[0].patch).toEqual({ outputFormat: "opus" });
+
+    // A running batch finishes and starts a deferred state reload.
+    act(() => {
+      createdChannels[0].onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 2,
+        stage: "finished",
+        payload: {
+          kind: "batchFinished",
+          report: { outcomes: [], storeFailure: null },
+        },
+      });
+    });
+    await waitFor(() => expect(stateCalls).toBe(2));
+
+    // The save lands before the reload.
+    await act(async () => {
+      settingsCalls[0].resolve({ ...stateWithFolder.settings, outputFormat: "opus" });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "Opus" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+
+    // The older reload snapshot still carries FLAC and must not replace Opus.
+    await act(async () => {
+      resolveReload({
+        ...stateWithFolder,
+        running: [],
+      });
+    });
+    expect(screen.getByRole("radio", { name: "Opus" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await screen.findByRole("heading", { level: 1, name: "Restore" });
+    expect(screen.getByRole("combobox", { name: "Output format" })).toHaveValue(
+      "opus",
+    );
+  });
+
+  it("shows a setup refresh error in the shell after setup has loaded", async () => {
+    window.location.hash = "#/queue";
+    let setupCalls = 0;
+    const pendingJobs = [
+      {
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        restoreEnabled: true,
+        state: "queued",
+        createdAt: 1,
+      },
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({ ...readyState, pendingJobs });
+      }
+      if (command === "get_setup") {
+        setupCalls++;
+        if (setupCalls === 1) {
+          return Promise.resolve({
+            completedSteps: ["caveat", "outputFolder", "benchmark"],
+            benchmark: null,
+          });
+        }
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read setup progress. Try again.",
+          detail: "setup busy",
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve(pendingJobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "resume_batch") return Promise.resolve({ attemptId: 9 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App />);
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(continueBtn);
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) =>
+          el.textContent?.includes(
+            "Melomae could not read setup progress. Try again.",
+          ),
+        );
+      expect(matches).toHaveLength(1);
     });
   });
 });

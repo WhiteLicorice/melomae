@@ -18,6 +18,8 @@ export interface TrackedStream {
   latest: Envelope | null;
   latestByStage: Record<string, Envelope>;
   fallbackMessage: string | null;
+  /** Wall time in ms when the latest event reached the page. */
+  receivedAtMs?: number;
 }
 
 export interface BridgeState {
@@ -54,6 +56,7 @@ function eventMessage(event: Envelope): string | null {
 export function applyEnvelope(
   state: BridgeState,
   event: Envelope,
+  receivedAtMs: number = Date.now(),
 ): BridgeState {
   const key = streamKey(event);
   const tracked = state.streams[key];
@@ -80,6 +83,7 @@ export function applyEnvelope(
     fallbackMessage: freshAttempt
       ? message
       : (message ?? tracked.fallbackMessage),
+    receivedAtMs,
   };
   return {
     processStartId: state.processStartId,

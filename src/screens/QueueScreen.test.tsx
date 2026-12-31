@@ -210,6 +210,27 @@ function setupInvoke(opts: {
   return jobsRef;
 }
 
+function spyAnimationFrames() {
+  const rafCallbacks: FrameRequestCallback[] = [];
+  const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+    rafCallbacks.push(cb);
+    return rafCallbacks.length;
+  });
+  const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+  return {
+    flush: () => {
+      while (rafCallbacks.length > 0) {
+        const cb = rafCallbacks.shift()!;
+        cb(0);
+      }
+    },
+    restore: () => {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    },
+  };
+}
+
 describe("QueueScreen", () => {
   const originalClientHeight = Object.getOwnPropertyDescriptor(
     HTMLElement.prototype,
@@ -1215,6 +1236,164 @@ describe("QueueScreen", () => {
     expect(screen.getByText(/D:\\Out\\secret\\song\.flac/)).toBeInTheDocument();
   });
 
+  it("clears a location error for a job when a new batch report finishes it", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          }),
+        );
+      }
+      if (command === "attach_batch") return Promise.resolve(1);
+      if (command === "list_jobs") {
+        return Promise.resolve([
+          makeJob({
+            id: 5,
+            inputPath: "D:\\Music\\song.mp3",
+            outputPath: "D:\\Out\\song.flac",
+            state: "done",
+          }),
+        ]);
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "reveal_job_output") {
+        return Promise.reject({
+          code: "job_output_gone",
+          message: "output file is gone",
+          detail: "output file is gone",
+        });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open location" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not open file location. The output file is missing.",
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    const ch = createdChannels[0];
+    act(() => {
+      ch.onmessage?.(
+        finishedEvent(1, 2, [
+          {
+            jobId: 5,
+            inputPath: "D:\\Music\\song.mp3",
+            outputPath: "D:\\Out\\song.flac",
+            result: "restored",
+            error: null,
+            skipReason: null,
+            unsupportedFields: [],
+            clamped: 0,
+            device: "cpu",
+            fallbackReason: null,
+            tagWarning: null,
+          },
+        ]),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("clears a location error when the job is retried", async () => {
+    let jobs: JobView[] = [
+      makeJob({
+        id: 5,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.flac",
+        state: "done",
+      }),
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          }),
+        );
+      }
+      if (command === "attach_batch") return Promise.resolve(1);
+      if (command === "list_jobs") return Promise.resolve(jobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "reveal_job_output") {
+        return Promise.reject({
+          code: "job_output_gone",
+          message: "output file is gone",
+          detail: "output file is gone",
+        });
+      }
+      if (command === "retry_job") {
+        return Promise.resolve({ attemptId: 99, oldJobId: 5 });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open location" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not open file location. The output file is missing.",
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    jobs = [
+      makeJob({
+        id: 5,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.flac",
+        state: "failed",
+        error: "stopped",
+      }),
+    ];
+    const ch = createdChannels[0];
+    act(() => {
+      ch.onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 2,
+        stage: "failed",
+        payload: {
+          kind: "failed",
+          error: {
+            code: "worker_failed",
+            message: "Stopped.",
+            detail: "raw",
+          },
+        },
+      } as Envelope);
+    });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(
+      screen.getByText(
+        "Could not open file location. The output file is missing.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        screen.queryByText(
+          "Could not open file location. The output file is missing.",
+        ),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
   it("surfaces non-CommandError rejections via toCommandError (F10)", async () => {
     setupInvoke({
       appState: makeAppState({ running: [] }),
@@ -1640,6 +1819,448 @@ describe("QueueScreen", () => {
     } finally {
       rafSpy.mockRestore();
       cafSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the 5 s floor in a hidden window with one tick each minute (R74 F1)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 90,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("2 min");
+
+      // Hidden window: the throttled timer fires once a minute. Both clocks advance together.
+      clock.wall += 60_000;
+      clock.perf += 60_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("30 s");
+
+      // Second throttled tick past the predicted end: the healthy final chunk keeps the floor.
+      clock.wall += 60_000;
+      clock.perf += 60_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("5 s");
+
+      clock.wall += 1_000;
+      clock.perf += 1_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("5 s");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the dash after a sleep even when performance.now advances during sleep (R74 F1)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 300,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("5 min");
+
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+
+      // Sleep 1 h. performance.now advances with the wall clock on some WebView2 builds.
+      clock.wall += 3_600_000;
+      clock.perf += 3_600_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
+
+      clock.wall += 1_000;
+      clock.perf += 1_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
+
+      // The first report after the wake adopts at once.
+      clock.wall += 19_000;
+      clock.perf += 19_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 3, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 240,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("4 min");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the dash after a sleep when performance.now pauses with the system (R74 F1)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 300,
+          }),
+        );
+        frames.flush();
+      });
+
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+
+      // Wall clock jumps an hour while the monotonic clock only advances one second.
+      clock.wall += 3_600_000;
+      clock.perf += 1_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the time left when the user leaves Queue and returns after the predicted end (R74 F2)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      const { rerender } = render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 90,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("2 min");
+
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+
+      // Leave Queue at second 10 and return at second 150, after the predicted end.
+      rerender(
+        <AppStateProvider>
+          <div>Settings</div>
+        </AppStateProvider>,
+      );
+      clock.wall += 140_000;
+      clock.perf += 140_000;
+      rerender(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
+
+      // The next report adopts at once.
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 3, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 30,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("30 s");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the time left when the user returns before the predicted end (R74 F2)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      const { rerender } = render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 300,
+          }),
+        );
+        frames.flush();
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("5 min");
+
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+
+      // Leave at second 10 and return at second 120: 180 s remain, not a fresh 300 s.
+      rerender(
+        <AppStateProvider>
+          <div>Settings</div>
+        </AppStateProvider>,
+      );
+      clock.wall += 110_000;
+      clock.perf += 110_000;
+      rerender(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("3 min");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("anchors a report that arrived while Queue was closed at its arrival time (R74 F2)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const frames = spyAnimationFrames();
+    const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
+    const dateSpy = vi.spyOn(Date, "now").mockImplementation(() => clock.wall);
+    const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => clock.perf);
+    try {
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      const { rerender } = render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await screen.findByRole("article", { name: "walk.wav" });
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 90,
+          }),
+        );
+        frames.flush();
+      });
+      clock.wall += 10_000;
+      clock.perf += 10_000;
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      rerender(
+        <AppStateProvider>
+          <div>Settings</div>
+        </AppStateProvider>,
+      );
+      // A newer report arrives at second 50 while the user is on another screen.
+      clock.wall += 40_000;
+      clock.perf += 40_000;
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 3, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 100,
+          }),
+        );
+        frames.flush();
+      });
+      // Return at second 150: the report and its predicted end are already past.
+      clock.wall += 100_000;
+      clock.perf += 100_000;
+      rerender(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("—");
+    } finally {
+      dateSpy.mockRestore();
+      perfSpy.mockRestore();
+      frames.restore();
       vi.useRealTimers();
     }
   });

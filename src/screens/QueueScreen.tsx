@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
-import type { CommandError, JobOutcomeView, TriageView } from "../bindings";
+import type { CommandError, TriageView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
@@ -13,12 +13,12 @@ import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
   CLOCK_BACK_TOLERANCE_MS,
+  HIDDEN_TICK_MAX_GAP_MS,
   STALL_TIMEOUT_MS,
   TICK_GAP_TOLERANCE_MS,
   deriveQueueItems,
   friendlyLocationError,
   smoothEtaEndMs,
-  type EtaRecord,
   type QueueBucket,
   type QueueCounts,
 } from "./queue/queueModel";
@@ -44,6 +44,19 @@ const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
   { bucket: "cancelled", label: "Cancelled", shape: "⊘", countKey: "cancelled" },
 ];
 
+const QUEUE_TWO_LINE_QUERY = "(max-width: 1249px)";
+const QUEUE_ROW_HEIGHT_ONE_LINE = 52;
+const QUEUE_FAILED_HEIGHT_ONE_LINE = 96;
+const QUEUE_ROW_HEIGHT_TWO_LINE = 75;
+const QUEUE_FAILED_HEIGHT_TWO_LINE = 101;
+
+function isTwoLineQueueLayout(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(QUEUE_TWO_LINE_QUERY).matches;
+}
+
 export function QueueScreen() {
   const {
     appState,
@@ -64,6 +77,7 @@ export function QueueScreen() {
     pendingCompareOpener,
     consumeCompareOpener,
     openLink,
+    queueTracking,
   } = useApp();
 
   const [filter, setFilter] = useState<QueueBucket | null>(null);
@@ -85,16 +99,9 @@ export function QueueScreen() {
   const [continueStarted, setContinueStarted] = useState(false);
   const [outcomesVersion, setOutcomesVersion] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
-  const prevTickMsRef = useRef<number | null>(null);
-  const tickJumpedAtRef = useRef<number | null>(null);
-
-  const etaByJobRef = useRef<Map<number, EtaRecord>>(new Map());
-  const maxPercentByJobRef = useRef<Map<number, number>>(new Map());
-  const maxPercentAttemptRef = useRef<Map<number, number>>(new Map());
-  const outcomesByJobRef = useRef<Map<number, JobOutcomeView>>(new Map());
-  const lastFinishedKeyRef = useRef<string | null>(null);
-  const lastEventAtRef = useRef<Map<number, number>>(new Map());
-  const lastSeqSeenRef = useRef<Map<string, { attemptId: number; seq: number }>>(new Map());
+  const [tickEpoch, setTickEpoch] = useState(0);
+  const [etaVersion, setEtaVersion] = useState(0);
+  const [twoLineRows, setTwoLineRows] = useState(isTwoLineQueueLayout);
   const refreshedMissingJobsRef = useRef<Set<string>>(new Set());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
   const busyJobIdsRef = useRef<Set<number>>(new Set());
@@ -119,6 +126,44 @@ export function QueueScreen() {
     void refreshJobs().catch(() => {});
     void refreshTriage().catch(() => {});
   }, [refreshJobs, refreshTriage]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia(QUEUE_TWO_LINE_QUERY);
+    const onChange = () => {
+      setTwoLineRows(query.matches);
+    };
+    onChange();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", onChange);
+      return () => query.removeEventListener("change", onChange);
+    }
+    query.addListener(onChange);
+    return () => query.removeListener(onChange);
+  }, []);
+
+  // Drop location errors for job rows that are no longer in the queue.
+  useEffect(() => {
+    setLocationErrors((prev) => {
+      const ids = Object.keys(prev).map(Number);
+      if (ids.length === 0) {
+        return prev;
+      }
+      const present = new Set(jobs.map((job) => job.id));
+      if (ids.every((id) => present.has(id))) {
+        return prev;
+      }
+      const next = { ...prev };
+      for (const id of ids) {
+        if (!present.has(id)) {
+          delete next[id];
+        }
+      }
+      return next;
+    });
+  }, [jobs]);
 
   const batchRunning =
     appState?.running.some((entry) => entry.kind === "batch") ?? false;
@@ -148,20 +193,38 @@ export function QueueScreen() {
   // batch outcomes across attempts (F3), and event timestamps.
   useEffect(() => {
     const now = Date.now();
+    let etaChanged = false;
+    let latestReportAt: number | null = null;
 
     const batchSummary = bridge.streams["batch:null"];
     const finished = batchSummary?.latest?.payload;
     if (batchSummary && finished?.kind === "batchFinished") {
       const finishedKey = `${batchSummary.attemptId}:${batchSummary.lastSeq}`;
-      if (lastFinishedKeyRef.current !== finishedKey) {
-        lastFinishedKeyRef.current = finishedKey;
+      if (queueTracking.lastFinishedKey !== finishedKey) {
+        queueTracking.lastFinishedKey = finishedKey;
         let changed = false;
         for (const outcome of finished.report.outcomes) {
-          outcomesByJobRef.current.set(outcome.jobId, outcome);
+          queueTracking.outcomesByJob.set(outcome.jobId, outcome);
           changed = true;
         }
         if (changed) {
           setOutcomesVersion((v) => v + 1);
+          const finishedIds = new Set(
+            finished.report.outcomes.map((outcome) => outcome.jobId),
+          );
+          setLocationErrors((prev) => {
+            const keys = Object.keys(prev).map(Number);
+            if (!keys.some((id) => finishedIds.has(id))) {
+              return prev;
+            }
+            const next = { ...prev };
+            for (const id of keys) {
+              if (finishedIds.has(id)) {
+                delete next[id];
+              }
+            }
+            return next;
+          });
         }
       }
     }
@@ -170,7 +233,7 @@ export function QueueScreen() {
       if (!key.startsWith("batch:")) {
         continue;
       }
-      const prevSeen = lastSeqSeenRef.current.get(key);
+      const prevSeen = queueTracking.lastSeqSeen.get(key);
       if (
         prevSeen &&
         prevSeen.attemptId === stream.attemptId &&
@@ -178,7 +241,7 @@ export function QueueScreen() {
       ) {
         continue;
       }
-      lastSeqSeenRef.current.set(key, {
+      queueTracking.lastSeqSeen.set(key, {
         attemptId: stream.attemptId,
         seq: stream.lastSeq,
       });
@@ -186,14 +249,17 @@ export function QueueScreen() {
       const payload = stream.latest?.payload;
       if (payload?.kind === "batchProgress" && stream.jobId !== null) {
         const jobId = stream.jobId;
-        lastEventAtRef.current.set(jobId, now);
+        const reportAt = stream.receivedAtMs ?? now;
+        latestReportAt =
+          latestReportAt === null ? reportAt : Math.max(latestReportAt, reportAt);
+        queueTracking.lastEventAt.set(jobId, reportAt);
         const event = payload.event;
 
         // Track whole-file monotonic progress high per attempt.
-        const prevAttempt = maxPercentAttemptRef.current.get(jobId);
+        const prevAttempt = queueTracking.maxPercentAttempt.get(jobId);
         if (prevAttempt !== stream.attemptId) {
-          maxPercentAttemptRef.current.set(jobId, stream.attemptId);
-          maxPercentByJobRef.current.set(jobId, 0);
+          queueTracking.maxPercentAttempt.set(jobId, stream.attemptId);
+          queueTracking.maxPercentByJob.set(jobId, 0);
         }
         if (
           event.stage === "restoring" &&
@@ -210,18 +276,20 @@ export function QueueScreen() {
           const total = chCount * perCh;
           const completed = Math.min(total, chIdx * perCh + event.chunk + 1);
           const pct = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
-          const prevMax = maxPercentByJobRef.current.get(jobId) ?? 0;
+          const prevMax = queueTracking.maxPercentByJob.get(jobId) ?? 0;
           if (pct > prevMax) {
-            maxPercentByJobRef.current.set(jobId, pct);
+            queueTracking.maxPercentByJob.set(jobId, pct);
           }
         }
 
         // Only keep smoothed ETA while restoring; clear on other stages (F8).
         if (event.stage !== "restoring") {
-          etaByJobRef.current.delete(jobId);
+          if (queueTracking.etaByJob.delete(jobId)) {
+            etaChanged = true;
+          }
           continue;
         }
-        const prevEta = etaByJobRef.current.get(jobId);
+        const prevEta = queueTracking.etaByJob.get(jobId);
         const hadFallback = Boolean(stream.fallbackMessage);
         const justFellBack =
           hadFallback &&
@@ -231,7 +299,7 @@ export function QueueScreen() {
         const nextEndTimeMs = smoothEtaEndMs(
           resetEta ? null : prevEta.endTimeMs,
           event.etaSeconds,
-          now,
+          reportAt,
           resetEta,
           resetEta ? undefined : prevEta?.lastReportNowMs,
         );
@@ -241,16 +309,26 @@ export function QueueScreen() {
             : typeof event.etaSeconds === "number" && event.etaSeconds > 0
               ? false
               : (resetEta ? false : prevEta.exactZero);
-        etaByJobRef.current.set(jobId, {
+        queueTracking.etaByJob.set(jobId, {
           attemptId: stream.attemptId,
           endTimeMs: nextEndTimeMs,
-          lastReportNowMs: now,
+          lastReportNowMs: reportAt,
           exactZero,
           hadFallback,
         });
+        etaChanged = true;
       }
     }
-  }, [bridge.streams]);
+    if (etaChanged) {
+      setEtaVersion((v) => v + 1);
+    }
+    // A fresh report sets the display clock to its arrival time, so the first
+    // rendered remaining equals the reported eta and never rounds above it.
+    if (latestReportAt !== null) {
+      const arrival = latestReportAt;
+      setClockMs((prev) => (arrival > prev ? arrival : prev));
+    }
+  }, [bridge.streams, queueTracking]);
 
   // Re-fetch jobs when live batch progress arrives for a job ID missing from
   // the loaded snapshot (the worker inserts the row asynchronously after start).
@@ -306,17 +384,19 @@ export function QueueScreen() {
         jobs,
         triageByPath,
         streams: bridge.streams,
-        etaByJob: etaByJobRef.current,
-        maxPercentByJob: maxPercentByJobRef.current,
-        outcomesByJob: outcomesByJobRef.current,
+        etaByJob: queueTracking.etaByJob,
+        maxPercentByJob: queueTracking.maxPercentByJob,
+        outcomesByJob: queueTracking.outcomesByJob,
         appDevice: appState?.device ?? null,
         stalledJobIds,
         nowMs: clockMs,
-        tickJumpedAtMs: tickJumpedAtRef.current,
+        tickJumpedAtMs: queueTracking.tickJumpedAtMs,
       }),
-    // outcomesVersion signals when outcomesByJobRef receives a new batch report.
+    // outcomesVersion signals when outcomesByJob receives a new batch report.
+    // etaVersion signals a new smoothed ETA report. tickEpoch signals a recorded
+    // tick jump on a remount where clockMs matched.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [jobs, triageByPath, bridge.streams, outcomesVersion, appState?.device, stalledJobIds, clockMs],
+    [jobs, triageByPath, bridge.streams, outcomesVersion, etaVersion, appState?.device, stalledJobIds, clockMs, tickEpoch, queueTracking],
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
@@ -366,21 +446,34 @@ export function QueueScreen() {
     }
     const tick = () => {
       const now = Date.now();
-      const prev = prevTickMsRef.current;
-      if (
-        prev !== null &&
-        (now - prev > TICK_GAP_TOLERANCE_MS ||
-          now < prev - CLOCK_BACK_TOLERANCE_MS)
-      ) {
-        tickJumpedAtRef.current = now;
+      const perfNow = performance.now();
+      const prev = queueTracking.prevTickMs;
+      if (prev !== null) {
+        const wallDelta = now - prev;
+        const monotonicDelta =
+          queueTracking.prevTickPerfMs === null
+            ? wallDelta
+            : perfNow - queueTracking.prevTickPerfMs;
+        const clockMovedBack = now < prev - CLOCK_BACK_TOLERANCE_MS;
+        // A clock change moves the wall clock away from the monotonic clock.
+        const wallOutranMonotonic =
+          wallDelta - monotonicDelta > TICK_GAP_TOLERANCE_MS;
+        // A throttled hidden timer fires about once a minute. A longer gap is a
+        // sleep or a stall even when performance.now advances during sleep.
+        const longerThanThrottledTick = wallDelta > HIDDEN_TICK_MAX_GAP_MS;
+        if (clockMovedBack || wallOutranMonotonic || longerThanThrottledTick) {
+          queueTracking.tickJumpedAtMs = now;
+          setTickEpoch((v) => v + 1);
+        }
       }
-      prevTickMsRef.current = now;
+      queueTracking.prevTickMs = now;
+      queueTracking.prevTickPerfMs = perfNow;
       setClockMs(now);
     };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [activeIds.length]);
+  }, [activeIds.length, queueTracking]);
   useEffect(() => {
     if (activeIds.length === 0) {
       setStalledJobIds((prev) => (prev.size === 0 ? prev : new Set()));
@@ -388,15 +481,15 @@ export function QueueScreen() {
     }
     const now = Date.now();
     for (const id of activeIds) {
-      if (!lastEventAtRef.current.has(id)) {
-        lastEventAtRef.current.set(id, now);
+      if (!queueTracking.lastEventAt.has(id)) {
+        queueTracking.lastEventAt.set(id, now);
       }
     }
     const check = () => {
       const current = Date.now();
       const next = new Set<number>();
       for (const id of activeIds) {
-        const last = lastEventAtRef.current.get(id) ?? current;
+        const last = queueTracking.lastEventAt.get(id) ?? current;
         if (current - last >= STALL_TIMEOUT_MS) {
           next.add(id);
         }
@@ -410,7 +503,7 @@ export function QueueScreen() {
     };
     const timer = window.setInterval(check, 15_000);
     return () => window.clearInterval(timer);
-  }, [activeIds]);
+  }, [activeIds, queueTracking]);
 
   const visibleItems = useMemo(
     () => (filter === null ? items : items.filter((item) => item.bucket === filter)),
@@ -469,10 +562,24 @@ export function QueueScreen() {
     count: listItems.length,
     getScrollElement: () => scrollEl,
     getItemKey: (index) => listItems[index]?.id ?? index,
-    estimateSize: (index) => (listItems[index]?.bucket === "failed" ? 96 : 52),
+    estimateSize: (index) => {
+      const failed = listItems[index]?.bucket === "failed";
+      if (twoLineRows) {
+        return failed
+          ? QUEUE_FAILED_HEIGHT_TWO_LINE
+          : QUEUE_ROW_HEIGHT_TWO_LINE;
+      }
+      return failed ? QUEUE_FAILED_HEIGHT_ONE_LINE : QUEUE_ROW_HEIGHT_ONE_LINE;
+    },
     overscan: 6,
     initialRect: { width: 800, height: 480 },
   });
+
+  useEffect(() => {
+    // Cached row measurements belong to the previous row layout.
+    virtualizer.measure();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [twoLineRows]);
 
   // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
   useEffect(() => {
@@ -673,6 +780,14 @@ export function QueueScreen() {
       setJobBusy(jobId, true);
       setBannerError(null);
       setBannerRetry(null);
+      setLocationErrors((prev) => {
+        if (!(jobId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
         currentIdx >= 0
@@ -728,14 +843,14 @@ export function QueueScreen() {
       await reattachBatch();
       const now = Date.now();
       for (const id of activeIds) {
-        lastEventAtRef.current.set(id, now);
+        queueTracking.lastEventAt.set(id, now);
       }
       setStalledJobIds(new Set());
     } catch (caught: unknown) {
       setBannerRetry(null);
       setBannerError(toCommandError(caught, "Could not reconnect to the batch."));
     }
-  }, [activeIds, reattachBatch]);
+  }, [activeIds, queueTracking, reattachBatch]);
 
   const handleOpenLocation = useCallback(
     async (jobId: number) => {
