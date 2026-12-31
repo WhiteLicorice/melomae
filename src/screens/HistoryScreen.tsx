@@ -801,7 +801,7 @@ export function HistoryScreenView({
     return 0;
   }, [rows, focusedId]);
 
-  const isCompactLayout = rowMode !== "wide";
+  const hasStickyHeader = rowMode === "wide" || rowMode === "stacked";
 
   // TanStack Virtual returns non-memoizable helpers by design.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -813,7 +813,7 @@ export function HistoryScreenView({
     overscan: 8,
     initialOffset:
       initialSnapshot?.scrollTop ?? initialStored?.scrollTop ?? 0,
-    scrollPaddingStart: isCompactLayout ? 0 : HISTORY_ROW_HEIGHT,
+    scrollPaddingStart: hasStickyHeader ? HISTORY_ROW_HEIGHT : 0,
     initialRect: { width: 820, height: 460 },
     observeElementRect: (instance, cb) => {
       const el = instance.scrollElement;
@@ -1412,12 +1412,16 @@ export function HistoryScreenView({
                   <div role="columnheader" className="history-col-header">
                     Verdict
                   </div>
-                  <div role="columnheader" className="history-col-header">
-                    Format
-                  </div>
-                  <div role="columnheader" className="history-col-header">
-                    Device
-                  </div>
+                  {rowMode !== "stacked" ? (
+                    <>
+                      <div role="columnheader" className="history-col-header">
+                        Format
+                      </div>
+                      <div role="columnheader" className="history-col-header">
+                        Device
+                      </div>
+                    </>
+                  ) : null}
                   <div role="columnheader" className="history-col-header">
                     Result
                   </div>
@@ -1479,6 +1483,26 @@ export function HistoryScreenView({
                             <span className="history-file-name">
                               {row.fileName}
                             </span>
+                            {rowMode === "stacked" &&
+                            (formatLabel || deviceLabel) ? (
+                              <span className="history-file-meta">
+                                {formatLabel ? (
+                                  <>
+                                    <span className="sr-only">Format </span>
+                                    <span>{formatLabel}</span>
+                                  </>
+                                ) : null}
+                                {formatLabel && deviceLabel ? (
+                                  <span aria-hidden="true"> · </span>
+                                ) : null}
+                                {deviceLabel ? (
+                                  <>
+                                    <span className="sr-only">Device </span>
+                                    <span>{deviceLabel}</span>
+                                  </>
+                                ) : null}
+                              </span>
+                            ) : null}
                           </div>
                           <div role="gridcell" className="history-cell history-cell-verdict">
                             {verdictMeta && row.verdict ? (
@@ -1492,26 +1516,30 @@ export function HistoryScreenView({
                               <EmptyCell label="No verdict" />
                             )}
                           </div>
-                          <div
-                            role="gridcell"
-                            className={
-                              formatLabel
-                                ? "history-cell history-cell-format"
-                                : "history-cell history-cell-format history-cell-empty"
-                            }
-                          >
-                            {formatLabel ?? <EmptyCell label="No format" />}
-                          </div>
-                          <div
-                            role="gridcell"
-                            className={
-                              deviceLabel
-                                ? "history-cell history-cell-device"
-                                : "history-cell history-cell-device history-cell-empty"
-                            }
-                          >
-                            {deviceLabel ?? <EmptyCell label="No device" />}
-                          </div>
+                          {rowMode !== "stacked" ? (
+                            <>
+                              <div
+                                role="gridcell"
+                                className={
+                                  formatLabel
+                                    ? "history-cell history-cell-format"
+                                    : "history-cell history-cell-format history-cell-empty"
+                                }
+                              >
+                                {formatLabel ?? <EmptyCell label="No format" />}
+                              </div>
+                              <div
+                                role="gridcell"
+                                className={
+                                  deviceLabel
+                                    ? "history-cell history-cell-device"
+                                    : "history-cell history-cell-device history-cell-empty"
+                                }
+                              >
+                                {deviceLabel ?? <EmptyCell label="No device" />}
+                              </div>
+                            </>
+                          ) : null}
                           <div role="gridcell" className="history-cell history-cell-result">
                             <span className={`history-state-inline restore-tone-${resultMeta.tone}`}>
                               <HistoryResultShape meta={resultMeta} />

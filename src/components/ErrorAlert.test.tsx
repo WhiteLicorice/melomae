@@ -171,4 +171,32 @@ describe("ErrorAlert", () => {
       screen.queryByRole("button", { name: "Try again" }),
     ).not.toBeInTheDocument();
   });
+
+  it("announces a rejected link open and keeps focus on the primary button", async () => {
+    const onOpenLink = vi.fn(async () => {
+      throw new Error("no browser");
+    });
+    render(
+      <ErrorAlert
+        error={{
+          code: "system_runtime_missing",
+          message: "The Microsoft Visual C++ runtime is missing or too old.",
+          detail: "missing",
+        }}
+        onOpenLink={onOpenLink}
+      />,
+    );
+    const microsoft = screen.getByRole("button", {
+      name: "Get it from Microsoft",
+    });
+    microsoft.focus();
+    fireEvent.click(microsoft);
+
+    await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith("vcRedist"));
+    const openFailure = await screen.findByText(
+      "Melomae could not open the link.",
+    );
+    expect(openFailure).toHaveAttribute("role", "alert");
+    expect(document.activeElement).toBe(microsoft);
+  });
 });

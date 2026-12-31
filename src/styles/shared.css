@@ -98,6 +98,10 @@
 .disclosure {
   display: flex;
   flex-direction: column;
+  gap: 0;
+}
+
+.disclosure[open] {
   gap: var(--space-2xs);
 }
 
@@ -111,6 +115,31 @@
   font-weight: 500;
   width: fit-content;
   list-style: none;
+}
+
+/* Alert details keep their 44 px hit area without the empty row below the
+   text, so the space above the sentence equals the space below Details. */
+.error-banner .disclosure-summary,
+.setting-field-error .disclosure-summary {
+  position: relative;
+  min-height: 0;
+  margin-top: calc((var(--hit-min) - var(--text-body-line)) / 2);
+}
+
+.error-banner .disclosure-summary::after,
+.setting-field-error .disclosure-summary::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: var(--hit-min);
+  transform: translateY(-50%);
+}
+
+.error-banner .disclosure[open],
+.setting-field-error .disclosure[open] {
+  gap: calc((var(--hit-min) - var(--text-body-line)) / 2);
 }
 
 .disclosure-summary::-webkit-details-marker {

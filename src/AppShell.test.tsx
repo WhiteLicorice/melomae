@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -257,7 +258,8 @@ describe("App shell", () => {
       .fn()
       .mockRejectedValueOnce({
         code: "link_unavailable",
-        message: "This link is not available yet.",
+        message:
+          "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
         detail: "opener missing",
       })
       .mockResolvedValueOnce(undefined);
@@ -265,7 +267,7 @@ describe("App shell", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Website" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This link is not available yet.",
+      "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
     );
     expect(screen.getByText("opener missing")).toBeInTheDocument();
 
@@ -281,7 +283,7 @@ describe("App shell", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "GitHub" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This link is not available yet.",
+      "Melomae could not open that link. Check that a browser is installed, and try again.",
     );
     expect(screen.getByText("Error: no browser")).toBeInTheDocument();
   });
@@ -308,17 +310,71 @@ describe("App shell", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Website" }));
     fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
     resolveGithub();
-    await waitFor(() => {
-      expect(openLink).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await Promise.resolve();
     });
-    rejectWebsite({
-      code: "link_unavailable",
-      message: "This link is not available yet.",
-      detail: "late failure",
+    expect(openLink).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      rejectWebsite({
+        code: "link_unavailable",
+        message:
+          "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
+        detail: "late failure",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
     });
-    await waitFor(() => {
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps a newer link failure when an older link failure arrives later", async () => {
+    let rejectWebsite: (reason?: unknown) => void = () => {};
+    let rejectGithub: (reason?: unknown) => void = () => {};
+    const openLink = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectWebsite = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectGithub = reject;
+          }),
+      );
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Website" }));
+    fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+    await act(async () => {
+      rejectGithub({
+        code: "link_unavailable",
+        message:
+          "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
+        detail: "github failure",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
     });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
+    );
+    expect(screen.getByText("github failure")).toBeInTheDocument();
+    await act(async () => {
+      rejectWebsite({
+        code: "link_unavailable",
+        message:
+          "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
+        detail: "website failure",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByText("github failure")).toBeInTheDocument();
+    expect(screen.queryByText("website failure")).not.toBeInTheDocument();
   });
 
   it("updates the window title and moves focus to the screen heading on navigation", async () => {

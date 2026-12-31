@@ -5,7 +5,9 @@
 //! `vcruntime140_1.dll`. Melomae ships no copy of them. On Windows the check
 //! finds the file that the Windows loader would load, reads its version
 //! resource without loading the library, and compares it with the floor of
-//! 14.38.0.0.
+//! 14.40.0.0. A present file with an unreadable version counts as present. A
+//! path whose metadata lookup fails counts as absent in that folder, and the
+//! search continues.
 //!
 //! Off Windows the check always answers present, so Linux behavior does not
 //! change. The pure [`check_system_runtime_with`] function takes the search
@@ -56,7 +58,12 @@ impl std::fmt::Display for RuntimeVersion {
 }
 
 /// The oldest Microsoft Visual C++ runtime version ONNX Runtime 1.31.1 accepts.
-pub const VC_RUNTIME_MIN_VERSION: RuntimeVersion = RuntimeVersion::new(14, 38, 0, 0);
+///
+/// ONNX Runtime 1.21.0 release notes, "Runtime Requirements": "All the
+/// prebuilt Windows packages now require VC++ Runtime version >= 14.40
+/// (instead of 14.38)." The 1.31.0 and 1.31.1 notes announce no lower floor.
+/// https://github.com/microsoft/onnxruntime/releases/tag/v1.21.0
+pub const VC_RUNTIME_MIN_VERSION: RuntimeVersion = RuntimeVersion::new(14, 40, 0, 0);
 
 /// What the probe found for one candidate file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +83,7 @@ pub enum SystemRuntimeState {
     Present,
     /// At least one required file is not in the search folders.
     Missing,
-    /// All four files exist, but at least one is older than the floor or has no version.
+    /// All four files exist, but at least one is surely older than the floor.
     TooOld,
 }
 
@@ -139,9 +146,10 @@ pub fn check_system_runtime_with(
         }
         match chosen {
             None => missing.push(name.to_string()),
-            Some((_, RuntimeFileState::WithoutVersion)) => {
-                old.push(format!("{name} has no version information"));
-            }
+            // A file that exists with an unreadable version (long path, held by
+            // another program, or no version resource) counts as present. ONNX
+            // Runtime then decides, and its own error shows.
+            Some((_, RuntimeFileState::WithoutVersion)) => {}
             Some((path, RuntimeFileState::Version(version))) => {
                 if version < VC_RUNTIME_MIN_VERSION {
                     old.push(format!(
@@ -161,7 +169,7 @@ pub fn check_system_runtime_with(
             missing.join(", ")
         );
         if !old.is_empty() {
-            detail.push_str(&format!(" Older or unreadable files: {}.", old.join("; ")));
+            detail.push_str(&format!(" Older files: {}.", old.join("; ")));
         }
         detail.push_str(&format!(" Searched folders: {searched}."));
         return SystemRuntimeCheck {
@@ -271,6 +279,7 @@ fn windows_directory() -> Option<PathBuf> {
 /// The fixed prefix of `VS_FIXEDFILEINFO` that carries the file version.
 #[cfg(windows)]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct FixedFileVersion {
     signature: u32,
     struct_version: u32,
@@ -324,7 +333,7 @@ fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
     if value.is_null() || (length as usize) < std::mem::size_of::<FixedFileVersion>() {
         return None;
     }
-    let info = unsafe { &*(value as *const FixedFileVersion) };
+    let info = unsafe { std::ptr::read_unaligned(value as *const FixedFileVersion) };
     if info.signature != FIXED_FILE_INFO_SIGNATURE {
         return None;
     }
@@ -339,13 +348,313 @@ fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
 }
 
 #[cfg(windows)]
-fn probe_runtime_file(path: &Path) -> RuntimeFileState {
-    if !path.is_file() {
-        return RuntimeFileState::Missing;
+fn classify_probe_result(
+    path: &Path,
+    result: std::io::Result<std::fs::Metadata>,
+) -> RuntimeFileState {
+    match result {
+        Ok(meta) if meta.is_file() => match read_file_version(path) {
+            Some(version) => RuntimeFileState::Version(version),
+            None => RuntimeFileState::WithoutVersion,
+        },
+        Ok(_) => RuntimeFileState::Missing,
+        // A metadata failure means the Windows loader cannot open this path
+        // there either. Count the file absent in this folder and continue.
+        Err(_) => RuntimeFileState::Missing,
     }
-    match read_file_version(path) {
-        Some(version) => RuntimeFileState::Version(version),
-        None => RuntimeFileState::WithoutVersion,
+}
+
+#[cfg(windows)]
+fn probe_runtime_file(path: &Path) -> RuntimeFileState {
+    classify_probe_result(path, std::fs::metadata(path))
+}
+
+#[cfg(all(test, windows))]
+mod probe_tests {
+    use super::*;
+    use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT_TEMP: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
+            let path =
+                std::env::temp_dir().join(format!("melomae-vc4-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp folder");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct DeniedFolder {
+        path: PathBuf,
+        restored: bool,
+    }
+
+    impl DeniedFolder {
+        fn deny(path: &Path) -> Self {
+            let status = Command::new("icacls")
+                .arg(path)
+                .arg("/deny")
+                .arg("*S-1-1-0:(OI)(CI)(RX)")
+                .status()
+                .expect("run icacls deny");
+            assert!(
+                status.success(),
+                "icacls deny failed for {}",
+                path.display()
+            );
+            Self {
+                path: path.to_path_buf(),
+                restored: false,
+            }
+        }
+
+        fn restore(&mut self) -> bool {
+            if self.restored {
+                return true;
+            }
+            let status = Command::new("icacls")
+                .arg(&self.path)
+                .arg("/remove:d")
+                .arg("*S-1-1-0")
+                .status()
+                .expect("run icacls remove deny");
+            self.restored = status.success();
+            self.restored
+        }
+    }
+
+    impl Drop for DeniedFolder {
+        fn drop(&mut self) {
+            if !self.restored {
+                let _ = Command::new("icacls")
+                    .arg(&self.path)
+                    .arg("/remove:d")
+                    .arg("*S-1-1-0")
+                    .status();
+            }
+        }
+    }
+
+    fn write_runtime_files(folder: &Path) {
+        for name in VC_RUNTIME_FILES {
+            fs::write(folder.join(name), b"not a runtime library").expect("write test file");
+        }
+    }
+
+    fn check_folders(folders: &[PathBuf]) -> SystemRuntimeCheck {
+        check_system_runtime_with(folders, &probe_runtime_file)
+    }
+
+    fn empty_folder(root: &Path) -> PathBuf {
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).expect("create empty folder");
+        empty
+    }
+
+    fn missing_drive_folder() -> PathBuf {
+        for letter in [
+            'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', 'O', 'N', 'M', 'L', 'K', 'J', 'I',
+            'H', 'F', 'E',
+        ] {
+            if !Path::new(&format!("{letter}:\\")).exists() {
+                return PathBuf::from(format!("{letter}:\\melomae-vc4-no-drive"));
+            }
+        }
+        panic!("no unused drive letter found");
+    }
+
+    #[test]
+    fn a_missing_file_error_is_surely_absent() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            classify_probe_result(Path::new("missing.dll"), Err(error)),
+            RuntimeFileState::Missing
+        );
+    }
+
+    #[test]
+    fn a_folder_access_error_is_absent() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            classify_probe_result(Path::new("locked\\vcruntime140.dll"), Err(error)),
+            RuntimeFileState::Missing
+        );
+    }
+
+    #[test]
+    fn an_unreadable_folder_entry_counts_as_absent() {
+        let root = TempDir::new("unreadable");
+        let unreadable = root.path().join("unreadable");
+        fs::create_dir_all(&unreadable).expect("create unreadable folder");
+        write_runtime_files(&unreadable);
+        let mut denied = DeniedFolder::deny(&unreadable);
+        assert!(
+            fs::metadata(unreadable.join("vcruntime140.dll")).is_err(),
+            "the denied folder must refuse metadata"
+        );
+        let empty = empty_folder(root.path());
+        let check = check_folders(&[unreadable.clone(), empty]);
+        assert_eq!(
+            check.state,
+            SystemRuntimeState::Missing,
+            "an unreadable folder must not count as present: {}",
+            check.detail
+        );
+        assert!(denied.restore(), "restore the folder rights");
+    }
+
+    #[test]
+    fn a_quoted_folder_entry_counts_as_absent() {
+        let root = TempDir::new("quoted");
+        let empty = empty_folder(root.path());
+        let quoted = PathBuf::from(format!("\"{}\"", empty.display()));
+        let check = check_folders(&[quoted, empty]);
+        assert_eq!(
+            check.state,
+            SystemRuntimeState::Missing,
+            "a quoted path entry must not count as present: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_missing_drive_entry_counts_as_absent() {
+        let root = TempDir::new("missing-drive");
+        let empty = empty_folder(root.path());
+        let check = check_folders(&[missing_drive_folder(), empty]);
+        assert_eq!(
+            check.state,
+            SystemRuntimeState::Missing,
+            "a missing drive entry must not count as present: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_file_entry_counts_as_absent() {
+        let root = TempDir::new("file-entry");
+        let empty = empty_folder(root.path());
+        let file_entry = root.path().join("not-a-folder");
+        fs::write(&file_entry, b"not a folder").expect("write file entry");
+        let check = check_folders(&[file_entry, empty]);
+        assert_eq!(
+            check.state,
+            SystemRuntimeState::Missing,
+            "a file used as a folder must not count as present: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_bad_path_list_is_missing_and_a_good_folder_at_the_end_is_present() {
+        let root = TempDir::new("path-list");
+        let unreadable = root.path().join("unreadable");
+        fs::create_dir_all(&unreadable).expect("create unreadable folder");
+        write_runtime_files(&unreadable);
+        let mut denied = DeniedFolder::deny(&unreadable);
+        let empty = empty_folder(root.path());
+        let quoted = PathBuf::from(format!("\"{}\"", empty.display()));
+        let file_entry = root.path().join("not-a-folder");
+        fs::write(&file_entry, b"not a folder").expect("write file entry");
+        let folders = vec![
+            unreadable.clone(),
+            quoted,
+            missing_drive_folder(),
+            file_entry,
+            empty,
+        ];
+        assert_eq!(
+            check_folders(&folders).state,
+            SystemRuntimeState::Missing,
+            "no runtime file exists in a usable folder"
+        );
+        let good = root.path().join("good");
+        fs::create_dir_all(&good).expect("create good folder");
+        write_runtime_files(&good);
+        let mut with_good = folders.clone();
+        with_good.push(good);
+        assert_eq!(
+            check_folders(&with_good).state,
+            SystemRuntimeState::Present,
+            "the search must reach the good folder at the end"
+        );
+        assert!(denied.restore(), "restore the folder rights");
+    }
+
+    #[test]
+    fn a_held_runtime_file_still_answers_metadata() {
+        let root = TempDir::new("held");
+        let folder = root.path().join("runtime");
+        fs::create_dir_all(&folder).expect("create runtime folder");
+        write_runtime_files(&folder);
+        let held_path = folder.join("vcruntime140.dll");
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_path)
+            .expect("hold the file with FileShare.None");
+        assert!(
+            fs::metadata(&held_path).is_ok(),
+            "metadata must still answer while another handle holds the file"
+        );
+        assert_eq!(
+            probe_runtime_file(&held_path),
+            RuntimeFileState::WithoutVersion
+        );
+        let check = check_folders(&[folder]);
+        assert_eq!(
+            check.state,
+            SystemRuntimeState::Present,
+            "a held runtime file counts as present: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_real_long_runtime_path_is_never_too_old() {
+        let root = TempDir::new("long-path");
+        let mut long_folder = root.path().to_path_buf();
+        for index in 0..9 {
+            long_folder.push(format!("long-runtime-folder-{index:02}-abcdefghij"));
+        }
+        assert!(
+            long_folder.as_os_str().len() > 260,
+            "the test path must exceed MAX_PATH, got {}",
+            long_folder.as_os_str().len()
+        );
+        fs::create_dir_all(&long_folder).expect("create long path folder");
+        write_runtime_files(&long_folder);
+        let check = check_folders(&[long_folder]);
+        eprintln!(
+            "long runtime path answer: {:?}; {}",
+            check.state, check.detail
+        );
+        assert_ne!(
+            check.state,
+            SystemRuntimeState::TooOld,
+            "a real long path must never answer TooOld: {}",
+            check.detail
+        );
     }
 }
 
@@ -372,7 +681,7 @@ fn debug_override() -> Option<SystemRuntimeCheck> {
         "too_old" => Some(SystemRuntimeCheck {
             state: SystemRuntimeState::TooOld,
             detail: format!(
-                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime is older than {VC_RUNTIME_MIN_VERSION} or has no version."
+                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime is older than {VC_RUNTIME_MIN_VERSION}."
             ),
         }),
         "present" => Some(SystemRuntimeCheck::present()),
