@@ -1490,8 +1490,20 @@ describe("QueueScreen", () => {
 
   it("counts down Time left between chunk reports with a fake clock", async () => {
     vi.useFakeTimers({
-      toFake: ["Date", "setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"],
+      toFake: ["Date", "setInterval", "clearInterval"],
     });
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+    const flushRaf = () => {
+      while (rafCallbacks.length > 0) {
+        const cb = rafCallbacks.shift()!;
+        cb(0);
+      }
+    };
     try {
       vi.setSystemTime(new Date("2026-12-31T06:00:00Z"));
       setupInvoke({
@@ -1505,7 +1517,11 @@ describe("QueueScreen", () => {
           <QueueScreen />
         </AppStateProvider>,
       );
+      await screen.findByRole("article", { name: "walk.wav" });
       await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
       const ch = createdChannels[0];
       act(() => {
         ch.onmessage?.(
@@ -1517,12 +1533,12 @@ describe("QueueScreen", () => {
             etaSeconds: 65,
           }),
         );
-        vi.advanceTimersByTime(20);
+        flushRaf();
       });
       expect(screen.getByLabelText("Time left")).toHaveTextContent("2 min");
 
       act(() => {
-        vi.advanceTimersByTime(16_000);
+        vi.advanceTimersByTime(15_000);
       });
       expect(screen.getByLabelText("Time left")).toHaveTextContent("50 s");
 
@@ -1531,7 +1547,45 @@ describe("QueueScreen", () => {
       });
       expect(screen.getByLabelText("Time left")).toHaveTextContent("5 s");
     } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("refreshes jobs when live progress arrives for a job not yet in the snapshot", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\cpu-track.wav", state: "done" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await screen.findByText("cpu-track.wav");
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    // Worker inserts job 2 after the initial list_jobs call returned only job 1.
+    jobsRef.current = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\cpu-track.wav", state: "done" }),
+      makeJob({ id: 2, inputPath: "D:\\Music\\gpu-track.wav", state: "restoring" }),
+    ];
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 5, 1, "restoring", {
+          chunk: 0,
+          chunks: 4,
+          channel: 0,
+          channels: 2,
+          etaSeconds: 60,
+        }),
+      );
+    });
+
+    const card = await screen.findByRole("article", { name: "gpu-track.wav" });
+    expect(within(card).getByText("1 / 8")).toBeInTheDocument();
   });
 });

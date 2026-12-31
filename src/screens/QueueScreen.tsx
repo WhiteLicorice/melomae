@@ -81,6 +81,7 @@ export function QueueScreen() {
   const lastFinishedKeyRef = useRef<string | null>(null);
   const lastEventAtRef = useRef<Map<number, number>>(new Map());
   const lastSeqSeenRef = useRef<Map<string, { attemptId: number; seq: number }>>(new Map());
+  const refreshedMissingJobsRef = useRef<Set<string>>(new Set());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
   const busyJobIdsRef = useRef<Set<number>>(new Set());
   const cancellingAllRef = useRef(false);
@@ -231,6 +232,37 @@ export function QueueScreen() {
       }
     }
   }, [bridge.streams]);
+
+  // Re-fetch jobs when live batch progress arrives for a job ID missing from
+  // the loaded snapshot (the worker inserts the row asynchronously after start).
+  useEffect(() => {
+    if (!jobsLoaded) {
+      return;
+    }
+    const knownIds = new Set(jobs.map((job) => job.id));
+    const missingKeys: string[] = [];
+    for (const [key, stream] of Object.entries(bridge.streams)) {
+      if (!key.startsWith("batch:") || stream.jobId === null) {
+        continue;
+      }
+      if (knownIds.has(stream.jobId)) {
+        continue;
+      }
+      const refreshKey = `${stream.attemptId}:${stream.jobId}`;
+      if (refreshedMissingJobsRef.current.has(refreshKey)) {
+        continue;
+      }
+      refreshedMissingJobsRef.current.add(refreshKey);
+      missingKeys.push(refreshKey);
+    }
+    if (missingKeys.length > 0) {
+      void refreshJobs().catch(() => {
+        for (const key of missingKeys) {
+          refreshedMissingJobsRef.current.delete(key);
+        }
+      });
+    }
+  }, [bridge.streams, jobs, jobsLoaded, refreshJobs]);
 
   const triageByPath = useMemo(() => {
     const map = new Map<string, TriageView>();
