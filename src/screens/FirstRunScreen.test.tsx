@@ -320,7 +320,9 @@ describe("FirstRunScreen", () => {
     expect(h3).toBeInTheDocument();
     const cancelBtn = await screen.findByRole("button", { name: "Cancel" });
     expect(screen.getByRole("status")).toHaveTextContent("Step 3 of 3: How fast");
-    expect(document.activeElement).toBe(cancelBtn);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(cancelBtn);
+    });
 
     act(() => {
       resolveBench({
@@ -332,7 +334,9 @@ describe("FirstRunScreen", () => {
     });
 
     const resultHeading = await screen.findByRole("heading", { level: 2, name: "4-minute track" });
-    expect(document.activeElement).toBe(resultHeading);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(resultHeading);
+    });
     expect(screen.getByRole("status")).toHaveTextContent("Result ready");
     await screen.findByText("12.0 min");
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -450,7 +454,9 @@ describe("FirstRunScreen", () => {
     });
 
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
-    expect(document.activeElement).toBe(retryBtn);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(retryBtn);
+    });
   });
 
   it("does not steal focus to Retry when the Cancelling run ends after focus moved to Back", async () => {
@@ -480,8 +486,10 @@ describe("FirstRunScreen", () => {
       });
     });
 
-    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
-    expect(document.activeElement).toBe(backBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+      expect(document.activeElement).toBe(backBtn);
+    });
   });
 
   it("keeps a resolved result when the benchmark finishes after Cancel was pressed", async () => {
@@ -593,9 +601,11 @@ describe("FirstRunScreen", () => {
 
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     expect(retryBtn).toBeEnabled();
-    expect(document.activeElement).toBe(
-      screen.getByRole("heading", { level: 1, name: "How fast" }),
-    );
+    await waitFor(() => {
+      expect(document.activeElement).toBe(
+        screen.getByRole("heading", { level: 1, name: "How fast" }),
+      );
+    });
     expect(screen.getByText("Cancelled", { selector: ".status-chip" })).toBeInTheDocument();
   });
 
@@ -620,7 +630,9 @@ describe("FirstRunScreen", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "The speed test failed. Retry or continue.",
     );
-    expect(document.activeElement).toBe(retryBtn);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(retryBtn);
+    });
   });
 
   it("announces benchmark stage changes in one polite live region without elapsed ticks and manages focus (F4, F5)", async () => {
@@ -670,7 +682,9 @@ describe("FirstRunScreen", () => {
     vi.useRealTimers();
 
     const resultHeading = await screen.findByRole("heading", { level: 2, name: "4-minute track" });
-    expect(document.activeElement).toBe(resultHeading);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(resultHeading);
+    });
     expect(live).toHaveTextContent("Result ready");
   });
 

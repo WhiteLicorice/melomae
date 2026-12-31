@@ -1254,7 +1254,9 @@ describe("QueueScreen", () => {
       expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
     });
-    expect(document.activeElement).toBe(waitingChip);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(waitingChip);
+    });
   });
 
   it("moves focus to the next and previous row on arrow keys from a row button", async () => {
@@ -1792,7 +1794,9 @@ describe("QueueScreen", () => {
     fireEvent.click(cont);
     fireEvent.click(cancelAll);
     const keepRunning = await screen.findByRole("button", { name: "Keep running" });
-    expect(document.activeElement).toBe(keepRunning);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(keepRunning);
+    });
 
     await act(async () => {
       resolveResume({ attemptId: 77 });
@@ -1927,7 +1931,9 @@ describe("QueueScreen", () => {
     fireEvent.click(retryBtn);
     fireEvent.click(cancelAll);
     const keepRunning = await screen.findByRole("button", { name: "Keep running" });
-    expect(document.activeElement).toBe(keepRunning);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(keepRunning);
+    });
 
     await act(async () => {
       resolveRetry({ attemptId: 99, oldJobId: 1 });
