@@ -467,6 +467,9 @@ export function QueueScreen() {
           return;
       }
       event.preventDefault();
+      if (nextIdx === index) {
+        return;
+      }
       const targetItem = listItems[nextIdx];
       if (!targetItem) {
         return;

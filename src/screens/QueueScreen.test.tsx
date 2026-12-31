@@ -1285,6 +1285,33 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("keeps focus on the row button at the first and last row edges (F26)", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\first.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\second.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const firstRow = await screen.findByLabelText("first.mp3");
+    const secondRow = screen.getByLabelText("second.mp3");
+    const firstCancel = within(firstRow).getByRole("button", { name: "Cancel" });
+    const secondCancel = within(secondRow).getByRole("button", { name: "Cancel" });
+
+    firstCancel.focus();
+    fireEvent.keyDown(firstCancel, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(firstCancel);
+
+    secondCancel.focus();
+    fireEvent.keyDown(secondCancel, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(secondCancel);
+  });
+
   it("virtualizes a 500-job stream and renders only the visible rows", async () => {
     const jobs = Array.from({ length: 500 }, (_, i) =>
       makeJob({
