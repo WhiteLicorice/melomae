@@ -277,9 +277,20 @@ pub(crate) struct CompareSlot {
     pub(crate) device_info: Option<DeviceInfo>,
 }
 
+/// One load that has not installed its session yet. The pending
+/// entry names the channel the load events go to. An attach during
+/// the load swaps this sink, so the load thread never keeps the
+/// channel of the page that opened it.
+pub(crate) struct PendingLoad {
+    pub(crate) session_id: i64,
+    pub(crate) sink: Arc<dyn CompareSink>,
+    pub(crate) stage: Option<LoadStage>,
+}
+
 /// The compare state one bridge service owns. One session at a time.
 pub struct CompareShared {
     pub(crate) slot: Mutex<Option<CompareSlot>>,
+    pub(crate) pending: Mutex<Option<PendingLoad>>,
     pub(crate) generation: AtomicI64,
     pub(crate) load_cancel: Mutex<Arc<AtomicBool>>,
     pub(crate) last_sent: Mutex<Option<StateKey>>,
@@ -307,6 +318,7 @@ impl CompareShared {
     pub fn new() -> Self {
         Self {
             slot: Mutex::new(None),
+            pending: Mutex::new(None),
             generation: AtomicI64::new(0),
             load_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_sent: Mutex::new(None),
@@ -317,6 +329,71 @@ impl CompareShared {
 
     pub(crate) fn is_current(&self, session_id: i64) -> bool {
         self.generation.load(Ordering::SeqCst) == session_id
+    }
+
+    /// The current sink of one generation, from the slot or from
+    /// the pending load. Senders resolve the sink at send time, so
+    /// an attach retargets every later event, stages included.
+    pub(crate) fn resolve_sink(&self, session_id: i64) -> Option<Arc<dyn CompareSink>> {
+        {
+            let slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = slot
+                .as_ref()
+                .filter(|slot| slot.session_id == session_id)
+            {
+                return Some(slot.sink.clone());
+            }
+        }
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .as_ref()
+            .filter(|pending| pending.session_id == session_id)
+            .map(|pending| pending.sink.clone())
+    }
+
+    /// Record the current load stage and return the sink it goes to.
+    pub(crate) fn record_stage(
+        &self,
+        session_id: i64,
+        stage: LoadStage,
+    ) -> Option<Arc<dyn CompareSink>> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match pending.as_mut().filter(|pending| pending.session_id == session_id) {
+            Some(pending) => {
+                pending.stage = Some(stage);
+                Some(pending.sink.clone())
+            }
+            None => None,
+        }
+    }
+
+    /// Drop the pending load of one generation, when it is current.
+    pub(crate) fn clear_pending(&self, session_id: i64) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id)
+        {
+            *pending = None;
+        }
+    }
+
+    /// Take the pending load, when one waits. The caller sends its
+    /// last event on the sink it held.
+    pub(crate) fn take_pending(&self) -> Option<PendingLoad> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     pub(crate) fn attach(
@@ -758,33 +835,30 @@ fn spawn_ticker(shared: Arc<CompareShared>, session_id: i64) {
 
 /// Run one load off the main thread. A stale generation drops its
 /// session without an event. A current failure sends one failed
-/// event and leaves no session open.
+/// event and leaves no session open. Every event resolves its sink
+/// from the shared state at send time, so an attach during the load
+/// retargets the stages, the end, and the failure alike.
 fn run_load(
     shared: Arc<CompareShared>,
     session_id: i64,
     request: LoadRequest,
     cancel: Arc<AtomicBool>,
-    sink: Arc<dyn CompareSink>,
 ) {
     let stage_shared = shared.clone();
-    let stage_sink = sink.clone();
     let on_stage = move |stage: LoadStage| {
         if stage_shared.is_current(session_id) {
-            let _ = stage_sink.send(CompareEvent::Loading {
-                session_id,
-                stage: stage.into(),
-            });
+            if let Some(sink) = stage_shared.record_stage(session_id, stage) {
+                let _ = sink.send(CompareEvent::Loading {
+                    session_id,
+                    stage: stage.into(),
+                });
+            }
         }
     };
     let mut session = match shared.load(&request, &cancel, &on_stage) {
         Ok(session) => session,
         Err(error) => {
-            if shared.is_current(session_id) {
-                let _ = sink.send(CompareEvent::Failed {
-                    session_id,
-                    error: load_error_to_command(error),
-                });
-            }
+            send_load_failure(&shared, session_id, load_error_to_command(error));
             return;
         }
     };
@@ -794,12 +868,7 @@ fn run_load(
     let info = match shared.attach(&mut session, false) {
         Ok(info) => info,
         Err(error) => {
-            if shared.is_current(session_id) {
-                let _ = sink.send(CompareEvent::Failed {
-                    session_id,
-                    error: device_error_to_command(error),
-                });
-            }
+            send_load_failure(&shared, session_id, device_error_to_command(error));
             return;
         }
     };
@@ -807,11 +876,20 @@ fn run_load(
         return;
     }
     let view = state_view(session_id, &session, CompareDeviceState::Ready, Some(&info));
-    {
+    let sink = {
         let mut slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
         if !shared.is_current(session_id) {
             return;
         }
+        let Some(pending_load) = pending
+            .as_ref()
+            .filter(|pending| pending.session_id == session_id)
+        else {
+            return;
+        };
+        let sink = pending_load.sink.clone();
+        *pending = None;
         *slot = Some(CompareSlot {
             session_id,
             session,
@@ -819,7 +897,8 @@ fn run_load(
             device_state: CompareDeviceState::Ready,
             device_info: Some(info),
         });
-    }
+        sink
+    };
     {
         let mut last = shared.last_sent.lock().unwrap_or_else(|p| p.into_inner());
         *last = Some(state_key(&view));
@@ -829,6 +908,19 @@ fn run_load(
         return;
     }
     spawn_ticker(shared, session_id);
+}
+
+/// Send the one failed event of a current load. The pending entry
+/// goes first, so a state read after the event finds no compare.
+fn send_load_failure(shared: &CompareShared, session_id: i64, error: CommandError) {
+    let sink = shared.resolve_sink(session_id);
+    shared.clear_pending(session_id);
+    if !shared.is_current(session_id) {
+        return;
+    }
+    if let Some(sink) = sink {
+        let _ = sink.send(CompareEvent::Failed { session_id, error });
+    }
 }
 
 impl BridgeService {
@@ -856,17 +948,21 @@ impl BridgeService {
             label_b: None,
             x_version: None,
         };
-        let session_id = self.compare.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let cancel = {
+        // The generation take and the cancel install share one lock.
+        // Two opens at once then serialize here: the later lock wins
+        // the higher generation and sets the earlier flag, so no open
+        // can cancel the newest load.
+        let (session_id, cancel) = {
             let mut flag = self
                 .compare
                 .load_cancel
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session_id = self.compare.generation.fetch_add(1, Ordering::SeqCst) + 1;
             flag.store(true, Ordering::Relaxed);
             let fresh = Arc::new(AtomicBool::new(false));
             *flag = fresh.clone();
-            fresh
+            (session_id, fresh)
         };
         let old = {
             let mut slot = self
@@ -885,15 +981,30 @@ impl BridgeService {
                 reason: CompareClosedReason::Replaced,
             });
         }
+        // A load that has not installed yet gets its last event on
+        // the channel it opened with, unless an attach moved it.
+        if let Some(old_pending) = self.compare.take_pending() {
+            let old_id = old_pending.session_id;
+            let old_sink = old_pending.sink.clone();
+            drop(old_pending);
+            let _ = old_sink.send(CompareEvent::Closed {
+                session_id: old_id,
+                reason: CompareClosedReason::Replaced,
+            });
+        }
+        *self.compare.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingLoad {
+            session_id,
+            sink: sink.clone(),
+            stage: None,
+        });
         *self
             .compare
             .last_sent
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let shared = self.compare.clone();
-        let thread_sink = sink.clone();
         std::thread::spawn(move || {
-            run_load(shared, session_id, request, cancel, thread_sink);
+            run_load(shared, session_id, request, cancel);
         });
         Ok(CompareOpenAck { session_id })
     }
@@ -902,13 +1013,13 @@ impl BridgeService {
     /// frees the buffers and the audio device, and sends a closed
     /// event on the session channel. A close with no session passes.
     pub fn close_compare(&self) -> Result<(), CommandError> {
-        self.compare.generation.fetch_add(1, Ordering::SeqCst);
         {
             let flag = self
                 .compare
                 .load_cancel
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.compare.generation.fetch_add(1, Ordering::SeqCst);
             flag.store(true, Ordering::Relaxed);
         }
         let old = {
@@ -2073,6 +2184,65 @@ mod tests {
         service.close_compare().expect("close");
         let slot = service.batch_slot.lock().expect("batch slot lock");
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn compare_concurrent_opens_install_only_the_highest_generation() {
+        let work = TestWorkspace::new("concurrent-opens");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        const OPENS: usize = 12;
+        let barrier = Arc::new(std::sync::Barrier::new(OPENS));
+        let seam_barrier = barrier.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                seam_barrier.wait();
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let sinks: Vec<Arc<CollectCompareSink>> =
+            (0..OPENS).map(|_| Arc::new(CollectCompareSink::default())).collect();
+        let mut handles = Vec::new();
+        for sink in &sinks {
+            let service = service.clone();
+            let sink = sink.clone();
+            handles.push(std::thread::spawn(move || {
+                service
+                    .open_compare(CompareSource::Job { job_id }, sink)
+                    .expect("open")
+                    .session_id
+            }));
+        }
+        let ids: Vec<i64> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("open thread"))
+            .collect();
+        let highest = *ids.iter().max().expect("an open ran");
+        wait_until("the highest generation installs", || {
+            service
+                .get_compare_state()
+                .is_some_and(|state| state.session_id == highest && state.length_ms > 0)
+        });
+        for (sink, id) in sinks.iter().zip(&ids) {
+            if *id == highest {
+                continue;
+            }
+            wait_until("each older channel gets its last event", || {
+                sink.events().iter().any(|event| {
+                    matches!(
+                        event,
+                        CompareEvent::Closed { session_id, reason }
+                            if *session_id == *id && *reason == CompareClosedReason::Replaced
+                    )
+                })
+            });
+        }
+        let current = service.get_compare_state().expect("a session is open");
+        assert_eq!(current.session_id, highest);
+        service.close_compare().expect("close");
     }
 
     fn process_rss_bytes() -> u64 {
