@@ -602,6 +602,8 @@ fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
         );
 
         // (3) Recorded hashes, Windows only. See the test doc comment.
+        #[cfg(not(windows))]
+        let _ = case;
         #[cfg(windows)]
         {
             use sha2::{Digest, Sha256};
