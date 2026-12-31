@@ -6,8 +6,18 @@
 **SRS:** §6, §9
 **Stack:** §B, §G
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31
+**Outcome:** Done on lane `lane/resume-file`. Each finished chunk writes its kept samples to one append-only file and syncs before the next chunk starts. A chunk takes seconds, so one sync per record costs little next to the model call. The header key holds the input hash, the model hash, the ORT version, the EP options word, chunk, overlap, and pad, the device, the sample rate, the thread count, the format version, and a decode fingerprint. Any mismatch starts the file again. The pipeline keeps one file per job beside the database. The CLI keeps one file per command in the temp folder and sweeps locked-aware stale files older than seven days at each start. The env override works in debug builds only.
+
+CPU kill proof (release CLI, generated 60 s stereo file, fixed 20 s chunk, four chunks per channel, log `rep/71-proof2.txt`). The killed run stopped at last channel chunk line 3 of 4 with six records stored (channel 0 chunks 0 to 3, channel 1 chunks 0 and 1). The resume file held 18 169 568 bytes. The resumed run started at chunk line 3, finished the restore in 27.7 s against 216.5 s for the uninterrupted store-off run, and its output matches the uninterrupted output byte for byte by SHA-256. The store-on uninterrupted output also matches. A first proof form with the free memory choice moved between five and four chunks under machine load, so its byte compare crossed two chunkings and proves only the within-pair resume (`rep/71-proof1.txt`).
+
+Overhead. Whole run wall clocks under parallel lane load cannot resolve the store cost (both forms read negative, inside noise). One chunk write plus sync of 3 528 000 bytes averaged 3.61 ms on this disk, against about 26 s of CPU model time per chunk and about 0.8 s per GPU chunk. The store adds under 2 percent here by direct measure. A slower disk raises the sync share.
+
+GPU kill proof (same file, WAV out, 12 chunks in the last channel). Two uninterrupted runs differ by max abs 2.98e-08 and RMSE 2.43e-11. The killed run stopped at chunk line 2 of 12 with a 13 583 280 byte resume file. Killed plus resumed against the first uninterrupted run reads max abs 5.96e-08 and RMSE 5.11e-11. Both sit far inside SRS §12.1 (max abs 1e-3, RMSE 1e-4).
+
+Little memory change, from the unit test with the real chooser. One KiB above the exact fit for a recorded 12 s chunk keeps the 12 s choice and replays the stored chunk. One byte under the exact fit drops the choice to 11 s. The recorded chunk then no longer fits, so the restart begins at zero by scope 4. A small change inside the same whole second choice loses no work. A change across the threshold loses the stored chunks by design.
+
+GPU failure restart, from the integration test. After a GPU failure the file holds CPU chunks. A CPU restart replays them. A GPU restart rewrites the header for the GPU attempt, the CPU fallback then starts at zero, and no chunk mixes across devices.
 
 ## Goal
 
@@ -52,10 +62,10 @@ Run the tests. They fail because no chunk is stored.
 
 ## Acceptance criteria
 
-- [ ] End the process of the release build in the middle of a real CPU restore. The next start continues, and the output is equal byte for byte to a run without a stop.
-- [ ] `Outcome` records the chunk numbers, the times, and the size of the stored file.
-- [ ] The stored chunks add less than 2 percent to the time of a restore.
-- [ ] The new tests failed first for the expected reason.
+- [x] End the process of the release build in the middle of a real CPU restore. The next start continues, and the output is equal byte for byte to a run without a stop.
+- [x] `Outcome` records the chunk numbers, the times, and the size of the stored file.
+- [x] The stored chunks add less than 2 percent to the time of a restore.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
