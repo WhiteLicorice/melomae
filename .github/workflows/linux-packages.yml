@@ -476,6 +476,7 @@ jobs:
         env:
           E2E_LABEL: bench-deb
           E2E_PROBE: "1"
+          E2E_APP_BINARY: /usr/bin/melomae
           E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
           E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/bench-deb
           XDG_DATA_HOME: ${{ github.workspace }}/bench-xdg/deb/data
@@ -495,6 +496,7 @@ jobs:
           sudo apt-get remove -y "$pkg" || true
 
       - name: Walk the AppImage form with the probe (first)
+        if: always()
         env:
           E2E_LABEL: bench-appimage1
           E2E_PROBE: "1"
@@ -511,6 +513,7 @@ jobs:
             xvfb-run -a node tests/e2e/linux-packages.mjs
 
       - name: Walk the AppImage form with the probe (second)
+        if: always()
         env:
           E2E_LABEL: bench-appimage2
           E2E_PROBE: "1"
