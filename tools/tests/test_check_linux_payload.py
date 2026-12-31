@@ -641,6 +641,90 @@ def test_appended_zip_member_finding_at_allowlisted_path(tmp_path: Path):
     ), findings
 
 
+def test_link_with_nvidia_name_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    clean = payload / "usr" / "lib" / "clean.so"
+    clean.write_bytes(b"clean")
+    make_link("clean.so", payload / "usr" / "lib" / "libcudart.so.12")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert "usr/lib/libcudart.so.12: NVIDIA file name" in findings, findings
+
+
+def test_link_with_build_tool_name_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    clean = payload / "usr" / "lib" / "clean"
+    clean.write_bytes(b"clean")
+    make_link("clean", payload / "usr" / "lib" / "python3")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert "usr/lib/python3: build tool in the payload" in findings, findings
+
+
+def test_link_loop_of_two_gives_a_finding(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    make_link("b.so", payload / "usr" / "lib" / "a.so")
+    make_link("a.so", payload / "usr" / "lib" / "b.so")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert "usr/lib/a.so: symbolic link loop" in findings, findings
+    assert "usr/lib/b.so: symbolic link loop" in findings, findings
+
+
+def test_self_link_gives_a_finding(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    make_link("a.so", payload / "usr" / "lib" / "a.so")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert "usr/lib/a.so: symbolic link loop" in findings, findings
+
+
+def test_real_appimage_link_shapes_pass(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+
+    def plant_file(relative: str):
+        target = payload / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"clean")
+        return target
+
+    def plant_link(relative: str, target: str):
+        link = payload / relative
+        link.parent.mkdir(parents=True, exist_ok=True)
+        make_link(target, link)
+
+    plant_link(".DirIcon", "melomae.png")
+    plant_file("usr/share/applications/Melomae.desktop")
+    plant_link("Melomae.desktop", "usr/share/applications/Melomae.desktop")
+    plant_file("usr/share/icons/hicolor/128x128/apps/melomae.png")
+    # The fixture holds a regular root icon. The real
+    # payload holds a link at this name instead.
+    (payload / "Melomae.png").unlink(missing_ok=True)
+    plant_link("melomae.png", "usr/share/icons/hicolor/128x128/apps/melomae.png")
+    plant_file("usr/lib/gtk-3.0/3.0.0/immodules/im-a.so")
+    plant_link("usr/lib/im-a.so", "gtk-3.0/3.0.0/immodules/im-a.so")
+    plant_file("usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-a.so")
+    plant_link(
+        "usr/lib/libpixbufloader-a.so",
+        "gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-a.so",
+    )
+    plant_file("usr/lib/gtk-3.0/3.0.0/printbackends/libprintbackend-a.so")
+    plant_link(
+        "usr/lib/libprintbackend-a.so",
+        "gtk-3.0/3.0.0/printbackends/libprintbackend-a.so",
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    link_named = [
+        item
+        for item in findings
+        if "symbolic link" in item
+        or "NVIDIA file name" in item
+        or "build tool" in item
+    ]
+    assert link_named == [], findings
+
+
 def test_bundled_system_library_company_string_passes(tmp_path: Path):
     checker = load_checker()
     payload, source, control = make_payload(tmp_path, checker)

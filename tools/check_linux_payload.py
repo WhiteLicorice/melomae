@@ -511,11 +511,63 @@ def _link_findings(
     if Path(target).is_absolute():
         findings.append(f"{relative}: symbolic link with an absolute target")
         return findings
-    resolved = (path.parent / target).resolve()
-    if not resolved.exists():
+    if _link_target_loops(path, target):
+        findings.append(f"{relative}: symbolic link loop")
+        return findings
+    try:
+        resolved = (path.parent / target).resolve()
+        exists = resolved.exists()
+    except (RuntimeError, OSError):
+        findings.append(f"{relative}: symbolic link loop")
+        return findings
+    if not exists:
         findings.append(f"{relative}: symbolic link to a missing target")
     elif not resolved.is_relative_to(payload_resolved):
         findings.append(f"{relative}: symbolic link outside the payload")
+    return findings
+
+
+def _link_target_loops(path: Path, target: str) -> bool:
+    """True when the link chain from path returns to a seen link.
+
+    The walk follows relative targets link by link. A repeat
+    of a normalized absolute path means a loop. Some
+    platforms raise on resolve instead. The caller catches
+    that case too.
+    """
+    seen = {os.path.normpath(os.path.abspath(path))}
+    parent = path.parent
+    current = target
+    for _ in range(40):
+        candidate = Path(os.path.normpath(os.path.abspath(parent / current)))
+        key = os.path.normpath(os.path.abspath(candidate))
+        if key in seen:
+            return True
+        seen.add(key)
+        if not candidate.is_symlink():
+            return False
+        try:
+            current = os.readlink(candidate)
+        except OSError:
+            return False
+        if Path(current).is_absolute():
+            return False
+        parent = candidate.parent
+    return True
+
+
+def _entry_name_findings(path: Path, relative: str) -> list[str]:
+    """The name rule findings for one payload entry.
+
+    The rules read the entry name only. They hold for a
+    regular file and for a symbolic link alike. One piece
+    of code serves both kinds of entry.
+    """
+    findings: list[str] = []
+    if is_build_tool(path):
+        findings.append(f"{relative}: build tool in the payload")
+    if _no_nvidia.name_hit(path):
+        findings.append(f"{relative}: NVIDIA file name")
     return findings
 
 
@@ -539,11 +591,13 @@ def payload_findings(
         for entry_name in dirnames + filenames:
             entries.append(Path(root) / entry_name)
     for path in sorted(entries):
+        relative = path.relative_to(payload).as_posix()
         if path.is_symlink():
-            relative = path.relative_to(payload).as_posix()
+            findings.extend(_entry_name_findings(path, relative))
             findings.extend(_link_findings(path, relative, payload_resolved))
             continue
         if path.is_file():
+            findings.extend(_entry_name_findings(path, relative))
             files.append(path)
 
     models = [path for path in files if path.name == "apollo.onnx"]
@@ -583,8 +637,6 @@ def payload_findings(
     needed_by_file: dict[Path, list[str]] = {}
     for path in files:
         relative = path.relative_to(payload).as_posix()
-        if is_build_tool(path):
-            findings.append(f"{relative}: build tool in the payload")
         # The company name rule holds for every file. One
         # bundled system library may hold the bare name. The
         # path list above names it. A listed file still fails on
@@ -592,6 +644,11 @@ def payload_findings(
         # the read hold those two rules.
         allowlisted = relative in COMPANY_ALLOWLIST_PATHS
         for finding in _no_nvidia.payload_file_findings(path, relative):
+            # The enumeration loop already reported the name
+            # rules for this entry. One shared piece serves
+            # files and links.
+            if finding == f"{relative}: NVIDIA file name":
+                continue
             # The list excuses one exact finding only. A member
             # finding from a nested archive keeps its own label
             # and never matches this line.
