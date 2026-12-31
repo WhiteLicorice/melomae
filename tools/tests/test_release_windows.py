@@ -89,3 +89,11 @@ def test_reinstall_shape_check(tmp_path: Path):
     assert tool.reinstall_shape_findings(tmp_path) == []
     page.write_text("ExecWait '$UninstallCommand'\n", encoding="utf-8")
     assert tool.reinstall_shape_findings(tmp_path) != []
+
+
+def test_encoded_rustflags_present_is_an_error():
+    tool = load_tool()
+    message = tool.encoded_rustflags_error({"CARGO_ENCODED_RUSTFLAGS": "-Cfoo"})
+    assert message is not None
+    assert "CARGO_ENCODED_RUSTFLAGS" in message
+    assert tool.encoded_rustflags_error({}) is None

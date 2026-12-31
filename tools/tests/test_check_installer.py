@@ -408,3 +408,152 @@ def test_checksum_file_holds_hash_and_name(tmp_path: Path):
     text = written.read_text(encoding="utf-8")
     digest = hashlib.sha256(b"installer bodies").hexdigest()
     assert text == f"{digest}  Melomae_0.1.0_x64-setup.exe\n"
+
+
+def hook_code_lines() -> list[str]:
+    """Executable hook lines with full-line comments stripped."""
+    lines = []
+    for line in repo_text("src-tauri/nsis/uninstall-hooks.nsh").splitlines():
+        if line.lstrip().startswith(";"):
+            continue
+        lines.append(line.strip())
+    return lines
+
+
+def test_hook_keep_decision_lines_are_pinned():
+    lines = hook_code_lines()
+    assert 'StrCpy $MelomaeKeepFiles "1"' in lines
+    assert lines.count('StrCpy $MelomaeKeepFiles "0"') == 1
+
+
+def test_hook_reparse_mask_line_is_pinned():
+    lines = hook_code_lines()
+    assert "IntOp $4 $3 & 1024" in lines
+
+
+def test_hook_has_no_lowercase_helper():
+    code = "\n".join(hook_code_lines())
+    assert "MelomaeLower" not in code
+    assert code.count("${If} $R0 != $R1") == 1
+
+
+def test_model_pin_matches_the_sha_file():
+    checker = load_checker()
+    pinned = (REPO_ROOT / "models" / "apollo.onnx.sha256").read_text(
+        encoding="utf-8"
+    ).split()[0]
+    assert checker.MODEL_SHA256 == pinned
+
+
+def test_onnx_pins_match_the_fetched_cache():
+    import pytest
+
+    checker = load_checker()
+    fetch = load_module("fetch_onnxruntime", REPO_ROOT / "tools" / "fetch_onnxruntime.py")
+    tag_dir = fetch.TAG_DIR
+    main_lib = fetch.library(tag_dir)
+    if main_lib is None or not fetch.is_complete(tag_dir):
+        pytest.skip("no complete ONNX Runtime cache in this checkout")
+    shared_lib = main_lib.parent / "onnxruntime_providers_shared.dll"
+    assert shared_lib.is_file()
+    assert hash_text(main_lib) == checker.ONNX_SHA256
+    assert hash_text(shared_lib) == checker.ONNX_SHARED_SHA256
+
+
+def hash_text(path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def test_installer_at_the_size_limit_passes(tmp_path: Path):
+    checker = load_checker()
+    payload = tmp_path / "payload"
+    bodies = make_payload(payload, checker)
+    pin_payload_hashes(payload, checker, bodies)
+    installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
+    head = manifest_bytes("user", "utf-8")
+    limit = 1024
+    installer.write_bytes(head + b"x" * (limit - len(head)))
+    assert installer.stat().st_size == limit
+    assert checker.installer_findings(installer, payload, max_bytes=limit) == []
+
+
+def make_pe_delay(names: list[str]) -> bytes:
+    """A minimal PE32 file with a delay-load directory of given names."""
+    import struct
+
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    coff = struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 96 + 8 * 16, 0)
+    offset = 0x200
+    cursor = offset + 32 * (len(names) + 1)
+    name_offsets = []
+    for name in names:
+        name_offsets.append(cursor)
+        cursor += len(name) + 1
+    descriptors = bytearray()
+    for name_offset in name_offsets:
+        descriptors += struct.pack("<IIIIIIII", 0, name_offset, 0, 0, 0, 0, 0, 0)
+    descriptors += b"\x00" * 32
+    optional = bytearray(96 + 8 * 16)
+    struct.pack_into("<H", optional, 0, 0x10B)
+    struct.pack_into("<II", optional, 96 + 8 * 13, offset, 32 * (len(names) + 1))
+    section = struct.pack(
+        "<8sIIIIIIHHI",
+        b".idata\x00\x00",
+        cursor - offset,
+        offset,
+        cursor - offset,
+        offset,
+        0,
+        0,
+        0,
+        0,
+        0x40000040,
+    )
+    headers = bytes(dos) + b"PE\x00\x00" + coff + bytes(optional) + section
+    body = headers.ljust(offset, b"\x00") + bytes(descriptors)
+    for name in names:
+        body += name.encode("ascii") + b"\x00"
+    return body.ljust(0x300, b"\x00")
+
+
+def test_parse_imports_finds_delay_loaded_dlls():
+    checker = load_checker()
+    data = make_pe_delay(["SHELL32.dll"])
+    assert checker.parse_imports(data) == ["SHELL32.dll"]
+
+
+def test_wrong_shared_library_hash_fails(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    (tmp_path / "onnxruntime_providers_shared.dll").write_bytes(b"changed")
+    findings = checker.payload_findings(tmp_path)
+    assert any(
+        "onnxruntime_providers_shared.dll" in item and "hash" in item
+        for item in findings
+    )
+
+
+def test_runtime_loaded_onnxruntime_name_is_in_the_payload(tmp_path: Path):
+    checker = load_checker()
+    assert "onnxruntime.dll" in checker.PAYLOAD_FILES
+    assert '"onnxruntime.dll"' in repo_text("src-tauri/src/bridge/mod.rs")
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    (tmp_path / "onnxruntime.dll").unlink()
+    findings = checker.payload_findings(tmp_path)
+    assert any("onnxruntime.dll" in item and "missing" in item for item in findings)
+
+
+def test_machine_path_needles_cover_the_repo_root(monkeypatch):
+    checker = load_checker()
+    needles = checker.machine_path_needles()
+    assert str(REPO_ROOT).encode("utf-16le") in needles
+    assert str(REPO_ROOT).encode("utf-8") in needles
+    monkeypatch.setenv("CARGO_HOME", r"C:\custom-cargo-home")
+    needles = checker.machine_path_needles()
+    assert r"C:\custom-cargo-home".encode("utf-16le") in needles
