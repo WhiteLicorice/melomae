@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -194,7 +195,8 @@ export function CompareScreenView({
     }
   }
   const isBlindBusy = blindPending || localBlindLocked;
-  useEffect(() => {
+  // A layout effect: the buttons must take a click as soon as they show as ready.
+  useLayoutEffect(() => {
     if (!blindPending) {
       localBlindLockRef.current = false;
     }

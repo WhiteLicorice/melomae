@@ -2393,12 +2393,17 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(await screen.findByText("Trial 3")).toBeInTheDocument();
     expect(screen.getByText("Trial 2 recorded")).toBeInTheDocument();
 
-    // Trial 3 -> Answer A.
+    // Trial 3 -> Answer A. The button that shows the next trial also takes a click at once.
+    const endAtOnce = new MutationObserver(() => {
+      if (screen.queryByText("Trial 4")) {
+        endAtOnce.disconnect();
+        screen.getByRole("button", { name: "End test" }).click();
+      }
+    });
+    endAtOnce.observe(document.body, { childList: true, subtree: true, characterData: true });
     fireEvent.click(screen.getByRole("button", { name: "Answer A" }));
-    expect(await screen.findByText("Trial 4")).toBeInTheDocument();
 
     // End test -> 2 of 3 correct, marks, sentence, p, what A was.
-    fireEvent.click(screen.getByRole("button", { name: "End test" }));
     expect(await screen.findByText("2 of 3 correct")).toBeInTheDocument();
     expect(screen.getByText("p = 0.5")).toBeInTheDocument();
     expect(screen.getByText("A was Restored")).toBeInTheDocument();
