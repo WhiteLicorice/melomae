@@ -15,16 +15,26 @@
 ; flag uses lstrcmpi in a Unicode build (NSIS exehead exec.c,
 ; EW_STRCMP case).
 ;
-; Removal enumerates each exact folder and skips reparse entries.
-; The recursive delete follows a junction inside the folder
-; (NSIS util.c myDelete, FindFirstFile with recursion and no
-; reparse check).
+; Removal enumerates each exact folder. A reparse entry gets
+; removed itself. Its target never opens. The recursive delete
+; follows a junction inside the folder (NSIS util.c myDelete,
+; FindFirstFile with recursion and no reparse check).
 ; Each entry gets a GetFileAttributesW check. Bit 1024 marks a
 ; junction or a symbolic link. The exact folder itself gets the
 ; same check first. A parent junction is not checked: its target
 ; holds our own files, so removal through it is correct.
+;
+; The template removes the app folders with a recursive delete
+; when the check box stands set. That delete follows links. The
+; PREUNINSTALL hook keeps the box state in our variable and sets
+; the template state to 0. The POSTUNINSTALL hook then removes
+; the app folders with the safe walk and repeats the registry
+; deletes of the template block. Nothing deletes before the
+; app-running check of the template. An update never enters
+; this path.
 
 Var MelomaeKeepFiles
+Var MelomaeDeleteAppData
 
 Function un.MelomaeTrimSlash
   ; $R0 in and out. Removes trailing backslashes. Keeps one char.
@@ -62,7 +72,14 @@ Function un.MelomaeDeleteTree
         System::Call 'kernel32::GetFileAttributesW(w "$R0\$R2") i .r3'
         ${If} $3 <> -1
           IntOp $4 $3 & 1024
-          ${If} $4 = 0
+          ${If} $4 <> 0
+            IntOp $4 $3 & 16
+            ${If} $4 <> 0
+              RMDir "$R0\$R2"
+            ${Else}
+              Delete "$R0\$R2"
+            ${EndIf}
+          ${Else}
             IntOp $4 $3 & 16
             ${If} $4 <> 0
               Push $R0
@@ -89,11 +106,23 @@ FunctionEnd
   System::Call 'kernel32::GetFileAttributesW(w "${path}") i .r0'
   ${If} $0 <> -1
     IntOp $1 $0 & 1024
-    ${If} $1 = 0
+    ${If} $1 <> 0
+      IntOp $1 $0 & 16
+      ${If} $1 <> 0
+        RMDir "${path}"
+      ${Else}
+        Delete "${path}"
+      ${EndIf}
+    ${Else}
       StrCpy $R0 "${path}"
       Call un.MelomaeDeleteTree
     ${EndIf}
   ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  StrCpy $MelomaeDeleteAppData $DeleteAppDataCheckboxState
+  StrCpy $DeleteAppDataCheckboxState "0"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -118,5 +147,16 @@ FunctionEnd
     !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
     !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
     !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae\resume
+  ${EndIf}
+  ${If} $MelomaeDeleteAppData = 1
+  ${AndIf} $UpdateMode <> 1
+    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty HKCU "${MANUKEY}"
+    SetShellVarContext current
+    !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae
+    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae
   ${EndIf}
 !macroend

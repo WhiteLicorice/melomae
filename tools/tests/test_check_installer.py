@@ -84,6 +84,8 @@ EXACT_UNINSTALL_PATHS = (
     "$APPDATA\\io.github.whitelicorice.melomae\\resume",
     "$LOCALAPPDATA\\io.github.whitelicorice.melomae\\v1.31.1-cuda12",
     "$LOCALAPPDATA\\io.github.whitelicorice.melomae\\downloads\\v1.31.1-cuda12",
+    "$APPDATA\\io.github.whitelicorice.melomae",
+    "$LOCALAPPDATA\\io.github.whitelicorice.melomae",
 )
 
 
@@ -281,6 +283,36 @@ def test_vc_runtime_file_in_payload_fails(tmp_path: Path):
     assert any("Visual C++" in item for item in findings)
 
 
+def test_vc_runtime_name_uppercase_in_subfolder_fails(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "MSVCP140.DLL").write_bytes(b"fake runtime")
+    findings = checker.payload_findings(tmp_path)
+    assert any("Visual C++" in item for item in findings)
+
+
+def test_vc_runtime_text_in_a_text_file_fails(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    marker = "VC WinRT core library".encode("utf-16le")
+    (tmp_path / "LICENSE").write_bytes(b"MZ" + marker + b"\x00")
+    findings = checker.payload_findings(tmp_path)
+    assert any("Visual C++" in item for item in findings)
+
+
+def test_other_runtime_text_alone_passes(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    marker = "C/C++ Runtime Library".encode("utf-16le")
+    (tmp_path / "LICENSE").write_bytes(b"MZ" + marker + b"\x00")
+    assert checker.payload_findings(tmp_path) == []
+
+
 def test_vc_runtime_product_text_in_payload_fails(tmp_path: Path):
     checker = load_checker()
     bodies = make_payload(tmp_path, checker)
@@ -378,21 +410,40 @@ def test_import_scan_finds_a_missing_dll(tmp_path: Path):
     assert any("concrt140.dll" in item.lower() and "import" in item for item in findings)
 
 
-def test_import_of_the_four_system_vc_names_passes(tmp_path: Path):
+FOUR_SYSTEM_VC_NAMES = (
+    "MSVCP140.dll",
+    "MSVCP140_1.dll",
+    "VCRUNTIME140.dll",
+    "VCRUNTIME140_1.dll",
+)
+
+
+def test_onnx_runtime_may_import_the_four_system_vc_names(tmp_path: Path):
     checker = load_checker()
     bodies = make_payload(tmp_path, checker)
     pin_payload_hashes(tmp_path, checker, bodies)
-    (tmp_path / "melomae.exe").write_bytes(
-        make_pe(
-            [
-                "MSVCP140.dll",
-                "MSVCP140_1.dll",
-                "VCRUNTIME140.dll",
-                "VCRUNTIME140_1.dll",
-            ]
-        )
+    (tmp_path / "onnxruntime.dll").write_bytes(
+        make_pe(list(FOUR_SYSTEM_VC_NAMES))
     )
+    checker.ONNX_SHA256 = hashlib.sha256(
+        (tmp_path / "onnxruntime.dll").read_bytes()
+    ).hexdigest()
     assert checker.payload_findings(tmp_path) == []
+
+
+def test_melomae_exe_import_of_a_system_vc_name_fails(tmp_path: Path):
+    checker = load_checker()
+    for name in FOUR_SYSTEM_VC_NAMES:
+        bodies = make_payload(tmp_path, checker)
+        pin_payload_hashes(tmp_path, checker, bodies)
+        (tmp_path / "melomae.exe").write_bytes(make_pe([name]))
+        findings = checker.payload_findings(tmp_path)
+        assert any(
+            "melomae.exe" in item
+            and "Visual C++ runtime DLL" in item
+            and name.lower() in item.lower()
+            for item in findings
+        ), name
 
 
 def test_import_scan_accepts_system_dlls(tmp_path: Path):
@@ -460,6 +511,25 @@ def test_hook_keep_decision_lines_are_pinned():
 def test_hook_reparse_mask_line_is_pinned():
     lines = hook_code_lines()
     assert "IntOp $4 $3 & 1024" in lines
+
+
+def test_hook_preuninstall_saves_and_clears_the_checkbox_state():
+    lines = hook_code_lines()
+    assert "!macro NSIS_HOOK_PREUNINSTALL" in lines
+    assert "StrCpy $MelomaeDeleteAppData $DeleteAppDataCheckboxState" in lines
+    assert 'StrCpy $DeleteAppDataCheckboxState "0"' in lines
+
+
+def test_hook_delete_app_data_block_guards_the_update_mode():
+    lines = hook_code_lines()
+    assert "${If} $MelomaeDeleteAppData = 1" in lines
+    assert "${AndIf} $UpdateMode <> 1" in lines
+
+
+def test_hook_removes_a_reparse_entry_itself():
+    lines = hook_code_lines()
+    assert 'RMDir "$R0\\$R2"' in lines
+    assert 'RMDir "${path}"' in lines
 
 
 def test_hook_has_no_lowercase_helper():

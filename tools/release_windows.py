@@ -153,6 +153,56 @@ def reinstall_shape_findings(nsi_dir: Path) -> list[str]:
     return findings
 
 
+EXPECTED_APPDATA_BLOCK = [
+    "${If} $DeleteAppDataCheckboxState = 1",
+    "${AndIf} $UpdateMode <> 1",
+    'DeleteRegKey SHCTX "${MANUPRODUCTKEY}"',
+    'DeleteRegKey /ifempty SHCTX "${MANUKEY}"',
+    'DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"',
+    'DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"',
+    'DeleteRegKey /ifempty HKCU "${MANUKEY}"',
+    "SetShellVarContext current",
+    'RmDir /r "$APPDATA\\${BUNDLEID}"',
+    'RmDir /r "$LOCALAPPDATA\\${BUNDLEID}"',
+    "${EndIf}",
+]
+
+
+def appdata_block_findings(nsi_dir: Path) -> list[str]:
+    """Findings when the generated app data block changes its shape.
+
+    The uninstall hook repeats the registry deletes of this block
+    and removes the app folders with its safe walk. That stands
+    only while the template block holds exactly these lines. A
+    Tauri update that changes the block fails here, so no new
+    template line goes unrepeated.
+    """
+    script = nsi_dir / "installer.nsi"
+    if not script.is_file():
+        return [f"{script}: generated installer script missing"]
+    lines = script.read_text(encoding="utf-8", errors="ignore").splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.strip() == EXPECTED_APPDATA_BLOCK[0]:
+            start = index
+            break
+    if start is None:
+        return ["app data block: start line not found in the generated script"]
+    block: list[str] = []
+    for line in lines[start:]:
+        text = line.strip()
+        if text.startswith(";"):
+            continue
+        block.append(text)
+        if text == "${EndIf}":
+            break
+    if block == EXPECTED_APPDATA_BLOCK:
+        return []
+    return [
+        "app data block changed. Found: " + " | ".join(block)
+    ]
+
+
 def find_generated_nsi_dir(target_dir: Path) -> Path | None:
     """The generated NSIS folder of the newest build, if present."""
     base = target_dir / "release" / "nsis"
@@ -275,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
         print(finding)
     if shape:
         print("reinstall page shape check failed")
+        return 1
+    appdata = appdata_block_findings(nsi_dir)
+    for finding in appdata:
+        print(finding)
+    if appdata:
+        print("app data block shape check failed")
         return 1
     probe = subprocess.run(
         [sys.executable, "-c", "import pytest"], capture_output=True

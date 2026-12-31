@@ -20,13 +20,16 @@ NSIS writes that spelling for RequestExecutionLevel user.
 
 The check reads the import table of every exe and dll in the
 payload. An imported DLL must stand in the payload or be a known
-Windows system DLL. The Visual C++ runtime DLLs are not system
-DLLs for this check. They must ship in the payload, so a machine
-without the redistributable package still runs the app. The check
-also fails when an exe or dll holds the user folder path of the
-build machine. The release build remaps the build paths. This
-scan stays as the guard when a build forgets the remap. It reads
-the home folder of the machine that runs the check.
+Windows system DLL. The installer ships no Visual C++ runtime
+file. The four runtime names that ONNX Runtime imports count as
+a system requirement for the two ONNX Runtime files only. Any
+other payload file that imports one fails the check. Without the
+Microsoft runtime on the machine, the app fails until the user
+installs it. The check also fails when a payload file holds a
+runtime name or the product text of a runtime file. It also
+fails when an exe or dll holds a machine path of the build
+machine. The release build remaps the build paths. This scan
+stays as the guard when a build forgets the remap.
 
 Use `--write-checksum` to write the SHA-256 checksum file beside
 the installer. The file name adds .sha256 to the installer name.
@@ -79,11 +82,21 @@ FORBIDDEN_VC_RUNTIME_FILES = (
 
 # The version text of the Visual C++ runtime files. The check
 # refuses a payload file that holds one of these descriptions.
+# The list covers the file descriptions of all ten runtime files:
+# the C runtime family, the concurrency runtime, and the WinRT
+# core library. No other text counts.
 FORBIDDEN_VC_RUNTIME_TEXT = (
     "C Runtime Library",
-    "C/C++ Runtime Library",
     "Concurrency Runtime Library",
+    "VC WinRT core library",
 )
+
+# The only payload files that may import the four runtime names.
+# ONNX Runtime imports them and loads them from the system.
+VC_RUNTIME_IMPORTERS = {
+    "onnxruntime.dll",
+    "onnxruntime_providers_shared.dll",
+}
 
 # The Visual C++ runtime names the ONNX Runtime libraries import.
 # The installer ships none of them. The import scan treats these
@@ -350,27 +363,27 @@ def payload_findings(payload: Path) -> list[str]:
         entry.rsplit("/", 1)[-1].lower() for entry in actual
     }
     needles = machine_path_needles()
+    vc_texts = [
+        text.encode(encoding)
+        for text in FORBIDDEN_VC_RUNTIME_TEXT
+        for encoding in ("utf-8", "utf-16le")
+    ]
     for relative in sorted(actual):
-        if not relative.lower().endswith((".exe", ".dll")):
-            continue
         target = payload / relative
         try:
             data = target.read_bytes()
         except OSError:
             findings.append(f"{relative}: cannot read this file")
             continue
-        if any(needle in data for needle in needles):
-            findings.append(
-                f"{relative}: holds the user folder path of the build machine"
-            )
-        vc_texts = [
-            text.encode(encoding)
-            for text in FORBIDDEN_VC_RUNTIME_TEXT
-            for encoding in ("utf-8", "utf-16le")
-        ]
         if any(needle in data for needle in vc_texts):
             findings.append(
                 f"{relative}: holds the product text of a Visual C++ runtime file"
+            )
+        if not relative.lower().endswith((".exe", ".dll")):
+            continue
+        if any(needle in data for needle in needles):
+            findings.append(
+                f"{relative}: holds the user folder path of the build machine"
             )
         seen: set[str] = set()
         for imported in parse_imports(data):
@@ -383,6 +396,12 @@ def payload_findings(payload: Path) -> list[str]:
             if lowered in SYSTEM_DLLS:
                 continue
             if lowered in VC_RUNTIME_SYSTEM_DLLS:
+                basename = relative.rsplit("/", 1)[-1].lower()
+                if basename in VC_RUNTIME_IMPORTERS:
+                    continue
+                findings.append(
+                    f"{relative}: imports the Visual C++ runtime DLL {imported}"
+                )
                 continue
             if lowered.startswith(("api-ms-win-", "ext-ms-win-")):
                 continue

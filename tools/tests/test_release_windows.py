@@ -71,6 +71,42 @@ def test_reinstall_shape_check(tmp_path: Path):
     assert tool.reinstall_shape_findings(tmp_path) != []
 
 
+GOOD_APPDATA_BLOCK = """  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty HKCU "${MANUKEY}"
+    SetShellVarContext current
+    RmDir /r "$APPDATA\\${BUNDLEID}"
+    RmDir /r "$LOCALAPPDATA\\${BUNDLEID}"
+  ${EndIf}
+"""
+
+
+def test_appdata_block_shape_check(tmp_path: Path):
+    tool = load_tool()
+    nsi_dir = tmp_path / "x64"
+    nsi_dir.mkdir(parents=True)
+    script = nsi_dir / "installer.nsi"
+    script.write_text(
+        "Section Uninstall\n" + GOOD_APPDATA_BLOCK + "SectionEnd\n",
+        encoding="utf-8",
+    )
+    assert tool.appdata_block_findings(nsi_dir) == []
+    script.write_text(
+        "Section Uninstall\n"
+        + GOOD_APPDATA_BLOCK.replace(
+            "SetShellVarContext current",
+            "SetShellVarContext current\n    DeleteRegValue HKCU \"x\" \"y\"",
+        )
+        + "SectionEnd\n",
+        encoding="utf-8",
+    )
+    assert tool.appdata_block_findings(nsi_dir) != []
+
+
 def test_encoded_rustflags_present_is_an_error():
     tool = load_tool()
     message = tool.encoded_rustflags_error({"CARGO_ENCODED_RUSTFLAGS": "-Cfoo"})

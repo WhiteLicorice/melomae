@@ -381,6 +381,13 @@ jobs:
         run: |
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
+          $outsideGpuMarker = Join-Path $env:TEMP 'proof-outside-gpu\marker.txt'
+          $outsideResumeMarker = Join-Path $env:TEMP 'proof-outside-resume\marker.txt'
+          if (-not (Test-Path $outsideGpuMarker)) { throw 'outside gpu marker missing before the switch uninstall' }
+          if (-not (Test-Path $outsideResumeMarker)) { throw 'outside resume marker missing before the switch uninstall' }
+          New-Item -ItemType Junction -Path (Join-Path $env:APPDATA "$appId\junction-switch") -Target (Join-Path $env:TEMP 'proof-outside-resume') | Out-Null
+          New-Item -ItemType Junction -Path (Join-Path $env:LOCALAPPDATA "$appId\junction-switch") -Target (Join-Path $env:TEMP 'proof-outside-gpu') | Out-Null
+          Write-Host 'switch junctions planted under both app roots, outside markers stand'
           $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
           Write-Host "switch uninstall parent exit: $($p.ExitCode)"
           $appData = Join-Path $env:APPDATA $appId
@@ -393,8 +400,12 @@ jobs:
           if (Test-Path $appData) { throw 'app data folder still there after the switch uninstall' }
           if (Test-Path $localApp) { throw 'local app folder still there after the switch uninstall' }
           if (Test-Path $installDir) { throw 'install folder still there after the switch uninstall' }
-          foreach ($keep in @((Join-Path $env:APPDATA 'proof-song.txt'), (Join-Path $env:APPDATA 'proof-output\keep.txt'))) {
+          foreach ($keep in @((Join-Path $env:APPDATA 'proof-song.txt'), (Join-Path $env:APPDATA 'proof-output\keep.txt'), $outsideGpuMarker, $outsideResumeMarker)) {
             if (-not (Test-Path $keep)) { throw "lost by the switch uninstall: $keep" }
             Write-Host "kept: $keep"
           }
-          Write-Host 'switch uninstall: all app folders gone, user files kept'
+          $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq 'Melomae' } |
+            Select-Object -First 1
+          if ($entry) { throw 'Melomae entry still in the installed apps list after the switch uninstall' }
+          Write-Host 'switch uninstall: all app folders gone, user files and outside markers kept'

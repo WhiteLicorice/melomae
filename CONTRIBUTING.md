@@ -62,7 +62,7 @@ pnpm install
 9. `python tools/cargo_deny.py check licenses`
 10. `uv run --project tools pytest`
 
-The gate builds no installer. Build the Windows installer and run its checks with `pnpm release:windows`. The command builds, extracts the payload, runs both checkers, verifies the Visual C++ runtime files, and writes the SHA-256 file beside the installer. It starts no installer.
+The gate builds no installer. Build the Windows installer and run its checks with `pnpm release:windows`. The command builds, extracts the payload, runs both checkers, refuses a Microsoft runtime file, and writes the SHA-256 file beside the installer. It starts no installer.
 
 ## Repository layout
 
