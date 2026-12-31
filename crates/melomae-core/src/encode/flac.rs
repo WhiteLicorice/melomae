@@ -8,10 +8,10 @@
 //! The writer streams (fix round 5, point 16). It writes the STREAMINFO block first with the
 //! total sample count, encodes one block at a time through the public
 //! `flacenc::encode_fixed_size_frame`, writes each frame at once, and patches the frame sizes
-//! and the MD5 by seek at the end. Frames encode in runs of consecutive frames, one run per
-//! thread, because `flacenc` keeps its working buffers in thread locals that a fresh thread
-//! rebuilds for every frame. Nothing of the encoded stream is retained: peak memory is the
-//! audio buffer plus one batch. The bytes equal the former whole-stream writer.
+//! and the MD5 by seek at the end. Persistent worker threads encode the frames, because
+//! `flacenc` keeps its working buffers in thread locals that a fresh thread rebuilds for
+//! every frame. Nothing of the encoded stream is retained: peak memory is the audio buffer
+//! plus one batch. The bytes equal the former whole-stream writer.
 
 use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
@@ -41,12 +41,7 @@ const MIN_SAMPLE: i32 = -8_388_608;
 /// How much encoded audio the streaming sink holds before it writes through.
 const FLUSH_BYTES: usize = 64 * 1024;
 
-/// Consecutive frames one encoder thread encodes before it ends. The encoder keeps its
-/// window table and buffers in thread locals, so a thread that stops after one frame pays
-/// that setup for every frame. A run amortizes it over the run.
-const RUN_FRAMES: usize = 32;
-
-/// The most encoder threads in flight, whatever the machine offers.
+/// The most encoder worker threads, whatever the machine offers.
 const MAX_THREADS: usize = 16;
 
 /// The batch memory budget in bytes. A batch holds its frame buffers and its encoded
@@ -224,17 +219,17 @@ pub(super) fn write<W: Write + Seek>(
     let mut min_frame_size = u32::MAX;
     let mut max_frame_size = 0u32;
 
-    // One thread per available core, at most MAX_THREADS. Each thread encodes a run of
-    // RUN_FRAMES consecutive frames per batch. The batch frame count also fits the memory
-    // budget at about 7 bytes per sample (4 for the frame buffer, about 3 for the encoded
-    // frame of noise).
+    // One persistent worker per available core, at most MAX_THREADS. The workers live for
+    // the whole encode, so their encoder thread locals build once. The batch frame count
+    // fits the memory budget at about 7 bytes per sample (4 for the frame buffer, about 3
+    // for the encoded frame of noise).
     let threads = std::thread::available_parallelism()
         .map(|parallel| parallel.get())
         .unwrap_or(1)
         .min(MAX_THREADS);
     let per_frame_bytes = (block_size * channels * 7).max(1);
     let by_memory = (BATCH_BUDGET_BYTES / per_frame_bytes).max(threads);
-    let batch_frames = (threads * RUN_FRAMES).min(by_memory).max(1);
+    let batch_frames = (threads * 32).min(by_memory).max(1);
 
     {
         let mut sink = StreamingSink {
@@ -254,98 +249,119 @@ pub(super) fn write<W: Write + Seek>(
             .map_err(map_sink_error)?;
         let info = header.stream_info();
 
-        let mut block_start = 0usize;
-        while block_start < frames {
-            // Fill one batch of frame buffers in order. The context fill updates the MD5 and
-            // the frame number in the same order the former reader did.
-            let mut window: Vec<(FrameBuf, usize)> = Vec::new();
-            while window.len() < batch_frames && block_start + window.len() * block_size < frames {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(EncodeFailure::Cancelled);
-                }
-                let taken = block_size.min(frames - (block_start + window.len() * block_size));
-                let base = block_start + window.len() * block_size;
-                for local in 0..taken {
-                    for (channel, plane) in source.channels().iter().enumerate() {
-                        let sample = plane[base + local];
-                        if !(-1.0..=1.0).contains(&sample) {
-                            clamped += 1;
-                        }
-                        interleaved[local * channels + channel] = quantize(sample);
+        // Persistent workers for the whole encode. Jobs and results travel over bounded
+        // channels sized by one batch, so the in-flight memory stays inside the budget
+        // and the main thread never waits on a full queue while feeding. Each worker
+        // checks the flag before the frame it takes.
+        let write_batches = std::thread::scope(|scope| -> WriteResult {
+            let (job_tx, job_rx) =
+                std::sync::mpsc::sync_channel::<(usize, FrameBuf, usize)>(batch_frames);
+            let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+            let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<(
+                usize,
+                Result<flacenc::component::Frame, EncodeThreadFailure>,
+            )>(batch_frames);
+            for _ in 0..threads {
+                let job_rx = std::sync::Arc::clone(&job_rx);
+                let res_tx = res_tx.clone();
+                let config = &config;
+                let info = &info;
+                let cancel = &cancel;
+                scope.spawn(move || loop {
+                    let job = job_rx.lock().expect("the job queue lock").recv();
+                    let Ok((index, framebuf, frame_number)) = job else {
+                        break;
+                    };
+                    let result = if cancel.load(Ordering::Relaxed) {
+                        Err(EncodeThreadFailure::Cancelled)
+                    } else {
+                        flacenc::encode_fixed_size_frame(config, &framebuf, frame_number, info)
+                            .map_err(|error| EncodeThreadFailure::Message(error.to_string()))
+                    };
+                    if res_tx.send((index, result)).is_err() {
+                        break;
                     }
-                }
-                let mut framebuf = FrameBuf::with_size(channels, block_size).map_err(|error| {
-                    EncodeFailure::Message(format!("create the FLAC frame buffer: {error}"))
-                })?;
-                (&mut framebuf, &mut context)
-                    .fill_interleaved(&interleaved[..taken * channels])
-                    .map_err(|error| {
-                        EncodeFailure::Message(format!("fill the FLAC frame buffer: {error}"))
-                    })?;
-                let frame_number = context.current_frame_number().unwrap_or(0);
-                window.push((framebuf, frame_number));
-            }
-
-            // Encode the batch in runs. Each thread takes RUN_FRAMES consecutive frame
-            // buffers and checks the flag between its frames, so its encoder thread locals
-            // build once per run. The runs join in batch order and write in that order.
-            let encoded: Vec<Result<Vec<flacenc::component::Frame>, EncodeThreadFailure>> =
-                std::thread::scope(|scope| {
-                    let config = &config;
-                    let info = &info;
-                    let cancel = &cancel;
-                    let handles: Vec<_> = window
-                        .chunks(RUN_FRAMES)
-                        .map(|run| {
-                            scope.spawn(move || {
-                                let mut frames = Vec::with_capacity(run.len());
-                                for (framebuf, frame_number) in run {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        return Err(EncodeThreadFailure::Cancelled);
-                                    }
-                                    match flacenc::encode_fixed_size_frame(
-                                        config,
-                                        framebuf,
-                                        *frame_number,
-                                        info,
-                                    ) {
-                                        Ok(frame) => frames.push(frame),
-                                        Err(error) => {
-                                            return Err(EncodeThreadFailure::Message(
-                                                error.to_string(),
-                                            ));
-                                        }
-                                    }
-                                }
-                                Ok(frames)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|handle| handle.join().expect("the encoder thread panicked"))
-                        .collect()
                 });
+            }
+            drop(res_tx);
 
-            for run in encoded {
-                let run = run.map_err(|failure| match failure {
-                    EncodeThreadFailure::Cancelled => EncodeFailure::Cancelled,
-                    EncodeThreadFailure::Message(message) => {
-                        EncodeFailure::Message(format!("the FLAC encoder failed: {message}"))
-                    }
-                })?;
-                for frame in run {
+            let mut block_start = 0usize;
+            while block_start < frames {
+                // Fill one batch of frame buffers in order. The context fill updates the MD5 and
+                // the frame number in the same order the former reader did.
+                let mut window: Vec<(FrameBuf, usize)> = Vec::new();
+                while window.len() < batch_frames
+                    && block_start + window.len() * block_size < frames
+                {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(EncodeFailure::Cancelled);
                     }
+                    let taken = block_size.min(frames - (block_start + window.len() * block_size));
+                    let base = block_start + window.len() * block_size;
+                    for local in 0..taken {
+                        for (channel, plane) in source.channels().iter().enumerate() {
+                            let sample = plane[base + local];
+                            if !(-1.0..=1.0).contains(&sample) {
+                                clamped += 1;
+                            }
+                            interleaved[local * channels + channel] = quantize(sample);
+                        }
+                    }
+                    let mut framebuf =
+                        FrameBuf::with_size(channels, block_size).map_err(|error| {
+                            EncodeFailure::Message(format!("create the FLAC frame buffer: {error}"))
+                        })?;
+                    (&mut framebuf, &mut context)
+                        .fill_interleaved(&interleaved[..taken * channels])
+                        .map_err(|error| {
+                            EncodeFailure::Message(format!("fill the FLAC frame buffer: {error}"))
+                        })?;
+                    let frame_number = context.current_frame_number().unwrap_or(0);
+                    window.push((framebuf, frame_number));
+                }
+
+                // Send the batch to the workers and collect every answer. Results land by
+                // batch index, so the write order is the frame order.
+                let batch_len = window.len();
+                for (local, (framebuf, frame_number)) in window.into_iter().enumerate() {
+                    job_tx.send((local, framebuf, frame_number)).map_err(|_| {
+                        EncodeFailure::Message("the FLAC encoder stopped".to_string())
+                    })?;
+                }
+                let mut results: Vec<
+                    Option<Result<flacenc::component::Frame, EncodeThreadFailure>>,
+                > = Vec::new();
+                results.resize_with(batch_len, || None);
+                for _ in 0..batch_len {
+                    let (local, result) = res_rx.recv().map_err(|_| {
+                        EncodeFailure::Message("the FLAC encoder stopped".to_string())
+                    })?;
+                    results[local] = Some(result);
+                }
+
+                for result in results {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EncodeFailure::Cancelled);
+                    }
+                    let frame =
+                        result
+                            .expect("every job answered")
+                            .map_err(|failure| match failure {
+                                EncodeThreadFailure::Cancelled => EncodeFailure::Cancelled,
+                                EncodeThreadFailure::Message(message) => EncodeFailure::Message(
+                                    format!("the FLAC encoder failed: {message}"),
+                                ),
+                            })?;
                     let frame_bytes = (frame.count_bits() / 8) as u32;
                     min_frame_size = min_frame_size.min(frame_bytes);
                     max_frame_size = max_frame_size.max(frame_bytes);
                     frame.write(&mut sink).map_err(map_sink_error)?;
                 }
+                block_start += batch_len * block_size;
             }
-            block_start += window.len() * block_size;
-        }
+            Ok(EncodeOutcome { clamped })
+        });
+        write_batches?;
 
         if !sink.cancelled {
             sink.writer.write_all(sink.buffer.as_slice())?;
