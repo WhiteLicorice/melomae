@@ -585,7 +585,7 @@ describe("RestoreScreen", () => {
     expect(corruptCheckbox).not.toBeChecked();
     expect(screen.getByText("Invalid frame header at byte 0")).toBeInTheDocument();
 
-    // Name cell includes duration metadata for narrow-width focus popup and screen readers (F1).
+    // Name cell includes duration metadata for narrow-width focus popup and screen readers.
     const firstRow = screen.getByRole("checkbox", {
       name: /Select a-restore\.mp3/,
     }).closest("[role='row']") as HTMLElement;
@@ -835,7 +835,7 @@ describe("RestoreScreen", () => {
       screen.queryByText(/unsupported feature: core \(probe\)/i),
     ).not.toBeInTheDocument();
 
-    // F7: unreadable reason spans Format and Cutoff columns instead of sitting under Name.
+    // Unreadable reason spans Format and Cutoff columns instead of sitting under Name.
     const row = screen.getByRole("checkbox", {
       name: /Select broken\.mp3/,
     }).closest("[role='row']") as HTMLElement;
@@ -1496,7 +1496,7 @@ describe("RestoreScreen", () => {
     expect(screen.getByText("Batch running")).toBeInTheDocument();
   });
 
-  it("derives focused row index from path across removal, insertion, sort, and filter (F1)", () => {
+  it("derives focused row index from path across removal, insertion, sort, and filter", () => {
     const a = makeRow({ path: "D:\\Music\\a.mp3", verdict: "lossless" });
     const b = makeRow({ path: "D:\\Music\\b.mp3", verdict: "lossless" });
     const c = makeRow({ path: "D:\\Music\\c.mp3", verdict: "restore" });
@@ -1580,7 +1580,7 @@ describe("RestoreScreen", () => {
     expect(screen.getByText("3 of 5")).toBeInTheDocument(); // c + b (hidden) + d (hidden)
   });
 
-  it("moves focus to Add folder when a rescan leaves zero rows (F2)", async () => {
+  it("moves focus to Add folder when a rescan leaves zero rows", async () => {
     const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
     const makeProps = (items: TriageView[]) => ({
       appState: makeAppState(),
@@ -1715,7 +1715,7 @@ describe("RestoreScreen", () => {
     expect(activeAfter).toBe(document.body);
   });
 
-  it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus (F3)", () => {
+  it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus", () => {
     renderScreen({
       triageItems: [
         makeRow({
@@ -1748,7 +1748,7 @@ describe("RestoreScreen", () => {
     expect(document.activeElement).toBe(row0);
   });
 
-  it("moves focus to the row on checkbox click so arrows, Home, End, and Page keys work (F4)", async () => {
+  it("moves focus to the row on checkbox click so arrows, Home, End, and Page keys work", async () => {
     const rows = Array.from({ length: 20 }, (_, idx) =>
       makeRow({
         path: `D:\\Music\\track-${String(idx).padStart(2, "0")}.mp3`,
@@ -1779,7 +1779,7 @@ describe("RestoreScreen", () => {
     });
   });
 
-  it("focuses target row via effect after End renders a far virtual row (F5)", async () => {
+  it("focuses target row via effect after End renders a far virtual row", async () => {
     const rows = Array.from({ length: 5000 }, (_, idx) =>
       makeRow({
         path: `D:\\Music\\track-${String(idx).padStart(4, "0")}.mp3`,
@@ -1807,7 +1807,7 @@ describe("RestoreScreen", () => {
     });
   });
 
-  it("disambiguates duplicate file names when one row is in a known root and one is not (F6)", () => {
+  it("disambiguates duplicate file names when one row is in a known root and one is not", () => {
     const matched = makeRow({ path: "D:\\Root\\01.mp3", verdict: "restore" });
     const unmatched = makeRow({ path: "E:\\Other\\01.mp3", verdict: "restore" });
 
@@ -1859,7 +1859,7 @@ describe("RestoreScreen", () => {
     third.unmount();
   });
 
-  it("shows short outcome words instead of Cannot decode and keeps raw detail behind Details (F7)", () => {
+  it("shows short outcome words instead of Cannot decode and keeps raw detail behind Details", () => {
     const droppedRow = makeRow({
       path: "D:\\Music\\dropped.mp3",
       verdict: "restore",
@@ -1966,7 +1966,7 @@ describe("RestoreScreen", () => {
     ).toBeInTheDocument();
   });
 
-  it("replaces folder line with outcome reason and keeps folder inline for duplicate names with reasons (F8)", () => {
+  it("replaces folder line with outcome reason and keeps folder inline for duplicate names with reasons", () => {
     const singleSub = makeRow({
       path: "D:\\Music\\Album\\solo.mp3",
       verdict: "restore",
@@ -2065,7 +2065,7 @@ describe("RestoreScreen", () => {
     );
   });
 
-  it("updates untouched rows to new verdict defaults on rescan while preserving all four touch kinds (F9)", () => {
+  it("updates untouched rows to new verdict defaults on rescan while preserving all four touch kinds", () => {
     const mkProps = (triageItems: TriageView[]) => ({
       appState: makeAppState(),
       bridge: createBridgeState(),
@@ -2600,7 +2600,7 @@ describe("RestoreScreen", () => {
     expect(document.activeElement).toBe(select);
   });
 
-  it("queues a quick second format change, shows the newest choice, and saves it next (F4/F5)", async () => {
+  it("queues a quick second format change, shows the newest choice, and saves it next", async () => {
     const deferred: Array<(value: SettingsView) => void> = [];
     const onSaveSettings = vi.fn(
       () =>
@@ -2636,7 +2636,7 @@ describe("RestoreScreen", () => {
     expect(document.activeElement).toBe(select);
   });
 
-  it("reverts the format select and shows an error when saving fails (F4)", async () => {
+  it("reverts the format select and shows an error when saving fails", async () => {
     const onSaveSettings = vi.fn().mockRejectedValue({
       code: "io_error",
       message: "Disk full",

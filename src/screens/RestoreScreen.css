@@ -941,8 +941,8 @@
   }
 }
 
-/* From 780 px every state fits one row. The Output name gives way first. */
-@media (min-width: 780px) and (max-width: 960px) {
+/* From 790 px every state fits one row. The Output name gives way first. */
+@media (min-width: 790px) and (max-width: 960px) {
   .restore-bottom-group {
     flex-wrap: nowrap;
   }

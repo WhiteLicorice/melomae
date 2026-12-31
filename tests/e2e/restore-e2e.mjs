@@ -706,7 +706,7 @@ async function checkLayout(browser, label, options = {}) {
     );
   }
   if (compactRange && info.barItemDebug.length > 0) {
-    if (info.innerWidth >= 780 && info.barRows.length !== 1) {
+    if (info.innerWidth >= 790 && info.barRows.length !== 1) {
       throw new Error(
         `Restore bar is not one row at ${info.innerWidth}px on ${label}: rows=${info.barRows.length} items=${JSON.stringify(info.barItemDebug)}`,
       );

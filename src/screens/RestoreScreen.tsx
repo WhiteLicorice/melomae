@@ -397,6 +397,8 @@ export function RestoreScreenView({
   const cancellingScanRef = useRef<boolean>(false);
   const cancellingScanChipRef = useRef<HTMLSpanElement | null>(null);
   const wasCancellingScanRef = useRef<boolean>(false);
+  const mountedRef = useRef(true);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
