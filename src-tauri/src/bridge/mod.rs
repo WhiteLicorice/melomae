@@ -1106,6 +1106,7 @@ mod tests {
             EventStage::Restoring,
             progress_payload(2, EventStage::Restoring),
         );
+        hub.flush_all();
 
         let late = Arc::new(CollectSink::default());
         hub.add_sink(late.clone());
