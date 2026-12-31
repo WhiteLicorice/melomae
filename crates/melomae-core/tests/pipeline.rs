@@ -3310,3 +3310,51 @@ fn pipeline_recovery_deletes_resume_files_without_a_job_row() {
     assert!(live.is_file(), "the file of a present job row stays");
     assert!(!orphan.exists(), "the file without a job row goes");
 }
+
+/// The resume sweep runs ahead of the repair writes, so a refused repair cannot
+/// strand an orphan resume file. The refused job keeps its temporary and its own
+/// resume file, as its row stays active for the next start.
+#[test]
+fn pipeline_recovery_sweeps_resume_files_before_a_refused_repair() {
+    let dir = TempDir::new("melomae-pipeline-resume-refused");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let db_path = dir.join("store.db");
+    let store = Store::open(&db_path).expect("open the store");
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let live = resume_file(dir.path(), job_id);
+    let orphan = resume_file(dir.path(), 424_242);
+    fs::create_dir_all(live.parent().expect("the resume folder")).expect("create the folder");
+    fs::write(&live, b"live").expect("write the live file");
+    fs::write(&orphan, b"orphan").expect("write the orphan file");
+    let connection = rusqlite::Connection::open(&db_path).expect("open the raw database");
+    connection
+        .execute_batch(
+            "CREATE TRIGGER probe_repair_resume BEFORE INSERT ON history BEGIN
+             SELECT RAISE(ABORT, 'probe repair refused');
+         END;",
+        )
+        .expect("install the refusal trigger");
+    drop(connection);
+
+    let error = recover_and_clean(&store).expect_err("a refused repair stops recovery");
+    assert!(matches!(error, PipelineError::Store(_)), "{error:?}");
+    assert!(
+        !orphan.exists(),
+        "the orphan resume file goes before the refusal"
+    );
+    assert!(live.is_file(), "the active job keeps its resume file");
+    assert!(
+        temp_path.is_file(),
+        "the refused repair deletes no temporary"
+    );
+}

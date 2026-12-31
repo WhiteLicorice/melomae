@@ -432,7 +432,81 @@ fn resolves_to_the_input(input: &Path, output: &Path) -> bool {
     if let Ok(true) = same_file::is_same_file(input, output) {
         return true;
     }
-    melomae_core::pipeline::same_resolved_path(input, output)
+    match (comparable_path(input), comparable_path(output)) {
+        (Some(input), Some(output)) => input == output,
+        _ => false,
+    }
+}
+
+/// The canonical parent directory plus file name, lower-cased on Windows when
+/// the name is valid Unicode. An invalid name keeps its exact bytes.
+fn comparable_path(path: &Path) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let parent = parent.canonicalize().ok()?;
+    let name = path.file_name()?;
+    Some((os_compare_key(parent.as_os_str()), os_compare_key(name)))
+}
+
+/// One compare key for a path part. On Windows each valid character lowers and
+/// each invalid wide unit stays as it stands, so case variants of one invalid
+/// name compare equal and a different invalid unit stays distinct.
+#[cfg(windows)]
+fn os_compare_key(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    fold_wide_case(part)
+}
+
+/// One compare key for a path part. Other file systems here read names exactly.
+#[cfg(not(windows))]
+fn os_compare_key(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    part.to_os_string()
+}
+
+/// Lower each valid character in the wide form of `part` and keep each invalid
+/// wide unit unchanged. A valid surrogate pair lowers as one character.
+#[cfg(windows)]
+fn fold_wide_case(part: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let units: Vec<u16> = part.encode_wide().collect();
+    let mut folded: Vec<u16> = Vec::with_capacity(units.len());
+    let mut index = 0;
+    while index < units.len() {
+        let unit = units[index];
+        let scalar = if (0xD800..0xDC00).contains(&unit) {
+            let low = units.get(index + 1).copied().unwrap_or(0);
+            if (0xDC00..0xE000).contains(&low) {
+                Some(0x1_0000 + (((unit - 0xD800) as u32) << 10) + u32::from(low - 0xDC00))
+            } else {
+                None
+            }
+        } else if (0xDC00..0xE000).contains(&unit) {
+            None
+        } else {
+            Some(u32::from(unit))
+        };
+        match scalar.and_then(char::from_u32) {
+            Some(character) => {
+                let width = if index < units.len() && (0xD800..0xDC00).contains(&unit) {
+                    2
+                } else {
+                    1
+                };
+                for lowered in character.to_lowercase() {
+                    let mut buffer = [0u16; 2];
+                    folded.extend(lowered.encode_utf16(&mut buffer).iter().copied());
+                }
+                index += width.max(1);
+            }
+            None => {
+                folded.push(unit);
+                index += 1;
+            }
+        }
+    }
+    std::ffi::OsString::from_wide(&folded)
 }
 
 /// Install the process cancel handler once.

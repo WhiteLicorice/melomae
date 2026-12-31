@@ -1777,6 +1777,13 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .cloned()
         .collect();
 
+    // Delete the resume file of every job whose row is gone (ticket 71 scope 7). The
+    // sweep runs here, ahead of every repair write, so a refused repair cannot strand
+    // an orphan resume file. A file whose ID still has a row stays, because the
+    // requeued job resumes from it.
+    let known: HashSet<JobId> = all_jobs.iter().map(|job| job.id).collect();
+    sweep_resume_files(store, &known);
+
     let mut removed_temporaries: Vec<PathBuf> = Vec::new();
     let mut left_temporaries: Vec<PathBuf> = Vec::new();
     let mut swept: HashSet<JobId> = HashSet::new();
@@ -1884,25 +1891,27 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         }
     }
 
-    // Delete the resume file of every job whose row is gone (ticket 71 scope 7). A
-    // file whose ID still has a row stays, because the requeued job resumes from it.
-    // A store read failure here stops recovery like a refused repair write does.
-    let resume_dir = resume_dir_for(store);
-    if resume_dir.is_dir() {
-        let known: HashSet<JobId> = store.jobs()?.iter().map(|job| job.id).collect();
-        if let Ok(entries) = fs::read_dir(&resume_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let Some(id_text) = name
-                    .strip_prefix("job-")
-                    .and_then(|rest| rest.strip_suffix(".bin"))
-                else {
-                    continue;
-                };
-                if let Ok(job_id) = id_text.parse::<JobId>() {
-                    if !known.contains(&job_id) {
-                        let _ = fs::remove_file(entry.path());
-                    }
+    /// Delete resume files whose job ID has no row in `known` (ticket 71 scope 7).
+    /// Every failure stays silent, because the sweep must never stop recovery.
+    fn sweep_resume_files(store: &Store, known: &HashSet<JobId>) {
+        let resume_dir = resume_dir_for(store);
+        if !resume_dir.is_dir() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(&resume_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(id_text) = name
+                .strip_prefix("job-")
+                .and_then(|rest| rest.strip_suffix(".bin"))
+            else {
+                continue;
+            };
+            if let Ok(job_id) = id_text.parse::<JobId>() {
+                if !known.contains(&job_id) {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
         }
