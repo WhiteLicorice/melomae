@@ -226,7 +226,7 @@ async function run() {
     // on this throwaway runner. The loaded modules stay mapped.
     // The reinstall below brings the files back.
     const quarantine = join(
-      process.env.RUNNER_TEMP ?? process.env.TEMP ?? SYSTEM32,
+      process.env.SystemDrive ?? "C:",
       "vc-quarantine",
     );
     measurements.quarantined = [];
