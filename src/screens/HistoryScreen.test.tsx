@@ -13,8 +13,10 @@ import type { CompareSource, HistoryListView, HistoryRowView } from "../bindings
 import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import {
   clearHistoryViewSnapshot,
+  HISTORY_VIEW_STORAGE_KEY,
   historyRowHeightForWidth,
   resetHistoryViewState,
+  saveHistoryViewSnapshot,
 } from "./history/historyModel";
 
 const mockListHistoryPage = vi.fn();
@@ -1101,5 +1103,301 @@ describe("HistoryScreen", () => {
     expect(
       await screen.findByRole("region", { name: "Details for saved-song.mp3" }),
     ).toBeInTheDocument();
+  });
+
+  it("F2: shows a song that finishes while the first page loads after that page resolves", async () => {
+    const firstPage = makeDeferred<HistoryListView>();
+    const initialRows = [makeRow({ id: 5, fileName: "old-5.mp3" })];
+    const updatedRows = [
+      makeRow({ id: 6, fileName: "finished-6.mp3" }),
+      ...initialRows,
+    ];
+    const listHistoryPage = vi
+      .fn()
+      .mockReturnValueOnce(firstPage.promise)
+      .mockResolvedValueOnce(makePage(updatedRows, null, 6));
+    const detail = async (id: number) => updatedRows.find((r) => r.id === id)!;
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState={false}
+      />,
+    );
+    await waitFor(() => expect(listHistoryPage).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="1"
+        persistState={false}
+      />,
+    );
+
+    await act(async () => {
+      firstPage.resolve(makePage(initialRows, null, 5));
+    });
+
+    await waitFor(() => expect(listHistoryPage).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("finished-6.mp3")).toBeInTheDocument();
+    expect(screen.getByText("6 songs")).toBeInTheDocument();
+  });
+
+  it("F2: keeps a finish that arrives during a filtered first page load", async () => {
+    const initialRows = [
+      makeRow({ id: 5, fileName: "song-one.mp3" }),
+      makeRow({ id: 4, fileName: "other-a.mp3" }),
+      makeRow({ id: 3, fileName: "song-two.mp3" }),
+      makeRow({ id: 2, fileName: "other-b.mp3" }),
+      makeRow({ id: 1, fileName: "other-c.mp3" }),
+    ];
+    let db = initialRows.slice();
+    const filteredLoad = makeDeferred<HistoryListView>();
+    let filteredCalls = 0;
+    const listHistoryPage = vi.fn(
+      (limit: number, cursor: number | null, nameFilter: string | null) => {
+        const matched = nameFilter
+          ? db.filter((r) =>
+              r.fileName.toLowerCase().includes(nameFilter.toLowerCase()),
+            )
+          : db;
+        const start = cursor === null ? 0 : matched.findIndex((r) => r.id < cursor);
+        const slice = start === -1 ? [] : matched.slice(start, start + limit);
+        const nextCursor =
+          start !== -1 && start + limit < matched.length
+            ? slice[slice.length - 1].id
+            : null;
+        if (nameFilter === "song") {
+          filteredCalls += 1;
+          if (filteredCalls === 1) {
+            return filteredLoad.promise;
+          }
+        }
+        return Promise.resolve(makePage(slice, nextCursor, matched.length));
+      },
+    );
+    const detail = async (id: number) => db.find((r) => r.id === id)!;
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState={false}
+      />,
+    );
+    expect(await screen.findByText("5 songs")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Find"), { target: { value: "song" } });
+    await waitFor(() => expect(filteredCalls).toBe(1));
+
+    rerender(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="1"
+        persistState={false}
+      />,
+    );
+
+    // The filtered first page answers with the rows from before the finish.
+    const beforeFinish = initialRows.filter((r) => r.fileName.includes("song"));
+    db = [makeRow({ id: 6, fileName: "song-new.mp3" }), ...db];
+    await act(async () => {
+      filteredLoad.resolve(makePage(beforeFinish, null, beforeFinish.length));
+    });
+
+    expect(await screen.findByText("song-new.mp3")).toBeInTheDocument();
+    expect(screen.getByText("3 of 6")).toBeInTheDocument();
+    expect(screen.queryByText("other-a.mp3")).not.toBeInTheDocument();
+    expect(filteredCalls).toBe(2);
+  });
+
+  it("F2: keeps a finish that arrives while the stored place is restored after Compare", async () => {
+    clearHistoryViewSnapshot();
+    window.sessionStorage.setItem(
+      HISTORY_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        filterText: "",
+        scrollTop: 0,
+        rowHeight: 36,
+        focusedId: 5,
+        openDetailId: null,
+        loadedCount: 5,
+        total: 5,
+        unfilteredTotal: 5,
+        refreshSignal: "0",
+      }),
+    );
+    const storedRows = Array.from({ length: 5 }, (_, i) =>
+      makeRow({ id: 5 - i, fileName: `stored-${5 - i}.mp3` }),
+    );
+    const updatedRows = [
+      makeRow({ id: 6, fileName: "stored-finished-6.mp3" }),
+      ...storedRows,
+    ];
+    const restorePage = makeDeferred<HistoryListView>();
+    const listHistoryPage = vi
+      .fn()
+      .mockReturnValueOnce(restorePage.promise)
+      .mockResolvedValueOnce(makePage(updatedRows, null, 6));
+    const detail = async (id: number) => updatedRows.find((r) => r.id === id)!;
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState
+      />,
+    );
+    await waitFor(() => expect(listHistoryPage).toHaveBeenCalledTimes(1));
+    expect(listHistoryPage).toHaveBeenCalledWith(500, null, null);
+
+    rerender(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="1"
+        persistState
+      />,
+    );
+    await act(async () => {
+      restorePage.resolve(makePage(storedRows, null, 5));
+    });
+
+    await waitFor(() => expect(listHistoryPage).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("stored-finished-6.mp3")).toBeInTheDocument();
+    expect(screen.getByText("6 songs")).toBeInTheDocument();
+  });
+
+  it("F2: keeps a finish that arrives when the first load fails and is tried again", async () => {
+    const initialRows = [makeRow({ id: 5, fileName: "retry-old-5.mp3" })];
+    const updatedRows = [
+      makeRow({ id: 6, fileName: "retry-finished-6.mp3" }),
+      ...initialRows,
+    ];
+    const firstLoad = makeDeferred<HistoryListView>();
+    const listHistoryPage = vi
+      .fn()
+      .mockReturnValueOnce(firstLoad.promise)
+      .mockResolvedValueOnce(makePage(initialRows, null, 5))
+      .mockResolvedValueOnce(makePage(updatedRows, null, 6));
+    const detail = async (id: number) => updatedRows.find((r) => r.id === id)!;
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState={false}
+      />,
+    );
+    await waitFor(() => expect(listHistoryPage).toHaveBeenCalledTimes(1));
+
+    rerender(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={detail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="1"
+        persistState={false}
+      />,
+    );
+    await act(async () => {
+      firstLoad.reject({
+        code: "store_error",
+        message: "Melomae could not read history. Try again.",
+        detail: "database is locked",
+      });
+    });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByText("retry-finished-6.mp3")).toBeInTheDocument();
+    expect(screen.getByText("6 songs")).toBeInTheDocument();
+    expect(listHistoryPage).toHaveBeenCalledTimes(3);
+  });
+
+  it("Check 4 part 2: returning from Compare at overlay width with details open focuses the details heading", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("959px"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const rows = [
+        makeRow({ id: 5, fileName: "overlay-opener.mp3" }),
+        makeRow({ id: 4, fileName: "overlay-other.mp3" }),
+      ];
+      saveHistoryViewSnapshot({
+        filterText: "",
+        rows,
+        nextCursor: null,
+        total: 2,
+        unfilteredTotal: 2,
+        loaded: true,
+        scrollTop: 0,
+        rowHeight: 36,
+        focusedId: 5,
+        openDetailId: 5,
+        refreshSignal: "0",
+      });
+      const listHistoryPage = vi.fn();
+      const consume = vi.fn();
+      render(
+        <HistoryScreenView
+          listHistoryPage={listHistoryPage}
+          getHistoryDetail={async (id: number) => rows.find((r) => r.id === id)!}
+          onOpenCompare={mockOpenCompare}
+          onNavigateRestore={mockNavigate}
+          pendingCompareOpener={{
+            origin: "history",
+            source: { kind: "history", history_id: 5 },
+            selector: "[data-compare-source='history:5']",
+          }}
+          onConsumeCompareOpener={consume}
+          refreshSignal="0"
+        />,
+      );
+
+      const panelHeading = await screen.findByRole("heading", {
+        level: 2,
+        name: "overlay-opener.mp3",
+      });
+      const tableWrap = document.querySelector(".history-table-wrap") as HTMLElement;
+      expect(tableWrap.hasAttribute("inert")).toBe(true);
+      await waitFor(() => {
+        expect(document.activeElement).toBe(panelHeading);
+      });
+      expect(consume).toHaveBeenCalled();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

@@ -139,6 +139,56 @@ textarea {
   background-color: var(--color-accent);
 }
 
+.rail-links {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding-left: var(--space-sm);
+}
+
+.rail-icon-link {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-ink);
+  line-height: 0;
+  cursor: pointer;
+  transition: background-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
+}
+
+.rail-icon-link::after {
+  content: "";
+  position: absolute;
+  top: -10px;
+  bottom: -10px;
+  left: -10px;
+  right: -10px;
+}
+
+.rail-icon-link:hover {
+  background-color: var(--color-canvas);
+}
+
+.rail-icon-link:active {
+  background-color: var(--color-border);
+}
+
+.rail-icon-svg {
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+}
+
 /* Main work area */
 
 .app-main {
@@ -206,11 +256,32 @@ textarea {
     border-right: 0;
     border-bottom: 1px solid var(--color-border);
     padding: var(--space-xs) var(--space-sm);
-    gap: var(--space-2xs);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "brand links"
+      "nav nav";
+    column-gap: var(--space-xs);
+    row-gap: var(--space-sm);
+    align-items: center;
   }
 
   .rail-brand {
+    grid-area: brand;
     padding: var(--space-2xs) 0;
+  }
+
+  .rail-nav {
+    grid-area: nav;
+    min-width: 0;
+  }
+
+  .rail-links {
+    grid-area: links;
+    margin-top: 0;
+    padding-left: 0;
+    align-self: center;
+    justify-self: end;
   }
 
   .rail-list {
@@ -259,5 +330,28 @@ textarea {
   .rail-item-active:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+
+  .rail-icon-link {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    color: CanvasText;
+    transition: none;
+  }
+
+  .rail-icon-link:hover,
+  .rail-icon-link:active {
+    background-color: Canvas;
+    color: Highlight;
+  }
+
+  .rail-icon-link:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .rail-icon-github,
+  .rail-icon-lute {
+    forced-color-adjust: none;
   }
 }

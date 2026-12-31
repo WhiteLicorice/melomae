@@ -56,6 +56,7 @@ function AppContent() {
     setupLoaded,
     setupError,
     retrySetup,
+    openLink,
     saveSettings,
     completeSetupStep,
     runBenchmark,
@@ -109,7 +110,7 @@ function AppContent() {
 
   if (appState !== null && !setupLoaded && setupError !== null) {
     return (
-      <AppShell route={route} onNavigate={navigate}>
+      <AppShell route={route} onNavigate={navigate} onOpenLink={openLink}>
         <ErrorAlert
           title="Could not load setup"
           titleId="heading-setup-error"
@@ -143,7 +144,12 @@ function AppContent() {
   }
 
   return (
-    <AppShell route={route} activeOrigin={compare.origin} onNavigate={navigate}>
+    <AppShell
+      route={route}
+      activeOrigin={compare.origin}
+      onNavigate={navigate}
+      onOpenLink={openLink}
+    >
       {error !== null && appState === null ? (
         <ErrorAlert
           title="Could not load"

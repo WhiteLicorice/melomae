@@ -20,7 +20,7 @@ The user can choose MP3, Ogg Vorbis, or Opus as the output format, and the bitra
 ## Scope
 
 1. Add two formats: MP3, and Vorbis in Ogg. Both write 44.1 kHz. Opus stays at 48 kHz.
-2. Add a bitrate choice of 128, 192, 256, and 320 kb/s for MP3, Ogg, and Opus. MP3 and Ogg start at 320. Opus starts at 256, as before. FLAC and WAV have no bitrate choice.
+2. Add a bitrate choice of 128, 192, 256, and 320 kb/s for MP3, Ogg, and Opus. Ogg also offers 500 kb/s, the top quality of the Vorbis encoder. MP3 and Ogg start at 320. Opus starts at 256, as before. FLAC and WAV have no bitrate choice.
 3. Remember the bitrate for each format. A job keeps the format and the bitrate that it started with, also after a stop or a retry.
 4. Compile the encoders from source into the app on Windows and Linux. The app loads no extra library and needs no download.
 5. Write each file so that a player keeps the exact length.

@@ -372,6 +372,10 @@ fn restore_rejects_a_missing_output_parent() {
         "the message must name the missing folder: {stderr}"
     );
     assert!(
+        stderr.contains("Create the folder, or pick an existing folder."),
+        "the refusal must end with what to do: {stderr}"
+    );
+    assert!(
         stderr.contains("absent"),
         "the message must name the folder: {stderr}"
     );

@@ -1373,15 +1373,20 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     });
     const closesAfterLeaveA = calls.filter((c) => c === "close").length;
 
-    // Open B (history 102).
+    // Open B (history 102). B waits until A settles, then opens.
     act(() => {
       api.openCompare({ kind: "history", history_id: 102 }, "history");
     });
-    await waitFor(() => expect(calls).toContain("open:102"));
+    expect(calls).not.toContain("open:102");
 
-    // Late rejection of A's open and meta must NOT clear B's open or meta-in-flight flags.
+    // Open A rejects after the leave. B must still open, and late meta A
+    // failure must NOT clear B's open or meta-in-flight flags.
     await act(async () => {
       rejectOpenA({ code: "compare_input_missing", message: "gone", detail: "d" });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(calls).toContain("open:102"));
+    await act(async () => {
       rejectMetaA(new Error("late meta A fail"));
       await Promise.resolve();
       await Promise.resolve();
@@ -1425,6 +1430,690 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     expect(calls.filter((c) => c === "close")).toHaveLength(closesAfterLeaveA + 1);
   });
 });
+
+describe("F1: leave while open_compare is in flight", () => {
+  type FakeOpen = {
+    key: string;
+    settled: boolean;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  };
+  type FakeClose = {
+    settled: boolean;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  };
+
+  function installBackend() {
+    const calls: string[] = [];
+    const openCalls: FakeOpen[] = [];
+    const closeCalls: FakeClose[] = [];
+    let session: string | null = null;
+
+    invokeMock.mockImplementation(
+      (
+        cmd: string,
+        args?: { source?: { kind: string; job_id?: number; history_id?: number } },
+      ) => {
+        if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+        if (cmd === "list_jobs" || cmd === "list_triage_items") {
+          return Promise.resolve([]);
+        }
+        if (cmd === "open_compare") {
+          const source = args?.source;
+          const key =
+            source?.kind === "job"
+              ? String(source.job_id)
+              : `h${source?.history_id}`;
+          calls.push(`open:${key}:start`);
+          return new Promise<{ sessionId: number }>((resolve, reject) => {
+            const entry: FakeOpen = {
+              key,
+              settled: false,
+              resolve: () => {
+                entry.settled = true;
+                session = key;
+                calls.push(`open:${key}:end`);
+                resolve({ sessionId: openCalls.length });
+              },
+              reject: (error) => {
+                entry.settled = true;
+                calls.push(`open:${key}:reject`);
+                reject(error);
+              },
+            };
+            openCalls.push(entry);
+          });
+        }
+        if (cmd === "close_compare") {
+          calls.push("close:start");
+          return new Promise<null>((resolve, reject) => {
+            const entry: FakeClose = {
+              settled: false,
+              resolve: () => {
+                entry.settled = true;
+                session = null;
+                calls.push("close:end");
+                resolve(null);
+              },
+              reject: (error) => {
+                entry.settled = true;
+                calls.push("close:reject");
+                reject(error);
+              },
+            };
+            closeCalls.push(entry);
+          });
+        }
+        return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+      },
+    );
+
+    return {
+      calls,
+      openCalls,
+      closeCalls,
+      getSession: () => session,
+    };
+  }
+
+  async function renderProvider() {
+    const { useApp, AppStateProvider } = await import("../bridge/AppStateProvider");
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+    return api;
+  }
+
+  async function flush() {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("leave before the answer closes the session once, after open_compare resolves", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    expect(backend.calls).toEqual(["open:7:start"]);
+    expect(backend.closeCalls).toHaveLength(0);
+
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    expect(backend.calls).toEqual(["open:7:start", "open:7:end", "close:start"]);
+
+    await act(async () => {
+      backend.closeCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(backend.getSession()).toBeNull();
+    expect(backend.closeCalls).toHaveLength(1);
+    expect(api.compare.status).toBe("idle");
+  });
+
+  it("leave then open another song before the answer keeps only the last song open", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 8 }, "queue");
+    });
+
+    expect(backend.calls).toEqual(["open:7:start"]);
+
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    expect(backend.calls).toEqual(["open:7:start", "open:7:end", "close:start"]);
+    expect(backend.openCalls).toHaveLength(1);
+
+    await act(async () => {
+      backend.closeCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(2));
+    expect(backend.openCalls[1].key).toBe("8");
+    expect(backend.calls).toEqual([
+      "open:7:start",
+      "open:7:end",
+      "close:start",
+      "close:end",
+      "open:8:start",
+    ]);
+
+    await act(async () => {
+      backend.openCalls[1].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(backend.getSession()).toBe("8");
+    expect(backend.closeCalls).toHaveLength(1);
+    expect(backend.calls.slice(-1)).toEqual(["open:8:end"]);
+  });
+
+  it("leave then open the same song again before the answer keeps the second open", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    expect(backend.calls).toEqual(["open:7:start"]);
+
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    await act(async () => {
+      backend.closeCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(2));
+    await act(async () => {
+      backend.openCalls[1].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.getSession()).toBe("7");
+    expect(backend.closeCalls).toHaveLength(1);
+    expect(backend.calls).toEqual([
+      "open:7:start",
+      "open:7:end",
+      "close:start",
+      "close:end",
+      "open:7:start",
+      "open:7:end",
+    ]);
+  });
+
+  it("an open that fails after the leave leaves no session and no close", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    expect(backend.closeCalls).toHaveLength(0);
+
+    await act(async () => {
+      backend.openCalls[0].reject({
+        code: "compare_input_missing",
+        message: "Source file is gone.",
+        detail: "missing",
+      });
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.calls).toEqual(["open:7:start", "open:7:reject"]);
+    expect(backend.getSession()).toBeNull();
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(api.compare.status).toBe("idle");
+  });
+
+  it("a close that fails is retried and still leaves no session open", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+
+    await act(async () => {
+      backend.closeCalls[0].reject(new Error("close failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(2));
+    await act(async () => {
+      backend.closeCalls[1].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.getSession()).toBeNull();
+    expect(backend.calls).toEqual([
+      "open:7:start",
+      "open:7:end",
+      "close:start",
+      "close:reject",
+      "close:start",
+      "close:end",
+    ]);
+  });
+
+  it("a close that keeps failing does not block the next open and no late close hits it", async () => {
+    const backend = installBackend();
+    const api = await renderProvider();
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 8 }, "queue");
+    });
+
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    await act(async () => {
+      backend.closeCalls[0].reject(new Error("close failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(2));
+    await act(async () => {
+      backend.closeCalls[1].reject(new Error("close failed"));
+      await Promise.resolve();
+    });
+
+    // The new open makes its own close attempt before it opens; both fail.
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(3));
+    await act(async () => {
+      backend.closeCalls[2].reject(new Error("close failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(4));
+    await act(async () => {
+      backend.closeCalls[3].reject(new Error("close failed"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(backend.openCalls).toHaveLength(2));
+    expect(backend.openCalls[1].key).toBe("8");
+    await act(async () => {
+      backend.openCalls[1].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.getSession()).toBe("8");
+    expect(backend.closeCalls).toHaveLength(4);
+    expect(backend.calls.slice(-1)).toEqual(["open:8:end"]);
+  });
+});
+
+describe("Attach race: leave while attach_compare is in flight", () => {
+  type AttachAck = {
+    sessionId: number;
+    source: { kind: "job"; job_id: number };
+  };
+  type FakeAttach = {
+    resolve: (ack: AttachAck | null) => void;
+    reject: (error: unknown) => void;
+  };
+  type FakeOpen = {
+    key: string;
+    resolve: () => void;
+  };
+  type FakeClose = {
+    resolve: () => void;
+  };
+
+  function installBackend() {
+    const calls: string[] = [];
+    const attachCalls: FakeAttach[] = [];
+    const openCalls: FakeOpen[] = [];
+    const closeCalls: FakeClose[] = [];
+    let session: string | null = null;
+
+    invokeMock.mockImplementation(
+      (
+        cmd: string,
+        args?: { source?: { kind: string; job_id?: number; history_id?: number } },
+      ) => {
+        if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+        if (cmd === "list_jobs" || cmd === "list_triage_items") {
+          return Promise.resolve([]);
+        }
+        if (cmd === "attach_compare") {
+          calls.push("attach:start");
+          return new Promise<AttachAck | null>((resolve, reject) => {
+            attachCalls.push({
+              resolve: (ack) => {
+                calls.push(ack === null ? "attach:null" : `attach:ok:${ack.sessionId}`);
+                if (ack !== null && session === null) {
+                  session = String(ack.source.job_id);
+                }
+                resolve(ack);
+              },
+              reject: (error) => {
+                calls.push("attach:reject");
+                reject(error);
+              },
+            });
+          });
+        }
+        if (cmd === "open_compare") {
+          const source = args?.source;
+          const key =
+            source?.kind === "job"
+              ? String(source.job_id)
+              : `h${source?.history_id}`;
+          calls.push(`open:${key}:start`);
+          return new Promise<{ sessionId: number }>((resolve) => {
+            openCalls.push({
+              key,
+              resolve: () => {
+                session = key;
+                calls.push(`open:${key}:end`);
+                resolve({ sessionId: openCalls.length });
+              },
+            });
+          });
+        }
+        if (cmd === "close_compare") {
+          calls.push("close:start");
+          return new Promise<null>((resolve) => {
+            closeCalls.push({
+              resolve: () => {
+                session = null;
+                calls.push("close:end");
+                resolve(null);
+              },
+            });
+          });
+        }
+        return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+      },
+    );
+
+    return {
+      calls,
+      attachCalls,
+      openCalls,
+      closeCalls,
+      getSession: () => session,
+    };
+  }
+
+  async function renderProviderAtCompare() {
+    window.location.hash = "#/compare";
+    const { useApp, AppStateProvider } = await import("../bridge/AppStateProvider");
+    const api = {} as ReturnType<typeof useApp>;
+    function Harness() {
+      Object.assign(api, useApp());
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+    await waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === "attach_compare")).toBe(true));
+    return api;
+  }
+
+  async function flush() {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  }
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("leave before the attach answer closes the late session once after attach resolves", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+    expect(backend.attachCalls).toHaveLength(1);
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    expect(backend.calls).toEqual(["attach:start"]);
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(api.route).toBe("queue");
+
+    await act(async () => {
+      backend.attachCalls[0].resolve({
+        sessionId: 77,
+        source: { kind: "job", job_id: 7 },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    expect(backend.calls).toEqual([
+      "attach:start",
+      "attach:ok:77",
+      "close:start",
+    ]);
+
+    await act(async () => {
+      backend.closeCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+    expect(backend.getSession()).toBeNull();
+    expect(backend.closeCalls).toHaveLength(1);
+    expect(api.compare.status).toBe("idle");
+    expect(api.compare.error).toBeNull();
+  });
+
+  it("leave then open another song while attach is pending closes the attach session before the new open", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+    expect(backend.attachCalls).toHaveLength(1);
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 8 }, "queue");
+    });
+    expect(backend.calls).toEqual(["attach:start"]);
+
+    await act(async () => {
+      backend.attachCalls[0].resolve({
+        sessionId: 77,
+        source: { kind: "job", job_id: 7 },
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.closeCalls).toHaveLength(1));
+    expect(backend.calls).toEqual([
+      "attach:start",
+      "attach:ok:77",
+      "close:start",
+    ]);
+    expect(backend.openCalls).toHaveLength(0);
+
+    await act(async () => {
+      backend.closeCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(backend.openCalls).toHaveLength(1));
+    expect(backend.openCalls[0].key).toBe("8");
+    await act(async () => {
+      backend.openCalls[0].resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.getSession()).toBe("8");
+    expect(backend.closeCalls).toHaveLength(1);
+    expect(backend.calls).toEqual([
+      "attach:start",
+      "attach:ok:77",
+      "close:start",
+      "close:end",
+      "open:8:start",
+      "open:8:end",
+    ]);
+  });
+
+  it("attach that finds no session shows the empty state with no error and no close", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+
+    await act(async () => {
+      backend.attachCalls[0].resolve(null);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.compare.status).toBe("empty"));
+    expect(api.compare.error).toBeNull();
+    expect(api.compare.commandError).toBeNull();
+    expect(backend.calls).toEqual(["attach:start", "attach:null"]);
+    expect(backend.closeCalls).toHaveLength(0);
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await flush();
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(api.route).toBe("queue");
+    expect(api.compare.error).toBeNull();
+  });
+
+  it("attach that fails shows the reconnect error and leaving after it sends no close", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+
+    await act(async () => {
+      backend.attachCalls[0].reject(new Error("attach failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(api.compare.status).toBe("failed"));
+    expect(api.compare.error?.message).toBe(
+      "Melomae could not reconnect to the compare player. Try again.",
+    );
+    expect(backend.calls).toEqual(["attach:start", "attach:reject"]);
+    expect(backend.closeCalls).toHaveLength(0);
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await flush();
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(api.route).toBe("queue");
+  });
+
+  it("leave before an attach answer of no session sends no close and no error to Queue", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await act(async () => {
+      backend.attachCalls[0].resolve(null);
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.calls).toEqual(["attach:start", "attach:null"]);
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(landingErrorText(api)).toBeNull();
+    expect(api.route).toBe("queue");
+    expect(api.compare.status).toBe("idle");
+  });
+
+  it("leave before an attach failure sends no close and no error to Queue", async () => {
+    const backend = installBackend();
+    const api = await renderProviderAtCompare();
+
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await act(async () => {
+      backend.attachCalls[0].reject(new Error("attach failed"));
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(backend.calls).toEqual(["attach:start", "attach:reject"]);
+    expect(backend.closeCalls).toHaveLength(0);
+    expect(landingErrorText(api)).toBeNull();
+    expect(api.route).toBe("queue");
+    expect(api.compare.status).toBe("idle");
+  });
+});
+
+function landingErrorText(api: { error: unknown; compare: { error: unknown } }) {
+  if (api.error !== null || api.compare.error !== null) {
+    return JSON.stringify({ app: api.error, compare: api.compare.error });
+  }
+  return null;
+}
 
 describe("Blind listening test (ticket 32, lane BP)", () => {
   const originalClientHeight = Object.getOwnPropertyDescriptor(
@@ -2154,5 +2843,135 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     const resultHeading = await screen.findByRole("heading", { name: "Blind test result" });
     expect(resultHeading.id).toBe("compare-blind-result-heading");
     expect(document.activeElement).toBe(resultHeading);
+  });
+
+  it("R78 F1 (page, view): blocks Play and Space while a blind End is pending and keeps focus with aria-disabled", () => {
+    const onPlay = vi.fn();
+    const onPause = vi.fn();
+    const { rerender } = render(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(1, "x", { playing: false })}
+        blindPending
+        onPlay={onPlay}
+        onPause={onPause}
+        onBlindStart={vi.fn()}
+        onBlindSelect={vi.fn()}
+        onBlindAnswer={vi.fn()}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+
+    const playBtn = screen.getByRole("button", { name: "Play" });
+    expect(playBtn).toHaveAttribute("aria-disabled", "true");
+    expect(playBtn).not.toBeDisabled();
+    playBtn.focus();
+    fireEvent.click(playBtn);
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(onPlay).not.toHaveBeenCalled();
+    expect(onPause).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(playBtn);
+
+    rerender(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(1, "x", { playing: true })}
+        blindPending
+        onPlay={onPlay}
+        onPause={onPause}
+        onBlindStart={vi.fn()}
+        onBlindSelect={vi.fn()}
+        onBlindAnswer={vi.fn()}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+    const pauseBtn = screen.getByRole("button", { name: "Pause" });
+    expect(pauseBtn).toHaveAttribute("aria-disabled", "true");
+    expect(pauseBtn).not.toBeDisabled();
+    fireEvent.click(pauseBtn);
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    expect(onPlay).not.toHaveBeenCalled();
+    expect(onPause).not.toHaveBeenCalled();
+  });
+
+  it("R78 F1 (page, provider): comparePlay sends no command while a blind End is pending", async () => {
+    const calls: string[] = [];
+    let resolveEnd!: (r: unknown) => void;
+    const blindTrial1 = makeBlindState(1, "x", {
+      sessionId: 90,
+      revision: 5,
+      playing: true,
+    });
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "open_compare") return Promise.resolve({ sessionId: 90 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "compare_pause") {
+        calls.push("pause");
+        return Promise.resolve(
+          makeBlindState(1, "x", { sessionId: 90, revision: 6, playing: false }),
+        );
+      }
+      if (command === "compare_play") {
+        calls.push("play");
+        return Promise.resolve(
+          makeBlindState(1, "x", { sessionId: 90, revision: 7, playing: true }),
+        );
+      }
+      if (command === "compare_blind_end") {
+        calls.push("end");
+        return new Promise((resolve) => {
+          resolveEnd = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { useApp, AppStateProvider } = await import("../bridge/AppStateProvider");
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: blindTrial1,
+      });
+    });
+    await waitFor(() => expect(api.compare.status).toBe("ready"));
+
+    act(() => {
+      void api.compareBlindEnd();
+    });
+    await waitFor(() => expect(calls).toEqual(["pause", "end"]));
+
+    await act(async () => {
+      await api.comparePlay();
+    });
+    expect(calls).toEqual(["pause", "end"]);
+    expect(
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "compare_play"),
+    ).toHaveLength(0);
+
+    await act(async () => {
+      resolveEnd({ correct: 0, trials: 0, pValue: null, outcomes: [], a: "a" });
+      await Promise.resolve();
+    });
   });
 });

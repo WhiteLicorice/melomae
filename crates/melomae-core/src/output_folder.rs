@@ -7,7 +7,7 @@
 //! as the detail.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,75 +44,23 @@ pub struct OutputFolderCheck {
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// The folder a probe writes into. A drive root keeps its root.
-#[cfg(windows)]
-fn probe_base(path: &Path) -> PathBuf {
-    if path.as_os_str().is_empty() {
-        return PathBuf::from(".");
-    }
-    if path.parent().is_none() {
-        return path.to_path_buf();
-    }
-    path.to_path_buf()
-}
-
-/// The folder a probe writes into. An empty path means the current
-/// folder.
-#[cfg(not(windows))]
-fn probe_base(path: &Path) -> PathBuf {
-    if path.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        path.to_path_buf()
-    }
-}
-
-/// Whether the drive root of one path still answers. A missing
-/// drive reads as a failed metadata call on the root.
-#[cfg(windows)]
+/// True when the drive or network share of the path is there. A
+/// relative path has no drive. It counts as there, so the answer for
+/// it stays `missing`.
 fn drive_root_exists(path: &Path) -> bool {
-    fn root_of(path: &Path) -> Option<PathBuf> {
-        use std::path::Component;
-        let mut root = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::Prefix(prefix) => root.push(prefix.as_os_str()),
-                Component::RootDir => root.push(std::path::MAIN_SEPARATOR.to_string()),
-                _ => {}
-            }
-            if !root.as_os_str().is_empty() {
-                break;
-            }
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(component.as_os_str()),
+            _ => break,
         }
-        (!root.as_os_str().is_empty()).then_some(root)
     }
-    match root_of(path) {
-        Some(root) => {
-            let separator = std::path::MAIN_SEPARATOR.to_string();
-            let root = if root.as_os_str() == std::ffi::OsStr::new(&separator) {
-                PathBuf::from(format!(
-                    "{}{}",
-                    std::env::current_dir()
-                        .ok()
-                        .and_then(|cwd| cwd.components().next().map(|c| c.as_os_str().to_owned()))
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                    std::path::MAIN_SEPARATOR
-                ))
-            } else {
-                root
-            };
-            fs::metadata(&root).is_ok()
-        }
-        None => true,
-    }
+    root.as_os_str().is_empty() || root.exists()
 }
 
-#[cfg(not(windows))]
-fn drive_root_exists(_path: &Path) -> bool {
-    true
-}
-
+/// The typed reason for a missing path: the drive is gone, or only
+/// the folder is gone.
 fn missing_reason(path: &Path) -> OutputFolderReason {
     if drive_root_exists(path) {
         OutputFolderReason::Missing
@@ -121,25 +69,60 @@ fn missing_reason(path: &Path) -> OutputFolderReason {
     }
 }
 
-/// Map one write failure to its typed reason. A probe path under a
-/// file reads as a missing folder. Permission failures read as no
-/// write access.
-pub fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
-    use std::io::ErrorKind;
+/// Map one probe write error to its typed reason.
+fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
     match error.kind() {
-        ErrorKind::StorageFull => OutputFolderReason::DiskFull,
-        ErrorKind::PermissionDenied => OutputFolderReason::NoWriteAccess,
-        ErrorKind::NotFound | ErrorKind::NotADirectory => {
-            // The probe path includes the folder. A missing folder and
-            // a file standing in its place fail the same way here.
-            // Metadata answered above, so only a race lands here.
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_dir() => OutputFolderReason::NoWriteAccess,
-                Ok(_) => OutputFolderReason::NotAFolder,
-                Err(_) => missing_reason(path),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            OutputFolderReason::DiskFull
+        }
+        std::io::ErrorKind::NotFound => missing_reason(path),
+        _ => OutputFolderReason::NoWriteAccess,
+    }
+}
+
+/// The action sentence for one check reason. The app message and
+/// the command line text share these words. A waiting job keeps its
+/// folder, so its sentence ends with `then try again`. Nothing there
+/// can be picked.
+pub fn folder_check_action(reason: Option<OutputFolderReason>, waiting: bool) -> &'static str {
+    match reason {
+        None => "",
+        Some(OutputFolderReason::Missing) => {
+            if waiting {
+                "Create the folder, then try again."
+            } else {
+                "Create the folder, or pick an existing folder."
             }
         }
-        _ => OutputFolderReason::NoWriteAccess,
+        Some(OutputFolderReason::NotAFolder) => {
+            if waiting {
+                "Remove the file and create the folder, then try again."
+            } else {
+                "Pick a folder."
+            }
+        }
+        Some(OutputFolderReason::NoWriteAccess) => {
+            if waiting {
+                "Fix the folder permissions, then try again."
+            } else {
+                "Pick a folder Melomae can write to, or fix the folder permissions."
+            }
+        }
+        Some(OutputFolderReason::DriveMissing) => {
+            if waiting {
+                "Connect the drive, then try again."
+            } else {
+                "Connect the drive, or pick a folder on a drive that exists."
+            }
+        }
+        Some(OutputFolderReason::DiskFull) => {
+            if waiting {
+                "Free space on the disk, then try again."
+            } else {
+                "Free space on the disk, or pick a folder on another disk."
+            }
+        }
+        Some(OutputFolderReason::CleanupFailed) => "Remove that file by hand, then try again.",
     }
 }
 
@@ -152,11 +135,40 @@ fn failed(reason: OutputFolderReason, system_text: String, probe_name: &str) -> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: fail the next probe write after the probe file exists.
+    static PROBE_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next probe write on this thread fail after the create. Test seam only.
+#[cfg(test)]
+fn fail_next_probe_write() {
+    PROBE_WRITE_FAILS.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_probe_write_failure() -> bool {
+    PROBE_WRITE_FAILS.with(|flag| flag.replace(false))
+}
+
+fn write_probe(probe: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(probe)?;
+    #[cfg(test)]
+    if take_probe_write_failure() {
+        return Err(std::io::Error::other("probe write seam failure"));
+    }
+    file.write_all(b"melomae")
+}
+
 /// Check one output folder. A usable folder takes one small probe
 /// file. The probe writes and removes again before this returns.
 pub fn check_output_folder(path: &Path) -> OutputFolderCheck {
-    let base = probe_base(path);
-    match fs::metadata(&base) {
+    match fs::metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             return failed(OutputFolderReason::NoWriteAccess, error.to_string(), "");
         }
@@ -175,23 +187,13 @@ pub fn check_output_folder(path: &Path) -> OutputFolderCheck {
         ".melomae-write-check-{}-{stamp}-{counter}",
         std::process::id()
     );
-    let probe = base.join(&probe_name);
+    let probe = path.join(&probe_name);
     // A kill between this create and the remove below leaves the
     // 7-byte probe file in the folder. Sweeping by the name pattern
     // would delete user files that merely match it. The leftover
     // is the smaller risk, so no sweep runs.
-    let probe_result = fs::write(&probe, b"ok\n").and_then(|()| {
-        let meta = fs::metadata(&probe)?;
-        if meta.is_dir() {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "the write check path is a folder",
-            ))
-        } else {
-            Ok(())
-        }
-    });
-    if let Err(error) = probe_result {
+    if let Err(error) = write_probe(&probe) {
+        let _ = fs::remove_file(&probe);
         let reason = write_error_reason(&error, path);
         return failed(reason, error.to_string(), &probe_name);
     }
@@ -207,5 +209,80 @@ pub fn check_output_folder(path: &Path) -> OutputFolderCheck {
             error.to_string(),
             &probe_name,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "melomae-core-output-folder-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("test root");
+        root
+    }
+
+    #[test]
+    fn probe_file_does_not_stay_after_a_failed_write() {
+        let root = temp_root("probe-fail");
+        fail_next_probe_write();
+        let check = check_output_folder(&root);
+        assert!(!check.ok, "a failed probe write refuses the folder");
+        assert_eq!(check.reason, Some(OutputFolderReason::NoWriteAccess));
+        assert!(
+            !check.system_text.is_empty(),
+            "the seam failure carries its system text"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .expect("read test root")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            leftovers.is_empty(),
+            "the probe file must be removed after a failed write: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn write_error_reason_matches_the_old_mapping() {
+        let root = temp_root("write-reason");
+        let folder = root.join("out");
+        fs::create_dir_all(&folder).expect("test folder");
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "full");
+        assert_eq!(
+            write_error_reason(&full, &folder),
+            OutputFolderReason::DiskFull
+        );
+        let quota = std::io::Error::new(std::io::ErrorKind::QuotaExceeded, "quota");
+        assert_eq!(
+            write_error_reason(&quota, &folder),
+            OutputFolderReason::DiskFull
+        );
+        let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert_eq!(
+            write_error_reason(&gone, &folder),
+            OutputFolderReason::Missing,
+            "a NotFound on an existing folder is the old missing answer"
+        );
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            write_error_reason(&denied, &folder),
+            OutputFolderReason::NoWriteAccess
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_path_is_missing() {
+        assert_eq!(
+            check_output_folder(Path::new("")).reason,
+            Some(OutputFolderReason::Missing)
+        );
     }
 }

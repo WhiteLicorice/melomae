@@ -1017,6 +1017,8 @@ export type LinkId =
 "ccBySa4" | 
 /**  The Melomae source repository. */
 "melomaeSource" | 
+/**  The Melomae website. */
+"melomaeWebsite" | 
 /**  The GNU GPL version 3 license text. */
 "gpl3" | 
 /**  The third-party notices file. */
