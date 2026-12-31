@@ -34,7 +34,9 @@ class PageParser(HTMLParser):
         self.loads: list[str] = []
         self.anchors: list[str] = []
         self.string_buttons = 0
+        self.string_labels: list[str] = []
         self.switches: list[dict[str, str]] = []
+        self.meta: dict[str, str] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {name: (value or "") for name, value in attrs}
@@ -46,8 +48,13 @@ class PageParser(HTMLParser):
             self.loads.append(values["src"])
         elif tag == "a" and values.get("href"):
             self.anchors.append(values["href"])
+        if tag == "meta" and values.get("property") and values.get("content"):
+            self.meta[values["property"]] = values["content"]
+        if tag == "meta" and values.get("name") and values.get("content"):
+            self.meta[values["name"]] = values["content"]
         if tag == "button" and "string" in values.get("class", "").split():
             self.string_buttons += 1
+            self.string_labels.append(values.get("aria-label", ""))
         if tag == "button" and "data-strings-state" in values:
             self.switches.append(values)
 
@@ -62,8 +69,8 @@ def test_page_files_exist() -> None:
     for path in (INDEX, STYLE, SCRIPT, OG_IMAGE, WORKFLOW):
         assert path.is_file(), f"missing file: {path.relative_to(REPO_ROOT)}"
     assert FONT_DIR.is_dir(), "missing folder: web/fonts"
-    font_files = [p for p in FONT_DIR.iterdir() if p.suffix in (".woff2", ".woff", ".ttf", ".otf")]
-    assert font_files, "web/fonts holds no font file"
+    font_files = [p for p in FONT_DIR.iterdir() if p.suffix == ".woff2"]
+    assert font_files, "web/fonts holds no WOFF2 font file"
     licences = [p for p in FONT_DIR.iterdir() if p.name.upper().startswith("OFL")]
     assert licences, "web/fonts holds no OFL licence file"
 
@@ -114,6 +121,19 @@ def test_content_stands_without_javascript() -> None:
     assert len(parser.switches) == 2
     pressed = [s["aria-pressed"] for s in parser.switches]
     assert pressed.count("true") == 1
+    assert parser.string_labels[:3] == [
+        "Broken string, 21 kHz",
+        "Broken string, 19 kHz",
+        "Broken string, 17 kHz",
+    ]
+
+
+def test_share_links_are_absolute() -> None:
+    parser = parse_page()
+    image = "https://whitelicorice.github.io/melomae/og-image.png"
+    assert parser.meta.get("og:image") == image
+    assert parser.meta.get("twitter:image") == image
+    assert parser.meta.get("og:url") == "https://whitelicorice.github.io/melomae/"
 
 
 def test_reduced_motion_is_in_the_stylesheet() -> None:

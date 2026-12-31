@@ -1,10 +1,6 @@
 (function () {
   "use strict";
   var FREQS = [587.3, 523.3, 440, 392, 329.6, 293.7, 220, 146.8];
-  var OFF_BG = "#FBF0D2";
-  var OFF_INK = "#0C5A4C";
-  var ON_BG = "#0C5A4C";
-  var ON_INK = "#FBF0D2";
   var restrung = false;
   var audio = null;
 
@@ -14,24 +10,18 @@
   var strings = Array.prototype.slice.call(
     document.querySelectorAll("[data-string]"),
   );
+  var column = document.querySelector(".strings-col");
   var labels = strings.map(function (button) {
     var hz = button.querySelector(".hz");
     return hz ? hz.textContent.trim() : "";
   });
 
   function setStrings(on) {
+    if (column) {
+      column.classList.toggle("is-restrung", on);
+    }
     strings.forEach(function (button, index) {
       var broken = index < 3 && !on;
-      var line = button.querySelector(".string-line");
-      var curl = button.querySelector("svg");
-      if (line) {
-        line.style.clipPath =
-          "inset(-20px " + (broken ? "66%" : "0%") + " -20px 0)";
-        line.style.transitionDelay = (on ? index * 0.12 : 0) + "s";
-      }
-      if (curl) {
-        curl.style.opacity = broken ? "1" : "0";
-      }
       button.setAttribute(
         "aria-label",
         (broken ? "Broken string, " : "Pluck the string at ") + labels[index],
@@ -43,20 +33,6 @@
     switches.forEach(function (button) {
       var isOnButton = button.getAttribute("data-strings-state") === "on";
       button.setAttribute("aria-pressed", String(isOnButton === on));
-      button.style.background = isOnButton
-        ? on
-          ? OFF_BG
-          : ON_BG
-        : on
-          ? ON_BG
-          : OFF_BG;
-      button.style.color = isOnButton
-        ? on
-          ? OFF_INK
-          : ON_INK
-        : on
-          ? ON_INK
-          : OFF_INK;
     });
   }
 
