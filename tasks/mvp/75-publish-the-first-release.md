@@ -26,7 +26,8 @@ Put the installer on GitHub Releases, and make each document true from that minu
 4. Search `README.md`, `INSTALLING.md`, `FEATURES.md`, and `web/` for other text that says the same. Name only the systems that have a package in this release.
 5. Check that each file name in the steps matches the file on the release page.
 6. Publish the release after the owner approves it. Push the document change directly after that.
-7. Follow the README steps from the public page.
+7. Deploy the site with `gh workflow run deploy-web.yml --ref master`. Check the download link on the live page.
+8. Follow the README steps from the public page.
 
 ## Out of scope
 
