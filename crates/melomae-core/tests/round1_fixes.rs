@@ -12,7 +12,7 @@ use melomae_core::decode::{decode_file, decode_file_native};
 
 use setup::{Fixtures, Padding};
 
-/// F2: no decode reader may load the whole file. This is the source-scan counterpart of the
+/// No decode reader may load the whole file. This is the source-scan counterpart of the
 /// reader's `fs::read` use, as `decode_source_never_spawns_a_process` is for ffmpeg.
 #[test]
 fn f2_readers_do_not_load_the_whole_file() {
@@ -32,7 +32,7 @@ fn f2_readers_do_not_load_the_whole_file() {
     }
 }
 
-/// F1: `DiscardPadding` of `i64::MAX` nanoseconds, on every block, must return a typed error
+/// `DiscardPadding` of `i64::MAX` nanoseconds, on every block, must return a typed error
 /// instead of overflowing the reader and panicking through `decode_file`.
 #[test]
 fn f1_hostile_padding_returns_a_typed_error() {
@@ -56,7 +56,7 @@ fn f1_hostile_padding_returns_a_typed_error() {
     );
 }
 
-/// F3: a two-track WebM's selected track (track 1) must be trimmed with its own `CodecDelay` and
+/// A two-track WebM's selected track (track 1) must be trimmed with its own `CodecDelay` and
 /// `DiscardPadding`, so it matches the ffmpeg oracle for `-map 0:a:0`.
 #[test]
 fn f3_selected_track_matches_its_own_oracle() {
@@ -83,7 +83,7 @@ fn f3_selected_track_matches_its_own_oracle() {
     }
 }
 
-/// F4: a positive interior `DiscardPadding` trims its own block's end, a negative one trims that
+/// A positive interior `DiscardPadding` trims its own block's end, a negative one trims that
 /// block's start. At 48 kHz, 1 ms is 48 samples, so both decode to `unpadded - 48`, and the
 /// `CodecDelay` pre-skip is applied once, not twice.
 #[test]
@@ -117,7 +117,7 @@ fn f4_signed_interior_padding_trims_exactly_its_block() {
     );
 }
 
-/// F5: a WebM written with the live muxer option ends with an unknown-size Segment. That clean end
+/// A WebM written with the live muxer option ends with an unknown-size Segment. That clean end
 /// of file must decode, not raise an unexpected-end-of-file error, and it must keep its exact
 /// length.
 #[test]
@@ -132,7 +132,7 @@ fn f5_live_webm_decodes_at_clean_eof() {
     );
 }
 
-/// F6: an initial empty MP4 edit (`media_time = -1`) carries no media. The decoder must skip it
+/// An initial empty MP4 edit (`media_time = -1`) carries no media. The decoder must skip it
 /// and apply the following edit's start trim, as ffmpeg does.
 #[test]
 fn f6_an_initial_empty_edit_keeps_the_following_start_trim() {
@@ -149,7 +149,7 @@ fn f6_an_initial_empty_edit_keeps_the_following_start_trim() {
     );
 }
 
-/// F5: a WebM cut in the middle of a cluster is a truncation, not a clean end of file. It must
+/// A WebM cut in the middle of a cluster is a truncation, not a clean end of file. It must
 /// return an error, not decode a partial stream.
 #[test]
 fn f5_a_truncated_webm_is_not_a_clean_eof() {
@@ -166,7 +166,7 @@ fn f5_a_truncated_webm_is_not_a_clean_eof() {
     );
 }
 
-/// F7: a valid six-channel Opus file must keep all six channels, in the codec's native Vorbis
+/// A valid six-channel Opus file must keep all six channels, in the codec's native Vorbis
 /// order. Each source channel carries a distinct tone, and the decoded order must be the fixed
 /// permutation of ffmpeg's output order (RFC 7845 section 5.1.1.2), so no channel was dropped,
 /// duplicated, down-mixed, or swapped.

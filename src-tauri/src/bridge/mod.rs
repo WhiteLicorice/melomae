@@ -1443,7 +1443,7 @@ mod tests {
             _progress: &mut dyn FnMut(RestoreProgress),
             _cancel: &AtomicBool,
         ) -> Result<RestoreOutcome, InferenceError> {
-            panic!("fake backend panic for lane T");
+            panic!("fake backend panic");
         }
     }
 
@@ -4648,7 +4648,7 @@ mod tests {
     #[cfg(any(windows, unix))]
     #[test]
     fn scan_refuses_a_non_unicode_name_and_leaves_the_decoy_untouched() {
-        // R33 F1 after the lane X and lane J fixes. The scan gives the
+        // The scan gives the
         // invalid name no row and shows the reason. A decoy file at the
         // lossy spelling keeps its bytes. No path in the store names it.
         let work = TempWorkspace::new("nonunicode-decoy");
@@ -5748,7 +5748,7 @@ mod tests {
         assert!(!view.restore_default);
 
         // A wrong word fails the typed parse itself. The page provider
-        // maps that framework error to a user message (R33 F3 ruling).
+        // maps that framework error to a user message.
         let bad: Result<SettingsPatch, _> =
             serde_json::from_value(serde_json::json!({ "outputFormat": "m4a" }));
         assert!(bad.is_err(), "wrong format word must not parse");

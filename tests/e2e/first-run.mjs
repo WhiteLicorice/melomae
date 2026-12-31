@@ -439,7 +439,7 @@ async function run() {
     await browser.setWindowSize(1100, 720);
     await sleep(120);
 
-    // Verify real WebView2 focus preservation across saving controls (F8).
+    // Verify real WebView2 focus preservation across saving controls.
     const opusBtn = await browser.$(
       "//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='Opus']",
     );

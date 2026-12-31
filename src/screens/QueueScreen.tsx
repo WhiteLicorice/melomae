@@ -197,7 +197,7 @@ export function QueueScreen() {
     appState?.running.some((entry) => entry.kind === "batch") ?? false;
 
   // Clear continueStarted once a running batch finishes cleanly, or when the
-  // batch ends before any app-state snapshot showed it running (F17).
+  // batch ends before any app-state snapshot showed it running.
   useEffect(() => {
     if (batchRunning) {
       observedBatchRunningRef.current = true;
@@ -218,7 +218,7 @@ export function QueueScreen() {
   }, [batchRunning, continueStarted, bridge.streams]);
 
   // Capture smoothed ETAs, monotonic whole-file progress highs, accumulated
-  // batch outcomes across attempts (F3), and event timestamps.
+  // batch outcomes across attempts, and event timestamps.
   useEffect(() => {
     const now = Date.now();
     let etaChanged = false;
@@ -310,7 +310,7 @@ export function QueueScreen() {
           }
         }
 
-        // Only keep smoothed ETA while restoring; clear on other stages (F8).
+        // Only keep smoothed ETA while restoring; clear on other stages.
         if (event.stage !== "restoring") {
           if (queueTracking.etaByJob.delete(jobId)) {
             etaChanged = true;
@@ -427,8 +427,8 @@ export function QueueScreen() {
     [jobs, triageByPath, bridge.streams, outcomesVersion, etaVersion, appState?.device, stalledJobIds, clockMs, tickEpoch, queueTracking],
   );
 
-  // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
-  // Move focus to the Queue heading only when the reset unmounts the focused chip (F19, F24).
+  // Reset an active filter when its count drops to 0 so the body never goes blank.
+  // Move focus to the Queue heading only when the reset unmounts the focused chip.
   useEffect(() => {
     if (filter !== null && counts[filter] === 0) {
       const activeEl = document.activeElement;
@@ -551,7 +551,7 @@ export function QueueScreen() {
     [visibleItems, filter],
   );
 
-  // Move focus between the list row and active card when a focused job promotes or returns (F18).
+  // Move focus between the list row and active card when a focused job promotes or returns.
   useEffect(() => {
     const prevListIds = prevListIdsRef.current;
     const prevActiveIds = prevActiveIdsRef.current;
@@ -609,7 +609,7 @@ export function QueueScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [twoLineRows]);
 
-  // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
+  // Restore focus after a cancel or retry removes its control only when focus is lost.
   useEffect(() => {
     const target = pendingFocusJobRef.current;
     if (target === null) {
@@ -654,7 +654,7 @@ export function QueueScreen() {
     }
   }, [jobs, visibleItems]);
 
-  // Complete keyboard roving focus after virtualizer scrolls a row into the DOM (F4).
+  // Complete keyboard roving focus after virtualizer scrolls a row into the DOM.
   useEffect(() => {
     const targetId = pendingRowFocusIdRef.current;
     if (targetId === null) {

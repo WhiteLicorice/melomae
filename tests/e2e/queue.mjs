@@ -926,7 +926,7 @@ async function run() {
         if (count === 0 || count >= 50) {
           throw new Error(`Expected virtualized 500-job row count in 1..49, got ${count}`);
         }
-        // Verify roving tabindex keyboard navigation reaches row 500 and returns home in WebView2 (F4).
+        // Verify roving tabindex keyboard navigation reaches row 500 and returns home in WebView2.
         await browser.setWindowSize(1100, 720);
         await sleep(150);
         const firstRow = await browser.$("[data-virtual-job][tabindex='0']");

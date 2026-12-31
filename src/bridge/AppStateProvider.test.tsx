@@ -488,7 +488,7 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("jobs")).toHaveTextContent("2");
   });
 
-  it("keeps a new batch run alive when a stale pending attach resolves null or rejects (F9)", async () => {
+  it("keeps a new batch run alive when a stale pending attach resolves null or rejects", async () => {
     let resolveAttach!: (value: number | null) => void;
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {
@@ -1031,7 +1031,7 @@ describe("AppStateProvider", () => {
     );
   });
 
-  it("sets outputFolderError when the stored folder check fails and clears it when a focus check succeeds (F10)", async () => {
+  it("sets outputFolderError when the stored folder check fails and clears it when a focus check succeeds", async () => {
     let statusCalls = 0;
     const savedState = {
       ...readyState,

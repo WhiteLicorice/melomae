@@ -318,7 +318,7 @@ fn e2e_restore_cancel_exits_130_and_leaves_no_output() {
     );
 }
 
-/// Fix round 1, B2: an early interrupt, right after the first stderr line and before any chunk
+/// An early interrupt, right after the first stderr line and before any chunk
 /// line, must still exit 130 with no output and no temporary file. The handler is installed before
 /// decode and the model load, so this window is covered.
 #[test]
@@ -364,7 +364,7 @@ fn e2e_restore_early_cancel_exits_130_and_leaves_no_output() {
     );
 }
 
-/// Fix round 1, B2: an interrupt during the FLAC encode must abort the publication. The test waits
+/// An interrupt during the FLAC encode must abort the publication. The test waits
 /// until the encoder's temporary file exists, then interrupts. The final rename is the completion
 /// boundary, so a cancel before it exits 130 and leaves no output and no temporary file. A second
 /// interrupt does nothing harmful.

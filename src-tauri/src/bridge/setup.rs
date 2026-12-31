@@ -1,4 +1,4 @@
-//! First-run setup state, speed benchmark, and fixed links (ticket 25, lane BM).
+//! First-run setup state, speed benchmark, and fixed links (ticket 25).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

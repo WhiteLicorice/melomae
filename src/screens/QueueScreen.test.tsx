@@ -590,7 +590,7 @@ describe("QueueScreen", () => {
     await waitFor(() => expect(retrySpy).toHaveBeenCalledWith(8));
   });
 
-  it("shows Copy failed briefly in row and active card copy buttons when clipboard rejects (F22)", async () => {
+  it("shows Copy failed briefly in row and active card copy buttons when clipboard rejects", async () => {
     const writeText = vi.fn<() => Promise<void>>(async () => {
       throw new Error("clipboard denied");
     });
@@ -647,7 +647,7 @@ describe("QueueScreen", () => {
     );
   });
 
-  it("shows Copy failed when clipboard writeText throws synchronously (F25)", async () => {
+  it("shows Copy failed when clipboard writeText throws synchronously", async () => {
     const writeText = vi.fn<() => Promise<void>>(() => {
       throw new Error("sync clipboard error");
     });
@@ -723,7 +723,7 @@ describe("QueueScreen", () => {
     expect(screen.queryByText("No updates (3 min)")).not.toBeInTheDocument();
   });
 
-  it("keeps the stall label and Reconnect button when reconnect fails (F23)", async () => {
+  it("keeps the stall label and Reconnect button when reconnect fails", async () => {
     vi.useFakeTimers();
     let attachCalls = 0;
     const attachSpy = vi.fn(async () => {
@@ -1129,7 +1129,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("keeps earlier batch outcomes when a second batch finishes (F3)", async () => {
+  it("keeps earlier batch outcomes when a second batch finishes", async () => {
     const jobsRef = setupInvoke({
       appState: makeAppState({ running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }] }),
       jobs: [
@@ -1179,7 +1179,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("keeps focus off body when cancelling the only job (F5)", async () => {
+  it("keeps focus off body when cancelling the only job", async () => {
     const jobsRef = setupInvoke({
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\solo.mp3", state: "queued" })],
       cancelJob: async () => {
@@ -1200,7 +1200,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("guards double-click on Continue and hides it while resolving (F6, F13)", async () => {
+  it("guards double-click on Continue and hides it while resolving", async () => {
     let resolveResume!: (ack: { attemptId: number }) => void;
     const resumeSpy = vi.fn(
       () => new Promise<{ attemptId: number }>((res) => { resolveResume = res; }),
@@ -1230,7 +1230,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("brings Continue back when a resumed batch finishes before any snapshot shows it running (F17)", async () => {
+  it("brings Continue back when a resumed batch finishes before any snapshot shows it running", async () => {
     let jobs: JobView[] = [
       makeJob({ id: 1, inputPath: "D:\\Music\\fast.mp3", state: "queued" }),
     ];
@@ -1283,7 +1283,7 @@ describe("QueueScreen", () => {
     expect(await screen.findByRole("button", { name: "Continue" })).toBeInTheDocument();
   });
 
-  it("maps job_output_gone to plain text and hides the path behind Details (F9)", async () => {
+  it("maps job_output_gone to plain text and hides the path behind Details", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(makeAppState());
       if (command === "list_jobs") {
@@ -1474,7 +1474,7 @@ describe("QueueScreen", () => {
     );
   });
 
-  it("surfaces non-CommandError rejections via toCommandError (F10)", async () => {
+  it("surfaces non-CommandError rejections via toCommandError", async () => {
     setupInvoke({
       appState: makeAppState({ running: [] }),
       jobs: [makeJob({ id: 1, state: "queued" })],
@@ -1493,7 +1493,7 @@ describe("QueueScreen", () => {
     expect(alert).toHaveTextContent(/Could not/i);
   });
 
-  it("resets an active filter to all rows when its count drops to 0 (F11)", async () => {
+  it("resets an active filter to all rows when its count drops to 0", async () => {
     setupInvoke({
       appState: makeAppState({ running: [{ kind: "batch", attemptId: 7, lastSeq: 0 }] }),
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "restoring" })],
@@ -1515,7 +1515,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("moves focus to the active card when a focused waiting row starts running (F18)", async () => {
+  it("moves focus to the active card when a focused waiting row starts running", async () => {
     setupInvoke({
       appState: makeAppState({ running: [{ kind: "batch", attemptId: 9, lastSeq: 0 }] }),
       jobs: [makeJob({ id: 2, inputPath: "D:\\Music\\wait.mp3", state: "queued" })],
@@ -1548,7 +1548,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("moves focus to the Queue heading when the focused filter chip resets and unmounts (F19)", async () => {
+  it("moves focus to the Queue heading when the focused filter chip resets and unmounts", async () => {
     setupInvoke({
       appState: makeAppState({ running: [{ kind: "batch", attemptId: 10, lastSeq: 0 }] }),
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "restoring" })],
@@ -1574,7 +1574,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("keeps focus on another chip that stays mounted when the selected filter resets (F24)", async () => {
+  it("keeps focus on another chip that stays mounted when the selected filter resets", async () => {
     setupInvoke({
       appState: makeAppState({ running: [{ kind: "batch", attemptId: 24, lastSeq: 0 }] }),
       jobs: [
@@ -1637,7 +1637,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("keeps focus on the row button at the first and last row edges (F26)", async () => {
+  it("keeps focus on the row button at the first and last row edges", async () => {
     setupInvoke({
       jobs: [
         makeJob({ id: 1, inputPath: "D:\\Music\\first.mp3", state: "queued" }),
@@ -1664,7 +1664,7 @@ describe("QueueScreen", () => {
     expect(document.activeElement).toBe(secondCancel);
   });
 
-  it("supports Home, End, PageDown, and PageUp from a row button (F27)", async () => {
+  it("supports Home, End, PageDown, and PageUp from a row button", async () => {
     const jobs = Array.from({ length: 12 }, (_, i) =>
       makeJob({
         id: i + 1,
@@ -1749,7 +1749,7 @@ describe("QueueScreen", () => {
       },
     });
 
-    // Keyboard navigation with roving tabindex reaches row 500 and returns home (F4).
+    // Keyboard navigation with roving tabindex reaches row 500 and returns home.
     const firstRow = screen.getByLabelText("track-002.mp3");
     expect(firstRow).toHaveAttribute("tabindex", "0");
     firstRow.focus();
@@ -2534,7 +2534,7 @@ describe("QueueScreen", () => {
     });
   });
 
-  it("does not steal focus from another control when Continue resolves late (F2)", async () => {
+  it("does not steal focus from another control when Continue resolves late", async () => {
     let resolveResume!: (ack: { attemptId: number }) => void;
     setupInvoke({
       jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
@@ -2564,7 +2564,7 @@ describe("QueueScreen", () => {
     expect(document.activeElement).toBe(cancelAll);
   });
 
-  it("does not steal focus from an open dialog when Continue resolves late (F2)", async () => {
+  it("does not steal focus from an open dialog when Continue resolves late", async () => {
     let resolveResume!: (ack: { attemptId: number }) => void;
     setupInvoke({
       jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
@@ -2597,7 +2597,7 @@ describe("QueueScreen", () => {
     expect(document.activeElement).toBe(keepRunning);
   });
 
-  it("does not steal focus from another control when Retry resolves late (F3)", async () => {
+  it("does not steal focus from another control when Retry resolves late", async () => {
     let resolveRetry!: (ack: { attemptId: number; oldJobId: number }) => void;
     let currentJobs = [
       makeJob({
@@ -2664,7 +2664,7 @@ describe("QueueScreen", () => {
     expect(document.activeElement).toBe(cancelAll);
   });
 
-  it("does not steal focus from an open dialog when Retry resolves late (F3)", async () => {
+  it("does not steal focus from an open dialog when Retry resolves late", async () => {
     let resolveRetry!: (ack: { attemptId: number; oldJobId: number }) => void;
     let currentJobs = [
       makeJob({

@@ -380,7 +380,7 @@ describe("stylesheet contract", () => {
     );
   });
 
-  it("uses one flex-filled scroll area in Queue with a three-row list minimum (F28)", () => {
+  it("uses one flex-filled scroll area in Queue with a three-row list minimum", () => {
     const queueCss = stripComments(
       readFileSync(join(srcDir, "screens", "QueueScreen.css"), "utf8") as string,
     );

@@ -132,7 +132,7 @@ describe("App", () => {
     );
   });
 
-  it("shows ErrorAlert with Try again when getSetup fails instead of restarting at step 1 (F2)", async () => {
+  it("shows ErrorAlert with Try again when getSetup fails instead of restarting at step 1", async () => {
     invokeMock.mockResolvedValue(readyState);
     const setupClient: SetupClient = {
       ...makeSetupClient({ completedSteps: ["caveat"], benchmark: null }),
@@ -158,7 +158,7 @@ describe("App", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows refreshError inside FirstRun when a state refresh fails during setup (F2)", async () => {
+  it("shows refreshError inside FirstRun when a state refresh fails during setup", async () => {
     let stateCalls = 0;
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {
@@ -412,7 +412,7 @@ describe("App", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows an alert with Try again when a state refresh fails after first load (F4)", async () => {
+  it("shows an alert with Try again when a state refresh fails after first load", async () => {
     let stateCalls = 0;
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {

@@ -587,7 +587,7 @@ async function runReplayScreenshots(measurements) {
       }
 
       if (scene.name === "long-name") {
-        // F14: sweep 400 to 1280 px in steps of 40 px and verify zero box overlaps and zero horizontal overflow.
+        // Sweep 400 to 1280 px in steps of 40 px and verify zero box overlaps and zero horizontal overflow.
         const sweep = [];
         for (let w = 400; w <= 1280; w += 40) {
           await setCssViewport(edgeBrowser, edgePort, w, 720, 1);
@@ -631,23 +631,23 @@ async function runReplayScreenshots(measurements) {
           });
           sweep.push({ width: w, ...check });
           if (check.overflow) {
-            throw new Error(`F14 overflow at ${w}px: ${check.scrollWidth} > ${check.clientWidth}`);
+            throw new Error(`Overflow at ${w}px: ${check.scrollWidth} > ${check.clientWidth}`);
           }
           if (check.overlaps.length > 0) {
-            throw new Error(`F14 overlap at ${w}px: ${JSON.stringify(check.overlaps)}`);
+            throw new Error(`Overlap at ${w}px: ${JSON.stringify(check.overlaps)}`);
           }
         }
         measurements.overlapSweep = { count: sweep.length, passed: true };
       }
 
       if (scene.name === "ready") {
-        // Real Edge pointer + CDP touch drag checks (F1, F3, F4, F5, F6).
+        // Real Edge pointer + CDP touch drag checks.
         await setEmulatedMedia(edgeBrowser, edgePort, [
           { name: "prefers-color-scheme", value: "light" },
         ]);
         await setCssViewport(edgeBrowser, edgePort, 1100, 720, 1);
 
-        // F1: click selected Restored radio, press Space -> must call compare_play.
+        // Click selected Restored radio, press Space -> must call compare_play.
         await edgeBrowser.execute(() => { window.__compareCalls = []; });
         const restoredRadio = await edgeBrowser.$("//button[@role='radio' and normalize-space(.)='Restored']");
         await restoredRadio.click();
@@ -655,10 +655,10 @@ async function runReplayScreenshots(measurements) {
         await sleep(100);
         const f1Calls = await edgeBrowser.execute(() => window.__compareCalls.map((c) => c.cmd));
         if (!f1Calls.includes("compare_play")) {
-          throw new Error(`F1 Edge failed: Space on selected radio gave calls ${JSON.stringify(f1Calls)}`);
+          throw new Error(`Space on selected radio gave calls ${JSON.stringify(f1Calls)}`);
         }
 
-        // F4/F6: mouse drag release outside slider ends drag once and sends no duplicate seek.
+        // Mouse drag release outside slider ends drag once and sends no duplicate seek.
         await edgeBrowser.execute(() => { window.__compareCalls = []; });
         const rect = await edgeBrowser.execute(() => {
           const r = document.querySelector("#compare-position-slider").getBoundingClientRect();

@@ -56,7 +56,7 @@ describe("ConfirmDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(2);
   });
 
-  it("uses a native dialog element and traps Tab and Shift+Tab inside (F7)", () => {
+  it("uses a native dialog element and traps Tab and Shift+Tab inside", () => {
     render(
       <div>
         <button type="button">Behind modal</button>
@@ -84,7 +84,7 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(cancelBtn);
   });
 
-  it("falls back to the screen heading when the opener is disabled on close (F21)", () => {
+  it("falls back to the screen heading when the opener is disabled on close", () => {
     const { rerender } = render(
       <div>
         <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
@@ -135,7 +135,7 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(document.getElementById("heading-queue"));
   });
 
-  it("falls back to the screen heading when the opener is gone on close (F21)", () => {
+  it("falls back to the screen heading when the opener is gone on close", () => {
     const { rerender } = render(
       <div>
         <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
@@ -185,7 +185,7 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(document.getElementById("heading-queue"));
   });
 
-  it("keeps focus and avoids closing on rerender with a new onCancel identity (F20)", () => {
+  it("keeps focus and avoids closing on rerender with a new onCancel identity", () => {
     const firstCancel = vi.fn();
     const secondCancel = vi.fn();
     const { rerender } = render(
@@ -220,7 +220,7 @@ describe("ConfirmDialog", () => {
     expect(secondCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("falls back to the screen heading when opened with focus on body (F30)", () => {
+  it("falls back to the screen heading when opened with focus on body", () => {
     const { rerender } = render(
       <div>
         <h1 id="heading-queue" tabIndex={-1}>Queue</h1>

@@ -28,7 +28,7 @@ describe("ProgressBar", () => {
     expect(screen.getByText("Scanning")).toBeInTheDocument();
   });
 
-  it("hides visible stage text when showStageText is false while keeping aria-valuetext (F29)", () => {
+  it("hides visible stage text when showStageText is false while keeping aria-valuetext", () => {
     render(<ProgressBar label="Active progress" value={null} stage="Reading" showStageText={false} />);
     const bar = screen.getByRole("progressbar", { name: "Active progress" });
     expect(bar).not.toHaveAttribute("aria-valuenow");

@@ -455,7 +455,7 @@ describe("FirstRunScreen", () => {
     });
   });
 
-  it("lets the user cancel a running speed test without a red banner and does not auto-start after restart (F3)", async () => {
+  it("lets the user cancel a running speed test without a red banner and does not auto-start after restart", async () => {
     let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
       () =>
@@ -523,7 +523,7 @@ describe("FirstRunScreen", () => {
     expect(await screen.findByText("8.0 min")).toBeInTheDocument();
   });
 
-  it("treats a cancelled benchmark rejection as no error (F3)", async () => {
+  it("treats a cancelled benchmark rejection as no error", async () => {
     const runBenchmark = vi.fn().mockRejectedValueOnce({
       code: "cancelled",
       message: "Speed test cancelled.",
@@ -745,7 +745,7 @@ describe("FirstRunScreen", () => {
     });
   });
 
-  it("announces benchmark stage changes in one polite live region without elapsed ticks and manages focus (F4, F5)", async () => {
+  it("announces benchmark stage changes in one polite live region without elapsed ticks and manages focus", async () => {
     vi.useFakeTimers();
     let emitStage!: (stage: BenchmarkStage) => void;
     let resolveBench!: (value: BenchmarkView) => void;

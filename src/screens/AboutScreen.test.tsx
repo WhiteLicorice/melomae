@@ -148,7 +148,7 @@ describe("AboutView", () => {
     expect(screen.getByText("notice missing")).toBeInTheDocument();
   });
 
-  it("hides Details when error detail is empty, whitespace, or duplicates message (F4)", async () => {
+  it("hides Details when error detail is empty, whitespace, or duplicates message", async () => {
     const onOpenLink = vi
       .fn()
       .mockRejectedValueOnce({

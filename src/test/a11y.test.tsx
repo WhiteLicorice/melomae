@@ -70,7 +70,7 @@ describe("scanScreen component accessibility gate", () => {
     await expect(scanScreen(document.body)).rejects.toThrow(/empty/i);
   });
 
-  it("fails a full-page scan when no main landmark is present (F1)", async () => {
+  it("fails a full-page scan when no main landmark is present", async () => {
     render(
       <div>
         <h1>No main landmark</h1>

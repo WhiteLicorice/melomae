@@ -1190,7 +1190,7 @@ async function run() {
       throw new Error(`Compact empty cell check failed: ${JSON.stringify(compactEmptyCheck)}`);
     }
 
-    // F8: width sweep (coarse by default; full 640..1300 step 10 when HISTORY_FULL_WIDTH_SWEEP=1).
+    // Width sweep (coarse by default; full 640..1300 step 10 when HISTORY_FULL_WIDTH_SWEEP=1).
     const fullSweep = process.env.HISTORY_FULL_WIDTH_SWEEP === "1";
     const sweepWidths = fullSweep
       ? Array.from({ length: 67 }, (_, i) => 640 + i * 10)
@@ -1328,7 +1328,7 @@ async function run() {
       throw new Error(`Expected focus to return to row ${firstRowId}, got ${focusedAfterEsc}`);
     }
 
-    // Filtered History -> Compare -> reload on #/compare -> Back to History round-trip (F5).
+    // Filtered History -> Compare -> reload on #/compare -> Back to History round-trip.
     const filterInput = await browser.$("#history-filter");
     await filterInput.setValue("Midnight");
     await browser.waitUntil(
@@ -1358,7 +1358,7 @@ async function run() {
       { timeout: 15000, timeoutMsg: "Compare player did not finish loading Midnight Tape.wav" },
     );
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-filtered-light-1100x720.png"));
-    // F5: full reload on #/compare must re-attach, keep History filter, and return focus to history:5.
+    // Full reload on #/compare must re-attach, keep History filter, and return focus to history:5.
     await browser.refresh();
     await browser.waitUntil(
       async () => (await browser.$("#heading-compare")).isDisplayed(),

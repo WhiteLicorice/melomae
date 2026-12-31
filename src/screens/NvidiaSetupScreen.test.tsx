@@ -359,7 +359,7 @@ describe("NvidiaSetupView", () => {
     expect(screen.queryByText(/^Free /)).not.toBeInTheDocument();
   });
 
-  it("announces download stage changes without byte counts and focuses Cancel then Result heading (F4, F5)", () => {
+  it("announces download stage changes without byte counts and focuses Cancel then Result heading", () => {
     const props = makeProps({ cuda: { ...baseCuda, consent: "accepted" } });
     const { rerender } = render(<NvidiaSetupView {...props} />);
 
@@ -445,7 +445,7 @@ describe("NvidiaSetupView", () => {
     expect(live).toHaveTextContent("Using CPU");
   });
 
-  it("moves focus to Accept and download when download ends by failure or cancel (R58 F2)", () => {
+  it("moves focus to Accept and download when download ends by failure or cancel", () => {
     const props = makeProps({ cuda: { ...baseCuda, consent: "accepted" } });
     const { rerender } = render(<NvidiaSetupView {...props} />);
 
@@ -509,7 +509,7 @@ describe("NvidiaSetupView", () => {
     expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
   });
 
-  it("hides download size, disables Accept and download, shows Installed, and keeps Use CPU when installed (F6)", () => {
+  it("hides download size, disables Accept and download, shows Installed, and keeps Use CPU when installed", () => {
     const props = makeProps({
       cuda: {
         ...baseCuda,
@@ -583,7 +583,7 @@ describe("NvidiaSetupView", () => {
     expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
   });
 
-  it("hides Details when error detail is empty, whitespace, or duplicates message (F4)", async () => {
+  it("hides Details when error detail is empty, whitespace, or duplicates message", async () => {
     const onOpenAgreement = vi
       .fn()
       .mockRejectedValueOnce({

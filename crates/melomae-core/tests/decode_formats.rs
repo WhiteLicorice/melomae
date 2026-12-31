@@ -234,7 +234,7 @@ fn decode_resampled_sweep_matches_an_analytic_reference_above_80_db() {
     eprintln!("measured: sweep SNR vs ffmpeg swr (recorded, not gated) = {snr:.1} dB");
 }
 
-/// F8: a steady 20 kHz tone is the top of the audible band and is near the 48 kHz input's
+/// A steady 20 kHz tone is the top of the audible band and is near the 48 kHz input's
 /// Nyquist. The corrected resampler must pass it to the 44.1 kHz output against the analytic
 /// reference, which puts the gate's coverage at 20 kHz rather than just below it.
 #[test]

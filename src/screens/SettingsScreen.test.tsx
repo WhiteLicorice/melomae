@@ -784,7 +784,7 @@ describe("SettingsForm", () => {
     expect(screen.queryByRole("button", { name: "Set up GPU" })).not.toBeInTheDocument();
   });
 
-  it("restores the saved output folder value and shows an inline field error with aria-invalid and focus (F1, F7)", async () => {
+  it("restores the saved output folder value and shows an inline field error with aria-invalid and focus", async () => {
     const onSave = vi.fn(async () => {
       throw {
         code: "output_folder_unusable",
@@ -818,7 +818,7 @@ describe("SettingsForm", () => {
     expect(input).toHaveFocus();
   });
 
-  it("keeps newer folder text typed while an earlier folder save is still running (F6)", async () => {
+  it("keeps newer folder text typed while an earlier folder save is still running", async () => {
     let resolveFirst!: (value: SettingsView) => void;
     const onSave = vi.fn(
       () =>
@@ -897,7 +897,7 @@ describe("SettingsForm", () => {
     expect(volumeSwitch).toHaveFocus();
   });
 
-  it("uses aria-disabled instead of disabled while saving so focused controls keep focus (F8)", async () => {
+  it("uses aria-disabled instead of disabled while saving so focused controls keep focus", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSave = vi.fn(
       () =>
@@ -1000,7 +1000,7 @@ describe("SettingsForm", () => {
     expect(volumeSwitch).toHaveFocus();
   });
 
-  it("syncs with updated settings props without overwriting a dirty folder draft (F2)", () => {
+  it("syncs with updated settings props without overwriting a dirty folder draft", () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,
       ...patch,
@@ -1136,7 +1136,7 @@ describe("SettingsForm", () => {
     expect(screen.getByText("Details")).toBeInTheDocument();
   });
 
-  it("saves a second field change while the first field is still saving and blocks only the same field (F1)", async () => {
+  it("saves a second field change while the first field is still saving and blocks only the same field", async () => {
     let resolveFormat!: (value: SettingsView) => void;
     let resolveVolume!: (value: SettingsView) => void;
     const onSave = vi.fn((patch: SettingsPatch) => {
@@ -1197,7 +1197,7 @@ describe("SettingsForm", () => {
     expect(volumeSwitch).not.toBeChecked();
   });
 
-  it("shows Failed and Try again on the output folder row and retries the refused folder while keeping the last good folder (F2)", async () => {
+  it("shows Failed and Try again on the output folder row and retries the refused folder while keeping the last good folder", async () => {
     const refusedMsg =
       "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
     const onSave = vi
@@ -1257,7 +1257,7 @@ describe("SettingsForm", () => {
     expect(within(folderRow).queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
 
-  it("shows Failed and Try again when the stored output folder status check reports an error (F2)", async () => {
+  it("shows Failed and Try again when the stored output folder status check reports an error", async () => {
     const statusErr = {
       code: "output_folder_invalid" as const,
       message: "The output folder D:\\Missing does not exist.",
@@ -1304,7 +1304,7 @@ describe("SettingsForm", () => {
     expect(within(folderRow).queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("clears a Settings folder error on window focus once the refused folder works again and ignores stale slow checks (F3)", async () => {
+  it("clears a Settings folder error on window focus once the refused folder works again and ignores stale slow checks", async () => {
     const refusedMsg = "Melomae cannot write in D:\\Fixed.";
     const onSave = vi
       .fn()
@@ -1407,7 +1407,7 @@ describe("SettingsForm", () => {
     expect(input).toHaveValue("D:\\Other");
   });
 
-  it("keeps focus inside the row during and after Try again and never loses focus to document.body (F9)", async () => {
+  it("keeps focus inside the row during and after Try again and never loses focus to document.body", async () => {
     let rejectFormat!: (err: unknown) => void;
     let resolveRetry!: (value: SettingsView) => void;
     const onSave = vi

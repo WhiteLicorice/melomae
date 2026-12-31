@@ -403,7 +403,7 @@ describe("CompareScreenView", () => {
     expect(screen.getByText("B").tagName).toBe("KBD");
   });
 
-  it("F1: Space on selected radio toggles play/pause while unselected radio stays native", () => {
+  it("Space on selected radio toggles play/pause while unselected radio stays native", () => {
     const props = makeBaseViewProps();
     render(<CompareScreenView {...props} />);
 
@@ -420,7 +420,7 @@ describe("CompareScreenView", () => {
     expect(props.onPlay).not.toHaveBeenCalled();
   });
 
-  it("F2: ignores repeated Arrow, Home, and End keys on the slider", () => {
+  it("ignores repeated Arrow, Home, and End keys on the slider", () => {
     const props = makeBaseViewProps();
     render(<CompareScreenView {...props} />);
 
@@ -434,7 +434,7 @@ describe("CompareScreenView", () => {
     expect(props.onSeekTo).not.toHaveBeenCalled();
   });
 
-  it("F3/F4/F5/F6: uses one pointer-capture drag model with revision hold, no duplicate release seek, and cancel revert", async () => {
+  it("uses one pointer-capture drag model with revision hold, no duplicate release seek, and cancel revert", async () => {
     vi.useFakeTimers();
     const setCapture = vi.fn();
     const releaseCapture = vi.fn();
@@ -467,17 +467,17 @@ describe("CompareScreenView", () => {
 
     const slider = screen.getByRole("slider", { name: "Position" });
 
-    // F6: single change + release on same value sends only ONE seek.
+    // Single change + release on same value sends only ONE seek.
     fireEvent.pointerDown(slider, { pointerId: 1 });
     expect(setCapture).toHaveBeenCalledWith(1);
     fireEvent.change(slider, { target: { value: "100000" } });
     expect(onSeekTo).toHaveBeenCalledTimes(1);
     expect(onSeekTo).toHaveBeenLastCalledWith(100_000);
-    // F4: release outside the slider ends drag once.
+    // Release outside the slider ends drag once.
     fireEvent.pointerUp(document.body, { pointerId: 1 });
     expect(onSeekTo).toHaveBeenCalledTimes(1);
 
-    // F3: thumb holds released value across revision 5 (old) and revision 6 (answer).
+    // Thumb holds released value across revision 5 (old) and revision 6 (answer).
     rerender(
       <CompareScreenView {...props} state={makeCompareState({ revision: 5, positionMs: 85_000 })} />,
     );
@@ -498,7 +498,7 @@ describe("CompareScreenView", () => {
     );
     expect(slider).toHaveValue("101000");
 
-    // F3: clears immediately when seek fails.
+    // Clears immediately when seek fails.
     onSeekTo.mockImplementationOnce(() => Promise.reject(new Error("boom")));
     fireEvent.pointerDown(slider, { pointerId: 2 });
     fireEvent.change(slider, { target: { value: "130000" } });
@@ -509,7 +509,7 @@ describe("CompareScreenView", () => {
     });
     expect(slider).toHaveValue("101000");
 
-    // F5a: pointercancel after a seek went out seeks back to pre-drag position.
+    // Pointercancel after a seek went out seeks back to pre-drag position.
     act(() => {
       vi.advanceTimersByTime(200);
     });
@@ -524,7 +524,7 @@ describe("CompareScreenView", () => {
     expect(onSeekTo).toHaveBeenLastCalledWith(101_000);
     expect(slider).toHaveValue("101000");
 
-    // F5b: pointercancel before any seek went out sends NO seek.
+    // Pointercancel before any seek went out sends NO seek.
     onSeekTo.mockClear();
     fireEvent.pointerDown(slider, { pointerId: 4 });
     // Immediate change within throttle window (100 ms) queues pending seek only.
@@ -536,7 +536,7 @@ describe("CompareScreenView", () => {
     expect(onSeekTo).not.toHaveBeenCalled();
     expect(slider).toHaveValue("101000");
 
-    // F4: lostpointercapture ends drag once without duplicate seek.
+    // Lostpointercapture ends drag once without duplicate seek.
     onSeekTo.mockClear();
     act(() => {
       vi.advanceTimersByTime(200);
@@ -549,7 +549,7 @@ describe("CompareScreenView", () => {
     expect(onSeekTo).toHaveBeenCalledTimes(1);
   });
 
-  it("F12: restores focus through restoreFocusIfLost to Reopen, Try again, or heading when player unmounts", () => {
+  it("restores focus through restoreFocusIfLost to Reopen, Try again, or heading when player unmounts", () => {
     const props = makeBaseViewProps();
     const { rerender } = render(<CompareScreenView {...props} />);
     const playBtn = screen.getByRole("button", { name: "Play" });
@@ -588,7 +588,7 @@ describe("CompareScreenView", () => {
     );
   });
 
-  it("F13: keeps exactly one live status region across replaced transitions", () => {
+  it("keeps exactly one live status region across replaced transitions", () => {
     const props = makeBaseViewProps();
     const { rerender } = render(
       <CompareScreenView {...props} status="ready" state={makeCompareState()} />,
@@ -599,7 +599,7 @@ describe("CompareScreenView", () => {
     expect(statuses[0]).toHaveTextContent("Another compare replaced this one.");
   });
 
-  it("F15: marks compare_output_missing and compare_input_changed non-retryable while keeping compare_input_missing retryable", () => {
+  it("marks compare_output_missing and compare_input_changed non-retryable while keeping compare_input_missing retryable", () => {
     expect(canRetryCompareError("compare_output_missing")).toBe(false);
     expect(canRetryCompareError("compare_input_changed")).toBe(false);
     expect(canRetryCompareError("compare_input_missing")).toBe(true);
@@ -991,7 +991,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     expect(screen.getByText("0:12")).toBeInTheDocument();
   });
 
-  it("F7/F8/F9/F11: serializes close before open, drops older revisions, closes old session on second open failure, and retries history detail once on ready", async () => {
+  it("serializes close before open, drops older revisions, closes old session on second open failure, and retries history detail once on ready", async () => {
     const calls: string[] = [];
     let resolveClose!: () => void;
     let historyCalls = 0;
@@ -1065,12 +1065,12 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
       expect(calls).toContain("open:7");
     });
 
-    // F10: sessionStorage stores origin only.
+    // sessionStorage stores origin only.
     expect(JSON.parse(window.sessionStorage.getItem("melomae.compare.session") ?? "{}")).toEqual({
       origin: "queue",
     });
 
-    // F9: deliver revision 5, then stale revision 4 (must be dropped), then out-of-order pause/play answers.
+    // Deliver revision 5, then stale revision 4 (must be dropped), then out-of-order pause/play answers.
     const ch1 = createdChannels[createdChannels.length - 1];
     act(() => {
       ch1.onmessage?.({
@@ -1108,7 +1108,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     });
     expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
 
-    // F8: leave and fast reopen waits for close_compare to settle before open_compare starts.
+    // Leave and fast reopen waits for close_compare to settle before open_compare starts.
     fireEvent.click(screen.getByRole("button", { name: "Back to Queue" }));
     await waitFor(() => {
       expect(calls).toContain("close:start");
@@ -1127,7 +1127,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     expect(calls.indexOf("close:end")).toBeLessThan(calls.lastIndexOf("open:7"));
   });
 
-  it("F7/F8: closes open session before second open, drops superseded queued open, and skips open after leave during close wait", async () => {
+  it("closes open session before second open, drops superseded queued open, and skips open after leave during close wait", async () => {
     const calls: string[] = [];
     const closeResolvers: Array<() => void> = [];
     const { useApp } = await import("../bridge/AppStateProvider");
@@ -1185,7 +1185,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     });
     await waitFor(() => expect(calls).toEqual(["open:7"]));
 
-    // F7: open job 8 while job 7 is open. Must close job 7 BEFORE opening job 8.
+    // Open job 8 while job 7 is open. Must close job 7 BEFORE opening job 8.
     act(() => {
       api.openCompare({ kind: "job", job_id: 8 }, "queue");
     });
@@ -1204,7 +1204,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     });
     expect(calls.filter((c) => c === "close:start")).toHaveLength(closesBeforeLeave);
 
-    // F8a: two fast opens while close is pending send ONLY the last one.
+    // Two fast opens while close is pending send ONLY the last one.
     act(() => {
       api.openCompare({ kind: "job", job_id: 11 }, "queue");
     });
@@ -1224,7 +1224,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     await waitFor(() => expect(calls.filter((c) => c === "open:13")).toHaveLength(1));
     expect(calls.filter((c) => c === "open:12")).toHaveLength(0);
 
-    // F8b: leave during pending close wait opens NOTHING.
+    // Leave during pending close wait opens NOTHING.
     act(() => {
       api.closeCompareAndBack();
     });
@@ -1240,7 +1240,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     expect(calls.filter((c) => c === "open:14")).toHaveLength(0);
   });
 
-  it("F11: retries failed get_history_detail once when ready state arrives with missing meta", async () => {
+  it("retries failed get_history_detail once when ready state arrives with missing meta", async () => {
     window.location.hash = "#/compare";
     let detailCalls = 0;
 
@@ -1431,7 +1431,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
   });
 });
 
-describe("F1: leave while open_compare is in flight", () => {
+describe("leave while open_compare is in flight", () => {
   type FakeOpen = {
     key: string;
     settled: boolean;
@@ -2115,7 +2115,7 @@ function landingErrorText(api: { error: unknown; compare: { error: unknown } }) 
   return null;
 }
 
-describe("Blind listening test (ticket 32, lane BP)", () => {
+describe("Blind listening test (ticket 32)", () => {
   const originalClientHeight = Object.getOwnPropertyDescriptor(
     HTMLElement.prototype,
     "clientHeight",

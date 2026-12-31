@@ -778,7 +778,7 @@ describe("HistoryScreen", () => {
     expect(screen.getByText("22 songs")).toBeInTheDocument();
   });
 
-  it("coalesces 50 rapid finishes during a slow refresh and never drops the last finish (F1, F4)", async () => {
+  it("coalesces 50 rapid finishes during a slow refresh and never drops the last finish", async () => {
     const initialRows = Array.from({ length: 20 }, (_, i) =>
       makeRow({ id: 20 - i, fileName: `base-${20 - i}.mp3` }),
     );
@@ -851,7 +851,7 @@ describe("HistoryScreen", () => {
     expect(viewport.scrollTop).toBe(1980);
   });
 
-  it("refreshes the filtered denominator and hides non-matching arrivals (F2, M5)", async () => {
+  it("refreshes the filtered denominator and hides non-matching arrivals", async () => {
     const initialAll = [
       makeRow({ id: 5, fileName: "song-one.mp3" }),
       makeRow({ id: 4, fileName: "other-a.mp3" }),
@@ -909,7 +909,7 @@ describe("HistoryScreen", () => {
     expect(screen.queryByText("ambient-noise.mp3")).not.toBeInTheDocument();
   });
 
-  it("jumps to the oldest song on End using max page size 500 and cancels on key press (F3)", async () => {
+  it("jumps to the oldest song on End using max page size 500 and cancels on key press", async () => {
     const allRows = Array.from({ length: 1200 }, (_, i) =>
       makeRow({ id: 1200 - i, fileName: `end-${1200 - i}.mp3` }),
     );
@@ -957,7 +957,7 @@ describe("HistoryScreen", () => {
     });
   });
 
-  it("cancels an in-flight End jump on key press and keeps arrived rows (F3)", async () => {
+  it("cancels an in-flight End jump on key press and keeps arrived rows", async () => {
     const allRows = Array.from({ length: 1200 }, (_, i) =>
       makeRow({ id: 1200 - i, fileName: `cancel-${1200 - i}.mp3` }),
     );
@@ -1006,7 +1006,7 @@ describe("HistoryScreen", () => {
     expect(grid.querySelector('[data-history-id="1199"]')).toHaveFocus();
   });
 
-  it("opens details with Space on a row (F6)", async () => {
+  it("opens details with Space on a row", async () => {
     const row = makeRow({ id: 7, fileName: "space-song.mp3" });
     mockListHistoryPage.mockResolvedValue(makePage([row], null, 1));
     mockGetHistoryDetail.mockResolvedValue(row);
@@ -1029,7 +1029,7 @@ describe("HistoryScreen", () => {
     ).toBeInTheDocument();
   });
 
-  it("marks table inert and moves focus to details when overlay opens at narrow widths (F7)", async () => {
+  it("marks table inert and moves focus to details when overlay opens at narrow widths", async () => {
     const origMatchMedia = window.matchMedia;
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query.includes("959px"),
@@ -1077,7 +1077,7 @@ describe("HistoryScreen", () => {
     }
   });
 
-  it("uses one row height for each width range (F8, SX3)", () => {
+  it("uses one row height for each width range", () => {
     expect(historyRowHeightForWidth(750)).toBe(68);
     expect(historyRowHeightForWidth(800)).toBe(68);
     expect(historyRowHeightForWidth(900)).toBe(52);
@@ -1201,7 +1201,7 @@ describe("HistoryScreen", () => {
     }
   });
 
-  it("persists History filter, scroll, open details, and focus in sessionStorage across reload (F5)", async () => {
+  it("persists History filter, scroll, open details, and focus in sessionStorage across reload", async () => {
     window.sessionStorage.clear();
     const rows = [
       makeRow({ id: 2, fileName: "saved-song.mp3" }),
@@ -1247,7 +1247,7 @@ describe("HistoryScreen", () => {
     ).toBeInTheDocument();
   });
 
-  it("F2: shows a song that finishes while the first page loads after that page resolves", async () => {
+  it("shows a song that finishes while the first page loads after that page resolves", async () => {
     const firstPage = makeDeferred<HistoryListView>();
     const initialRows = [makeRow({ id: 5, fileName: "old-5.mp3" })];
     const updatedRows = [
@@ -1292,7 +1292,7 @@ describe("HistoryScreen", () => {
     expect(screen.getByText("6 songs")).toBeInTheDocument();
   });
 
-  it("F2: keeps a finish that arrives during a filtered first page load", async () => {
+  it("keeps a finish that arrives during a filtered first page load", async () => {
     const initialRows = [
       makeRow({ id: 5, fileName: "song-one.mp3" }),
       makeRow({ id: 4, fileName: "other-a.mp3" }),
@@ -1366,7 +1366,7 @@ describe("HistoryScreen", () => {
     expect(filteredCalls).toBe(2);
   });
 
-  it("F2: keeps a finish that arrives while the stored place is restored after Compare", async () => {
+  it("keeps a finish that arrives while the stored place is restored after Compare", async () => {
     clearHistoryViewSnapshot();
     window.sessionStorage.setItem(
       HISTORY_VIEW_STORAGE_KEY,
@@ -1428,7 +1428,7 @@ describe("HistoryScreen", () => {
     expect(screen.getByText("6 songs")).toBeInTheDocument();
   });
 
-  it("F2: keeps a finish that arrives when the first load fails and is tried again", async () => {
+  it("keeps a finish that arrives when the first load fails and is tried again", async () => {
     const initialRows = [makeRow({ id: 5, fileName: "retry-old-5.mp3" })];
     const updatedRows = [
       makeRow({ id: 6, fileName: "retry-finished-6.mp3" }),

@@ -326,7 +326,7 @@ describe("queueModel", () => {
     expect(queue.items[0].formatLabel).toBe("MP3 320");
   });
 
-  it("computes 1-based monotonic whole-file progress across stereo channels (F1)", () => {
+  it("computes 1-based monotonic whole-file progress across stereo channels", () => {
     const makeStream = (seq: number, channel: number, chunk: number, chunks: number, channels: number) => ({
       key: "batch:1",
       jobId: 1,
@@ -372,7 +372,7 @@ describe("queueModel", () => {
     expect(endCh1.percent).toBe(100);
   });
 
-  it("shows no stale restoring ETA during Writing or Tagging (F8)", () => {
+  it("shows no stale restoring ETA during Writing or Tagging", () => {
     const base = {
       jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
       triageByPath: new Map(),
@@ -406,7 +406,7 @@ describe("queueModel", () => {
     expect(item.etaText).toBe("—");
   });
 
-  it("maps revealJobOutput errors to short plain messages without paths (F9)", () => {
+  it("maps revealJobOutput errors to short plain messages without paths", () => {
     const gone = friendlyLocationError({
       code: "job_output_gone",
       message: "output file is gone: D:\\Out\\secret\\track.flac",
