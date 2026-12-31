@@ -393,7 +393,7 @@ jobs:
           $appData = Join-Path $env:APPDATA $appId
           $localApp = Join-Path $env:LOCALAPPDATA $appId
           $deadline = (Get-Date).AddSeconds(60)
-          while ((Test-Path $appData) -or (Test-Path $localApp)) {
+          while ((Test-Path $appData) -or (Test-Path $localApp) -or (Test-Path $installDir)) {
             if ((Get-Date) -gt $deadline) { break }
             Start-Sleep -Seconds 2
           }
