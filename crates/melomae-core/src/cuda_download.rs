@@ -2022,8 +2022,16 @@ mod tests {
         assert!(check_disk_space(Some(100), 100).is_ok());
         assert!(check_disk_space(None, u64::MAX).is_ok());
         match check_disk_space(Some(50), 100) {
-            Err(CudaDownloadError::OutOfDiskSpace { needed, free }) => {
+            Err(error @ CudaDownloadError::OutOfDiskSpace { needed, free }) => {
                 assert_eq!((needed, free), (100, 50));
+                // The refusal text the user reads. One live read
+                // test in the integration file keeps the real
+                // disk path. This assert holds the wording here
+                // with given numbers and no disk read.
+                assert_eq!(
+                    error.to_string(),
+                    "the CUDA download needs 100 bytes but only 50 bytes are free"
+                );
             }
             other => panic!("expected OutOfDiskSpace, got {other:?}"),
         }
