@@ -2013,6 +2013,13 @@ impl BridgeService {
                 Some(finished) => {
                     state.volume_matching = setting;
                     let core = state.session.as_mut().expect("ready holds a session");
+                    // Pause in this same lock hold, before the view
+                    // builds. The emitted end state then stands
+                    // paused for every play timing: a play that
+                    // landed before the end, and a page pause that
+                    // failed or never ran. No sound stands behind
+                    // the result panel. R78 finding F1.
+                    let _ = core.pause();
                     core.set_volume_matching(setting);
                     let trials = i64::try_from(finished.outcomes.len()).unwrap_or(i64::MAX);
                     let correct =
@@ -3212,6 +3219,41 @@ mod tests {
             .compare_blind_select(CompareBlindSlot::A)
             .expect_err("a close drops the blind session");
         assert_eq!(no_session_select.code, ErrorCode::CompareNoSession);
+    }
+
+    #[test]
+    fn blind_end_pauses_the_player_in_the_emitted_state() {
+        let work = TestWorkspace::new("blind-end-pauses");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        let playing = service.compare_play().expect("play in the blind session");
+        assert!(playing.playing, "the player runs before the end");
+
+        service.compare_blind_end().expect("the blind session ends");
+        let emitted = sink
+            .events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                CompareEvent::State { state } => Some(state),
+                _ => None,
+            })
+            .expect("the end emits one state");
+        assert_eq!(emitted.blind, None, "the emitted state ends the session");
+        assert!(!emitted.playing, "no sound stands behind the result panel");
+        let current = service.get_compare_state().expect("state after the end");
+        assert!(!current.playing);
+        service.close_compare().expect("close");
     }
 
     #[test]
