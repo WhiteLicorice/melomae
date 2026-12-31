@@ -32,8 +32,22 @@ use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, Triag
 /// Parse one path text from the page. Empty text, NUL bytes, and
 /// relative paths fail for that file. A relative path would resolve
 /// against the process folder, which depends on how the app started.
+/// Verbatim (`\\?\`) and device (`\\.\`) namespace texts also fail:
+/// the page sends plain paths, and the bridge turns a validated plain
+/// path into the form the core needs. A plain network path
+/// (`\\server\share\...`) is a normal case and passes.
 /// The bridge never lossy-converts a path into another path.
 pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
+    if text.starts_with("\\\\?\\")
+        || text.starts_with("\\\\.\\")
+        || text.starts_with("//?/")
+        || text.starts_with("//./")
+    {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            format!("path text uses a namespace prefix: {text}"),
+        ));
+    }
     if text.is_empty() {
         return Err(CommandError::new(
             ErrorCode::InvalidPath,
@@ -109,9 +123,29 @@ pub fn check_output_folder(path: &Path) -> Result<OutputFolderView, CommandError
 /// values that come from the page and from the store rows.
 fn display_path(path: &Path) -> String {
     match path.to_str() {
-        Some(text) => text.to_string(),
+        Some(text) => plain_namespace_text(text),
         None => path.to_string_lossy().into_owned(),
     }
+}
+
+/// The plain form of a verbatim namespace text. `\\?\C:\a` becomes
+/// `C:\a`. `\\?\UNC\server\share\a` becomes `\\server\share\a`. Other
+/// texts pass through unchanged. The page sends plain texts back, and
+/// [`parse_bridge_path`] refuses the namespace forms.
+#[cfg(windows)]
+fn plain_namespace_text(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(not(windows))]
+fn plain_namespace_text(text: &str) -> String {
+    text.to_string()
 }
 
 /// The ONNX Runtime library file name beside the executable, as the CLI finds it.
@@ -385,6 +419,11 @@ pub struct BridgeService {
     #[cfg(test)]
     notice_root_for_test: Mutex<Option<PathBuf>>,
     run_claim: Mutex<Option<(i64, ClaimKind)>>,
+    setup_steps_lock: Mutex<()>,
+    #[cfg(test)]
+    test_chunk_seconds: Mutex<Option<f64>>,
+    #[cfg(test)]
+    test_prereq_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -460,6 +499,11 @@ impl BridgeService {
             #[cfg(test)]
             notice_root_for_test: Mutex::new(None),
             run_claim: Mutex::new(None),
+            setup_steps_lock: Mutex::new(()),
+            #[cfg(test)]
+            test_chunk_seconds: Mutex::new(None),
+            #[cfg(test)]
+            test_prereq_hook: Mutex::new(None),
         })
     }
 
@@ -476,6 +520,57 @@ impl BridgeService {
 
     fn mint_attempt(&self) -> i64 {
         self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Install the test chunk size. Restore tests pass a small chunk
+    /// by argument, so no test reads the host free memory to size a
+    /// restore. Production builds have no override.
+    #[cfg(test)]
+    pub fn set_test_chunk_seconds(&self, seconds: f64) {
+        *self
+            .test_chunk_seconds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(seconds);
+    }
+
+    /// Install the prerequisite hook. It runs inside the benchmark
+    /// gate, before the prerequisite checks. Tests use it to cancel
+    /// during those checks.
+    #[cfg(test)]
+    pub fn set_test_prereq_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .test_prereq_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// Run the installed prerequisite hook, when one waits.
+    #[cfg(test)]
+    pub(crate) fn run_prereq_hook_for_test(&self) {
+        let hook = self
+            .test_prereq_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The chunk size for auto sizing. `None` sizes from the machine.
+    /// Tests install a fixed size by [`Self::set_test_chunk_seconds`].
+    fn chunk_seconds_override(&self) -> Option<f64> {
+        #[cfg(test)]
+        {
+            *self
+                .test_chunk_seconds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
     }
 
     /// Claim the single run slot for `attempt_id`. A batch, a retry,
@@ -875,10 +970,12 @@ mod tests {
     }
 
     fn service_in(work: &TempWorkspace) -> Arc<BridgeService> {
-        Arc::new(
+        let service = Arc::new(
             BridgeService::new(work.db_path(), work.dir("exe"), work.dir("cache"))
                 .expect("service opens"),
-        )
+        );
+        service.set_test_chunk_seconds(4.0);
+        service
     }
 
     fn slow_channels(
@@ -1018,10 +1115,42 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
-    fn batch_item(input_dir: &Path, input_path: &Path) -> BatchItemInput {
+    fn batch_item(service: &BridgeService, input_dir: &Path, input_path: &Path) -> BatchItemInput {
+        let path_text = input_path.to_string_lossy().into_owned();
+        let (size_bytes, modified_at) = match fs::metadata(input_path) {
+            Ok(meta) => (
+                i64::try_from(meta.len()).unwrap_or(0),
+                meta.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|span| i64::try_from(span.as_secs()).unwrap_or(0))
+                    .unwrap_or(0),
+            ),
+            Err(_) => (0, 0),
+        };
+        service
+            .store_retry(|store| {
+                store.upsert_triage_item(&TriageItem {
+                    path: path_text.clone(),
+                    size_bytes,
+                    modified_at,
+                    analysis_version: 1,
+                    container: None,
+                    codec: None,
+                    bitrate_kbps: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    duration_seconds: None,
+                    spectral_cutoff_hz: None,
+                    verdict: Verdict::Restore,
+                    reason: None,
+                    scanned_at: 0,
+                })
+            })
+            .expect("triage row seeds");
         BatchItemInput {
             input_root: input_dir.to_string_lossy().into_owned(),
-            input_path: input_path.to_string_lossy().into_owned(),
+            input_path: path_text,
             restore_enabled: true,
         }
     }
@@ -1203,7 +1332,11 @@ mod tests {
         let sink = Arc::new(CollectSink::default());
         service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
+                vec![batch_item(
+                    &service,
+                    &input_dir,
+                    &input_dir.join("song.wav"),
+                )],
                 Arc::new(SlowOpener {
                     delay: Duration::ZERO,
                 }),
@@ -1227,7 +1360,7 @@ mod tests {
         let (work, input_dir, output_dir) = setup_batch_workspace("job-view-fields");
         let service = service_in(&work);
         set_output_folder(&service, &output_dir);
-        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        let mut item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
         item.restore_enabled = false;
         let sink = Arc::new(CollectSink::default());
         service
@@ -1267,6 +1400,8 @@ mod tests {
             ErrorCode::BatchStoreFailed,
             ErrorCode::ScanFailed,
             ErrorCode::ModelMissing,
+            ErrorCode::ModelHashMismatch,
+            ErrorCode::NotScanned,
             ErrorCode::RuntimeMissing,
             ErrorCode::WorkerFailed,
             ErrorCode::Cancelled,
@@ -1308,6 +1443,217 @@ mod tests {
                 error.detail
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bridge_paths_refuse_namespace_prefixes_and_accept_plain_unc() {
+        for text in [
+            r"\\?\D:\music\song.wav",
+            r"\\.\pipe\melomae",
+            r"\\?\UNC\server\share\song.wav",
+        ] {
+            let error = parse_bridge_path(text).expect_err("namespace text must fail");
+            assert_eq!(error.code, ErrorCode::InvalidPath, "text: {text}");
+        }
+        let unc =
+            parse_bridge_path(r"\\server\share\song.wav").expect("a plain network path parses");
+        assert_eq!(unc, PathBuf::from(r"\\server\share\song.wav"));
+        assert_eq!(
+            display_path(Path::new(r"\\?\D:\music\song.wav")),
+            r"D:\music\song.wav"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\song.wav")),
+            r"\\server\share\song.wav"
+        );
+    }
+
+    #[test]
+    fn batch_refuses_a_file_with_no_triage_row() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("unscanned-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let item = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_dir.join("song.wav").to_string_lossy().into_owned(),
+            restore_enabled: true,
+        };
+        let preview = service
+            .preview_batch(std::slice::from_ref(&item))
+            .expect("preview answers");
+        assert!(
+            preview
+                .errors
+                .iter()
+                .any(|e| e.code == ErrorCode::NotScanned),
+            "preview names the unscanned file: {:?}",
+            preview.errors
+        );
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(true));
+        let error = service
+            .start_batch_with_opener(
+                vec![item],
+                Arc::new(BlockingOpener { entered, release }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("an unscanned file cannot start a batch");
+        assert_eq!(error.code, ErrorCode::NotScanned);
+    }
+
+    #[test]
+    fn scan_then_batch_works_for_a_deep_path() {
+        let work = TempWorkspace::new("deep-batch");
+        let service = service_in(&work);
+        let output_dir = work.dir("output");
+        set_output_folder(&service, &output_dir);
+        let mut deep = work.dir("input");
+        while deep.to_string_lossy().len() < 280 {
+            deep = deep.join("a".repeat(32));
+        }
+        fs::create_dir_all(&deep).expect("deep dir creates");
+        let file = deep.join("song.wav");
+        fs::copy(fixture_wav(), &file).expect("deep fixture copies");
+        assert!(file.to_string_lossy().len() > 260, "the path is long");
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_scan(vec![deep.to_string_lossy().into_owned()], sink.clone())
+            .expect("scan starts");
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let rows = service.list_triage_items().expect("triage rows list");
+        let row = rows
+            .iter()
+            .find(|row| row.path.ends_with("song.wav"))
+            .expect("the deep file has a row");
+        assert!(
+            !row.path.starts_with("\\\\?\\"),
+            "the page receives a plain path: {}",
+            row.path
+        );
+        let item = BatchItemInput {
+            input_root: deep.to_string_lossy().into_owned(),
+            input_path: row.path.clone(),
+            restore_enabled: false,
+        };
+        let preview = service
+            .preview_batch(std::slice::from_ref(&item))
+            .expect("preview answers");
+        assert!(
+            preview.errors.is_empty(),
+            "preview errors: {:?}",
+            preview.errors
+        );
+        assert_eq!(preview.planned.len(), 1);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(true));
+        let batch_sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![item],
+                Arc::new(BlockingOpener { entered, release }),
+                batch_sink.clone(),
+            )
+            .expect("deep batch starts");
+        wait_for("batch finished event", || {
+            finished_batch(&batch_sink).is_some()
+        });
+        let report = finished_batch(&batch_sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+    }
+
+    #[test]
+    fn batch_and_scan_lists_refuse_more_than_the_cap() {
+        let work = TempWorkspace::new("list-caps");
+        let service = service_in(&work);
+        let item = BatchItemInput {
+            input_root: "C:\\music".to_string(),
+            input_path: "C:\\music\\song.wav".to_string(),
+            restore_enabled: true,
+        };
+        let over_items: Vec<BatchItemInput> = std::iter::repeat_n(item, 100_001).collect();
+        let error = service
+            .preview_batch(&over_items)
+            .expect_err("over the item cap");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+
+        let at_cap: Vec<BatchItemInput> = std::iter::repeat_n(
+            BatchItemInput {
+                input_root: "C:\\music".to_string(),
+                input_path: "C:\\music\\song.wav".to_string(),
+                restore_enabled: true,
+            },
+            100_000,
+        )
+        .collect();
+        let preview = service
+            .preview_batch(&at_cap)
+            .expect("at the cap the preview still answers");
+        assert!(
+            preview
+                .errors
+                .iter()
+                .any(|e| e.code == ErrorCode::NotScanned),
+            "at the cap the item check still runs: {:?}",
+            preview.errors.first()
+        );
+
+        let over_roots: Vec<String> = std::iter::repeat_n("C:\\music".to_string(), 1_001).collect();
+        let error = service
+            .start_scan(over_roots, Arc::new(CollectSink::default()))
+            .expect_err("over the root cap");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    #[test]
+    fn prepare_twenty_thousand_items_answers() {
+        let work = TempWorkspace::new("prepare-20000");
+        let service = service_in(&work);
+        let input_root = work.dir("input");
+        let mut items = Vec::with_capacity(20_000);
+        for index in 0..20_000 {
+            let path = input_root.join(format!("song{index}.wav"));
+            let path_text = path.to_string_lossy().into_owned();
+            service
+                .store_retry(|store| {
+                    store.upsert_triage_item(&TriageItem {
+                        path: path_text.clone(),
+                        size_bytes: 0,
+                        modified_at: 0,
+                        analysis_version: 1,
+                        container: None,
+                        codec: None,
+                        bitrate_kbps: None,
+                        sample_rate_hz: None,
+                        bit_depth: None,
+                        duration_seconds: None,
+                        spectral_cutoff_hz: None,
+                        verdict: Verdict::Restore,
+                        reason: None,
+                        scanned_at: 0,
+                    })
+                })
+                .expect("row seeds");
+            items.push(BatchItemInput {
+                input_root: input_root.to_string_lossy().into_owned(),
+                input_path: path_text,
+                restore_enabled: true,
+            });
+        }
+        let started = Instant::now();
+        let (prepared, errors) = service
+            .prepare_batch_items(&items)
+            .expect("20k items prepare");
+        assert_eq!(prepared.len(), 20_000);
+        assert_eq!(errors.len(), 20_000, "each missing file reports once");
+        eprintln!("prepare 20000 items: {:?}", started.elapsed());
     }
 
     #[test]
@@ -1395,19 +1741,26 @@ mod tests {
                 })
                 .expect("triage row inserts");
         }
-        let (prepared, errors) = service
-            .prepare_batch_items(&[batch_item(&input_dir, &input_path)])
-            .expect("items prepare");
+        let item = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_path.to_string_lossy().into_owned(),
+            restore_enabled: true,
+        };
+        let (prepared, errors) = service.prepare_batch_items(&[item]).expect("items prepare");
         assert!(errors.is_empty());
         assert_eq!(prepared[0].verdict, Some(Verdict::SuspectLossless));
 
         let missing_row_path = input_dir.join("other.wav");
         fs::write(&missing_row_path, b"fake").expect("write placeholder");
-        let (prepared, errors) = service
-            .prepare_batch_items(&[batch_item(&input_dir, &missing_row_path)])
-            .expect("items prepare without a row");
-        assert!(errors.is_empty());
-        assert_eq!(prepared[0].verdict, None);
+        let unscanned = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: missing_row_path.to_string_lossy().into_owned(),
+            restore_enabled: true,
+        };
+        let error = service
+            .prepare_batch_items(&[unscanned])
+            .expect_err("a file with no row is refused");
+        assert_eq!(error.code, ErrorCode::NotScanned);
     }
 
     #[test]
@@ -1421,9 +1774,9 @@ mod tests {
 
         let preview = service
             .preview_batch(&[
-                batch_item(&input_dir, &present),
-                batch_item(&input_dir, &ghost1),
-                batch_item(&input_dir, &ghost2),
+                batch_item(&service, &input_dir, &present),
+                batch_item(&service, &input_dir, &ghost1),
+                batch_item(&service, &input_dir, &ghost2),
             ])
             .expect("preview answers with per-file errors");
         assert_eq!(preview.planned.len(), 1);
@@ -1456,8 +1809,8 @@ mod tests {
         service
             .start_batch_with_opener(
                 vec![
-                    batch_item(&input_dir, &present),
-                    batch_item(&input_dir, &ghost1),
+                    batch_item(&service, &input_dir, &present),
+                    batch_item(&service, &input_dir, &ghost1),
                 ],
                 Arc::new(SlowOpener {
                     delay: Duration::from_millis(10),
@@ -1518,7 +1871,7 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let ack = service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_path)],
+                vec![batch_item(&service, &input_dir, &input_path)],
                 Arc::new(BlockingOpener {
                     entered: entered.clone(),
                     release: release.clone(),
@@ -1530,7 +1883,7 @@ mod tests {
         wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
 
         let second = service.start_batch_with_opener(
-            vec![batch_item(&input_dir, &input_path)],
+            vec![batch_item(&service, &input_dir, &input_path)],
             Arc::new(SlowOpener {
                 delay: Duration::from_millis(10),
             }),
@@ -1570,7 +1923,7 @@ mod tests {
         let sink = Arc::new(CollectSink::default());
         service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_path)],
+                vec![batch_item(&service, &input_dir, &input_path)],
                 Arc::new(PanicOpener),
                 sink.clone(),
             )
@@ -1601,7 +1954,7 @@ mod tests {
         let sink2 = Arc::new(CollectSink::default());
         service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_path)],
+                vec![batch_item(&service, &input_dir, &input_path)],
                 Arc::new(SlowOpener {
                     delay: Duration::from_millis(30),
                 }),
@@ -1821,9 +2174,27 @@ mod tests {
             "free disk bytes: {:?}",
             view.free_disk_bytes
         );
-        let lib_dir = work.root.join("cache").join(plan.tag).join("lib");
+        let lib_dir = work.root.join("cache").join(&plan.tag).join("lib");
         fs::create_dir_all(&lib_dir).expect("lib dir");
         fs::write(lib_dir.join(runtime_library_name()), b"fake").expect("fake runtime");
+        let view = service.get_cuda_state().expect("cuda state runtime only");
+        assert!(
+            !view.installed,
+            "the runtime alone is not a finished install"
+        );
+        assert_eq!(view.download_bytes, Some(total));
+
+        fs::write(lib_dir.join("onnxruntime_providers_cuda.dll"), b"fake").expect("fake provider");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(
+            work.root.join("cache").join(&plan.tag).join(".complete"),
+            marker,
+        )
+        .expect("marker writes");
         let view = service.get_cuda_state().expect("cuda state installed");
         assert!(view.installed);
         assert_eq!(view.download_bytes, Some(0));
@@ -1833,7 +2204,9 @@ mod tests {
     fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
         let work = TempWorkspace::new("run-claim");
         let service = service_in(&work);
-        service.claim_run(10, ClaimKind::Batch).expect("batch claims");
+        service
+            .claim_run(10, ClaimKind::Batch)
+            .expect("batch claims");
         let error = service
             .claim_run(11, ClaimKind::Benchmark)
             .expect_err("benchmark beside a batch");
@@ -1894,6 +2267,29 @@ mod tests {
         assert_eq!(onnx.version, "1.31.1");
         assert_eq!(onnx.publisher, "Microsoft");
         assert_eq!(onnx.license, "MIT");
+    }
+
+    #[test]
+    fn cuda_view_download_bytes_subtracts_kept_archive_bytes() {
+        let work = TempWorkspace::new("cuda-kept-bytes");
+        let service = service_in(&work);
+        let plan = melomae_core::cuda_download::default_plan();
+        let total: u64 = plan
+            .archives
+            .iter()
+            .fold(0u64, |sum, archive| sum.saturating_add(archive.size));
+        let first = &plan.archives[0];
+        let kept_dir = melomae_core::cuda_download::download_dir(&work.dir("cache"), &plan.tag);
+        fs::create_dir_all(&kept_dir).expect("downloads dir");
+        let kept = first.size.min(1024);
+        fs::write(
+            kept_dir.join(&first.file_name),
+            vec![7u8; usize::try_from(kept).expect("kept size fits")],
+        )
+        .expect("kept archive writes");
+        let view = service.get_cuda_state().expect("cuda state");
+        assert!(!view.installed);
+        assert_eq!(view.download_bytes, Some(total - kept));
     }
 
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
@@ -2192,7 +2588,11 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
+                vec![batch_item(
+                    &service,
+                    &input_dir,
+                    &input_dir.join("song.wav"),
+                )],
                 Arc::new(BlockingOpener {
                     entered: entered.clone(),
                     release: release.clone(),
@@ -2331,16 +2731,87 @@ mod tests {
     }
 
     impl EventSink for GatingSink {
-        fn send(&self, event: Envelope) {
+        fn send(&self, event: Envelope) -> bool {
             let finished = matches!(&event.payload, BridgeEventPayload::BatchFinished { .. });
-            self.inner.send(event);
+            let open = self.inner.send(event);
             if finished {
                 let _ = self.entered.send(());
                 if let Ok(rx) = self.release.lock() {
                     let _ = rx.recv_timeout(Duration::from_secs(10));
                 }
             }
+            open
         }
+    }
+
+    struct ClosingSink {
+        open: Arc<AtomicBool>,
+        received: Mutex<Vec<Envelope>>,
+    }
+
+    impl EventSink for ClosingSink {
+        fn send(&self, event: Envelope) -> bool {
+            if !self.open.load(Ordering::SeqCst) {
+                return false;
+            }
+            self.received
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+            true
+        }
+    }
+
+    #[test]
+    fn a_closed_sink_leaves_the_hub_on_the_next_emit() {
+        let hub = EventHub::new_with_window(9, RunKind::Batch, Duration::from_secs(3600));
+        let sink = Arc::new(ClosingSink {
+            open: Arc::new(AtomicBool::new(true)),
+            received: Mutex::new(Vec::new()),
+        });
+        hub.add_sink(sink.clone());
+        assert_eq!(hub.sink_count(), 1);
+        hub.emit(
+            None,
+            EventStage::Decoding,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "first"),
+            },
+        );
+        assert_eq!(sink.received.lock().expect("received").len(), 1);
+        sink.open.store(false, Ordering::SeqCst);
+        hub.emit(
+            None,
+            EventStage::Finished,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "second"),
+            },
+        );
+        assert_eq!(hub.sink_count(), 0, "the closed sink is pruned");
+        assert_eq!(
+            sink.received.lock().expect("received").len(),
+            1,
+            "no event reaches a closed sink"
+        );
+    }
+
+    #[test]
+    fn a_sink_closed_before_attach_gets_no_replay_and_no_slot() {
+        let hub = EventHub::new_with_window(9, RunKind::Batch, Duration::from_secs(3600));
+        hub.emit(
+            None,
+            EventStage::Decoding,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "first"),
+            },
+        );
+        let sink = Arc::new(ClosingSink {
+            open: Arc::new(AtomicBool::new(false)),
+            received: Mutex::new(Vec::new()),
+        });
+        hub.add_sink(sink.clone());
+        assert_eq!(hub.sink_count(), 0, "a closed sink does not stay");
+        assert!(sink.received.lock().expect("received").is_empty());
     }
 
     #[test]
@@ -2359,7 +2830,7 @@ mod tests {
         let gating_dyn: Arc<dyn EventSink> = gating.clone();
         let ack = service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_path)],
+                vec![batch_item(&service, &input_dir, &input_path)],
                 Arc::new(SlowOpener {
                     delay: Duration::from_millis(30),
                 }),
@@ -2378,7 +2849,7 @@ mod tests {
         let second_sink = Arc::new(CollectSink::default());
         let ack2 = service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &input_path)],
+                vec![batch_item(&service, &input_dir, &input_path)],
                 Arc::new(SlowOpener {
                     delay: Duration::from_millis(30),
                 }),
@@ -2588,7 +3059,7 @@ mod tests {
         let (work, input_dir, output_dir) = setup_batch_workspace("restore-off-start");
         let service = service_in(&work);
         set_output_folder(&service, &output_dir);
-        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        let mut item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
         item.restore_enabled = false;
         let sink = Arc::new(CollectSink::default());
         service
@@ -2828,12 +3299,18 @@ mod tests {
             .reveal_job_output(no_output_id)
             .expect_err("no output fails");
         assert_eq!(error.code, ErrorCode::JobNoOutput);
-        assert_eq!(error.message, "That job has no output file to show.");
+        assert_eq!(
+            error.message,
+            "That job has no output file. Start a new batch for the file."
+        );
         let error = service
             .reveal_job_output(gone_id)
             .expect_err("gone output fails");
         assert_eq!(error.code, ErrorCode::JobOutputGone);
-        assert_eq!(error.message, "The output file of that job is gone.");
+        assert_eq!(
+            error.message,
+            "The output file of that job is gone. Start the batch again to write it again."
+        );
         assert!(
             error.detail.contains("gone.flac"),
             "the path rides in detail: {}",
@@ -2853,7 +3330,7 @@ mod tests {
         let (work, input_dir, output_dir) = setup_batch_workspace("retry-refused");
         let service = service_in(&work);
         set_output_folder(&service, &output_dir);
-        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        let mut item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
         item.restore_enabled = false;
         let sink = Arc::new(CollectSink::default());
         service
@@ -2903,6 +3380,10 @@ mod tests {
             .retry_job(failed_no_output_id, Arc::new(CollectSink::default()))
             .expect_err("failed without output refused");
         assert_eq!(error.code, ErrorCode::JobNoOutput);
+        assert_eq!(
+            error.message,
+            "That job has no output file. Start a new batch for the file."
+        );
 
         let ack = service
             .retry_job_with_opener(
@@ -2971,8 +3452,8 @@ mod tests {
         service
             .start_batch_with_opener(
                 vec![
-                    batch_item(&input_dir, &first),
-                    batch_item(&input_dir, &second),
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
                 ],
                 Arc::new(BlockingOpener {
                     entered: entered.clone(),
@@ -3011,14 +3492,13 @@ mod tests {
         let first = input_dir.join("song.wav");
         let outsider = input_dir.join("outsider.wav");
         fs::copy(&first, &outsider).expect("outsider fixture copies");
-        let outsider_id =
-            insert_queued_job(&service, &input_dir, &outsider, &output_dir, false);
+        let outsider_id = insert_queued_job(&service, &input_dir, &outsider, &output_dir, false);
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(CollectSink::default());
         service
             .start_batch_with_opener(
-                vec![batch_item(&input_dir, &first)],
+                vec![batch_item(&service, &input_dir, &first)],
                 Arc::new(BlockingOpener {
                     entered: entered.clone(),
                     release: release.clone(),
@@ -3026,7 +3506,9 @@ mod tests {
                 sink.clone(),
             )
             .expect("batch starts");
-        wait_for("first job held in restore", || entered.load(Ordering::SeqCst));
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
         let error = service
             .cancel_job(outsider_id)
             .expect_err("a job outside the batch cannot cancel");

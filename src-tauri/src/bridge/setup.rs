@@ -13,11 +13,11 @@ use melomae_core::inference::{
     RestoreSettings, SAMPLE_RATE,
 };
 
+use super::panic_detail;
 use super::types::{
     BenchmarkStage, BenchmarkView, CommandError, ErrorCode, LinkId, ModelState, SetupStep,
     SetupView,
 };
-use super::panic_detail;
 use super::ClaimKind;
 
 const SETTING_SETUP_STEPS: &str = "setup_completed_steps";
@@ -37,6 +37,10 @@ pub trait LinkOpener: Send + Sync {
 /// The fixed user message when the GPU benchmark try failed.
 pub const GPU_FAILED_MESSAGE: &str =
     "The GPU speed test failed. Melomae will use the CPU on this computer.";
+
+/// The fixed user message when the CPU benchmark try failed.
+pub const CPU_FAILED_MESSAGE: &str =
+    "The CPU speed test failed. Melomae will use the GPU figure on this computer.";
 
 /// The Apollo source repository URL.
 pub const APOLLO_SOURCE_URL: &str = "https://github.com/JusperLee/Apollo";
@@ -158,6 +162,19 @@ fn time_restore(
     }
 }
 
+/// Time one restore after one untimed warmup restore on the same
+/// backend. The warmup pays the one-time costs. The timed restore
+/// carries the steady cost, so the estimate scales steady work only.
+fn time_restore_steady(
+    backend: &dyn RestoreBackend,
+    channels: &[Vec<f32>],
+    settings: &RestoreSettings,
+    cancel: &AtomicBool,
+) -> Result<f64, CommandError> {
+    let _ = time_restore(backend, channels, settings, cancel)?;
+    time_restore(backend, channels, settings, cancel)
+}
+
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -225,22 +242,47 @@ impl super::BridgeService {
         })
     }
 
-    /// Store one completed setup step.
+    /// Store one completed setup step. One lock spans the whole
+    /// read-modify-write cycle, so two completions at once both land.
+    /// Unknown stored words stay in the text: a later build may know
+    /// them, and this write must not erase them.
     pub fn complete_setup_step(&self, step: SetupStep) -> Result<SetupView, CommandError> {
+        let _lock = self
+            .setup_steps_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut view = self.get_setup()?;
         if !view.completed_steps.contains(&step) {
             view.completed_steps.push(step);
             view.completed_steps.sort();
             view.completed_steps.dedup();
-            let text = view
+            let unknown = self.unknown_step_words();
+            let mut words: Vec<String> = view
                 .completed_steps
                 .iter()
-                .map(|item| step_word(*item))
-                .collect::<Vec<_>>()
-                .join(",");
-            self.store_retry(|store| store.set_setting(SETTING_SETUP_STEPS, &text))?;
+                .map(|item| step_word(*item).to_string())
+                .collect();
+            words.extend(unknown);
+            self.store_retry(|store| store.set_setting(SETTING_SETUP_STEPS, &words.join(",")))?;
         }
         self.get_setup()
+    }
+
+    /// Stored step words this build does not know, in stored order,
+    /// each once. The rewrite in `complete_setup_step` keeps them.
+    fn unknown_step_words(&self) -> Vec<String> {
+        let raw = match self.store_retry(|store| store.setting(SETTING_SETUP_STEPS)) {
+            Ok(Some(text)) => text,
+            _ => return Vec::new(),
+        };
+        let mut unknown: Vec<String> = Vec::new();
+        for word in raw.split(',') {
+            if !word.is_empty() && parse_step(word).is_none() && !unknown.iter().any(|u| u == word)
+            {
+                unknown.push(word.to_string());
+            }
+        }
+        unknown
     }
 
     fn check_benchmark_prerequisites(&self) -> Result<(), CommandError> {
@@ -258,7 +300,7 @@ impl super::BridgeService {
             }
             ModelState::WrongHash => {
                 return Err(CommandError::new(
-                    ErrorCode::BenchmarkFailed,
+                    ErrorCode::ModelHashMismatch,
                     format!(
                         "model hash does not match the pin: expected {}, got {}",
                         model.expected_sha256,
@@ -282,12 +324,7 @@ impl super::BridgeService {
         &self,
         on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
     ) -> Result<BenchmarkView, CommandError> {
-        self.check_benchmark_prerequisites()?;
-        let opener = Arc::new(OnnxOpener {
-            runtime: self.batch_runtime_path(),
-            model: self.resolve_model_path(),
-        });
-        self.run_benchmark_with_opener(on_stage, opener)
+        self.run_benchmark_gated(on_stage, true, None)
     }
 
     /// Run the benchmark with a caller opener. Tests pass fakes here.
@@ -295,6 +332,18 @@ impl super::BridgeService {
         &self,
         on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
         opener: Arc<dyn BackendOpener + Send + Sync>,
+    ) -> Result<BenchmarkView, CommandError> {
+        self.run_benchmark_gated(on_stage, false, Some(opener))
+    }
+
+    /// Run the benchmark under the claim and slot. The slot and its
+    /// cancel flag exist before the prerequisite checks, so a cancel
+    /// during those checks stops the run instead of getting lost.
+    fn run_benchmark_gated(
+        &self,
+        on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
+        check_prerequisites: bool,
+        opener: Option<Arc<dyn BackendOpener + Send + Sync>>,
     ) -> Result<BenchmarkView, CommandError> {
         let claim_id = self.mint_attempt();
         self.claim_run(claim_id, ClaimKind::Benchmark)?;
@@ -317,6 +366,21 @@ impl super::BridgeService {
             });
         }
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            self.run_prereq_hook_for_test();
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancel_error());
+            }
+            if check_prerequisites {
+                self.check_benchmark_prerequisites()?;
+            }
+            let opener: Arc<dyn BackendOpener + Send + Sync> = match opener {
+                Some(opener) => opener,
+                None => Arc::new(OnnxOpener {
+                    runtime: self.batch_runtime_path(),
+                    model: self.resolve_model_path(),
+                }),
+            };
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
             Ok(value) => value,
@@ -350,26 +414,41 @@ impl super::BridgeService {
         let signal = benchmark_signal();
 
         on_stage(BenchmarkStage::Cpu);
-        let (cpu_settings, _cpu_line) =
-            chunk_settings(None, shape, Device::Cpu, || choose_chunk_for_machine(shape)).map_err(
-                |error| {
+        let mut cpu_minutes = 0.0;
+        let mut cpu_failed = None;
+        let mut cpu_error: Option<CommandError> = None;
+        let cpu_try = (|| -> Result<f64, CommandError> {
+            let (cpu_settings, _cpu_line) =
+                chunk_settings(self.chunk_seconds_override(), shape, Device::Cpu, || {
+                    choose_chunk_for_machine(shape)
+                })
+                .map_err(|error| {
                     CommandError::new(
                         ErrorCode::BenchmarkFailed,
                         format!("cpu chunk settings failed: {error}"),
                     )
-                },
-            )?;
-        let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
-            CommandError::new(
-                ErrorCode::BenchmarkFailed,
-                format!("cpu session open failed: {error}"),
-            )
-        })?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(cancel_error());
+                })?;
+            let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
+                CommandError::new(
+                    ErrorCode::BenchmarkFailed,
+                    format!("cpu session open failed: {error}"),
+                )
+            })?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancel_error());
+            }
+            let seconds =
+                time_restore_steady(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
+            Ok(minutes_from_settings(seconds, &cpu_settings))
+        })();
+        match cpu_try {
+            Ok(minutes) => cpu_minutes = minutes,
+            Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+            Err(error) => {
+                cpu_failed = Some(CPU_FAILED_MESSAGE.to_string());
+                cpu_error = Some(error);
+            }
         }
-        let cpu_seconds = time_restore(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
-        let cpu_minutes = minutes_from_settings(cpu_seconds, &cpu_settings);
 
         let mut gpu_minutes = None;
         let mut gpu_failed = None;
@@ -380,26 +459,28 @@ impl super::BridgeService {
             }
             let gpu_try = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || -> Result<f64, CommandError> {
-                let (gpu_settings, _gpu_line) = chunk_settings(None, shape, Device::Gpu, || {
-                    choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
-                })
-                .map_err(|error| {
-                    CommandError::new(
-                        ErrorCode::BenchmarkFailed,
-                        format!("gpu chunk settings failed: {error}"),
-                    )
-                })?;
-                let gpu_backend = opener.open(Device::Gpu).map_err(|error| {
-                    CommandError::new(
-                        ErrorCode::BenchmarkFailed,
-                        format!("gpu session open failed: {error}"),
-                    )
-                })?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(cancel_error());
-                }
-                let seconds = time_restore(gpu_backend.as_ref(), &signal, &gpu_settings, cancel)?;
-                Ok(minutes_from_settings(seconds, &gpu_settings))
+                    let (gpu_settings, _gpu_line) =
+                        chunk_settings(self.chunk_seconds_override(), shape, Device::Gpu, || {
+                            choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+                        })
+                        .map_err(|error| {
+                            CommandError::new(
+                                ErrorCode::BenchmarkFailed,
+                                format!("gpu chunk settings failed: {error}"),
+                            )
+                        })?;
+                    let gpu_backend = opener.open(Device::Gpu).map_err(|error| {
+                        CommandError::new(
+                            ErrorCode::BenchmarkFailed,
+                            format!("gpu session open failed: {error}"),
+                        )
+                    })?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancel_error());
+                    }
+                    let seconds =
+                        time_restore_steady(gpu_backend.as_ref(), &signal, &gpu_settings, cancel)?;
+                    Ok(minutes_from_settings(seconds, &gpu_settings))
                 },
             )) {
                 Ok(result) => result,
@@ -417,10 +498,14 @@ impl super::BridgeService {
         if cancel.load(Ordering::Relaxed) {
             return Err(cancel_error());
         }
+        if cpu_failed.is_some() && gpu_minutes.is_none() && gpu_failed.is_none() {
+            return Err(cpu_error.expect("a failed cpu try keeps its error"));
+        }
         let view = BenchmarkView {
             cpu_minutes,
             gpu_minutes,
             gpu_failed,
+            cpu_failed,
             measured_at: now_iso8601(),
         };
         let text = serde_json::to_string(&view).map_err(|error| {
@@ -515,7 +600,7 @@ impl super::BridgeService {
         let relative = match link {
             LinkId::ThirdPartyNotices => "THIRD_PARTY_NOTICES.md",
             LinkId::ModelNotice => "models/NOTICE.md",
-            LinkId::LicenseExceptions => "LICENSE-EXCEPTION",
+            LinkId::LicenseExceptions => "LICENSE-EXCEPTIONS",
             _ => unreachable!("url links returned above"),
         };
         let path = self.notice_path(relative);
@@ -608,23 +693,24 @@ mod tests {
     }
 
     fn service_in(work: &TempDir) -> Arc<BridgeService> {
-        Arc::new(
+        let service = Arc::new(
             BridgeService::new(
                 work.root.join("melomae.db"),
                 work.root.join("exe"),
                 work.root.join("cache"),
             )
             .expect("service opens"),
-        )
+        );
+        service.set_test_chunk_seconds(4.0);
+        service
     }
 
     fn seed_gpu(service: &BridgeService, available: bool) {
-        *service.gpu_cache.lock().expect("gpu cache") =
-            Some(crate::bridge::GpuCacheEntry {
-                model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-                runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
-                available,
-            });
+        *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
+            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
+            runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
+            available,
+        });
     }
 
     #[derive(Clone)]
@@ -632,6 +718,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
         chunks: usize,
         delay: Duration,
+        first_delay: Duration,
         fail: bool,
         panic: bool,
     }
@@ -644,6 +731,9 @@ mod tests {
             progress: &mut dyn FnMut(RestoreProgress),
             cancel: &AtomicBool,
         ) -> Result<RestoreOutcome, InferenceError> {
+            if self.first_delay > Duration::ZERO && self.calls.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(self.first_delay);
+            }
             for chunk in 0..self.chunks {
                 if cancel.load(Ordering::Relaxed) {
                     return Ok(RestoreOutcome::Cancelled);
@@ -688,6 +778,7 @@ mod tests {
                     calls: Arc::new(AtomicUsize::new(0)),
                     chunks,
                     delay,
+                    first_delay: Duration::ZERO,
                     fail: false,
                     panic: false,
                 },
@@ -846,7 +937,10 @@ mod tests {
         assert!(view.cpu_minutes > 0.0);
         assert_eq!(view.gpu_minutes, None);
         assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
-        assert!(!service.benchmark_running(), "slot must clear after the panic");
+        assert!(
+            !service.benchmark_running(),
+            "slot must clear after the panic"
+        );
     }
 
     #[test]
@@ -861,22 +955,224 @@ mod tests {
         fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
         let cuda_runtime = lib_dir.join(crate::bridge::runtime_library_name());
         fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
-        *service.gpu_cache.lock().expect("gpu cache") =
-            Some(crate::bridge::GpuCacheEntry {
-                model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
-                runtime: crate::bridge::file_fingerprint(&cuda_runtime),
-                available: true,
-            });
+        *service.gpu_cache.lock().expect("gpu cache") = Some(crate::bridge::GpuCacheEntry {
+            model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
+            runtime: crate::bridge::file_fingerprint(&cuda_runtime),
+            available: true,
+        });
         let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));
         let (_, sink) = stage_sink();
         let view = service
             .run_benchmark_with_opener(sink, opener.clone())
             .expect("benchmark succeeds on the cpu");
         assert_eq!(view.gpu_minutes, None, "no gpu try after a decline");
-        assert_eq!(
-            *opener.devices.lock().expect("devices"),
-            vec![Device::Cpu]
+        assert_eq!(*opener.devices.lock().expect("devices"), vec![Device::Cpu]);
+    }
+
+    #[test]
+    fn benchmark_starters_released_together_leave_exactly_one_winner() {
+        let work = TempDir::new("bench-barrier");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        let input_dir = work.root.join("in");
+        fs::create_dir_all(&input_dir).expect("input dir");
+        let input_file = input_dir.join("song.wav");
+        fs::write(&input_file, b"fake").expect("input file");
+        let output_dir = work.root.join("out");
+        fs::create_dir_all(&output_dir).expect("output dir");
+        let patch =
+            serde_json::json!({ "output_folder": output_dir.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+        let path_text = input_file.to_string_lossy().into_owned();
+        service
+            .store_retry(|store| {
+                store.upsert_triage_item(&melomae_core::store::TriageItem {
+                    path: path_text.clone(),
+                    size_bytes: 4,
+                    modified_at: 0,
+                    analysis_version: 1,
+                    container: None,
+                    codec: None,
+                    bitrate_kbps: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    duration_seconds: None,
+                    spectral_cutoff_hz: None,
+                    verdict: melomae_core::store::Verdict::Restore,
+                    reason: None,
+                    scanned_at: 0,
+                })
+            })
+            .expect("row seeds");
+        let item = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: path_text,
+            restore_enabled: false,
+        };
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let bench_service = service.clone();
+        let bench_barrier = barrier.clone();
+        let bench_thread = std::thread::spawn(move || {
+            let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(20)));
+            let (_, sink) = stage_sink();
+            bench_barrier.wait();
+            bench_service.run_benchmark_with_opener(sink, opener)
+        });
+        let batch_service = service.clone();
+        let batch_barrier = barrier.clone();
+        let batch_thread = std::thread::spawn(move || {
+            let opener = Arc::new(FakeOpener::new(1, Duration::ZERO));
+            batch_barrier.wait();
+            batch_service.start_batch_with_opener(
+                vec![item],
+                opener,
+                Arc::new(CollectSink::default()),
+            )
+        });
+        let bench_result = bench_thread.join().expect("benchmark thread");
+        let batch_result = batch_thread.join().expect("batch thread");
+        assert_ne!(
+            bench_result.is_ok(),
+            batch_result.is_ok(),
+            "exactly one starter wins: bench={bench_result:?} batch={batch_result:?}"
         );
+        if let Err(error) = &bench_result {
+            assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        }
+        if let Err(error) = &batch_result {
+            assert_eq!(error.code, ErrorCode::BenchmarkRunning);
+        }
+    }
+
+    #[test]
+    fn cpu_failure_still_runs_the_gpu_stage() {
+        let work = TempDir::new("bench-cpu-fail-gpu");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let mut opener = FakeOpener::new(1, Duration::from_millis(50));
+        opener.fail_cpu = true;
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, Arc::new(opener))
+            .expect("the gpu figure survives a cpu failure");
+        assert_eq!(view.cpu_failed.as_deref(), Some(CPU_FAILED_MESSAGE));
+        assert_eq!(view.cpu_minutes, 0.0);
+        assert!(view.gpu_minutes.is_some(), "the gpu stage ran");
+    }
+
+    #[test]
+    fn the_first_restore_cost_stays_out_of_the_estimate() {
+        let work = TempDir::new("bench-warmup");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        let mut opener = FakeOpener::new(1, Duration::from_millis(50));
+        opener.backend.first_delay = Duration::from_millis(450);
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, Arc::new(opener))
+            .expect("benchmark succeeds");
+        let steady = estimate_four_minute_minutes(0.05, 4.0, 1.0, 1.0);
+        let contaminated = estimate_four_minute_minutes(0.50, 4.0, 1.0, 1.0);
+        assert!(view.cpu_minutes > 0.0, "cpu minutes: {}", view.cpu_minutes);
+        assert!(
+            view.cpu_minutes < contaminated * 0.5,
+            "the warmup cost must not scale: cpu={} steady={steady} contaminated={contaminated}",
+            view.cpu_minutes
+        );
+        assert!(
+            view.cpu_minutes > steady * 0.5,
+            "the steady cost counts: cpu={} steady={steady}",
+            view.cpu_minutes
+        );
+    }
+
+    #[test]
+    fn concurrent_step_completions_both_land() {
+        for round in 0..25 {
+            let work = TempDir::new(&format!("steps-race-{round}"));
+            let service = service_in(&work);
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let first = service.clone();
+            let first_barrier = barrier.clone();
+            let first_thread = std::thread::spawn(move || {
+                first_barrier.wait();
+                first.complete_setup_step(SetupStep::Caveat)
+            });
+            let second = service.clone();
+            let second_barrier = barrier.clone();
+            let second_thread = std::thread::spawn(move || {
+                second_barrier.wait();
+                second.complete_setup_step(SetupStep::Benchmark)
+            });
+            first_thread
+                .join()
+                .expect("first thread")
+                .expect("first completes");
+            second_thread
+                .join()
+                .expect("second thread")
+                .expect("second completes");
+            let view = service.get_setup().expect("setup reads");
+            assert!(
+                view.completed_steps.contains(&SetupStep::Caveat)
+                    && view.completed_steps.contains(&SetupStep::Benchmark),
+                "round {round} lost a step: {:?}",
+                view.completed_steps
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_stored_step_words_survive_a_completion() {
+        let work = TempDir::new("steps-unknown");
+        let service = service_in(&work);
+        service
+            .store_retry(|store| {
+                store.set_setting(SETTING_SETUP_STEPS, "benchmark,banana,caveat,caveat")
+            })
+            .expect("seed stored steps");
+        let view = service.get_setup().expect("setup reads");
+        assert_eq!(
+            view.completed_steps,
+            vec![SetupStep::Caveat, SetupStep::Benchmark]
+        );
+        service
+            .complete_setup_step(SetupStep::OutputFolder)
+            .expect("completion stores");
+        let stored = service
+            .store_retry(|store| store.setting(SETTING_SETUP_STEPS))
+            .expect("stored text reads")
+            .expect("stored text exists");
+        assert!(
+            stored.split(',').any(|word| word == "banana"),
+            "the unknown word stays: {stored}"
+        );
+        let view = service.get_setup().expect("setup reads");
+        assert_eq!(
+            view.completed_steps,
+            vec![
+                SetupStep::Caveat,
+                SetupStep::OutputFolder,
+                SetupStep::Benchmark
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_during_the_prerequisite_checks_stops_the_benchmark() {
+        let work = TempDir::new("bench-prereq-cancel");
+        let service = service_in(&work);
+        let cancelling = service.clone();
+        service.set_test_prereq_hook(Arc::new(move || {
+            let _ = cancelling.cancel_benchmark();
+        }));
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark(sink)
+            .expect_err("a cancel in the checks stops the run");
+        assert_eq!(error.code, ErrorCode::Cancelled);
     }
 
     #[test]
@@ -1004,7 +1300,12 @@ mod tests {
         let error = service
             .run_benchmark(sink.clone())
             .expect_err("changed model must fail");
-        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert_eq!(error.code, ErrorCode::ModelHashMismatch);
+        assert!(
+            error.message.contains("pinned version"),
+            "message: {}",
+            error.message
+        );
         assert!(error.detail.contains("hash"), "detail: {}", error.detail);
 
         let key = fs::metadata(&model)
@@ -1082,12 +1383,12 @@ mod tests {
         fs::write(notices.join("THIRD_PARTY_NOTICES.md"), b"notices").expect("write notices");
         fs::write(notices.join("models").join("NOTICE.md"), b"model notice")
             .expect("write model notice");
-        fs::write(notices.join("LICENSE-EXCEPTION"), b"exception").expect("write exception");
+        fs::write(notices.join("LICENSE-EXCEPTIONS"), b"exception").expect("write exception");
         service.set_notice_root_for_test(notices.clone());
         for (id, rel) in [
             (LinkId::ThirdPartyNotices, "THIRD_PARTY_NOTICES.md"),
             (LinkId::ModelNotice, "models/NOTICE.md"),
-            (LinkId::LicenseExceptions, "LICENSE-EXCEPTION"),
+            (LinkId::LicenseExceptions, "LICENSE-EXCEPTIONS"),
         ] {
             service.open_link(id).expect("notice file opens");
             assert_eq!(
@@ -1095,7 +1396,7 @@ mod tests {
                 Some(&notices.join(rel))
             );
         }
-        fs::remove_file(notices.join("LICENSE-EXCEPTION")).expect("remove exception");
+        fs::remove_file(notices.join("LICENSE-EXCEPTIONS")).expect("remove exception");
         let error = service
             .open_link(LinkId::LicenseExceptions)
             .expect_err("missing notice file is link_unavailable");

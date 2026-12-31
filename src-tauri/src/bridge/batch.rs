@@ -9,7 +9,7 @@ use melomae_core::pipeline::{
     plan_batch, retry_failed_job, run_batch, run_pending_jobs, validate_roots, BatchHandle,
     BatchReport, JobResult, PipelineConfig, PipelineEvent, PipelineItem, Stage,
 };
-use melomae_core::store::{JobState, Store};
+use melomae_core::store::{JobState, Store, Verdict};
 
 use super::hub::EventHub;
 use super::types::{
@@ -19,9 +19,13 @@ use super::types::{
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
-    ClaimKind,
-    EventSink, RunningBatch,
+    ClaimKind, EventSink, RunningBatch,
 };
+
+/// The most batch items one start or preview accepts. A real music
+/// library stays far below it. The cap stops a bad page request from
+/// forcing unbounded work on the blocking thread.
+pub(crate) const MAX_BATCH_ITEMS: usize = 100_000;
 
 /// An empty selection starts no batch and previews nothing.
 fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
@@ -29,6 +33,15 @@ fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
         return Err(CommandError::new(
             ErrorCode::InvalidPath,
             "at least one file is needed",
+        ));
+    }
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            format!(
+                "the batch holds {} files, at most {MAX_BATCH_ITEMS} are allowed",
+                items.len()
+            ),
         ));
     }
     Ok(())
@@ -108,36 +121,47 @@ pub fn batch_report_view(report: BatchReport) -> BatchReportView {
 impl BridgeService {
     /// Prepare batch items. The page sends paths and the restore choice.
     /// The verdict comes from the stored triage row for that exact path
-    /// text. A missing file still becomes a pipeline item with one
-    /// per-file error in the second return value, so the pipeline fails
-    /// that job at decode and the batch continues. Malformed path text
-    /// (empty or NUL) fails the whole call.
+    /// text. An item with no triage row fails the whole call: a batch
+    /// holds only files a scan recorded. A missing file with a row
+    /// still becomes a pipeline item with one per-file error in the
+    /// second return value, so the pipeline fails that job at decode
+    /// and the batch continues. Malformed path text (empty, NUL, or a
+    /// namespace prefix) fails the whole call.
     pub fn prepare_batch_items(
         &self,
         items: &[BatchItemInput],
     ) -> Result<(Vec<PipelineItem>, Vec<CommandError>), CommandError> {
         let mut prepared = Vec::with_capacity(items.len());
         let mut errors = Vec::new();
+        // One triage query for the whole batch. A lock per item would
+        // hold the other commands up behind the item loop.
+        let verdicts: std::collections::HashMap<String, Verdict> = self.store_retry(|store| {
+            Ok(store
+                .triage_items()?
+                .into_iter()
+                .map(|row| (row.path, row.verdict))
+                .collect())
+        })?;
         for item in items {
             let input_root = parse_bridge_path(&item.input_root)?;
             let input_path = parse_bridge_path(&item.input_path)?;
+            let verdict = verdicts.get(&item.input_path).copied();
+            let Some(verdict) = verdict else {
+                return Err(CommandError::new(
+                    ErrorCode::NotScanned,
+                    format!("no triage row for path: {}", item.input_path),
+                ));
+            };
             if !input_path.is_file() {
                 errors.push(CommandError::new(
                     ErrorCode::InvalidPath,
                     format!("input file does not exist: {}", item.input_path),
                 ));
             }
-            let verdict = {
-                let store = self.lock_store();
-                store
-                    .triage_item(&item.input_path)
-                    .map_err(CommandError::from_store)?
-                    .map(|row| row.verdict)
-            };
             prepared.push(PipelineItem {
                 input_root,
                 input_path,
-                verdict,
+                verdict: Some(verdict),
                 restore_enabled: item.restore_enabled,
             });
         }
@@ -172,7 +196,7 @@ impl BridgeService {
             output_root,
             format,
             device,
-            chunk_seconds: None,
+            chunk_seconds: self.chunk_seconds_override(),
         })
     }
 
@@ -309,26 +333,41 @@ impl BridgeService {
         if !resume && retry.is_none() {
             require_batch_items(&items)?;
         }
+        let attempt_id = self.mint_attempt();
+        self.claim_run(attempt_id, ClaimKind::Batch)?;
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
+                let holder = running.attempt_id;
+                drop(slot);
+                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
-                    format!("batch attempt {} is running", running.attempt_id),
+                    format!("batch attempt {holder} is running"),
                 ));
             }
         }
         let require_output = !resume && retry.is_none();
-        let config = self.pipeline_config(require_output)?;
+        let config = match self.pipeline_config(require_output) {
+            Ok(config) => config,
+            Err(error) => {
+                self.release_run(attempt_id);
+                return Err(error);
+            }
+        };
         let kind = if resume {
             BatchKind::Resume
         } else if let Some(old_id) = retry {
             BatchKind::Retry(old_id)
         } else {
-            BatchKind::Start(self.prepare_batch_items(&items)?.0)
+            match self.prepare_batch_items(&items) {
+                Ok((prepared, _missing)) => BatchKind::Start(prepared),
+                Err(error) => {
+                    self.release_run(attempt_id);
+                    return Err(error);
+                }
+            }
         };
-        let attempt_id = self.mint_attempt();
-        self.claim_run(attempt_id, ClaimKind::Batch)?;
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
