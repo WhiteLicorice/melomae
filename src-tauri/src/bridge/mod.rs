@@ -104,9 +104,23 @@ fn map_reason(reason: melomae_core::output_folder::OutputFolderReason) -> Output
     }
 }
 
-#[cfg(test)]
-fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
-    map_reason(melomae_core::output_folder::write_error_reason(error, path))
+fn core_reason(reason: OutputFolderReason) -> melomae_core::output_folder::OutputFolderReason {
+    match reason {
+        OutputFolderReason::Missing => melomae_core::output_folder::OutputFolderReason::Missing,
+        OutputFolderReason::NotAFolder => {
+            melomae_core::output_folder::OutputFolderReason::NotAFolder
+        }
+        OutputFolderReason::NoWriteAccess => {
+            melomae_core::output_folder::OutputFolderReason::NoWriteAccess
+        }
+        OutputFolderReason::DriveMissing => {
+            melomae_core::output_folder::OutputFolderReason::DriveMissing
+        }
+        OutputFolderReason::DiskFull => melomae_core::output_folder::OutputFolderReason::DiskFull,
+        OutputFolderReason::CleanupFailed => {
+            melomae_core::output_folder::OutputFolderReason::CleanupFailed
+        }
+    }
 }
 
 fn folder_check_message(
@@ -116,49 +130,31 @@ fn folder_check_message(
     waiting: bool,
 ) -> String {
     let folder = path.display();
-    match reason {
-        None => format!("Melomae can write in {folder}."),
+    let sentence = match reason {
+        None => return format!("Melomae can write in {folder}."),
         Some(OutputFolderReason::Missing) => {
-            if waiting {
-                format!(
-                    "The output folder {folder} does not exist. Create the folder, then try again."
-                )
-            } else {
-                format!("The output folder {folder} does not exist. Create the folder, or pick an existing folder.")
-            }
+            format!("The output folder {folder} does not exist.")
         }
         Some(OutputFolderReason::NotAFolder) => {
-            if waiting {
-                format!("The output folder {folder} is a file, not a folder. Remove the file and create the folder, then try again.")
-            } else {
-                format!("The output folder {folder} is a file, not a folder. Pick a folder.")
-            }
+            format!("The output folder {folder} is a file, not a folder.")
         }
         Some(OutputFolderReason::NoWriteAccess) => {
-            if waiting {
-                format!("Melomae cannot write in the output folder {folder}. Fix the folder permissions, then try again.")
-            } else {
-                format!("Melomae cannot write in the output folder {folder}. Pick a folder Melomae can write to, or fix the folder permissions.")
-            }
+            format!("Melomae cannot write in the output folder {folder}.")
         }
         Some(OutputFolderReason::DriveMissing) => {
-            if waiting {
-                format!("The drive for the output folder {folder} is not there. Connect the drive, then try again.")
-            } else {
-                format!("The drive for the output folder {folder} is not there. Connect the drive, or pick a folder on a drive that exists.")
-            }
+            format!("The drive for the output folder {folder} is not there.")
         }
         Some(OutputFolderReason::DiskFull) => {
-            if waiting {
-                format!("The disk that holds the output folder {folder} is full. Free space on the disk, then try again.")
-            } else {
-                format!("The disk that holds the output folder {folder} is full. Free space on the disk, or pick a folder on another disk.")
-            }
+            format!("The disk that holds the output folder {folder} is full.")
         }
         Some(OutputFolderReason::CleanupFailed) => {
-            format!("Melomae could not remove its test file {probe_name} from the output folder {folder}. Remove that file by hand, then try again.")
+            format!("Melomae could not remove its test file {probe_name} from the output folder {folder}.")
         }
-    }
+    };
+    format!(
+        "{sentence} {}",
+        melomae_core::output_folder::folder_check_action(reason.map(core_reason), waiting)
+    )
 }
 
 fn folder_view(
@@ -519,7 +515,7 @@ pub struct BridgeService {
     #[cfg(test)]
     test_nvidia_gpu: Mutex<Option<bool>>,
     #[cfg(test)]
-    folder_check_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    folder_check_seam: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -784,14 +780,14 @@ impl BridgeService {
     /// hook, when a test sets one, runs before the probe.
     fn folder_check(&self, path: &Path, waiting: bool) -> (OutputFolderView, String) {
         #[cfg(test)]
-        self.folder_check_hook();
+        self.folder_check_hook(path);
         check_folder_with_system(path, waiting)
     }
 
     /// Install the output folder check seam for tests. The hook
     /// runs at the start of every folder check of this service.
     #[cfg(test)]
-    pub fn set_folder_check_seam(&self, seam: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn set_folder_check_seam(&self, seam: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
         *self
             .folder_check_seam
             .lock()
@@ -799,14 +795,14 @@ impl BridgeService {
     }
 
     #[cfg(test)]
-    fn folder_check_hook(&self) {
+    fn folder_check_hook(&self, path: &Path) {
         let seam = self
             .folder_check_seam
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(seam) = seam {
-            seam();
+            seam(path);
         }
     }
 
@@ -1580,27 +1576,6 @@ mod tests {
     }
 
     #[test]
-    fn output_folder_write_errors_map_to_typed_reasons() {
-        let work = TempWorkspace::new("folder-write-kinds");
-        let folder = work.dir("out");
-        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "full");
-        assert_eq!(
-            write_error_reason(&full, &folder),
-            OutputFolderReason::DiskFull
-        );
-        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-        assert_eq!(
-            write_error_reason(&denied, &folder),
-            OutputFolderReason::NoWriteAccess
-        );
-        let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
-        assert_eq!(
-            write_error_reason(&gone, &folder.join("missing")),
-            OutputFolderReason::Missing
-        );
-    }
-
-    #[test]
     fn output_folder_validate_service_returns_typed_answers() {
         let work = TempWorkspace::new("folder-validate-service");
         let service = service_in(&work);
@@ -2023,7 +1998,7 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let seam_entered = entered.clone();
         let seam_release = release.clone();
-        service.set_folder_check_seam(Some(Arc::new(move || {
+        service.set_folder_check_seam(Some(Arc::new(move |_path: &Path| {
             seam_entered.fetch_add(1, Ordering::SeqCst);
             while !seam_release.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1));
@@ -2092,6 +2067,242 @@ mod tests {
             refused, 1,
             "the other press gets the running answer: {results:?}"
         );
+    }
+
+    #[test]
+    fn resume_checks_a_new_waiting_root_that_appears_during_the_folder_check() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("folder-check-new-root");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first_song = input_dir.join("song.wav");
+        let first_job = insert_queued_job(&service, &input_dir, &first_song, &output_dir, false);
+
+        let second_root = work.dir("second-output");
+        let second_song = input_dir.join("second.wav");
+        fs::copy(fixture_wav(), &second_song).expect("copy second fixture");
+
+        let checked = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+        let checked_in = checked.clone();
+        let inserted = Arc::new(AtomicBool::new(false));
+        let inserted_in = inserted.clone();
+        let service_weak = Arc::downgrade(&service);
+        let second_root_in = second_root.clone();
+        let second_song_in = second_song.clone();
+        let input_dir_in = input_dir.clone();
+        service.set_folder_check_seam(Some(Arc::new(move |path: &Path| {
+            checked_in
+                .lock()
+                .expect("checked lock")
+                .push(path.to_path_buf());
+            if !inserted_in.swap(true, Ordering::SeqCst) {
+                let service = service_weak.upgrade().expect("service alive");
+                insert_queued_job(
+                    &service,
+                    &input_dir_in,
+                    &second_song_in,
+                    &second_root_in,
+                    false,
+                );
+            }
+        })));
+
+        let sink = Arc::new(CollectSink::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = service.clone();
+        let sink_worker = sink.clone();
+        let handle = std::thread::spawn(move || {
+            let result = worker.resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                sink_worker,
+            );
+            let _ = tx.send(result.map(|ack| ack.attempt_id).map_err(|error| error.code));
+        });
+        let started = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the resume start returns and the loop ends")
+            .expect("resume starts");
+        assert!(started >= 1);
+        let _ = handle.join();
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+
+        let checked_paths = checked.lock().expect("checked lock").clone();
+        assert!(
+            checked_paths.iter().any(|path| path == &output_dir),
+            "the first root is checked: {checked_paths:?}"
+        );
+        assert!(
+            checked_paths.iter().any(|path| path == &second_root),
+            "the new waiting root is checked: {checked_paths:?}"
+        );
+        assert!(
+            checked_paths
+                .iter()
+                .filter(|path| *path == &output_dir)
+                .count()
+                >= 2,
+            "both roots are checked again after the set changes: {checked_paths:?}"
+        );
+        let finished_events = sink
+            .events()
+            .iter()
+            .filter(|event| matches!(&event.payload, BridgeEventPayload::BatchFinished { .. }))
+            .count();
+        assert_eq!(finished_events, 1, "exactly one batch runs");
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(
+            report.outcomes.len(),
+            2,
+            "both queued jobs run in one batch"
+        );
+        let job_ids: Vec<i64> = report.outcomes.iter().map(|one| one.job_id).collect();
+        assert!(
+            job_ids.contains(&first_job),
+            "the first job is in the batch: {job_ids:?}"
+        );
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+        assert_eq!(report.outcomes[1].result, JobResultView::Restored);
+        assert!(output_dir.join("song.flac").is_file());
+        assert!(second_root.join("second.flac").is_file());
+    }
+
+    #[test]
+    fn fresh_start_keeps_the_checked_folder_when_the_setting_changes_during_the_check() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("folder-check-setting-change");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let other_dir = work.dir("other-output");
+        let input_path = input_dir.join("song.wav");
+        let mut item = batch_item(&service, &input_dir, &input_path);
+        item.restore_enabled = false;
+
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_in = changed.clone();
+        let service_weak = Arc::downgrade(&service);
+        let other_text = other_dir.to_string_lossy().into_owned();
+        service.set_folder_check_seam(Some(Arc::new(move |_path: &Path| {
+            if !changed_in.swap(true, Ordering::SeqCst) {
+                let service = service_weak.upgrade().expect("service alive");
+                let patch = serde_json::json!({ "output_folder": other_text });
+                service
+                    .set_settings(patch.as_object().expect("object"))
+                    .expect("the folder picked during the check saves");
+            }
+        })));
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![item],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                sink.clone(),
+            )
+            .expect("the batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+        assert_eq!(
+            service.get_settings().expect("settings read").output_folder,
+            Some(other_dir.to_string_lossy().into_owned()),
+            "the setting change stands"
+        );
+        assert!(
+            output_dir.join("song.flac").is_file(),
+            "the output goes into the folder that was checked"
+        );
+        assert_eq!(
+            fs::read_dir(&other_dir).expect("read other folder").count(),
+            0,
+            "the folder picked during the check gets no output"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_ends_during_the_folder_check_lets_the_next_batch_start() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("folder-check-batch-ends");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first_song = input_dir.join("song.wav");
+        let second_song = input_dir.join("second.wav");
+        fs::copy(fixture_wav(), &second_song).expect("copy second fixture");
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let first_sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&service, &input_dir, &first_song)],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                first_sink.clone(),
+            )
+            .expect("the first batch starts");
+        wait_for("the first batch held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+
+        let first_sink_seam = first_sink.clone();
+        let release_seam = release.clone();
+        let service_weak = Arc::downgrade(&service);
+        let seam_entered = Arc::new(AtomicBool::new(false));
+        let seam_entered_in = seam_entered.clone();
+        service.set_folder_check_seam(Some(Arc::new(move |_path: &Path| {
+            if !seam_entered_in.swap(true, Ordering::SeqCst) {
+                release_seam.store(true, Ordering::Relaxed);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while finished_batch(&first_sink_seam).is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the running batch ends during the folder check"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let service = service_weak.upgrade().expect("service alive");
+                let slot_free = service.batch_slot.lock().expect("batch slot").is_none();
+                assert!(
+                    slot_free,
+                    "the ended batch clears its slot during the check"
+                );
+            }
+        })));
+
+        let second_sink = Arc::new(CollectSink::default());
+        let ack = service
+            .start_batch_with_opener(
+                vec![batch_item(&service, &input_dir, &second_song)],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                second_sink.clone(),
+            )
+            .expect("the next batch starts after the running one ends during its check");
+        assert!(ack.attempt_id >= 1);
+        wait_for("the second batch finished event", || {
+            finished_batch(&second_sink).is_some()
+        });
+        assert_eq!(
+            finished_batch(&first_sink).expect("first report").outcomes[0].result,
+            JobResultView::Restored
+        );
+        assert_eq!(
+            finished_batch(&second_sink)
+                .expect("second report")
+                .outcomes[0]
+                .result,
+            JobResultView::Restored
+        );
+        let claimed = service.claim_run(9800, ClaimKind::Batch);
+        assert!(
+            claimed.is_ok(),
+            "no run claim stays after the second batch: {claimed:?}"
+        );
+        service.release_run(9800);
     }
 
     #[test]
@@ -3403,7 +3614,7 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let seam_dropped = dropped.clone();
         let db_path = work.db_path();
-        service.set_folder_check_seam(Some(Arc::new(move || {
+        service.set_folder_check_seam(Some(Arc::new(move |_path: &Path| {
             if !seam_dropped.swap(true, Ordering::Relaxed) {
                 let connection = rusqlite::Connection::open(&db_path).expect("second connection");
                 connection
