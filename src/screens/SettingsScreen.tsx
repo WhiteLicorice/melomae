@@ -118,6 +118,7 @@ export function SettingsForm({
     value: SettingsView;
   } | null>(null);
   const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
+  const [folderError, setFolderError] = useState<CommandError | null>(null);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -132,13 +133,24 @@ export function SettingsForm({
   const folderDirty = folderDraft.trim() !== savedFolder;
   const isSaving = saveStatus.kind === "saving";
 
+  const clearSubmittedDraftIfUnchanged = (submitted: string) => {
+    setFolderEdit((prev) =>
+      prev !== null && prev.draft.trim() === submitted ? null : prev,
+    );
+  };
+
   const applyPatch = async (patch: SettingsPatch): Promise<void> => {
+    const isFolderPatch = "outputFolder" in patch;
+    const submittedFolder = isFolderPatch ? (patch.outputFolder ?? "") : null;
+    if (isFolderPatch) {
+      setFolderError(null);
+    }
     setSaveStatus({ kind: "saving" });
     try {
       const updated = await onSave(patch);
       setLocalOverride({ base: settings, value: updated });
-      if ("outputFolder" in patch) {
-        setFolderEdit(null);
+      if (submittedFolder !== null) {
+        clearSubmittedDraftIfUnchanged(submittedFolder);
       }
       setSaveStatus({ kind: "saved" });
     } catch (caught: unknown) {
@@ -149,10 +161,14 @@ export function SettingsForm({
             message: "Melomae could not save your settings. Try again.",
             detail: String(caught),
           };
-      if ("outputFolder" in patch) {
-        setFolderEdit(null);
+      if (submittedFolder !== null) {
+        clearSubmittedDraftIfUnchanged(submittedFolder);
+        setFolderError(error);
+        setSaveStatus({ kind: "idle" });
+        folderInputRef.current?.focus();
+      } else {
+        setSaveStatus({ kind: "failed", error });
       }
-      setSaveStatus({ kind: "failed", error });
     }
   };
 
@@ -168,6 +184,7 @@ export function SettingsForm({
     if (event.key === "Escape") {
       event.preventDefault();
       setFolderEdit(null);
+      setFolderError(null);
     }
   };
 
@@ -214,45 +231,65 @@ export function SettingsForm({
           Output
         </h2>
         <div className="settings-rows">
-          <form className="setting-row" onSubmit={handleFolderSubmit}>
-            <div className="setting-label label-with-tip">
-              <label htmlFor="setting-output-folder" className="field-label">
-                Default output folder
-              </label>
-              <HelpTip
-                id="tip-output-folder"
-                label="Default output folder"
-                text="Mirrors the input folder tree. Input files stay unchanged."
-              />
-            </div>
-            <div className="setting-control setting-folder-control">
-              <span
-                className="setting-input-wrap"
-                onClick={() => folderInputRef.current?.focus()}
-              >
-                <input
-                  ref={folderInputRef}
-                  id="setting-output-folder"
-                  type="text"
-                  className="field-input setting-folder-input mono"
-                  aria-describedby="tip-output-folder"
-                  value={folderDraft}
-                  placeholder="Not set"
-                  onChange={(event) =>
-                    setFolderEdit({ draft: event.target.value })
-                  }
-                  onKeyDown={handleFolderKeyDown}
+          <div className="setting-row-block">
+            <form className="setting-row" onSubmit={handleFolderSubmit}>
+              <div className="setting-label label-with-tip">
+                <label htmlFor="setting-output-folder" className="field-label">
+                  Default output folder
+                </label>
+                <HelpTip
+                  id="tip-output-folder"
+                  label="Default output folder"
+                  text="Mirrors the input folder tree. Input files stay unchanged."
                 />
-              </span>
-              <button
-                type="submit"
-                className="btn"
-                disabled={!folderDirty || isSaving}
-              >
-                Save folder
-              </button>
-            </div>
-          </form>
+              </div>
+              <div className="setting-control setting-folder-control">
+                <span
+                  className="setting-input-wrap"
+                  onClick={() => folderInputRef.current?.focus()}
+                >
+                  <input
+                    ref={folderInputRef}
+                    id="setting-output-folder"
+                    type="text"
+                    className="field-input setting-folder-input mono"
+                    aria-invalid={folderError !== null ? "true" : undefined}
+                    aria-describedby={
+                      folderError !== null
+                        ? "tip-output-folder error-output-folder"
+                        : "tip-output-folder"
+                    }
+                    value={folderDraft}
+                    placeholder="Not set"
+                    onChange={(event) => {
+                      setFolderEdit({ draft: event.target.value });
+                      setFolderError(null);
+                    }}
+                    onKeyDown={handleFolderKeyDown}
+                  />
+                </span>
+                <button
+                  type="submit"
+                  className="btn"
+                  disabled={!folderDirty}
+                  aria-disabled={isSaving ? "true" : undefined}
+                >
+                  Save folder
+                </button>
+              </div>
+            </form>
+            {folderError !== null ? (
+              <div id="error-output-folder" className="setting-field-error">
+                <p className="field-error-text" role="alert">
+                  {folderError.message}
+                </p>
+                <details className="disclosure">
+                  <summary className="disclosure-summary">Details</summary>
+                  <pre className="detail-pre mono">{folderError.detail}</pre>
+                </details>
+              </div>
+            ) : null}
+          </div>
 
           <div className="setting-row">
             <span id="label-output-format" className="setting-label field-label">
@@ -268,7 +305,7 @@ export function SettingsForm({
                 ariaDescribedBy="meta-output-format"
                 options={FORMAT_OPTIONS}
                 value={current.outputFormat}
-                disabled={isSaving}
+                busy={isSaving}
                 onChange={(next) => void applyPatch({ outputFormat: next })}
               />
             </div>
@@ -300,10 +337,12 @@ export function SettingsForm({
                 className="switch-input"
                 aria-describedby="tip-restore-default"
                 checked={current.restoreDefault}
-                disabled={isSaving}
-                onChange={(event) =>
-                  void applyPatch({ restoreDefault: event.target.checked })
-                }
+                aria-disabled={isSaving ? "true" : undefined}
+                onChange={(event) => {
+                  if (!isSaving) {
+                    void applyPatch({ restoreDefault: event.target.checked });
+                  }
+                }}
               />
             </div>
           </div>
@@ -322,7 +361,7 @@ export function SettingsForm({
                 ariaLabelledBy="label-device"
                 options={deviceOptions}
                 value={current.device}
-                disabled={isSaving}
+                busy={isSaving}
                 onChange={(next) => void applyPatch({ device: next })}
               />
             </div>
@@ -400,10 +439,12 @@ export function SettingsForm({
                 role="switch"
                 className="switch-input"
                 checked={current.volumeMatching}
-                disabled={isSaving}
-                onChange={(event) =>
-                  void applyPatch({ volumeMatching: event.target.checked })
-                }
+                aria-disabled={isSaving ? "true" : undefined}
+                onChange={(event) => {
+                  if (!isSaving) {
+                    void applyPatch({ volumeMatching: event.target.checked });
+                  }
+                }}
               />
             </div>
           </div>

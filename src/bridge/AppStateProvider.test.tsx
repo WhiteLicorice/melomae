@@ -439,10 +439,98 @@ describe("AppStateProvider", () => {
     });
 
     // First (older) read resolves later with 0 jobs and must be ignored.
-    act(() => {
+    await act(async () => {
       resolvers[0]([]);
+      await Promise.resolve();
     });
     expect(screen.getByTestId("jobs")).toHaveTextContent("2");
+  });
+
+  it("keeps a new batch run alive when a stale pending attach resolves null or rejects (F9)", async () => {
+    let resolveAttach!: (value: number | null) => void;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        });
+      }
+      if (command === "attach_batch") {
+        return new Promise<number | null>((resolve) => {
+          resolveAttach = resolve;
+        });
+      }
+      if (command === "start_batch") {
+        return Promise.resolve({ attemptId: 2 });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("attach_batch", expect.anything(), undefined);
+      expect(createdChannels).toHaveLength(1);
+    });
+    const staleAttachChannel = createdChannels[0];
+
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => {
+      expect(createdChannels).toHaveLength(2);
+    });
+    const newBatchChannel = createdChannels[1];
+
+    // Stale attach resolves null after the new batch was already accepted.
+    await act(async () => {
+      resolveAttach(null);
+      await Promise.resolve();
+    });
+
+    // Old channel events must be ignored; new channel events must still land.
+    act(() => {
+      staleAttachChannel.onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 99,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: { jobId: 1, stage: "restoring", chunk: 9, chunks: 10, channel: 0 },
+        },
+      });
+      newBatchChannel.onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 2,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: { jobId: 1, stage: "restoring", chunk: 1, chunks: 2, channel: 0 },
+        },
+      });
+      newBatchChannel.onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 2,
+        seq: 2,
+        stage: "finished",
+        payload: { kind: "batchFinished", report: { outcomes: [], storeFailure: null } },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("latest-seq")).toHaveTextContent("1");
+      expect(screen.getByTestId("history-version")).toHaveTextContent("1");
+    });
   });
 
   it("refreshes jobs and bumps history version when a batch finishes", async () => {

@@ -143,7 +143,26 @@ async function stopProcessTree(child) {
       killer.on("error", () => res());
     });
   } else {
-    child.kill("SIGTERM");
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already exited.
+      }
+    }
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && child.exitCode === null) {
+      await sleep(50);
+    }
+    if (child.exitCode === null) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }
   }
 }
 
@@ -161,6 +180,7 @@ function spawnDriver(ports) {
   return spawn(TAURI_DRIVER, args, {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
 }
 
@@ -419,6 +439,100 @@ async function run() {
     await browser.setWindowSize(1100, 720);
     await sleep(120);
 
+    // Verify real WebView2 focus preservation across saving controls (F8).
+    const opusBtn = await browser.$(
+      "//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='Opus']",
+    );
+    await opusBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$$("//header//span[normalize-space(.)='Saved']")).length > 0,
+      { timeout: 10000, timeoutMsg: "Saved chip did not appear after selecting Opus" },
+    );
+    const activeAfterOpus = await browser.execute(() => ({
+      tag: document.activeElement?.tagName ?? null,
+      role: document.activeElement?.getAttribute("role") ?? null,
+      text: (document.activeElement?.textContent ?? "").trim(),
+      id: document.activeElement?.id ?? null,
+    }));
+    if (activeAfterOpus.role !== "radio" || activeAfterOpus.text !== "Opus") {
+      throw new Error(`Focus lost after saving Opus radio: ${JSON.stringify(activeAfterOpus)}`);
+    }
+
+    const volumeSwitch = await browser.$("#setting-volume-matching");
+    await volumeSwitch.click();
+    await browser.waitUntil(
+      async () => (await volumeSwitch.getAttribute("aria-checked")) === "false" || !(await volumeSwitch.isSelected()),
+      { timeout: 10000, timeoutMsg: "Volume switch did not toggle off" },
+    );
+    await browser.waitUntil(
+      async () => (await browser.$$("//header//span[normalize-space(.)='Saved']")).length > 0,
+      { timeout: 10000, timeoutMsg: "Saved chip did not appear after toggling switch" },
+    );
+    const activeAfterSwitch = await browser.execute(() => ({
+      id: document.activeElement?.id ?? null,
+      tag: document.activeElement?.tagName ?? null,
+    }));
+    if (activeAfterSwitch.id !== "setting-volume-matching") {
+      throw new Error(
+        `Focus lost after saving volume switch: ${JSON.stringify(activeAfterSwitch)}`,
+      );
+    }
+    measurements.settingsFocusPreserved = {
+      formatOpus: activeAfterOpus,
+      volumeSwitch: activeAfterSwitch,
+    };
+
+    // Restore original settings, waiting for each save to finish so the busy guard does not skip the second click.
+    await (
+      await browser.$(
+        "//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='FLAC']",
+      )
+    ).click();
+    await browser.waitUntil(
+      async () => (await volumeSwitch.getAttribute("aria-disabled")) === null,
+      { timeout: 10000, timeoutMsg: "First restore save did not finish" },
+    );
+    await volumeSwitch.click();
+    await browser.waitUntil(
+      async () => (await volumeSwitch.getAttribute("aria-disabled")) === null,
+      { timeout: 10000, timeoutMsg: "Second restore save did not finish" },
+    );
+
+    // Trigger inline folder validation error (F7) and capture light/dark pictures.
+    const settingsFolderInput = await browser.$("#setting-output-folder");
+    const savedFolderBeforeError = await settingsFolderInput.getValue();
+    await settingsFolderInput.setValue(join(E2E_DATA_DIR, "melomae.db"));
+    await (await browser.$("//button[normalize-space(.)='Save folder']")).click();
+    await browser.waitUntil(
+      async () => (await settingsFolderInput.getAttribute("aria-invalid")) === "true",
+      { timeout: 10000, timeoutMsg: "Folder input did not set aria-invalid='true' on failed save" },
+    );
+    const folderErrorCheck = await browser.execute(() => {
+      const input = document.getElementById("setting-output-folder");
+      const errNode = document.getElementById("error-output-folder");
+      return {
+        value: input?.value ?? null,
+        ariaInvalid: input?.getAttribute("aria-invalid") ?? null,
+        ariaDescribedBy: input?.getAttribute("aria-describedby") ?? null,
+        hasInlineError: Boolean(errNode),
+        focusedId: document.activeElement?.id ?? null,
+      };
+    });
+    if (
+      folderErrorCheck.value !== savedFolderBeforeError ||
+      folderErrorCheck.focusedId !== "setting-output-folder" ||
+      !folderErrorCheck.hasInlineError
+    ) {
+      throw new Error(`Inline folder error check failed: ${JSON.stringify(folderErrorCheck)}`);
+    }
+    measurements.settingsFolderErrorCheck = folderErrorCheck;
+    await measureAndCapture(browser, "settings-folder-error", "light", measurements);
+    await setColorScheme(browser, ports.driverPort, "dark");
+    await measureAndCapture(browser, "settings-folder-error", "dark", measurements);
+    await setColorScheme(browser, ports.driverPort, "light");
+    await browser.setWindowSize(1100, 720);
+    await sleep(120);
+
     // About (before CUDA acceptance -> no NVIDIA section)
     await (await browser.$("//button[normalize-space(.)='About']")).click();
     await browser.waitUntil(
@@ -544,12 +658,22 @@ async function run() {
     if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
+    const changedDirs = [];
+    for (const { dir, snap } of beforeSnaps) {
+      if (!mapsEqual(snap, snapshotDirectory(dir))) {
+        changedDirs.push(dir);
+      }
+    }
+    if (changedDirs.length > 0) {
+      console.error(`Real app data dir changed during E2E: ${changedDirs.join(", ")}`);
+      if (!process.exitCode) {
+        process.exitCode = 1;
+      }
+    }
   }
 
-  for (const { dir, snap } of beforeSnaps) {
-    if (!mapsEqual(snap, snapshotDirectory(dir))) {
-      throw new Error(`Real app data dir changed during E2E: ${dir}`);
-    }
+  if (process.exitCode === 1) {
+    throw new Error("Real app data dir changed during E2E");
   }
 
   console.log(`FR E2E passed. Measurements: ${REPORT_FILE}`);
