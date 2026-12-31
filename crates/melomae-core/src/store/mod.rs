@@ -360,6 +360,24 @@ pub struct HistoryRow {
     pub recorded_at: i64,
 }
 
+/// One history row with its row id. The id of the last row of a page is
+/// the cursor of the next page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub row: HistoryRow,
+}
+
+/// One newest-first page of history. `total` counts every row the filter
+/// matches, not only this page. `next_cursor` is the id of the last row
+/// of this page when a later page exists, and `None` at the oldest row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryPage {
+    pub entries: Vec<HistoryEntry>,
+    pub next_cursor: Option<i64>,
+    pub total: i64,
+}
+
 /// A failure from the store.
 #[derive(Debug)]
 pub enum StoreError {
@@ -446,6 +464,7 @@ impl Store {
     /// startup to requeue jobs that an earlier run left in flight.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let mut connection = Connection::open(path)?;
+        register_lower_function(&connection)?;
         let found = read_user_version(&connection)?;
         if found > SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema {
@@ -888,6 +907,90 @@ impl Store {
         }
         Ok(items)
     }
+
+    /// Reads one newest-first page of history. `limit` reads at least one
+    /// row at a time. `cursor` is the id of the last row of the page
+    /// before it, and the page holds the rows with smaller ids. A new row
+    /// between two pages has a larger id, so it never shifts a later
+    /// page. `name_filter` keeps the rows whose input path holds the
+    /// filter text, without regard to upper or lower case. The query
+    /// folds both texts with the Unicode lowercase of `ml_lower`, so
+    /// characters such as `Ä` match. The text is a plain substring, so
+    /// `%` and `_` match only themselves.
+    pub fn history_page(
+        &self,
+        limit: usize,
+        cursor: Option<i64>,
+        name_filter: Option<&str>,
+    ) -> Result<HistoryPage, StoreError> {
+        let limit = limit.max(1);
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let mut statement = self.connection.prepare(
+            "SELECT id, input_path, input_sha256, output_path, verdict, settings,
+                    provenance, result, recorded_at
+             FROM history
+             WHERE (?1 IS NULL OR id < ?1)
+               AND (?2 IS NULL OR instr(ml_lower(input_path), ml_lower(?2)) > 0)
+             ORDER BY id DESC
+             LIMIT ?3",
+        )?;
+        let mut rows = statement.query(params![cursor, name_filter, fetch])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push(history_entry_from_row(row)?);
+        }
+        drop(rows);
+        drop(statement);
+        let next_cursor = if entries.len() > limit {
+            entries.truncate(limit);
+            entries.last().map(|entry| entry.id)
+        } else {
+            None
+        };
+        let total: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM history
+             WHERE (?1 IS NULL OR instr(ml_lower(input_path), ml_lower(?1)) > 0)",
+            [name_filter],
+            |row| row.get(0),
+        )?;
+        Ok(HistoryPage {
+            entries,
+            next_cursor,
+            total,
+        })
+    }
+
+    /// Reads one history row by its id, or `None` when no row has it.
+    pub fn history_entry(&self, id: i64) -> Result<Option<HistoryEntry>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, input_path, input_sha256, output_path, verdict, settings,
+                    provenance, result, recorded_at
+             FROM history WHERE id = ?1",
+        )?;
+        let mut rows = statement.query([id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(history_entry_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Registers `ml_lower`, the Unicode lowercase of one text. SQLite folds
+/// only ASCII letters. The history name filter needs the full fold, so
+/// the query calls this function on both sides of the substring test.
+fn register_lower_function(connection: &Connection) -> Result<(), StoreError> {
+    use rusqlite::functions::FunctionFlags;
+
+    connection.create_scalar_function(
+        "ml_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let text: Option<String> = context.get(0)?;
+            Ok(text.map(|text| text.to_lowercase()))
+        },
+    )?;
+    Ok(())
 }
 
 /// The hash rule of one history row. An empty string is not a hash under any result. A missing
@@ -1011,6 +1114,28 @@ fn history_from_row(row: &Row<'_>) -> Result<HistoryRow, StoreError> {
         provenance: row.get(5)?,
         result: row.get::<_, String>(6)?.parse()?,
         recorded_at: row.get(7)?,
+    })
+}
+
+/// Reads one history entry. Column 0 holds the id. The row columns
+/// follow in the same order as [`history_from_row`].
+fn history_entry_from_row(row: &Row<'_>) -> Result<HistoryEntry, StoreError> {
+    let verdict = row
+        .get::<_, Option<String>>(4)?
+        .map(|value| value.parse())
+        .transpose()?;
+    Ok(HistoryEntry {
+        id: row.get(0)?,
+        row: HistoryRow {
+            input_path: row.get(1)?,
+            input_sha256: row.get(2)?,
+            output_path: row.get(3)?,
+            verdict,
+            settings: row.get(5)?,
+            provenance: row.get(6)?,
+            result: row.get::<_, String>(7)?.parse()?,
+            recorded_at: row.get(8)?,
+        },
     })
 }
 
@@ -2000,6 +2125,146 @@ mod tests {
         store
             .delete_triage_items(&paths)
             .expect("a batch of absent paths is not an error");
+    }
+
+    fn page_row(input_path: &str, recorded_at: i64) -> HistoryRow {
+        HistoryRow {
+            input_path: input_path.to_string(),
+            input_sha256: Some("hash".to_string()),
+            output_path: Some("C:\\out\\song.flac".to_string()),
+            verdict: Some(Verdict::Restore),
+            settings: Some("chunk 8s".to_string()),
+            provenance: Some("prov=1".to_string()),
+            result: HistoryResult::Restored,
+            recorded_at,
+        }
+    }
+
+    fn seed_page_rows(store: &Store, names: &[&str]) -> Vec<i64> {
+        let mut ids = Vec::with_capacity(names.len());
+        for (index, name) in names.iter().enumerate() {
+            ids.push(
+                store
+                    .insert_history(&page_row(name, index as i64))
+                    .expect("seed history row"),
+            );
+        }
+        ids
+    }
+
+    fn page_ids(page: &HistoryPage) -> Vec<i64> {
+        page.entries.iter().map(|entry| entry.id).collect()
+    }
+
+    #[test]
+    fn history_page_reads_newest_first_pages_that_match_the_reversed_full_list() {
+        let db = TempDb::new("history-page");
+        let store = Store::open(db.path()).unwrap();
+        let names = ["a.wav", "b.wav", "c.wav", "d.wav", "e.wav"];
+        let ids = seed_page_rows(&store, &names);
+
+        let first = store.history_page(2, None, None).unwrap();
+        assert_eq!(page_ids(&first), vec![ids[4], ids[3]]);
+        assert_eq!(first.next_cursor, Some(ids[3]));
+        assert_eq!(first.total, 5);
+
+        let second = store.history_page(2, first.next_cursor, None).unwrap();
+        assert_eq!(page_ids(&second), vec![ids[2], ids[1]]);
+        assert_eq!(second.next_cursor, Some(ids[1]));
+
+        let third = store.history_page(2, second.next_cursor, None).unwrap();
+        assert_eq!(page_ids(&third), vec![ids[0]]);
+        assert_eq!(third.next_cursor, None);
+        assert_eq!(third.total, 5);
+
+        let mut walked: Vec<String> = Vec::new();
+        for page in [&first, &second, &third] {
+            walked.extend(page.entries.iter().map(|entry| entry.row.input_path.clone()));
+        }
+        let mut full: Vec<String> =
+            store.history().unwrap().iter().map(|row| row.input_path.clone()).collect();
+        full.reverse();
+        assert_eq!(walked, full);
+    }
+
+    #[test]
+    fn history_page_cursor_stays_stable_when_a_new_row_arrives_between_pages() {
+        let db = TempDb::new("history-page-stable");
+        let store = Store::open(db.path()).unwrap();
+        let ids = seed_page_rows(&store, &["a.wav", "b.wav", "c.wav", "d.wav", "e.wav"]);
+
+        let first = store.history_page(2, None, None).unwrap();
+        assert_eq!(page_ids(&first), vec![ids[4], ids[3]]);
+
+        let late = store.insert_history(&page_row("late.wav", 99)).unwrap();
+
+        let second = store.history_page(2, first.next_cursor, None).unwrap();
+        assert_eq!(page_ids(&second), vec![ids[2], ids[1]]);
+        let third = store.history_page(2, second.next_cursor, None).unwrap();
+        assert_eq!(page_ids(&third), vec![ids[0]]);
+        assert_eq!(third.next_cursor, None);
+        assert!(!page_ids(&second).contains(&late));
+        assert!(!page_ids(&third).contains(&late));
+    }
+
+    #[test]
+    fn history_page_filter_ignores_case_and_treats_percent_and_underscore_as_text() {
+        let db = TempDb::new("history-page-filter");
+        let store = Store::open(db.path()).unwrap();
+        let ids = seed_page_rows(
+            &store,
+            &[
+                "C:\\music\\Änderung.wav",
+                "C:\\music\\plain.wav",
+                "C:\\music\\100%_loud.wav",
+                "C:\\music\\1000loud.wav",
+            ],
+        );
+
+        let umlaut = store.history_page(10, None, Some("ä")).unwrap();
+        assert_eq!(page_ids(&umlaut), vec![ids[0]]);
+        assert_eq!(umlaut.total, 1);
+
+        let upper = store.history_page(10, None, Some("ÄNDER")).unwrap();
+        assert_eq!(page_ids(&upper), vec![ids[0]]);
+
+        let plain = store.history_page(10, None, Some("PLAIN")).unwrap();
+        assert_eq!(page_ids(&plain), vec![ids[1]]);
+
+        let percent = store.history_page(10, None, Some("%")).unwrap();
+        assert_eq!(page_ids(&percent), vec![ids[2]]);
+
+        let underscore = store.history_page(10, None, Some("_")).unwrap();
+        assert_eq!(page_ids(&underscore), vec![ids[2]]);
+
+        let hundred = store.history_page(10, None, Some("100%")).unwrap();
+        assert_eq!(page_ids(&hundred), vec![ids[2]]);
+        assert_eq!(hundred.total, 1);
+    }
+
+    #[test]
+    fn history_entry_reads_one_row_by_id_and_misses_unknown_ids() {
+        let db = TempDb::new("history-entry");
+        let store = Store::open(db.path()).unwrap();
+        let ids = seed_page_rows(&store, &["one.wav", "two.wav"]);
+
+        let entry = store.history_entry(ids[1]).unwrap().expect("the row exists");
+        assert_eq!(entry.id, ids[1]);
+        assert_eq!(entry.row.input_path, "two.wav");
+        assert_eq!(entry.row.output_path.as_deref(), Some("C:\\out\\song.flac"));
+        assert!(store.history_entry(999_999).unwrap().is_none());
+    }
+
+    #[test]
+    fn history_page_past_the_oldest_row_is_empty_with_the_full_total() {
+        let db = TempDb::new("history-page-end");
+        let store = Store::open(db.path()).unwrap();
+        let ids = seed_page_rows(&store, &["a.wav", "b.wav", "c.wav"]);
+
+        let page = store.history_page(2, Some(ids[0]), None).unwrap();
+        assert!(page.entries.is_empty());
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(page.total, 3);
     }
 }
 
