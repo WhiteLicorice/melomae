@@ -332,6 +332,8 @@ export function RestoreScreenView({
   const cancellingScanRef = useRef<boolean>(false);
   const savingFormatRef = useRef<boolean>(false);
   const pendingFormatRef = useRef<OutputFormatView | null>(null);
+  const formatSavePromiseRef = useRef<Promise<boolean> | null>(null);
+  const startingBatchRef = useRef<boolean>(false);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
 
@@ -970,38 +972,47 @@ export function RestoreScreenView({
   }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
 
   const handleFormatChange = useCallback(
-    async (format: OutputFormatView) => {
+    (format: OutputFormatView): Promise<boolean> => {
       pendingFormatRef.current = format;
       setPendingFormat(format);
       setActionError(null);
-      if (savingFormatRef.current) {
-        return;
+      if (savingFormatRef.current && formatSavePromiseRef.current !== null) {
+        return formatSavePromiseRef.current;
       }
       savingFormatRef.current = true;
-      try {
-        while (pendingFormatRef.current !== null) {
-          const nextFormat = pendingFormatRef.current;
-          pendingFormatRef.current = null;
-          try {
-            await onSaveSettings({ outputFormat: nextFormat });
-            if (pendingFormatRef.current === null) {
-              setPendingFormat(null);
-            }
-          } catch (caught: unknown) {
-            if (pendingFormatRef.current === null) {
-              setPendingFormat(null);
-              setActionError(
-                toCommandError(
-                  caught,
-                  "Melomae could not save the output format.",
-                ),
-              );
+      const savePromise = (async (): Promise<boolean> => {
+        let failed = false;
+        try {
+          while (pendingFormatRef.current !== null) {
+            const nextFormat = pendingFormatRef.current;
+            pendingFormatRef.current = null;
+            failed = false;
+            try {
+              await onSaveSettings({ outputFormat: nextFormat });
+              if (pendingFormatRef.current === null) {
+                setPendingFormat(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingFormatRef.current === null) {
+                failed = true;
+                setPendingFormat(null);
+                setActionError(
+                  toCommandError(
+                    caught,
+                    "Melomae could not save the output format.",
+                  ),
+                );
+              }
             }
           }
+          return !failed;
+        } finally {
+          savingFormatRef.current = false;
+          formatSavePromiseRef.current = null;
         }
-      } finally {
-        savingFormatRef.current = false;
-      }
+      })();
+      formatSavePromiseRef.current = savePromise;
+      return savePromise;
     },
     [onSaveSettings],
   );
@@ -1064,12 +1075,20 @@ export function RestoreScreenView({
   ]);
 
   const handleStartBatch = useCallback(async () => {
-    if (disabledReason !== null) {
+    if (disabledReason !== null || startingBatchRef.current) {
       return;
     }
+    startingBatchRef.current = true;
     setStartingBatch(true);
     setActionError(null);
     try {
+      const savePromise = formatSavePromiseRef.current;
+      if (savePromise !== null) {
+        const saved = await savePromise;
+        if (!saved) {
+          return;
+        }
+      }
       const items = buildBatchItems(
         triageItems,
         selectedPaths,
@@ -1084,6 +1103,7 @@ export function RestoreScreenView({
         toCommandError(caught, "Melomae could not start the batch."),
       );
     } finally {
+      startingBatchRef.current = false;
       setStartingBatch(false);
     }
   }, [

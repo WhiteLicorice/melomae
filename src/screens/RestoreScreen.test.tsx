@@ -2033,4 +2033,125 @@ describe("RestoreScreen", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
     expect(select).toHaveValue("flac");
   });
+
+  it("waits for a pending format save before starting the batch", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+    expect(select).toHaveValue("wav");
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    expect(startBtn).toBeEnabled();
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(startBtn).toBeDisabled();
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("does not start the batch when the pending format save fails and shows the error", async () => {
+    let rejectSave!: (err: unknown) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectSave({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+    expect(select).toHaveValue("flac");
+    expect(startBtn).toBeEnabled();
+
+    fireEvent.click(startBtn);
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("starts after a queued newer format saves even when the first format save fails", async () => {
+    const deferred: Array<{
+      resolve: (value: SettingsView) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve, reject) => {
+          deferred.push({ resolve, reject });
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+    fireEvent.change(select, { target: { value: "opus" } });
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      deferred[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      deferred[1].resolve(makeSettings({ outputFormat: "opus" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
 });
