@@ -1,13 +1,13 @@
 # 70 — Scan a file without resampling all of it
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 2 — Metadata, triage, and provenance
 **Depends on:** 69
 **SRS:** §4
 **Stack:** §D, §G
 **Assigned to:** Agent
 **Started:** 2026-12-31 on branch `lane/native-scan` at `93935b7b78a7a9e2370599f3815e48dd82979cea`, in worktree `.claygo/wX`.
-**Outcome:** DONE. The scan decodes at the native rate and resamples nothing. `triage_file_with` calls the new `decode_file_native_with_cancel`. The cutoff code caps the measured band at 22050 Hz. The reference peak is the largest smoothed bin at or below the band top, and at or below Nyquist for a lower rate. Bins above the band take no part in the peak, the threshold, or the search. The frame length follows the rate. It is the power of two nearest to 8192 samples scaled by rate/44100. The frame floor follows the rate too. It is 1024 frames at 44.1 kHz, scaled by rate. `ANALYSIS_VERSION` is 2. A version 1 row reads again at the next scan. The stored sample rate is the higher one of the decoded rate and the container rate. An unreadable row stores the container rate. The restore path keeps `decode_file_with_cancel`. The diff holds no change to the restore decode or resample bodies. SRS section 4 and the stack document hold no sentence that this change makes wrong. The resample sentences still describe the restore path. This task edits no SRS or stack sentence.
+**Outcome:** DONE. The scan decodes at the native rate and resamples nothing. `triage_file_with` calls the new `decode_file_native_with_cancel`. The cutoff code caps the measured band at 22050 Hz. The reference peak is the largest smoothed bin at or below the band top, and at or below Nyquist for a lower rate. Bins above the band take no part in the peak, the threshold, or the search. The frame length follows the rate. It is the power of two nearest to 8192 samples scaled by rate/44100. The frame floor follows the rate too. It is 1024 frames at 44.1 kHz, scaled by rate. `ANALYSIS_VERSION` is 2. A version 1 row reads again at the next scan. The stored sample rate is the higher one of the decoded rate and the container rate. An unreadable row stores the container rate. The restore path keeps `decode_file_with_cancel`. The diff holds no change to the restore decode or resample bodies. SRS section 4 and the stack document hold no sentence that this change makes wrong. The resample sentences still describe the restore path. This task edits no SRS or stack sentence. The full local gate passed on 2026-12-31 at `e83cb71` with 27 steps and no failure.
 
 Red first: `.claygo/rep/70-red.txt` shows the new tests failing for the named reasons. The scan resampled (counter 1 against 0). The version stayed 1. A short 8 kHz signal measured 0 Hz. Full-band 48 kHz noise measured 24000 Hz. A 35 kHz tone at 96 kHz measured 35203 Hz. Green runs: the triage and resample unit tests pass 66. Decode e2e passes 4. The calibration test passes 2. The scan integration tests pass 21. `cargo fmt --check` and clippy stay clean. The full gate stays with the orchestrator.
 

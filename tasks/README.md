@@ -116,19 +116,19 @@ The validator rejects any other status value.
 | 51 | [Check host memory for the fixed GPU chunk](mvp/51-check-host-memory-for-the-fixed-gpu-chunk.md) | DONE | 08 |
 | 52 | [Test the CUDA download script](mvp/52-test-the-cuda-download-script.md) | DONE | 08 |
 | 53 | [Size the GPU chunk from free video memory](mvp/53-size-the-gpu-chunk-from-free-video-memory.md) | DONE | 08 |
-| 54 | [Measure the GPU speed in a release build](mvp/54-measure-the-gpu-speed-in-a-release-build.md) | TODO | 08 |
+| 54 | [Measure the GPU speed in a release build](mvp/54-measure-the-gpu-speed-in-a-release-build.md) | DONE | 08 |
 | 55 | [Retry an unreadable file on the next scan](mvp/55-retry-an-unreadable-file-on-the-next-scan.md) | DONE | 44 |
 | 56 | [Keep the rows under a folder the scan cannot stat](mvp/56-keep-the-rows-under-a-folder-the-scan-cannot-stat.md) | DONE | 44 |
 | 57 | [Make the contrast test fail on a weakened row](mvp/57-make-the-contrast-test-fail-on-a-weakened-row.md) | DONE | 39 |
 | 58 | [Give the progress bar a contrast token](mvp/58-give-the-progress-bar-a-contrast-token.md) | DONE | 39 |
 | 59 | [Give the engine lock its real reason](mvp/59-give-the-engine-lock-its-real-reason.md) | DONE | 46 |
 | 60 | [Print the chunk the fixed peak uses](mvp/60-print-the-chunk-the-fixed-peak-uses.md) | DONE | 46 |
-| 61 | [Compare the four-minute peak with its total](mvp/61-compare-the-four-minute-peak-with-its-total.md) | TODO | 46 |
+| 61 | [Compare the four-minute peak with its total](mvp/61-compare-the-four-minute-peak-with-its-total.md) | DONE | 46 |
 | 62 | [Fetch ONNX Runtime from a live source](mvp/62-fetch-onnx-runtime-from-a-live-source.md) | DONE | — |
 | 63 | [Move to ONNX Runtime 1.31 and ort rc.15](mvp/63-move-to-onnx-runtime-1-31-and-ort-rc-15.md) | DONE | 62 |
 | 64 | [Turn off TF32 on the CUDA provider](mvp/64-turn-off-tf32-on-the-cuda-provider.md) | DONE | 63 |
 | 65 | [Choose TF32 by GPU generation](mvp/65-choose-tf32-by-gpu-generation.md) | DONE | 64 |
-| 67 | [Replace the ported chunking code with an independent implementation](mvp/67-replace-the-ported-chunking-code-with-an-independent-implementation.md) | TODO | 04, 36, 48 |
+| 67 | [Replace the ported chunking code with an independent implementation](mvp/67-replace-the-ported-chunking-code-with-an-independent-implementation.md) | DONE | 04, 36, 48 |
 
 ## Phase 2 — Metadata, triage, and provenance
 
@@ -140,15 +140,15 @@ The validator rejects any other status value.
 | 43 | [Copy tags and pictures on the CLI restore path](mvp/43-copy-tags-and-pictures-on-the-cli-restore-path.md) | DONE | 07, 15 |
 | 44 | [Keep the triage scan running when a file or folder cannot be read](mvp/44-keep-the-triage-scan-running-when-a-file-or-folder-cannot-be-read.md) | DONE | 16 |
 | 68 | [Keep the provenance field name and the input hash of a failed file](mvp/68-keep-the-provenance-field-name-and-the-input-hash-of-a-failed-file.md) | DONE | 31 |
-| 69 | [Scan a file again when the analysis changes](mvp/69-scan-a-file-again-when-the-analysis-changes.md) | TODO | 16 |
-| 70 | [Scan a file without resampling all of it](mvp/70-scan-a-file-without-resampling-all-of-it.md) | TODO | 69 |
+| 69 | [Scan a file again when the analysis changes](mvp/69-scan-a-file-again-when-the-analysis-changes.md) | DONE | 16 |
+| 70 | [Scan a file without resampling all of it](mvp/70-scan-a-file-without-resampling-all-of-it.md) | DONE | 69 |
 
 ## Phase 3 — Jobs and pipeline
 
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | 14 | [Persist jobs and settings in SQLite](mvp/14-persist-jobs-and-settings-in-sqlite.md) | DONE | 00 |
-| 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | TODO | 07, 14, 15, 16, 31, 68 |
+| 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | DONE | 07, 14, 15, 16, 31, 68 |
 | 71 | [Continue a stopped restore inside the file](mvp/71-continue-a-stopped-restore-inside-the-file.md) | TODO | 17 |
 
 Task numbers record creation order. The executor still selects the lowest eligible `TODO`. Task 14 sits in Phase 3 but tasks 16 and 31 need it first.
@@ -241,7 +241,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-028 | [Make the encode temporary file name unique](backlog/B-028-make-the-encode-temporary-file-name-unique.md) | TODO | 03 |
 | B-029 | [Isolate the MP4 decode test files](backlog/B-029-isolate-the-mp4-decode-test-files.md) | TODO | 34 |
 | B-030 | [Harden test temporary paths](backlog/B-030-harden-test-temporary-paths.md) | TODO | 34 |
-| B-031 | [Measure chunk timing medians and output parity](backlog/B-031-measure-chunk-timing-medians-and-output-parity.md) | TODO | 05 |
+| B-031 | [Measure chunk timing medians and output parity](backlog/B-031-measure-chunk-timing-medians-and-output-parity.md) | DONE | 05 |
 | B-032 | [Check the chunk budget arithmetic for overflow](backlog/B-032-check-the-chunk-budget-arithmetic-for-overflow.md) | TODO | 05 |
 | B-033 | [Correct the chunk budget record anchors](backlog/B-033-correct-the-chunk-budget-record-anchors.md) | TODO | 05 |
 | B-034 | [Verify a cached cargo-deny binary again](backlog/B-034-verify-a-cached-cargo-deny-binary-again.md) | TODO | 26 |
@@ -280,7 +280,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-067 | [Typecheck the Vite configuration files in the gate](backlog/B-067-typecheck-the-vite-configuration-files-in-the-gate.md) | TODO | 00 |
 | B-068 | [Put a timeout on the pinned downloads](backlog/B-068-put-a-timeout-on-the-pinned-downloads.md) | TODO | 00 |
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
-| B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | TODO | 46, 63 |
+| B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | DONE | 46, 63 |
 | B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
