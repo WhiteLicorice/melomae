@@ -601,6 +601,24 @@ async function run() {
     if (groupedRowCount !== 3) {
       throw new Error(`Expected 3 grouped NVIDIA agreement rows, found ${groupedRowCount}`);
     }
+    const otherComponentLines = await browser.execute(() =>
+      [...document.querySelectorAll(".nvidia-other-component-row")].map((el) => ({
+        text: (el.textContent ?? "").trim(),
+        hasButton: el.querySelector("button") !== null,
+      })),
+    );
+    measurements.nvidiaOtherComponents = otherComponentLines;
+    if (
+      otherComponentLines.length !== 1 ||
+      !otherComponentLines[0].text.includes("ONNX Runtime") ||
+      !otherComponentLines[0].text.includes("1.31.1") ||
+      !otherComponentLines[0].text.includes("MIT") ||
+      otherComponentLines[0].hasButton
+    ) {
+      throw new Error(
+        `Unexpected other component rows: ${JSON.stringify(otherComponentLines)}`,
+      );
+    }
     measurements.nvidiaSizeMeta = await browser.execute(() =>
       [...document.querySelectorAll(".nvidia-size-meta span")].map((el) =>
         (el.textContent ?? "").trim(),

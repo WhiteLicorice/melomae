@@ -48,6 +48,7 @@ const readyState = {
   cuda: {
     consent: "not_asked",
     agreements: [],
+    otherComponents: [],
     installed: false,
     libDir: null,
   },

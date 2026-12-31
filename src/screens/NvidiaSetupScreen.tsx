@@ -298,7 +298,8 @@ export function NvidiaSetupView({
           <p className="muted-text">
             No GPU components available for this platform.
           </p>
-        ) : (
+        ) : null}
+        {cuda.agreements.length > 0 || cuda.otherComponents.length > 0 ? (
           <div className="nvidia-agreement-list">
             {groupAgreements(cuda.agreements).map((group) => (
               <div
@@ -320,8 +321,25 @@ export function NvidiaSetupView({
                 </button>
               </div>
             ))}
+            {cuda.otherComponents.map((component) => {
+              const title = [component.name, component.version]
+                .filter((part) => part.length > 0)
+                .join(" ");
+              const line =
+                component.license.length > 0
+                  ? `${title} (${component.license})`
+                  : title;
+              return (
+                <div
+                  key={`${component.name}-${component.version}`}
+                  className="nvidia-other-component-row"
+                >
+                  <span className="muted-text">{line}</span>
+                </div>
+              );
+            })}
           </div>
-        )}
+        ) : null}
       </section>
 
       {progress !== null ? (

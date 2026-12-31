@@ -50,6 +50,14 @@ const sampleCuda: CudaView = {
       url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
     },
   ],
+  otherComponents: [
+    {
+      name: "ONNX Runtime",
+      version: "1.31.1",
+      publisher: "Microsoft",
+      license: "MIT",
+    },
+  ],
   installed: true,
   libDir: "C:\\cuda\\lib",
 };

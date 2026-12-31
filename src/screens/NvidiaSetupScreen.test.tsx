@@ -27,6 +27,7 @@ const baseAgreements = [
 const baseCuda: CudaView = {
   consent: "not_asked",
   agreements: baseAgreements,
+  otherComponents: [],
   installed: false,
   libDir: null,
 };
@@ -78,6 +79,7 @@ describe("NvidiaSetupView", () => {
           url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
         },
       ],
+      otherComponents: [],
       installed: false,
       libDir: null,
     };
@@ -290,7 +292,7 @@ describe("NvidiaSetupView", () => {
       runKind: "cuda",
       attemptId: 2,
       seq,
-      stage,
+      stage: "downloading",
       payload: {
         kind: "cudaProgress",
         progress: {
@@ -409,5 +411,28 @@ describe("NvidiaSetupView", () => {
     );
     expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept and download" })).toBeEnabled();
+  });
+
+  it("shows one line for otherComponents with name, version, and license without View agreement", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        otherComponents: [
+          {
+            name: "ONNX Runtime",
+            version: "1.31.1",
+            publisher: "Microsoft",
+            license: "MIT",
+          },
+        ],
+      },
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    // Only the two NVIDIA agreements get a View agreement button.
+    expect(screen.getAllByRole("button", { name: /view agreement/i })).toHaveLength(2);
+    const otherLine = screen.getByText("ONNX Runtime 1.31.1 (MIT)");
+    expect(otherLine).toBeInTheDocument();
+    expect(otherLine.closest("div")).not.toHaveTextContent("View agreement");
   });
 });
