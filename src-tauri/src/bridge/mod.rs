@@ -27,10 +27,10 @@ pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use melomae_core::decode::hash_file;
 use melomae_core::inference::{BackendOpener, OnnxOpener};
@@ -91,64 +91,29 @@ static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The path form the probe uses. A Windows path longer than the old
 /// limit needs the verbatim form. Short paths stay unchanged.
-#[cfg(windows)]
-fn probe_base(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if text.len() <= 240 || text.starts_with(r"\\?\") {
-        return path.to_path_buf();
-    }
-    if let Some(rest) = text.strip_prefix(r"\\") {
-        return PathBuf::from(format!(r"\\?\UNC\{rest}"));
-    }
-    PathBuf::from(format!(r"\\?\{text}"))
-}
-
-#[cfg(not(windows))]
-fn probe_base(path: &Path) -> PathBuf {
-    path.to_path_buf()
-}
-
-/// True when the drive or network share of the path is there. A
-/// relative path has no drive. It counts as there, so the answer for
-/// it stays `missing`.
-fn drive_root_exists(path: &Path) -> bool {
-    let mut root = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
-            Component::RootDir => root.push(component.as_os_str()),
-            _ => break,
+fn map_reason(reason: melomae_core::output_folder::OutputFolderReason) -> OutputFolderReason {
+    match reason {
+        melomae_core::output_folder::OutputFolderReason::Missing => OutputFolderReason::Missing,
+        melomae_core::output_folder::OutputFolderReason::NotAFolder => {
+            OutputFolderReason::NotAFolder
+        }
+        melomae_core::output_folder::OutputFolderReason::NoWriteAccess => {
+            OutputFolderReason::NoWriteAccess
+        }
+        melomae_core::output_folder::OutputFolderReason::DriveMissing => {
+            OutputFolderReason::DriveMissing
+        }
+        melomae_core::output_folder::OutputFolderReason::DiskFull => OutputFolderReason::DiskFull,
+        melomae_core::output_folder::OutputFolderReason::CleanupFailed => {
+            OutputFolderReason::CleanupFailed
         }
     }
-    root.as_os_str().is_empty() || root.exists()
 }
 
-/// The typed reason for a missing path: the drive is gone, or only
-/// the folder is gone.
-fn missing_reason(path: &Path) -> OutputFolderReason {
-    if drive_root_exists(path) {
-        OutputFolderReason::Missing
-    } else {
-        OutputFolderReason::DriveMissing
-    }
-}
-
-/// Map one probe write error to its typed reason.
 fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
-    match error.kind() {
-        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
-            OutputFolderReason::DiskFull
-        }
-        std::io::ErrorKind::NotFound => missing_reason(path),
-        _ => OutputFolderReason::NoWriteAccess,
-    }
+    map_reason(melomae_core::output_folder::write_error_reason(error, path))
 }
 
-/// The one short message for one check answer. It names the folder.
-/// A waiting job keeps its folder. Its message therefore ends with
-/// an action on that folder and `then try again`. Nothing there can
-/// be picked. A save, a check, and a fresh start keep the advice to
-/// pick a folder instead.
 fn folder_check_message(
     path: &Path,
     reason: Option<OutputFolderReason>,
@@ -216,63 +181,34 @@ fn folder_view(
 }
 
 /// Check one output folder by writing one probe file and deleting it.
+/// The check lives in the core. This wrapper adds the page message.
 /// The check leaves no file in the folder, also after an error on the
 /// write. The check never creates the folder. A missing folder fails
-/// with `missing`, also below an existing folder. Attributes of the
+/// with missing, also below an existing folder. Attributes of the
 /// folder never decide the answer; the probe write does. Ticket 41
 /// reuses this one check in settings, setup, and the batch start.
 pub fn check_output_folder(path: &Path) -> OutputFolderView {
-    check_output_folder_inner(path, false)
+    check_folder_with_system(path, false).0
 }
 
 /// Check the output root of a waiting job. The answer carries the
 /// try-again endings, because the job keeps its folder.
 pub fn check_waiting_output_folder(path: &Path) -> OutputFolderView {
-    check_output_folder_inner(path, true)
+    check_folder_with_system(path, true).0
 }
 
-fn check_output_folder_inner(path: &Path, waiting: bool) -> OutputFolderView {
-    let base = probe_base(path);
-    match fs::metadata(&base) {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return folder_view(path, Some(OutputFolderReason::NotAFolder), "", waiting),
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return folder_view(path, Some(OutputFolderReason::NoWriteAccess), "", waiting);
-        }
-        Err(_) => return folder_view(path, Some(missing_reason(path)), "", waiting),
-    }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let probe_name = format!(
-        ".melomae-write-check-{}-{stamp}-{counter}",
-        std::process::id()
+/// Run the core check and build the page view with it. The second
+/// value is the system text for a refusal detail. It stands empty
+/// when the system words say nothing past the typed message.
+fn check_folder_with_system(path: &Path, waiting: bool) -> (OutputFolderView, String) {
+    let checked = melomae_core::output_folder::check_output_folder(path);
+    let view = folder_view(
+        path,
+        checked.reason.map(map_reason),
+        &checked.probe_name,
+        waiting,
     );
-    let probe = base.join(&probe_name);
-    let written = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(b"melomae")
-        });
-    if let Err(error) = written {
-        let _ = fs::remove_file(&probe);
-        let reason = write_error_reason(&error, path);
-        return folder_view(path, Some(reason), &probe_name, waiting);
-    }
-    match fs::remove_file(&probe) {
-        Ok(()) => folder_view(path, None, &probe_name, waiting),
-        Err(_) => folder_view(
-            path,
-            Some(OutputFolderReason::CleanupFailed),
-            &probe_name,
-            waiting,
-        ),
-    }
+    (view, checked.system_text)
 }
 
 /// The text form of a path for views. The result is exact when the path
@@ -587,6 +523,8 @@ pub struct BridgeService {
     test_prereq_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     test_nvidia_gpu: Mutex<Option<bool>>,
+    #[cfg(test)]
+    folder_check_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -674,6 +612,8 @@ impl BridgeService {
             test_prereq_hook: Mutex::new(None),
             #[cfg(test)]
             test_nvidia_gpu: Mutex::new(None),
+            #[cfg(test)]
+            folder_check_seam: Mutex::new(None),
         })
     }
 
@@ -799,6 +739,36 @@ impl BridgeService {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if held.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
             *held = None;
+        }
+    }
+
+    /// Run the output folder check for one command path. The seam
+    /// hook, when a test sets one, runs before the probe.
+    fn folder_check(&self, path: &Path, waiting: bool) -> (OutputFolderView, String) {
+        #[cfg(test)]
+        self.folder_check_hook();
+        check_folder_with_system(path, waiting)
+    }
+
+    /// Install the output folder check seam for tests. The hook
+    /// runs at the start of every folder check of this service.
+    #[cfg(test)]
+    pub fn set_folder_check_seam(&self, seam: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .folder_check_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
+
+    #[cfg(test)]
+    fn folder_check_hook(&self) {
+        let seam = self
+            .folder_check_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            seam();
         }
     }
 
@@ -1753,6 +1723,69 @@ mod tests {
         assert!(restore.status.success(), "icacls restore must succeed");
         let view = check_output_folder(&folder);
         assert!(view.ok, "rights are back: {}", view.message);
+    }
+
+    #[test]
+    fn folder_refusal_detail_holds_the_system_text_when_it_says_more() {
+        let refusal = CommandError::folder_refusal(
+            ErrorCode::OutputFolderUnusable,
+            "Melomae cannot write in the output folder X. Pick a folder with write access.",
+            "Access is denied. (os error 5)",
+        );
+        assert_eq!(
+            refusal.detail, "Access is denied. (os error 5)",
+            "the detail holds the system text"
+        );
+
+        let same = CommandError::folder_refusal(
+            ErrorCode::OutputFolderInvalid,
+            "The output folder X does not exist.",
+            "The output folder X does not exist.",
+        );
+        assert!(same.detail.is_empty(), "the same text holds no detail");
+
+        let empty = CommandError::folder_refusal(
+            ErrorCode::OutputFolderInvalid,
+            "The output folder X does not exist.",
+            "",
+        );
+        assert!(empty.detail.is_empty(), "no system text holds no detail");
+    }
+
+    #[test]
+    fn output_folder_save_detail_holds_the_system_text_for_a_denied_folder() {
+        let work = TempWorkspace::new("outfolder-save-denied");
+        let service = service_in(&work);
+        let folder = work.dir("denied");
+        let deny = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/deny")
+            .arg("*S-1-1-0:(OI)(CI)(W)")
+            .output()
+            .expect("icacls runs");
+        assert!(deny.status.success(), "icacls deny must succeed");
+        let patch = serde_json::json!({ "output_folder": folder.to_string_lossy().into_owned() });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("a folder without write access refuses the save");
+        let restore = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .output()
+            .expect("icacls runs again");
+        assert!(restore.status.success(), "icacls restore must succeed");
+        assert_eq!(error.code, ErrorCode::OutputFolderUnusable);
+        assert!(
+            error.message.contains("cannot write"),
+            "the typed message stands: {}",
+            error.message
+        );
+        assert!(
+            error.detail.contains("os error"),
+            "the detail holds the system text: {}",
+            error.detail
+        );
     }
 
     #[test]
