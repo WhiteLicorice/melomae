@@ -605,16 +605,6 @@ fn key_components(path: &Path) -> Vec<String> {
     component_keys(&resolved_path(path))
 }
 
-/// Whether two paths resolve to the same file location.
-///
-/// The comparison canonicalizes the parent folders, so a symbolic link, a
-/// junction, a `..` segment, or a case difference on Windows does not hide
-/// that an output path is an input file. It runs on the resolved file, not
-/// only on the path text (ticket 17).
-pub fn same_resolved_path(left: &Path, right: &Path) -> bool {
-    key_components(left) == key_components(right)
-}
-
 /// Whether comparison components `child` sit strictly inside `parent`.
 ///
 /// Components decide, on both platforms. A backslash is a legal name
@@ -977,6 +967,29 @@ fn history_row(
     }
 }
 
+/// Ends a job through `finish` and settles its recorded temporary path (R46 F5, R51 F1).
+///
+/// The temporary sweep runs first, behind the form check. The finish then
+/// writes the settle in its own transaction: it clears the column when the
+/// temporary is gone, and keeps the path when the temporary still exists,
+/// so the row keeps naming that one file and the next start sweeps and
+/// reports it. No second write can split the ending from the record.
+/// Every other terminal row stops naming a path, and no later start stats
+/// a finished row again.
+fn finish_and_sweep_temp(
+    store: &Store,
+    job_id: JobId,
+    finish: impl FnOnce(Option<&str>) -> Result<(), crate::store::StoreError>,
+) -> Result<(), crate::store::StoreError> {
+    let before = store.job(job_id)?;
+    let gone = sweep_recorded_temp(&before, &mut Vec::new(), &mut Vec::new());
+    finish(if gone {
+        None
+    } else {
+        before.temp_path.as_deref()
+    })
+}
+
 /// Ends a job failed in one transaction and builds its outcome.
 ///
 /// A refused write stops the batch instead. No failed outcome or final
@@ -991,9 +1004,16 @@ fn finish_failed(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
-    store
-        .finish_job(spec.job_id, Some(&row), JobState::Failed, Some(&reason))
-        .map_err(|error| stop(spec, error))?;
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(
+            spec.job_id,
+            Some(&row),
+            JobState::Failed,
+            Some(&reason),
+            keep,
+        )
+    })
+    .map_err(|error| stop(spec, error))?;
     emit(
         events,
         spec.job_id,
@@ -1019,9 +1039,10 @@ fn finish_cancelled(
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    store
-        .finish_job(spec.job_id, None, JobState::Cancelled, None)
-        .map_err(|error| stop(spec, error))?;
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
+    })
+    .map_err(|error| stop(spec, error))?;
     emit(events, spec.job_id, Stage::Cancelled, None, None, None);
     Ok(JobOutcome {
         result: JobResult::Cancelled,
@@ -1041,9 +1062,10 @@ fn finish_skipped(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
-    store
-        .finish_job(spec.job_id, Some(&row), JobState::Done, None)
-        .map_err(|error| stop(spec, error))?;
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
+    })
+    .map_err(|error| stop(spec, error))?;
     emit(
         events,
         spec.job_id,
@@ -1527,7 +1549,9 @@ fn run_restored(
                 Some(value),
                 HistoryResult::Restored,
             );
-            match store.finish_job(spec.job_id, Some(&row), JobState::Done, None) {
+            match finish_and_sweep_temp(store, spec.job_id, |keep| {
+                store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
+            }) {
                 Ok(()) => {
                     emit(events, spec.job_id, Stage::Done, None, None, None);
                     Ok(JobOutcome {
@@ -1788,6 +1812,37 @@ fn last_provenance_value(output: &Path) -> Option<String> {
         .find(|field| field.name().eq_ignore_ascii_case("MELOMAE_PROVENANCE"))?;
     field.values().last().cloned()
 }
+/// Sweep one recorded temporary path (R46 F4 and F5).
+///
+/// The path goes only when it passes the form check against the job output
+/// and names a regular file. A path that exists and stays, for either
+/// reason, lands in `left`. A path that does not exist lands nowhere.
+/// Returns whether the path is gone afterwards (removed, absent, or never
+/// recorded), which decides whether the row may stop naming it.
+fn sweep_recorded_temp(
+    job: &crate::store::Job,
+    removed: &mut Vec<PathBuf>,
+    left: &mut Vec<PathBuf>,
+) -> bool {
+    let Some(temp_path) = job.temp_path.as_deref() else {
+        return true;
+    };
+    let path = PathBuf::from(temp_path);
+    let ours = job
+        .output_path
+        .as_deref()
+        .is_some_and(|output_text| recorded_temp_is_ours(&path, Path::new(output_text)));
+    if ours && path.is_file() && fs::remove_file(&path).is_ok() {
+        removed.push(path);
+        return true;
+    }
+    if path.symlink_metadata().is_ok() {
+        left.push(path);
+        return false;
+    }
+    true
+}
+
 /// Startup recovery: repair finished outputs, requeue the rest, clean dead temps.
 ///
 /// Call once at startup, before any worker runs. A job left in `encoding` or
@@ -1795,7 +1850,7 @@ fn last_provenance_value(output: &Path) -> Option<String> {
 /// before the encode ends as restored, with the verdict and settings from
 /// its row. At most one job repairs per resolved output path. A refused
 /// repair write stops recovery at once: the job stays in its state with its
-/// recorded values and its files, and the next start tries again. Every
+/// recorded values and its output file, and the next start tries again. Every
 /// other active job returns to `queued` through
 /// [`Store::recover_interrupted_jobs`]. Recovery removes the recorded
 /// temporary file of repaired and requeued jobs alike, but only when the
@@ -1842,7 +1897,10 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             job.state,
             JobState::Restoring | JobState::Encoding | JobState::Tagging
         ) {
-            sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+            let gone = sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+            if gone {
+                store.set_job_temp_path(job.id, None)?;
+            }
             swept.insert(job.id);
         }
     }
@@ -1888,10 +1946,20 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
         };
-        // A refused repair write stops recovery here. The job keeps its
-        // state, its recorded values, and its files for the next start.
+        // Sweep first, then settle in the finish transaction (R51 F1). A
+        // later refusal must not strand this repaired temporary (R46 F4).
+        // A refused finish writes nothing: the job keeps its state and its
+        // recorded values, and its output file stays for the next start.
+        // Its recorded path names a swept temporary at worst.
+        let gone = sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
         store
-            .finish_job(job.id, Some(&row), JobState::Done, None)
+            .finish_job(
+                job.id,
+                Some(&row),
+                JobState::Done,
+                None,
+                if gone { None } else { job.temp_path.as_deref() },
+            )
             .map_err(PipelineError::Store)?;
         // The repair ends the job as done outside the job runner, so it removes
         // the resume file itself (R50 F4). The sweep above already ran and keeps
@@ -1899,9 +1967,6 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         let _ = fs::remove_file(resume_file_for(store, job.id));
         repaired_outputs.insert(resolved);
         repaired_ids.insert(job.id);
-        // Sweep now, not after the loop. A later refusal must not strand
-        // this repaired temporary (R46 F4).
-        sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
         swept.insert(job.id);
     }
     let repaired = repaired_ids.len();
@@ -1912,38 +1977,15 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         if swept.contains(&job.id) {
             continue;
         }
-        sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+        let gone = sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+        if gone {
+            store.set_job_temp_path(job.id, None)?;
+        }
     }
     removed_temporaries.sort();
     removed_temporaries.dedup();
     left_temporaries.sort();
     left_temporaries.dedup();
-
-    /// Sweep one recorded temporary path (R46 F4).
-    ///
-    /// The path goes only when it passes the form check against the job
-    /// output and names a regular file. A path that exists and stays, for
-    /// either reason, lands in `left`. A path that does not exist lands
-    /// nowhere.
-    fn sweep_recorded_temp(
-        job: &crate::store::Job,
-        removed: &mut Vec<PathBuf>,
-        left: &mut Vec<PathBuf>,
-    ) {
-        let Some(temp_path) = job.temp_path.as_deref() else {
-            return;
-        };
-        let path = PathBuf::from(temp_path);
-        let ours = job
-            .output_path
-            .as_deref()
-            .is_some_and(|output_text| recorded_temp_is_ours(&path, Path::new(output_text)));
-        if ours && path.is_file() && fs::remove_file(&path).is_ok() {
-            removed.push(path);
-        } else if path.symlink_metadata().is_ok() {
-            left.push(path);
-        }
-    }
 
     /// Delete resume files whose job ID has no row in `known` (ticket 71 scope 7).
     /// Every failure stays silent, because the sweep must never stop recovery.
