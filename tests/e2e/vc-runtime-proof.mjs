@@ -106,7 +106,11 @@ function runRedist(mode) {
   note(`runtime ${mode} exit: ${run.status}`);
   measurements[`redist${mode === "/uninstall" ? "Uninstall" : "Install"}Exit`] =
     run.status;
-  if (run.status !== 0) {
+  // 1638 on install means another version already stands
+  // registered. The runner image keeps the product registered
+  // after its uninstall. The quarantined originals then carry
+  // the restore, and the file presence check below proves it.
+  if (run.status !== 0 && !(mode === "/install" && run.status === 1638)) {
     throw new Error(
       `vc_redist ${mode} failed (${run.status}): ${run.stderr ?? ""}`,
     );
