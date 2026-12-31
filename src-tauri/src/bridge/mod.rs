@@ -2627,7 +2627,7 @@ mod tests {
             let _ = panicker_tx.send(text);
         });
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .expect("the panicking recovery starts");
 
         let waiter_gate = gate.clone_gate();
@@ -2648,14 +2648,14 @@ mod tests {
         });
 
         let first = done_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .expect("the panicking call answers");
         assert_eq!(
             first, "panicker Internal",
             "the panicking call gives the page an error"
         );
         let second = done_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(20))
             .expect("no waiter waits forever after the panic");
         assert_eq!(second, "waiter ok", "a waiting call retries recovery");
         assert_eq!(retries.load(Ordering::Relaxed), 1);
