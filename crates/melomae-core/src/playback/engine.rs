@@ -12,6 +12,9 @@
 //! One fade runs at a time, between exactly two sources. A request that arrives during a
 //! fade waits as the newest pending target. When the fade ends, the next fade starts to
 //! that target. States between are skipped. The added delay is at most one fade (5 ms).
+//! A seek that waits keeps its own advancing position apart from the fade position. Later
+//! requests rebuild the pending target at that position, and the song end inside a fade
+//! does not win over a waiting seek.
 //! A switch still changes its first sample at once and completes within 10 ms, inside the
 //! 50 ms the SRS allows. Each source is a version, a position, and a gain. A pause fades
 //! one envelope to zero without moving the position. Playback stops at the end of the
@@ -205,6 +208,7 @@ pub struct EngineCore {
     envelope: f32,
     fade: Option<Fade>,
     pending: Option<Source>,
+    seek_pending_pos: Option<f64>,
     seen_gen: u32,
     seen_seek_gen: u64,
     playing_cached: bool,
@@ -252,6 +256,7 @@ impl EngineCore {
             envelope: 0.0,
             fade: None,
             pending: None,
+            seek_pending_pos: None,
             seen_gen: generation_of(word),
             seen_seek_gen,
             playing_cached: word & CONTROL_PLAYING != 0,
@@ -298,6 +303,7 @@ impl EngineCore {
                     self.version = source.version;
                     self.gain = source.gain;
                 }
+                self.seek_pending_pos = None;
                 self.fade = None;
                 out[base..base + self.device_channels].fill(0.0);
                 continue;
@@ -311,6 +317,9 @@ impl EngineCore {
             self.pos += self.step;
             if let Some(pending) = &mut self.pending {
                 pending.pos += self.step;
+            }
+            if let Some(waiting) = &mut self.seek_pending_pos {
+                *waiting += self.step;
             }
             let mut completed: Option<Source> = None;
             if let Some(fade) = &mut self.fade {
@@ -328,6 +337,8 @@ impl EngineCore {
                 self.gain = to.gain;
                 // Start the queued fade at once, if the newest target still differs.
                 if let Some(next) = self.pending.take() {
+                    // The waiting seek now sounds as the fade target. It no longer waits.
+                    self.seek_pending_pos = None;
                     if !next.same_state(to) {
                         self.fade = Some(Fade {
                             from: to,
@@ -342,7 +353,9 @@ impl EngineCore {
                 Some(fade) => fade.to.pos >= length,
                 None => self.pos >= length,
             };
-            if at_end && !self.ended_local {
+            // A waiting seek wins over the end of the running fade timeline. Skip the end
+            // handling while one waits, so nothing clamps, ends, or stops playback.
+            if at_end && !self.ended_local && self.seek_pending_pos.is_none() {
                 self.ended_local = true;
                 self.pos = self.pos.min(length);
                 if let Some(fade) = &mut self.fade {
@@ -365,9 +378,14 @@ impl EngineCore {
             self.playing_cached = false;
         }
         if !request_landed {
-            let audible = match &self.fade {
-                Some(fade) => fade.to.pos,
-                None => self.pos,
+            // While a seek waits, report its advancing position. A replacement core then
+            // starts at the seek, not back on the running fade timeline.
+            let audible = match self.seek_pending_pos {
+                Some(waiting) => waiting,
+                None => match &self.fade {
+                    Some(fade) => fade.to.pos,
+                    None => self.pos,
+                },
             };
             let position = audible.floor().clamp(0.0, length) as u64;
             self.shared
@@ -399,13 +417,19 @@ impl EngineCore {
             Some(fade) => fade.to.pos,
             None => self.pos,
         };
+        // A seek that changed positions the target. A later request with no new seek keeps
+        // a waiting seek apart: it rebuilds the target at the waiting position and changes
+        // only the version, the gain, and the play state around it.
+        let target_pos = if seek_changed {
+            f64::from_bits(self.shared.seek_pos_bits.load(Ordering::Relaxed)).clamp(0.0, length)
+        } else if let Some(waiting) = self.seek_pending_pos {
+            waiting.clamp(0.0, length)
+        } else {
+            current_pos.clamp(0.0, length)
+        };
         let target = Source {
             version: target_version,
-            pos: if seek_changed {
-                f64::from_bits(self.shared.seek_pos_bits.load(Ordering::Relaxed)).clamp(0.0, length)
-            } else {
-                current_pos.clamp(0.0, length)
-            },
+            pos: target_pos,
             gain: self.shared.gain_for(target_version, matching),
         };
         self.shared
@@ -428,13 +452,19 @@ impl EngineCore {
             self.gain = target.gain;
             self.fade = None;
             self.pending = None;
+            self.seek_pending_pos = None;
             self.ended_local = target.pos >= length;
             return;
         }
         if self.fade.is_some() {
             self.pending = Some(target);
+            if seek_changed {
+                self.seek_pending_pos = Some(target.pos);
+            }
             return;
         }
+        // No fade runs, so the target sounds next. A seek in it is no longer waiting.
+        self.seek_pending_pos = None;
         let settled = Source {
             version: self.version,
             pos: self.pos,

@@ -97,7 +97,7 @@ use melomae_core::decode::{decode_file, decode_file_with_sha256, AudioBuffer, TA
 use melomae_core::encode::{encode, EncodeResult, OutputFormat};
 use melomae_core::playback::{
     integrated_loudness, loudness_match, BufferOptions, EngineCore, LoadError, LoadRequest,
-    LoadStage, Session, VersionId,
+    LoadStage, Session, State, VersionId,
 };
 
 use common::{rms, sine, write_wav_f32};
@@ -1071,15 +1071,23 @@ fn mixed_actions_inside_one_fade_never_click_and_the_final_state_sounds() {
                 Action::Switch,
             ];
             let mut all = Vec::new();
+            let mut rendered_source = 0f64;
+            let mut last_seek: Option<(u64, f64)> = None;
             for action in &actions {
                 match action {
                     Action::Switch => session.switch(),
-                    Action::Seek(frame) => session.seek_to(*frame),
+                    Action::Seek(frame) => {
+                        session.seek_to(*frame);
+                        last_seek = Some((*frame, rendered_source));
+                    }
                     Action::Matching(on) => session.set_volume_matching(*on),
                 }
                 all.extend(render_frames(&mut engine, &sink, block_frames, 2));
+                rendered_source +=
+                    block_frames as f64 * f64::from(TARGET_SAMPLE_RATE) / rate as f64;
             }
             let settled = render_frames(&mut engine, &sink, 6_000, 2);
+            rendered_source += 6_000f64 * f64::from(TARGET_SAMPLE_RATE) / rate as f64;
             all.extend(settled.iter().copied());
             let worst = max_step(&all);
             eprintln!("mixed actions at {rate} Hz block {block_frames}: largest step {worst}");
@@ -1088,8 +1096,17 @@ fn mixed_actions_inside_one_fade_never_click_and_the_final_state_sounds() {
                 "at {rate} Hz block {block_frames} a step of {worst} clicked"
             );
 
+            // The expected position comes from the last seek target in this test plus the
+            // source frames rendered after it. It never reads the reported position.
+            let (seek_target, rendered_at_seek) = last_seek.expect("the sequence seeks");
+            let expected_position = seek_target as f64 + (rendered_source - rendered_at_seek);
             let state = session.state();
-            let segment = (state.position_frames / second) as usize;
+            assert!(
+                (state.position_frames as f64 - expected_position).abs() <= 3.0,
+                "at {rate} Hz block {block_frames}: position {} against computed {expected_position}",
+                state.position_frames
+            );
+            let segment = (expected_position.floor() as u64 / second) as usize;
             let base = match state.active_version {
                 VersionId::A => {
                     if segment.is_multiple_of(2) {
@@ -1537,5 +1554,225 @@ fn a_headerless_pair_that_fits_loads_and_a_tiny_budget_stops_in_decode() {
         stages.lock().unwrap().contains(&LoadStage::DecodingInput),
         "the cap must land inside the decode, stages: {:?}",
         stages.lock().unwrap()
+    );
+}
+
+enum WaitingSeek {
+    PauseThenPlay,
+    SwitchBackAndForth,
+    MatchingOff,
+    EngineReplaced,
+    SongEndDuringFade,
+}
+
+/// Run one waiting-seek case and return the last settled sample and the final state.
+///
+/// Every case starts a switch fade, lands a seek while the fade runs so the seek waits as
+/// the pending target, then applies its variant. Version B segment 1 sounds at +0.45 with
+/// matching off, so a tail near +0.45 proves the seek landed. Any other tail means the
+/// playback stayed on the old timeline.
+fn waiting_seek_tail(rate: u32, block_frames: usize, variant: WaitingSeek) -> (f32, State) {
+    let second = u64::from(TARGET_SAMPLE_RATE);
+    let seek_target = second + 20_000;
+    let session = Session::from_buffers(
+        segment_stereo(0.9, 4),
+        segment_stereo(-0.45, 4),
+        BufferOptions {
+            volume_matching: false,
+            ..BufferOptions::default()
+        },
+    )
+    .expect("build the session");
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(rate, 2);
+
+    if matches!(variant, WaitingSeek::SongEndDuringFade) {
+        // Put the playhead near the end, start a fade there, and land the seek while the
+        // fade target crosses the song length long before the fade completes.
+        session.seek_to(4 * second - 150);
+        session.play().expect("play");
+        render_frames(&mut engine, &sink, block_frames, 2);
+        session.switch();
+        render_frames(&mut engine, &sink, block_frames, 2);
+        session.seek_to(seek_target);
+        let tail = render_frames(&mut engine, &sink, 16_000, 2);
+        return (tail[tail.len() - 2], session.state());
+    }
+
+    session.play().expect("play");
+    render_frames(&mut engine, &sink, 2_000, 2);
+    session.switch();
+    render_frames(&mut engine, &sink, block_frames, 2);
+    session.seek_to(seek_target);
+    render_frames(&mut engine, &sink, block_frames, 2);
+    match variant {
+        WaitingSeek::PauseThenPlay => {
+            session.pause().expect("pause");
+            render_frames(&mut engine, &sink, 2_000, 2);
+            session.play().expect("play");
+        }
+        WaitingSeek::SwitchBackAndForth => {
+            session.switch();
+            session.switch();
+        }
+        WaitingSeek::MatchingOff => session.set_volume_matching(false),
+        WaitingSeek::EngineReplaced => {
+            drop(engine);
+            engine = session.engine_for(rate, 2);
+        }
+        WaitingSeek::SongEndDuringFade => unreachable!(),
+    }
+    let tail = render_frames(&mut engine, &sink, 16_000, 2);
+    (tail[tail.len() - 2], session.state())
+}
+
+fn assert_waiting_seek(rate: u32, block_frames: usize, variant: WaitingSeek) {
+    let label = match variant {
+        WaitingSeek::PauseThenPlay => "pause then Play",
+        WaitingSeek::SwitchBackAndForth => "switch back and forth",
+        WaitingSeek::MatchingOff => "matching off",
+        WaitingSeek::EngineReplaced => "engine replaced",
+        WaitingSeek::SongEndDuringFade => "song end inside the fade",
+    };
+    let (tail, state) = waiting_seek_tail(rate, block_frames, variant);
+    assert!(
+        (tail - 0.45).abs() < 0.01,
+        "at {rate} Hz block {block_frames}, {label}: tail {tail} is not version B segment 1"
+    );
+    assert!(
+        state.position_frames >= u64::from(TARGET_SAMPLE_RATE) + 20_000,
+        "at {rate} Hz block {block_frames}, {label}: position {} fell back below the seek target",
+        state.position_frames
+    );
+    if matches!(label, "song end inside the fade") {
+        assert!(
+            state.playing && !state.ended,
+            "at {rate} Hz block {block_frames}, {label}: the song end won over the waiting seek"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_seek_survives_pause_play_switch_and_matching() {
+    for rate in [44_100u32, 48_000] {
+        for block_frames in [16usize, 64] {
+            for variant in [
+                WaitingSeek::PauseThenPlay,
+                WaitingSeek::SwitchBackAndForth,
+                WaitingSeek::MatchingOff,
+            ] {
+                assert_waiting_seek(rate, block_frames, variant);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_waiting_seek_survives_engine_replacement() {
+    for rate in [44_100u32, 48_000] {
+        for block_frames in [16usize, 64] {
+            assert_waiting_seek(rate, block_frames, WaitingSeek::EngineReplaced);
+        }
+    }
+}
+
+#[test]
+fn the_song_end_inside_a_seek_fade_does_not_win() {
+    for rate in [44_100u32, 48_000] {
+        for block_frames in [16usize, 64] {
+            assert_waiting_seek(rate, block_frames, WaitingSeek::SongEndDuringFade);
+        }
+    }
+}
+
+#[test]
+fn a_lying_flac_total_stays_inside_the_unstated_peak_bound() {
+    let dir = TempDir::new("melomae-playback-flac-lie");
+    let path = dir.join("minute.flac");
+    let buffer = sine_stereo(440.0, 0.4, 44_100 * 60);
+    let (result, _) =
+        encode(&buffer, &path, OutputFormat::Flac, None, None).expect("the flac encodes");
+    assert!(
+        matches!(result, EncodeResult::Complete(_)),
+        "encode must complete: {result:?}"
+    );
+    let mut bytes = fs::read(&path).expect("the flac reads back");
+    assert_eq!(&bytes[0..4], b"fLaC");
+    // STREAMINFO total samples: a 36-bit big-endian field at byte 18. Patch it small.
+    let raw = u64::from_be_bytes(bytes[18..26].try_into().unwrap());
+    assert_eq!(raw & ((1u64 << 36) - 1), 44_100 * 60);
+    let patched = raw & !((1u64 << 36) - 1) | 4_410;
+    bytes[18..26].copy_from_slice(&patched.to_be_bytes());
+    fs::write(&path, &bytes).expect("the patched flac writes back");
+
+    let mut request = LoadRequest::new(path.clone(), path);
+    request.memory_budget_bytes = Some(45_000_000);
+    let cancel = AtomicBool::new(false);
+    prime_counting();
+    reset_counters();
+    set_counting(true);
+    let loaded = Session::load(&request, &cancel, &|_| {});
+    let peak = ALLOC_PEAK.load(Ordering::Relaxed);
+    set_counting(false);
+    let session = loaded.expect("the pair loads");
+    assert_eq!(session.lengths(), (4_410, 4_410));
+    eprintln!("lying total pair peak: {peak} bytes retained or allocated");
+    assert!(
+        peak <= 2_000_000,
+        "a pair holding 70,560 bytes peaked at {peak} retained or allocated bytes"
+    );
+}
+
+#[test]
+fn a_zero_count_mp3_refuses_in_decode_and_in_load() {
+    let dir = TempDir::new("melomae-playback-zero-mp3");
+    let wav = dir.join("two.wav");
+    let path = dir.join("two.mp3");
+    write_wav_f32(
+        &wav,
+        TARGET_SAMPLE_RATE,
+        sine_stereo(440.0, 0.4, 44_100 * 2).channels(),
+    );
+    let run = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-codec:a", "libmp3lame"])
+        .arg(&path)
+        .output()
+        .expect("encode the mp3");
+    assert!(
+        run.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let mut bytes = fs::read(&path).expect("the mp3 reads back");
+    // A constant bit rate encode carries an Info header. A variable bit rate encode carries
+    // Xing. Both lay the frame count out at the same offset.
+    let xing = bytes
+        .windows(4)
+        .position(|window| window == b"Xing" || window == b"Info")
+        .expect("the encoder writes a Xing or Info header");
+    let flags = u32::from_be_bytes(bytes[xing + 4..xing + 8].try_into().unwrap());
+    assert!(
+        flags & 1 != 0,
+        "the Xing header must carry a frame count field, flags {flags:#x}"
+    );
+    bytes[xing + 8..xing + 12].copy_from_slice(&0u32.to_be_bytes());
+    fs::write(&path, &bytes).expect("the patched mp3 writes back");
+
+    let decoded = decode_file(&path);
+    assert!(
+        decoded.is_err(),
+        "a zero-count mp3 decoded to {} frames and must refuse",
+        decoded.map(|buffer| buffer.frames()).unwrap_or(0)
+    );
+    let mut request = LoadRequest::new(path.clone(), path);
+    request.memory_budget_bytes = Some(45_000_000);
+    let cancel = AtomicBool::new(false);
+    let error =
+        Session::load(&request, &cancel, &|_| {}).expect_err("the load refuses the silent pair");
+    assert!(
+        matches!(error, LoadError::DecodeFailed { .. }),
+        "the load error is {error:?}"
     );
 }
