@@ -7,6 +7,7 @@ import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { ListErrorAlert } from "../components/ListErrorAlert";
 import { restoreFocus } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
@@ -619,7 +620,6 @@ export function QueueScreen() {
 
   const hasCancellable = counts.active + counts.waiting > 0;
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
-  const visibleError = bannerError ?? jobsError ?? triageError;
   const visibleChips =
     items.length === 0
       ? []
@@ -682,20 +682,15 @@ export function QueueScreen() {
         {announcement}
       </div>
 
-      {visibleError ? (
-        <ErrorAlert
-          error={visibleError}
-          onRetry={
-            bannerError
-              ? undefined
-              : jobsError
-                ? () => void refreshJobs().catch(() => {})
-                : triageError
-                  ? () => void refreshTriage().catch(() => {})
-                  : undefined
-          }
-        />
-      ) : null}
+      {bannerError ? <ErrorAlert error={bannerError} /> : null}
+      <ListErrorAlert
+        error={jobsError}
+        onRetry={() => void refreshJobs().catch(() => {})}
+      />
+      <ListErrorAlert
+        error={triageError}
+        onRetry={() => void refreshTriage().catch(() => {})}
+      />
 
       {!jobsLoaded && items.length === 0 ? (
         <p className="body-text">Loading</p>

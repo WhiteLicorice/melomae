@@ -108,14 +108,18 @@ function AppContent() {
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
           ) : null}
-          <ListErrorAlert
-            error={jobsError}
-            onRetry={() => void refreshJobs().catch(() => {})}
-          />
-          <ListErrorAlert
-            error={triageError}
-            onRetry={() => void refreshTriage().catch(() => {})}
-          />
+          {route !== "queue" ? (
+            <>
+              <ListErrorAlert
+                error={jobsError}
+                onRetry={() => void refreshJobs().catch(() => {})}
+              />
+              <ListErrorAlert
+                error={triageError}
+                onRetry={() => void refreshTriage().catch(() => {})}
+              />
+            </>
+          ) : null}
           {selectScreen(route)}
         </>
       )}
