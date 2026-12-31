@@ -17,7 +17,12 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(__file__).resolve().parents[1] / "check_installer.py"
@@ -103,6 +108,126 @@ def test_uninstall_hook_pins_exact_folder_paths():
         text = line.strip()
         if text.startswith("!insertmacro MelomaeRemoveExactFolder"):
             assert any(exact in text for exact in EXACT_UNINSTALL_PATHS), text
+
+
+def find_makensis() -> Path | None:
+    folder = Path(os.environ.get("LOCALAPPDATA", "")) / "tauri"
+    return next(iter(sorted(folder.glob("NSIS*/makensis.exe"))), None)
+
+
+def run_uninstall_hook(tmp_path: Path, delete_app_data: bool) -> None:
+    """Compile the real hook as a plain program and run it on test folders."""
+    makensis = find_makensis()
+    if sys.platform != "win32" or makensis is None:
+        pytest.skip("NSIS of the Tauri bundler is not on this computer")
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    hook = hook.replace("Function un.", "Function ").replace("Call un.", "Call ")
+    hook = hook.replace("$LOCALAPPDATA", str(tmp_path / "local"))
+    hook = hook.replace("$APPDATA", str(tmp_path / "roaming"))
+    assert "APPDATA\\" not in hook
+    (tmp_path / "hook.nsh").write_text(hook, encoding="utf-8")
+    (tmp_path / "probe.nsi").write_text(
+        "\n".join(
+            [
+                "Unicode true",
+                "RequestExecutionLevel user",
+                "SilentInstall silent",
+                f'OutFile "{tmp_path / "probe.exe"}"',
+                f'InstallDir "{tmp_path / "program"}"',
+                "!include LogicLib.nsh",
+                '!define MANUKEY "Software\\melomae-hook-test"',
+                '!define MANUPRODUCTKEY "Software\\melomae-hook-test\\app"',
+                "Var UpdateMode",
+                "Var DeleteAppDataCheckboxState",
+                '!include "hook.nsh"',
+                "Section",
+                '  StrCpy $UpdateMode "0"',
+                f'  StrCpy $DeleteAppDataCheckboxState "{int(delete_app_data)}"',
+                "  !insertmacro NSIS_HOOK_PREUNINSTALL",
+                "  !insertmacro NSIS_HOOK_POSTUNINSTALL",
+                "SectionEnd",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [str(makensis), "/V2", str(tmp_path / "probe.nsi")], check=True, timeout=60
+    )
+    subprocess.run([str(tmp_path / "probe.exe")], check=True, timeout=60)
+
+
+APP_FOLDER = "io.github.whitelicorice.melomae"
+
+
+def make_file(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("data", encoding="utf-8")
+    return path
+
+
+def make_junction(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def test_hook_removes_only_its_own_folders(tmp_path: Path):
+    local = tmp_path / "local" / APP_FOLDER
+    roaming = tmp_path / "roaming" / APP_FOLDER
+    gone = [
+        make_file(local / "v1.31.1-cuda12" / "lib" / "a.dll"),
+        make_file(local / "downloads" / "v1.31.1-cuda12" / "a.zip"),
+        make_file(roaming / "resume" / "job" / "part.bin"),
+    ]
+    kept = [make_file(roaming / "melomae.db"), make_file(local / "logs" / "a.log")]
+    run_uninstall_hook(tmp_path, delete_app_data=False)
+    assert not [path for path in gone if path.exists()]
+    assert all(path.exists() for path in kept)
+
+
+@pytest.mark.parametrize("delete_app_data", [False, True])
+def test_hook_never_follows_a_linked_app_folder(tmp_path: Path, delete_app_data: bool):
+    kept = [
+        make_file(tmp_path / "mine" / "resume" / "cv.txt"),
+        make_file(tmp_path / "other" / "v1.31.1-cuda12" / "b.txt"),
+        make_file(tmp_path / "other" / "downloads" / "v1.31.1-cuda12" / "c.txt"),
+    ]
+    if sys.platform != "win32":
+        pytest.skip("a junction exists on Windows only")
+    make_junction(tmp_path / "roaming" / APP_FOLDER, tmp_path / "mine")
+    make_junction(tmp_path / "local" / APP_FOLDER, tmp_path / "other")
+    run_uninstall_hook(tmp_path, delete_app_data)
+    assert [path for path in kept if not path.exists()] == []
+    assert (tmp_path / "roaming" / APP_FOLDER).exists() != delete_app_data
+
+
+def test_hook_never_follows_a_linked_downloads_folder(tmp_path: Path):
+    kept = make_file(tmp_path / "other" / "v1.31.1-cuda12" / "c.txt")
+    if sys.platform != "win32":
+        pytest.skip("a junction exists on Windows only")
+    make_junction(tmp_path / "local" / APP_FOLDER / "downloads", tmp_path / "other")
+    run_uninstall_hook(tmp_path, delete_app_data=False)
+    assert kept.exists()
+
+
+def test_hook_does_nothing_without_the_app_data_variables():
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    body = hook[hook.index("!macro NSIS_HOOK_POSTUNINSTALL") :]
+    guards = {"$LOCALAPPDATA": 0, "$APPDATA": 0}
+    open_guard = None
+    for line in body.splitlines():
+        text = line.strip()
+        for name in guards:
+            if text == f'${{If}} {name} != ""':
+                open_guard = name
+                guards[name] += 1
+        if text.startswith("!insertmacro Melomae"):
+            assert open_guard is not None and f" {open_guard}\\" in text, text
+    assert guards == {"$LOCALAPPDATA": 2, "$APPDATA": 2}
 
 
 def test_hook_removes_no_resume_temp_folder():
@@ -467,10 +592,6 @@ def test_machine_path_in_the_exe_fails(tmp_path: Path):
 
 
 def test_reinstall_page_shape():
-    import os
-
-    import pytest
-
     nsi_dir = os.environ.get("MELOMAE_NSI_DIR")
     if not nsi_dir:
         pytest.skip("MELOMAE_NSI_DIR not set; the release tool sets it")
@@ -547,8 +668,6 @@ def test_model_pin_matches_the_sha_file():
 
 
 def test_onnx_pins_match_the_fetched_cache():
-    import pytest
-
     checker = load_checker()
     fetch = load_module("fetch_onnxruntime", REPO_ROOT / "tools" / "fetch_onnxruntime.py")
     tag_dir = fetch.TAG_DIR

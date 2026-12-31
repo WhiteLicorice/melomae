@@ -21,8 +21,9 @@
 ; FindFirstFile with recursion and no reparse check).
 ; Each entry gets a GetFileAttributesW check. Bit 1024 marks a
 ; junction or a symbolic link. The exact folder itself gets the
-; same check first. A parent junction is not checked: its target
-; holds our own files, so removal through it is correct.
+; same check first. A parent folder that is a link stops the
+; removal inside it, because its target can hold other files.
+; An empty $APPDATA or $LOCALAPPDATA removes nothing.
 ;
 ; The template removes the app folders with a recursive delete
 ; when the check box stands set. That delete follows links. The
@@ -35,6 +36,7 @@
 
 Var MelomaeKeepFiles
 Var MelomaeDeleteAppData
+Var MelomaeRealFolder
 
 Function un.MelomaeTrimSlash
   ; $R0 in and out. Removes trailing backslashes. Keeps one char.
@@ -120,6 +122,18 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; Sets $MelomaeRealFolder to 1 for a folder that is no link, else to 0.
+!macro MelomaeCheckRealFolder path
+  StrCpy $MelomaeRealFolder "0"
+  System::Call 'kernel32::GetFileAttributesW(w "${path}") i .r0'
+  ${If} $0 <> -1
+    IntOp $1 $0 & 1040
+    ${If} $1 = 16
+      StrCpy $MelomaeRealFolder "1"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
   StrCpy $MelomaeDeleteAppData $DeleteAppDataCheckboxState
   StrCpy $DeleteAppDataCheckboxState "0"
@@ -144,9 +158,22 @@ FunctionEnd
   ${EndIf}
   ${If} $MelomaeKeepFiles = 0
     SetShellVarContext current
-    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
-    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
-    !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae\resume
+    ${If} $LOCALAPPDATA != ""
+      !insertmacro MelomaeCheckRealFolder $LOCALAPPDATA\io.github.whitelicorice.melomae
+      ${If} $MelomaeRealFolder = 1
+        !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
+        !insertmacro MelomaeCheckRealFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads
+        ${If} $MelomaeRealFolder = 1
+          !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    ${If} $APPDATA != ""
+      !insertmacro MelomaeCheckRealFolder $APPDATA\io.github.whitelicorice.melomae
+      ${If} $MelomaeRealFolder = 1
+        !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae\resume
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
   ${If} $MelomaeDeleteAppData = 1
   ${AndIf} $UpdateMode <> 1
@@ -156,7 +183,11 @@ FunctionEnd
     DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty HKCU "${MANUKEY}"
     SetShellVarContext current
-    !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae
-    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae
+    ${If} $APPDATA != ""
+      !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae
+    ${EndIf}
+    ${If} $LOCALAPPDATA != ""
+      !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae
+    ${EndIf}
   ${EndIf}
 !macroend
