@@ -15,6 +15,7 @@ import {
   clearHistoryViewSnapshot,
   HISTORY_VIEW_STORAGE_KEY,
   historyRowHeightForWidth,
+  historyRowModeForWidth,
   resetHistoryViewState,
   saveHistoryViewSnapshot,
 } from "./history/historyModel";
@@ -1053,10 +1054,128 @@ describe("HistoryScreen", () => {
     }
   });
 
-  it("uses compact row height for container widths up to the wide grid minimum (F8)", () => {
+  it("uses one row height for each width range (F8, SX3)", () => {
     expect(historyRowHeightForWidth(750)).toBe(68);
     expect(historyRowHeightForWidth(800)).toBe(68);
-    expect(historyRowHeightForWidth(900)).toBe(36);
+    expect(historyRowHeightForWidth(900)).toBe(52);
+    expect(historyRowHeightForWidth(969)).toBe(52);
+    expect(historyRowHeightForWidth(970)).toBe(36);
+    expect(historyRowHeightForWidth(1100)).toBe(36);
+    expect(historyRowModeForWidth(480)).toBe("tiny");
+    expect(historyRowModeForWidth(828)).toBe("compact");
+    expect(historyRowModeForWidth(829)).toBe("stacked");
+    expect(historyRowModeForWidth(969)).toBe("stacked");
+    expect(historyRowModeForWidth(970)).toBe("wide");
+  });
+
+  it("stacks Format and Device under the file name in the stacked table (SX3)", async () => {
+    const originalTableClientWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "clientWidth",
+    );
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList?.contains("history-table-wrap")) return 900;
+        if (this.classList?.contains("history-grid-viewport")) return 820;
+        return 0;
+      },
+    });
+    try {
+      const rows = [
+        makeRow({
+          id: 4,
+          fileName: "both.flac",
+          outputFormat: "flac",
+          device: "gpu",
+          result: "restored",
+        }),
+        makeRow({
+          id: 3,
+          fileName: "neither.flac",
+          outputFormat: null,
+          device: null,
+          result: "skipped",
+          comparePossible: false,
+          compareReason: "not_restored",
+        }),
+        makeRow({
+          id: 2,
+          fileName: "format-only.flac",
+          outputFormat: "opus",
+          device: null,
+          result: "restored",
+          comparePossible: false,
+          compareReason: "encode_only",
+        }),
+        makeRow({
+          id: 1,
+          fileName: "device-only.flac",
+          outputFormat: null,
+          device: "cpu",
+          result: "restored",
+        }),
+      ];
+      mockListHistoryPage.mockResolvedValue(makePage(rows, null, 4));
+      render(<HistoryScreen />);
+
+      const grid = await screen.findByRole("grid", { name: "History" });
+      await waitFor(() => {
+        expect(
+          within(grid)
+            .getAllByRole("columnheader")
+            .map((h) => h.textContent?.trim()),
+        ).toEqual(["Date", "File", "Verdict", "Result", "Compare"]);
+      });
+      const renderedRows = within(grid).getAllByRole("row").slice(1);
+      expect(renderedRows).toHaveLength(4);
+      expect(renderedRows.every((row) => row.style.height === "52px")).toBe(
+        true,
+      );
+      expect(renderedRows[0].style.top).toBe("0px");
+      expect(renderedRows[1].style.top).toBe("52px");
+      expect(renderedRows[3].style.top).toBe("156px");
+      expect(
+        (grid.querySelector(".history-grid-spacer") as HTMLElement).style.height,
+      ).toBe("208px");
+
+      const bothMeta = renderedRows[0].querySelector(".history-file-meta");
+      expect(bothMeta).not.toBeNull();
+      expect(bothMeta?.textContent).toContain("Format FLAC");
+      expect(bothMeta?.textContent).toContain("Device GPU");
+      expect(
+        Array.from(bothMeta?.querySelectorAll(".sr-only") ?? []).map((el) =>
+          el.textContent?.trim(),
+        ),
+      ).toEqual(["Format", "Device"]);
+
+      // A missing value says nothing in the second line, with no dash.
+      expect(renderedRows[1].querySelector(".history-file-meta")).toBeNull();
+      expect(renderedRows[1].textContent).not.toContain("No format");
+      expect(renderedRows[1].textContent).not.toContain("No device");
+      expect(renderedRows[1].querySelector(".history-cell-format")).toBeNull();
+      expect(renderedRows[1].querySelector(".history-cell-device")).toBeNull();
+
+      const formatMeta = renderedRows[2].querySelector(".history-file-meta");
+      expect(formatMeta?.textContent).toContain("Format Opus");
+      expect(formatMeta?.textContent).not.toContain("Device");
+      expect(formatMeta?.textContent).not.toContain("·");
+      expect(formatMeta?.textContent).not.toContain("-");
+
+      const deviceMeta = renderedRows[3].querySelector(".history-file-meta");
+      expect(deviceMeta?.textContent).toContain("Device CPU");
+      expect(deviceMeta?.textContent).not.toContain("Format");
+      expect(deviceMeta?.textContent).not.toContain("·");
+      expect(deviceMeta?.textContent).not.toContain("-");
+    } finally {
+      if (originalTableClientWidth) {
+        Object.defineProperty(
+          HTMLElement.prototype,
+          "clientWidth",
+          originalTableClientWidth,
+        );
+      }
+    }
   });
 
   it("persists History filter, scroll, open details, and focus in sessionStorage across reload (F5)", async () => {

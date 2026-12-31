@@ -1507,6 +1507,7 @@ export function AppStateProvider({
       const settingsWriteSeq = settingsWriteSeqRef.current;
       const cudaWriteSeq = cudaWriteSeqRef.current;
       const runClaimSeq = runClaimSeqRef.current;
+      const acceptedRunStartsAtStart = { ...acceptedRunStartSeqRef.current };
       const merge = (
         prev: AppStateView | null,
         state: AppStateView,
@@ -1522,6 +1523,38 @@ export function AppStateProvider({
         if (!keepSettings && !keepCuda && !keepRun) {
           return state;
         }
+        let keptRun: Pick<AppStateView, "running" | "pendingJobs"> | null = null;
+        if (keepRun) {
+          const newerKinds = new Set<RunKind>();
+          for (const kind of Object.keys(
+            acceptedRunStartSeqRef.current,
+          ) as RunKind[]) {
+            const current = acceptedRunStartSeqRef.current[kind] ?? 0;
+            const atStart = acceptedRunStartsAtStart[kind] ?? 0;
+            if (current > atStart) {
+              newerKinds.add(kind);
+            }
+          }
+          const prevByKind = new Map(
+            prev.running
+              .filter((run) => newerKinds.has(run.kind))
+              .map((run) => [run.kind, run]),
+          );
+          const running = state.running.map(
+            (run) => prevByKind.get(run.kind) ?? run,
+          );
+          for (const [kind, run] of prevByKind) {
+            if (!running.some((item) => item.kind === kind)) {
+              running.push(run);
+            }
+          }
+          keptRun = {
+            running,
+            pendingJobs: newerKinds.has("batch")
+              ? prev.pendingJobs
+              : state.pendingJobs,
+          };
+        }
         return {
           ...state,
           ...(keepSettings
@@ -1531,9 +1564,7 @@ export function AppStateProvider({
               }
             : {}),
           ...(keepCuda ? { cuda: prev.cuda } : {}),
-          ...(keepRun
-            ? { running: prev.running, pendingJobs: prev.pendingJobs }
-            : {}),
+          ...(keptRun ?? {}),
         };
       };
       try {
