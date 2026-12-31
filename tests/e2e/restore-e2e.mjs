@@ -952,7 +952,7 @@ async function run() {
       });
     const beforeChip = await selectRects();
     await browser.execute(() => {
-      for (const slot of document.querySelectorAll(".restore-field-status")) {
+      for (const slot of document.querySelectorAll(".restore-field-saving")) {
         const chip = document.createElement("span");
         chip.className = "status-chip status-chip-muted";
         chip.innerHTML = '<span aria-hidden="true">◌</span> Saving';
@@ -962,7 +962,7 @@ async function run() {
     await sleep(120);
     const duringChip = await selectRects();
     await browser.execute(() => {
-      for (const slot of document.querySelectorAll(".restore-field-status")) {
+      for (const slot of document.querySelectorAll(".restore-field-saving")) {
         slot.querySelector(".status-chip")?.remove();
       }
     });
@@ -979,6 +979,16 @@ async function run() {
           `Restore select "${key}" moved when the Saving chip showed: ${JSON.stringify({ beforeChip, duringChip, afterChip })}`,
         );
       }
+    }
+    const chipLayout = await browser.execute(() => {
+      const slot = document.querySelector(".restore-field-saving");
+      if (!slot) return null;
+      return { position: getComputedStyle(slot).position };
+    });
+    if (!chipLayout || chipLayout.position !== "absolute") {
+      throw new Error(
+        `Restore Saving slot must be out of flow: ${JSON.stringify(chipLayout)}`,
+      );
     }
 
     // Leave the batch on FLAC as the rest of the script expects.

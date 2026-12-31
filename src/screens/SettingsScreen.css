@@ -88,15 +88,42 @@
   flex: 1 1 0;
 }
 
+.setting-control-format {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: var(--space-xs);
+  justify-content: stretch;
+}
+
+.setting-control-format > .setting-format-meta {
+  justify-self: end;
+}
+
+.setting-control-bitrate {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: var(--space-xs);
+  justify-content: stretch;
+}
+
+.setting-control-bitrate > .segmented {
+  justify-self: end;
+}
+
+.setting-control-bitrate > .setting-bitrate-unit {
+  justify-self: start;
+}
+
+.setting-control-format .segmented-option,
 .setting-control-bitrate .segmented-option {
   padding-left: var(--space-2xs);
   padding-right: var(--space-2xs);
 }
 
-/* The full bitrate row (five choices plus the reserved chip slot) needs about
-   544 px of row width. At 900 px the viewport leaves that room; narrower
-   windows keep the compact padding and wrap as before. */
 @media (min-width: 900px) {
+  .setting-control-format .segmented-option,
   .setting-control-bitrate .segmented-option {
     padding-left: var(--space-sm);
     padding-right: var(--space-sm);
@@ -109,19 +136,28 @@
     padding-right: var(--space-2xs);
   }
 
-  .setting-control-bitrate .segmented {
-    display: flex;
-    flex-wrap: wrap;
-    width: 100%;
+  .setting-control-format {
+    grid-template-columns: auto auto;
+    justify-content: start;
   }
 
-  .setting-control-bitrate .segmented-option {
-    flex: 1 0 32%;
-    border-bottom: 1px solid var(--color-control-edge);
+  .setting-control-format > .setting-format-meta {
+    grid-column: 1 / -1;
+    justify-self: start;
   }
 
-  .setting-control-bitrate .segmented-option:last-child {
-    border-right: 1px solid var(--color-control-edge);
+  .setting-control-bitrate {
+    grid-template-columns: auto auto;
+    justify-content: start;
+  }
+
+  .setting-control-bitrate > .segmented {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+
+  .setting-control-bitrate > .setting-bitrate-unit {
+    grid-column: 1;
   }
 }
 
