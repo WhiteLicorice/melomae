@@ -72,8 +72,10 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 /// [`ScanProgress::Visiting`] with the done count and the total. Reports come at the first
 /// item, then when 1024 items pass or 250 ms pass since the last report of that phase, and
 /// once at the end of each phase. A scan of 100000 short files sends about 100 reports per
-/// phase instead of 100000. A scan of long files ticks about four times a second in each
-/// phase, so the count never stands still for a whole scan.
+/// phase instead of 100000. The walk also ticks at the present count when 250 ms pass
+/// at an entry with no audio file, so a walk through audio-free folders never stands
+/// silent for its whole length. One long file still reports at its end. No report fires
+/// inside the triage of one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanProgress {
     /// The walk has found this many audio files so far.
@@ -91,27 +93,39 @@ pub enum ScanProgress {
 const PROGRESS_EVERY: usize = 1024;
 
 /// The time between progress reports after the first item.
+///
+/// The walk consults the timer at each entry it visits. The visits consult it at each
+/// file. One long file still reports at its end, because no report fires inside the
+/// triage of one file.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The walk timer and the last reported found count.
 struct ProgressState {
     last_report: Instant,
-    last_found: usize,
+    last_found: Option<usize>,
 }
 
 impl ProgressState {
     fn new() -> Self {
         Self {
             last_report: Instant::now(),
-            last_found: 0,
+            last_found: None,
         }
     }
 
     /// Report the found count when the count rule or the time rule asks for it.
-    fn maybe_report_found(&mut self, count: usize, progress: &mut dyn FnMut(ScanProgress)) {
-        if progress_due(count, self.last_report.elapsed()) {
+    ///
+    /// `elapsed` stands in for the time since the last report, so a test drives the
+    /// decision with values and no clock.
+    fn maybe_report_found(
+        &mut self,
+        count: usize,
+        elapsed: Duration,
+        progress: &mut dyn FnMut(ScanProgress),
+    ) {
+        if progress_due(count, elapsed) {
             progress(ScanProgress::Found(count));
-            self.last_found = count;
+            self.last_found = Some(count);
             self.last_report = Instant::now();
         }
     }
@@ -194,6 +208,10 @@ pub struct ScanReport {
     /// Of `scanned`, the files that did not decode or could not be read.
     pub unreadable: usize,
     /// The paths the walk could not open, with the reason. The scan continues past each one.
+    ///
+    /// The skips of a cancelled scan are not complete. A cancel caught in the candidate
+    /// pass or before the held writes returns before the root check, so a root that went
+    /// away can stand missing from this list. The next scan derives the skip again.
     pub skipped_paths: Vec<ScanSkip>,
     /// Whether the caller cancelled the scan. A cancelled scan keeps each row it wrote and
     /// deletes no row.
@@ -1073,7 +1091,8 @@ fn collect_files(
                 opened += 1;
                 if seen.insert(root.clone()) {
                     files.push(root.clone());
-                    state.maybe_report_found(files.len(), progress);
+                    let elapsed = state.last_report.elapsed();
+                    state.maybe_report_found(files.len(), elapsed, progress);
                 }
             }
             Ok(metadata) if metadata.is_dir() => {
@@ -1124,7 +1143,7 @@ fn collect_files(
         return Err(first_failure.expect("an unopened root states its error"));
     }
     files.sort();
-    if files.len() != state.last_found || files.is_empty() {
+    if state.last_found != Some(files.len()) {
         progress(ScanProgress::Found(files.len()));
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1207,7 +1226,8 @@ fn walk(
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
                     files.push(path);
-                    state.maybe_report_found(files.len(), progress);
+                    let elapsed = state.last_report.elapsed();
+                    state.maybe_report_found(files.len(), elapsed, progress);
                 }
             }
             // A reachable path that is neither a file nor a folder holds no audio.
@@ -1255,7 +1275,8 @@ fn walk(
                     });
                     if seen.insert(path.clone()) {
                         files.push(path);
-                        state.maybe_report_found(files.len(), progress);
+                        let elapsed = state.last_report.elapsed();
+                        state.maybe_report_found(files.len(), elapsed, progress);
                     }
                 } else {
                     skipped.push(ScanSkip {
@@ -1265,6 +1286,13 @@ fn walk(
                     });
                 }
             }
+        }
+        // One tick per entry visits the timer even when the entry held no audio file.
+        // The time rule alone gates this call, so the count rule cannot repeat the
+        // report a push just made at the same count.
+        let elapsed = state.last_report.elapsed();
+        if elapsed >= PROGRESS_INTERVAL {
+            state.maybe_report_found(files.len(), elapsed, progress);
         }
     }
     Ok(())
@@ -1383,6 +1411,9 @@ mod tests {
     }
 
     /// A temporary folder that the test removes when it ends.
+    ///
+    /// The folder has the long path form. The scan stores paths in that form, so a helper that
+    /// returns a short temp path makes a lookup miss the stored row on a short temp root.
     fn temp_dir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1394,7 +1425,7 @@ mod tests {
             .map(|elapsed| elapsed.as_nanos())
             .unwrap_or_default();
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = long_path_form(&std::env::temp_dir()).join(format!(
             "melomae-triage-{tag}-{}-{nanos}-{sequence}",
             std::process::id()
         ));
@@ -2461,6 +2492,77 @@ mod tests {
                 "{name} row holds the current version"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_walk_timer_reports_the_present_count_when_the_interval_passes() {
+        use std::time::Duration;
+        let mut state = ProgressState::new();
+        let mut events = Vec::new();
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert!(
+            events.is_empty(),
+            "no report before the interval: {events:?}"
+        );
+        state.maybe_report_found(5, Duration::from_millis(249), &mut |event| {
+            events.push(event)
+        });
+        assert!(events.is_empty(), "no report at 249 ms: {events:?}");
+
+        // The count stands still while the walk visits entries with no audio. The time
+        // rule still reports the present count.
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(events, vec![ScanProgress::Found(5)]);
+
+        state.maybe_report_found(5, Duration::ZERO, &mut |event| events.push(event));
+        assert_eq!(events.len(), 1, "the timer resets at each report");
+        state.maybe_report_found(5, Duration::from_millis(250), &mut |event| {
+            events.push(event)
+        });
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(5), ScanProgress::Found(5)],
+            "the walk ticks again at the same count"
+        );
+    }
+
+    #[test]
+    fn the_walk_ticks_at_an_entry_with_no_audio_after_the_interval() {
+        let dir = temp_dir("walktick");
+        fs::create_dir(dir.join("empty-subfolder")).expect("make an empty subfolder");
+        fs::write(dir.join("note.txt"), b"not audio").expect("write a text file");
+        let mut state = ProgressState {
+            last_report: Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("one second ago"),
+            last_found: None,
+        };
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        let mut skipped = Vec::new();
+        let mut events = Vec::new();
+
+        walk(
+            &dir,
+            &mut files,
+            &mut seen,
+            &mut skipped,
+            &mut |event| events.push(event),
+            &AtomicBool::new(false),
+            &mut state,
+        )
+        .expect("walk the folder");
+
+        assert!(files.is_empty(), "no audio file stands collected");
+        assert_eq!(
+            events,
+            vec![ScanProgress::Found(0)],
+            "the aged timer ticks at the first entry with no audio"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

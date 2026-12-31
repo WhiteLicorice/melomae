@@ -3,6 +3,8 @@
 **Status:** TODO
 **Severity:** Future-deferred non-MVP
 **Depends on:** 46, 63
+**Started:** 2026-12-31 on branch `lane/measure` in worktree `.claygo/wN` (lane N, part 2 window B).
+**Outcome:** Window B ran on 2026-12-31 on a quiet machine in heavy slots with idle checks on. The shipping chooser run (`b070-chooser-1`) restored the four-minute file on CPU at chunk 16 s. Wall was 684.781 s. End-to-end RTF was 2.8533. Predicted total was 10207244117 bytes. Budget was 10507286528 bytes from 21014573056 bytes available. SRS §12.2 allows 1.2 times torch CPU RTF 2.70, which is 3.24. The shipping RTF 2.8533 meets the bound. That result is confirmed for this idle run. It rests on one run. Run `b070-chooser-2` did not run. The GO rule runs it only when the first RTF lies between 2.9 and 3.6. The value 2.8533 lies below 2.9. The fixed 6 s number comes from the ignored four-minute test (`61-e2e-4min-1`). It printed wall 905.3 s and end-to-end RTF 3.7720 at chunk 6 s. Predicted total was 4792531797 bytes. Process peak was 4758593536 bytes. Error was -0.71%. The fixed-chunk RTF sits above 3.24. It is no shipping-chunk result. The test doc states that limit. Logs are in `.claygo/rep/N/measure-raw.log` and `.claygo/rep/N/window-b1-terminal.log` and `.claygo/rep/N/window-b2-terminal.log` and `.claygo/rep/N/measure-state.jsonl`. Both four-minute numbers rest on n=1. The shipping number rests on one run. The fixed 6 s number rests on one run. The chooser took chunk 16 s because the machine held about 20 GB of free RAM at job start (21014573056 bytes available). The §12.2 bound holds for this machine with this much free RAM. A machine with less free RAM takes a shorter chunk from the same chooser. A shorter chunk runs slower. The ticket 61 run shows the size of that cost. At chunk 6 s the end-to-end RTF was 3.7720 on this machine. That value sits above the bound 3.24. A low-RAM machine can therefore sit above the bound on the shipping path. This record does not hide that limit. The confirmed result covers this machine and this free RAM only.
 
 ## Impact
 
@@ -33,7 +35,7 @@ Promote this record when the CPU performance work before release starts, when SR
 
 ## Acceptance criteria
 
-- [ ] A log records the four-minute end-to-end RTF on an idle machine at the shipping chunk and at the fixed 6 s chunk.
-- [ ] The record compares the shipping-chunk RTF with the §12.2 bound 3.24 and marks the result confirmed or not.
-- [ ] The ignored test either asserts the bound at the shipping chunk or documents that its printed RTF is not a §12.2 check.
+- [x] A log records the four-minute end-to-end RTF on an idle machine at the shipping chunk and at the fixed 6 s chunk.
+- [x] The record compares the shipping-chunk RTF with the §12.2 bound 3.24 and marks the result confirmed or not.
+- [x] The ignored test either asserts the bound at the shipping chunk or documents that its printed RTF is not a §12.2 check.
 - [ ] `pnpm verify` passes.

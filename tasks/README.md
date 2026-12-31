@@ -30,7 +30,7 @@ For documentation-only or one-line configuration work, record the manual check i
 
 If the tree contains unrelated changes, preserve them. Do not stage, revert, or edit them. If a dependency is missing, leave the task `TODO` and report the mismatch.
 
-The Apollo clone at `C:\Lab\Apollo` is read-only. Do not write to it. When you run Python from it, set `PYTHONDONTWRITEBYTECODE=1`.
+The former Apollo clone at `C:\Lab\Apollo` is gone. The owner deleted it on 2026-12-31. No tool uses that folder. The committed `tools/parity/golden.wav` stays the reference. It came from the stock `inference.py` at upstream commit `e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6` (`tools/export/vendor/PROVENANCE.md`).
 
 ### Spike tasks
 
@@ -148,6 +148,7 @@ The validator rejects any other status value.
 | --- | --- | --- | --- |
 | 14 | [Persist jobs and settings in SQLite](mvp/14-persist-jobs-and-settings-in-sqlite.md) | DONE | 00 |
 | 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | TODO | 07, 14, 15, 16, 31, 68 |
+| 71 | [Continue a stopped restore inside the file](mvp/71-continue-a-stopped-restore-inside-the-file.md) | TODO | 17 |
 
 Task numbers record creation order. The executor still selects the lowest eligible `TODO`. Task 14 sits in Phase 3 but tasks 16 and 31 need it first.
 
@@ -279,6 +280,8 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-068 | [Put a timeout on the pinned downloads](backlog/B-068-put-a-timeout-on-the-pinned-downloads.md) | TODO | 00 |
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | TODO | 46, 63 |
+| B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
+| B-072 | [Scan a file without resampling all of it](backlog/B-072-scan-a-file-without-resampling-all-of-it.md) | TODO | 69 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 

@@ -18,7 +18,7 @@ use melomae_core::store::{Store, Verdict};
 use melomae_core::triage::{scan_roots, triage_file, ScanProgress, ANALYSIS_VERSION};
 
 use common::{log_sweep, sine, write_wav_f32};
-use setup::{Calibration, TempDir};
+use setup::{long_path_form, Calibration, TempDir};
 
 /// A temporary database file that is deleted when it drops.
 struct TempDb {
@@ -36,7 +36,7 @@ impl TempDb {
             .unwrap()
             .as_nanos();
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
+        let mut path = long_path_form(&std::env::temp_dir());
         path.push(format!(
             "melomae-triage-{tag}-{}-{nanos}-{sequence}.db",
             std::process::id()

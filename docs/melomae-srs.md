@@ -43,7 +43,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
    - `unreadable`: the file does not decode. The verdict shows the reason.
 4. Measured fixtures set the thresholds. Task 16 records them. The verdicts are estimates, and the app says so.
 5. The triage screen selects `restore`, `suspect-lossless`, and `low-benefit` files by default. The verdict is an estimate, so the user decides whether a `low-benefit` file gains from restore. Restore would only add generated content to audio that lost nothing, so `lossless` files start cleared. The user can select or clear any file.
-6. Triage runs offline. A rescan reads only the files whose size or modification time changed.
+6. Triage runs offline. A rescan skips a file only when nothing that decides its stored row changed: its size, its modification time, and the version of the analysis that produced the row. A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change. A rescan always reads a file again when its stored verdict is `unreadable`.
 7. Triage never changes an input file.
 
 ## §5 — Metadata preservation
@@ -86,7 +86,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 5. Melomae writes a provenance field into every output. The field is ID3 `TXXX:MELOMAE_PROVENANCE` for WAV and the Vorbis comment `MELOMAE_PROVENANCE` for FLAC and Opus.
 6. The provenance value is one line of space-separated `key=value` pairs: `melomae` (the app version), `model` (`apollo`, or `none` when restore is off), `sha256` (the model checkpoint hash), `device`, `chunk` (chunk, overlap, and pad seconds, as `20/1/1`), and `date` (UTC, ISO 8601).
 7. Provenance never replaces or edits another field. When the source already has `MELOMAE_PROVENANCE` values from earlier restores, Melomae keeps them and adds the new value.
-8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result.
+8. Melomae keeps a history in its database. Each row holds the input path, the input SHA-256, the output path, the verdict, the settings, the provenance value, and the result. A `failed` row may omit the input SHA-256 when the file could not be opened or read to its end. No other row omits the input SHA-256.
 
 ## §9 — Batch jobs
 
@@ -95,6 +95,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 3. The user can cancel one job or the whole batch.
 4. The queue shows each job's stage, progress, ETA, and verdict.
 5. At the end, a batch report lists the restored, skipped, and failed files, and the fields from §5.5.
+6. When the app stops in the middle of a batch, the next start shows the unfinished jobs, and the user continues them with one action. Finished files are not made again. A restore continues from its last finished chunk.
 
 ## §10 — Before and after compare
 
@@ -110,7 +111,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 ## §11 — Licensing, attribution, and risk
 
 1. **Melomae code is licensed GPL-3.0-only.** The owner decided this on 2026-10-11. It replaces GPL-3.0-or-later.
-   - The app contains code translated from CC BY-SA 4.0 sources (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
+   - The repository contains adapted code from CC BY-SA 4.0 sources in `tools/export/real_dsp.py` (§11.11). CC BY-SA 4.0 §3(b)(1) and §1(c) accept GPLv3 as the license for that code. They accept a later GPL version only if Creative Commons lists it.
    - One license for all Melomae code keeps the project simple.
    - Git history now shows a second contributor next to the owner. `git shortlog -sn` on 2026-12-30 counts 261 commits for the owner and 13 commits for the second contributor. This item draws no legal conclusion from that count.
    - Accepted cost: the code has no automatic path to a later GPL version. A later relicense needs the consent of every copyright holder at that time.
@@ -142,15 +143,16 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - If the backend sends the model to clients, §3(a) and §3(b) apply. The backend then must not encrypt the model.
     - CC BY-SA 4.0 §2(b)(2) grants no patent or trademark rights.
 11. **Ported Apollo code.** The owner decided this on 2026-10-11.
-    - `crates/melomae-core/src/inference/mod.rs` translates `resolve_chunking`, `chunk_starts`, `crossfade_weights`, and `run_model` from upstream `inference.py` into Rust. Upstream contributors other than the Apollo authors wrote these functions (Part 1 table).
+    - `crates/melomae-core/src/inference/mod.rs` translated `resolve_chunking`, `chunk_starts`, `crossfade_weights`, and `run_model` from upstream `inference.py` into Rust. Upstream contributors other than the Apollo authors wrote these functions (Part 1 table).
     - `tools/export/real_dsp.py` computes the same mathematics as `Apollo.spec_band_split`, `Apollo.feature_extractor`, and `Apollo.forward` (`tools/export/vendor/look2hear/models/apollo.py:250-299`), in the same order. It copies no upstream text. The owner treats it as adapted, so that no argument is needed.
     - The upstream repository is CC BY-SA 4.0. CC BY-SA 4.0 §1(a) names translation as a form of adaptation.
-    - Both files use GPL-3.0-only as the Adapter's License (§3(b)(1)). Both files carry the §3(a) attribution.
+    - Before task 67, both files used GPL-3.0-only as the Adapter's License (§3(b)(1)). Both files carried the §3(a) attribution.
     - Before 2026-10-11, both files carried GPL-3.0-or-later and had no attribution. `mod.rs` named only a local path. Under §6(a), a breach can end the rights. Under §6(b)(1), the rights come back if the breach is cured within 30 days of its discovery. The owner discovered it on 2026-10-11. **Cure deadline: 2026-11-10.** This applies only if the files are Adapted Material.
     - Optional: the owner can ask the upstream copyright holders for other terms (§6(c)). For `inference.py`, those holders include Djshinshin and zbitouzakaria, as well as JusperLee.
 12. **The CUDA download terms.** The owner ruled on 2026-12-30 to build the download by Decision 2 of task 38. Decision 3 follows from Decision 2. Decision 1 stays open in task 66.
     - The app downloads each component from its original source. It downloads the NVIDIA archives from `developer.download.nvidia.com`. The CUDA manifest is `redistrib_12.9.1.json` (release date 2025-06-05). The cuDNN manifest is `redistrib_9.27.0.json` (release date 2026-09-29). The app uses the `cuda12` cuDNN variant. It matches the CUDA 12 build of ONNX Runtime 1.31.1.
     - The app downloads the ONNX Runtime GPU build `microsoft.ml.onnxruntime.gpu.windows.1.31.1.nupkg` from Microsoft's `onnxruntime-cuda-12` Azure Artifacts feed. Task 62 records that the Microsoft GitHub repository returned 404. A check on 2026-12-30 returned 200 for the repository and for the `v1.31.1` `gpu_cuda12` asset. The pin stays on the Azure feed. That feed is the source that `tools/fetch_cuda.py` pins, with the same SHA-256. Task 63 proved that its provider imports the CUDA 12 libraries.
+    - The Linux download plan stays open in B-071. The current Linux route is a folder that the developer supplies.
     - Melomae does not host or mirror any NVIDIA file.
     - Before the first download, the app shows one screen. The screen names each NVIDIA agreement and links to it. The user accepts or declines. The app records the choice. It does not ask again. On decline, the app downloads nothing. The job runs on the CPU.
     - Melomae does not distribute the NVIDIA files. `THIRD_PARTY_NOTICES.md` does not list them. §11.6 covers bundled components only. The attribution screen (task 25) names each downloaded NVIDIA component. It links its agreement. It shows them only when the user accepted the download.
@@ -159,6 +161,8 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
     - Rejected: a silent download with the terms on the attribution screen only. The user would accept terms that the user never saw.
     - Rejected: Melomae hosts the files under the redistribution grant. CUDA EULA §1.1.2(5) then requires Melomae's terms to be consistent with NVIDIA's terms. Melomae would also host the measured 3.0 GB for each release (2994373206 bytes). One connection took 88 minutes at about 0.57 MB/s on 2026-12-30.
     - Sources: the NVIDIA redist manifests at `developer.download.nvidia.com/compute/cuda/redist/` and `developer.download.nvidia.com/compute/cudnn/redist/`. The license file inside each pinned archive. Task 62. `tools/fetch_cuda.py`.
+
+    Task 67 replaced the chunk settings conversion, the chunk starts, the blend weights, and the per channel restore logic in `crates/melomae-core/src/inference/mod.rs` with an independent implementation on 2026-12-31. The specification is `docs/chunked-inference.md`. The implementing agent is `melomae-impl67`. That agent worked in a folder without the earlier functions and without their history. Earlier versions in the Git history keep their attribution. `tools/export/real_dsp.py` did not change in task 67 and keeps its attribution.
 
 ## §12 — Quality targets
 

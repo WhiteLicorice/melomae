@@ -42,6 +42,47 @@ pub const AWKWARD_NAMES: &[(&str, &str)] = &[
     ("Sigur Rós.flac", "flac_44100.flac"),
 ];
 
+/// The long path form of a path, on Windows.
+///
+/// `GetLongPathNameW` expands an 8.3 short name in each component to its long name. A path the
+/// call cannot expand keeps its spelling. The scan stores paths in the long form, so a helper
+/// that returns a short temp path makes a test look up a row under the short spelling and find
+/// none. One test builds a short root from the long form on purpose. It stays meaningful.
+#[cfg(windows)]
+pub fn long_path_form(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetLongPathNameW(path: *const u16, buffer: *mut u16, buffer_len: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return path.to_path_buf();
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return path.to_path_buf();
+    }
+    buffer.truncate(written as usize);
+    match String::from_utf16(&buffer) {
+        Ok(text) => PathBuf::from(text),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The long path form of a path, off Windows: the path as written.
+#[cfg(not(windows))]
+pub fn long_path_form(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
 /// A temporary directory that is removed when it is dropped, including during an unwind.
 pub struct TempDir {
     path: PathBuf,
@@ -65,7 +106,7 @@ impl TempDir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = long_path_form(&std::env::temp_dir()).join(format!(
             "{prefix}-{}-{stamp}-{sequence}",
             std::process::id()
         ));
