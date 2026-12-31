@@ -197,6 +197,22 @@ jobs:
           echo "CONTROL:"; cat deb-control/control
           echo "DEB_CONTENTS:"; dpkg-deb -c "$deb"
 
+      - name: Compare the providers shared library in both forms
+        run: |
+          set -u
+          src=.cache/onnxruntime/v1.31.1/onnxruntime-linux-x64-1.31.1/lib/libonnxruntime_providers_shared.so
+          debf=$(find deb-payload -name 'libonnxruntime_providers_shared.so' -type f | head -n 1)
+          appf=$(find appimage-payload -name 'libonnxruntime_providers_shared.so' -type f | head -n 1)
+          for f in "$src" "$debf" "$appf"; do
+            echo "== $f"
+            ls -l "$f"
+            sha256sum "$f"
+            readelf -d "$f" | grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || true
+          done
+          cmp "$src" "$debf" && echo "deb copy matches the source" || echo "deb copy differs"
+          cmp "$src" "$appf" && echo "appimage copy matches the source" || echo "appimage copy differs"
+          cmp -l "$src" "$appf" | head -n 20 || true
+
       - name: Run the Linux payload check on both packages
         run: |
           set -eu

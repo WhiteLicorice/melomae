@@ -174,6 +174,17 @@ def test_linux_config_matches_checker_resources():
     assert set(resources.values()) == set(checker.SOURCE_FILES)
 
 
+def test_linux_config_matches_checker_deb_depends():
+    checker = load_checker()
+    conf = json.loads(
+        (REPO_ROOT / "src-tauri" / "tauri.linux.conf.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert conf["bundle"]["deb"]["depends"] == list(checker.DEB_DEPENDS)
+    assert "libasound2" in checker.DEB_DEPENDS
+
+
 def test_elf_parser_reads_needed_and_glibc_versions():
     checker = load_checker()
     data = make_elf(["libasound.so.2"], [(2, 17), (2, 34)])

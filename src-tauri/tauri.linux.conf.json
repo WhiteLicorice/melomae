@@ -6,6 +6,23 @@
     ],
     "license": "GPL-3.0-only",
     "licenseFile": "../LICENSE",
+    "deb": {
+      "depends": [
+        "libc6",
+        "libgcc-s1",
+        "libstdc++6",
+        "libdbus-1-3",
+        "libglib2.0-0",
+        "libcairo2",
+        "libgdk-pixbuf-2.0-0",
+        "libgtk-3-0",
+        "libsoup-3.0-0",
+        "libwebkit2gtk-4.1-0",
+        "libjavascriptcoregtk-4.1-0",
+        "libgstreamer1.0-0",
+        "libasound2"
+      ]
+    },
     "resources": {
       "../models/apollo.onnx": "apollo.onnx",
       "../.cache/onnxruntime/v1.31.1/onnxruntime-linux-x64-1.31.1/lib/libonnxruntime.so": "libonnxruntime.so",

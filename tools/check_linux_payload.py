@@ -171,6 +171,27 @@ SONAME_PACKAGES = {
 
 ALSA_PACKAGES = SONAME_PACKAGES["libasound.so.2"]
 
+# The dependency list of the .deb. The list matches the deb
+# depends of `src-tauri/tauri.linux.conf.json`. The bundler writes
+# only the WebKitGTK and GTK packages without this list. The app
+# needs the ALSA library and the other libraries of its binary
+# directly, so the .deb must name them all.
+DEB_DEPENDS = (
+    "libc6",
+    "libgcc-s1",
+    "libstdc++6",
+    "libdbus-1-3",
+    "libglib2.0-0",
+    "libcairo2",
+    "libgdk-pixbuf-2.0-0",
+    "libgtk-3-0",
+    "libsoup-3.0-0",
+    "libwebkit2gtk-4.1-0",
+    "libjavascriptcoregtk-4.1-0",
+    "libgstreamer1.0-0",
+    "libasound2",
+)
+
 
 def _string_at(data: bytes, offset: int) -> str:
     """The null ended string at one offset of an ELF string table."""
