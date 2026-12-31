@@ -38,7 +38,7 @@
 .setting-input-wrap {
   display: inline-flex;
   align-items: center;
-  flex: 1 1 200px;
+  flex: 1 1 120px;
   min-width: 0;
   max-width: 420px;
   min-height: var(--hit-min);
