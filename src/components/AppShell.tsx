@@ -243,6 +243,14 @@ export function AppShell({
       </a>
       <aside className="app-rail">
         <div className="rail-brand">
+          <ShellIconLink
+            id="tip-shell-website"
+            label="Website"
+            link="melomaeWebsite"
+            onOpenLink={handleOpenLink}
+          >
+            <LuteIcon />
+          </ShellIconLink>
           <span className="rail-title">Melomae</span>
         </div>
         <nav aria-label="Primary" className="rail-nav">
@@ -265,14 +273,6 @@ export function AppShell({
           </ul>
         </nav>
         <div className="rail-links">
-          <ShellIconLink
-            id="tip-shell-website"
-            label="Website"
-            link="melomaeWebsite"
-            onOpenLink={handleOpenLink}
-          >
-            <LuteIcon />
-          </ShellIconLink>
           <ShellIconLink
             id="tip-shell-github"
             label="GitHub"

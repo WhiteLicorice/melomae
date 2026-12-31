@@ -794,28 +794,24 @@ async function runKeyboardShellJourney(browser, measurements) {
   keyboard.stops.push({ name: "skip-target", ...(await readFocus(browser)) });
 
   // 2. Walk sidebar and visit all 4 primary routes.
-  // The two shell links sit after the four menu items and before content.
-  for (const label of ["GitHub", "Website"]) {
-    await shiftTabToShellLink(
-      browser,
-      keyboard,
-      `shell-link-${label.toLowerCase()}`,
-      label,
-    );
-    if (label === "GitHub") {
-      await pressShellLinkKeyWithoutOpening(browser, "Space", label);
-      await pressShellLinkKeyWithoutOpening(browser, "Enter", label);
-    } else {
-      await pressShellLinkKeyWithoutOpening(browser, "Enter", label);
-      await pressShellLinkKeyWithoutOpening(browser, "Space", label);
-    }
-  }
+  // The GitHub link sits after the four menu items, the lute link before them.
+  await shiftTabToShellLink(browser, keyboard, "shell-link-github", "GitHub");
+  await pressShellLinkKeyWithoutOpening(browser, "Space", "GitHub");
+  await pressShellLinkKeyWithoutOpening(browser, "Enter", "GitHub");
   for (const expected of ["Settings", "History", "Queue", "Restore"]) {
     await pressShiftTab(browser);
     const stop = await recordStop(browser, keyboard, `nav-${expected.toLowerCase()}`);
     if (!stop.inNav || stop.text !== expected) {
       throw new Error(`Expected sidebar ${expected}, got ${JSON.stringify(stop)}`);
     }
+  }
+  await shiftTabToShellLink(browser, keyboard, "shell-link-website", "Website");
+  await pressShellLinkKeyWithoutOpening(browser, "Enter", "Website");
+  await pressShellLinkKeyWithoutOpening(browser, "Space", "Website");
+  await pressKey(browser, "Tab");
+  const restoreNav = await recordStop(browser, keyboard, "nav-restore-again");
+  if (!restoreNav.inNav || restoreNav.text !== "Restore") {
+    throw new Error(`Expected sidebar Restore, got ${JSON.stringify(restoreNav)}`);
   }
   await pressKey(browser, "Enter");
   await sleep(120);
@@ -833,14 +829,7 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on Queue did not focus its heading: ${JSON.stringify(queueHeading)}`);
   }
 
-  for (const label of ["GitHub", "Website"]) {
-    await shiftTabToShellLink(
-      browser,
-      keyboard,
-      `nav-to-history-shell-${label.toLowerCase()}`,
-      label,
-    );
-  }
+  await shiftTabToShellLink(browser, keyboard, "nav-to-history-shell-github", "GitHub");
   for (const expected of ["Settings", "History"]) {
     await pressShiftTab(browser);
     const stop = await recordStop(browser, keyboard, `nav-to-history-${expected.toLowerCase()}`);
@@ -855,14 +844,7 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on History did not focus its heading: ${JSON.stringify(historyHeading)}`);
   }
 
-  for (const label of ["GitHub", "Website"]) {
-    await shiftTabToShellLink(
-      browser,
-      keyboard,
-      `nav-to-settings-shell-${label.toLowerCase()}`,
-      label,
-    );
-  }
+  await shiftTabToShellLink(browser, keyboard, "nav-to-settings-shell-github", "GitHub");
   await pressShiftTab(browser);
   const settingsNav = await recordStop(browser, keyboard, "nav-to-settings");
   if (!settingsNav.inNav || settingsNav.text !== "Settings") {

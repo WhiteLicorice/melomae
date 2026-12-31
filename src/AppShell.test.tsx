@@ -186,7 +186,7 @@ describe("App shell", () => {
     expect(document.activeElement).toBe(screen.getByRole("main"));
   });
 
-  it("renders Website and GitHub icon links after the menu items, outside the nav list and before the content", async () => {
+  it("renders the lute link before the name and the GitHub link after the menu items, both outside the nav list", async () => {
     render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
@@ -208,8 +208,9 @@ describe("App shell", () => {
 
     const follows = (first: Element, second: Element) =>
       (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-    expect(follows(navButtons[3], website)).toBe(true);
-    expect(follows(website, github)).toBe(true);
+    expect(website.compareDocumentPosition(screen.getByText("Melomae")) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    expect(follows(website, navButtons[0])).toBe(true);
+    expect(follows(navButtons[3], github)).toBe(true);
     expect(follows(github, main)).toBe(true);
   });
 

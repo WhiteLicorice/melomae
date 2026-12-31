@@ -84,6 +84,9 @@ textarea {
 }
 
 .rail-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
   padding: var(--space-2xs) var(--space-sm);
 }
 
@@ -145,7 +148,6 @@ textarea {
   margin-top: auto;
   display: flex;
   align-items: center;
-  gap: 20px;
   padding-left: var(--space-sm);
 }
 
