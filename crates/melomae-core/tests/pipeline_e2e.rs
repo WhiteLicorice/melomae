@@ -146,10 +146,7 @@ fn pipeline_e2e_real_tag_fixture_restores_to_the_mirrored_flac() {
         device: Device::Auto,
         chunk_seconds: Some(6.0),
     };
-    let opener = OnnxOpener {
-        runtime: runtime_path(),
-        model: model_path(),
-    };
+    let opener = OnnxOpener::new(runtime_path(), model_path());
     let report = run_batch(
         &store,
         &config,
