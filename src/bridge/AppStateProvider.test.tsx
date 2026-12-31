@@ -828,4 +828,165 @@ describe("AppStateProvider", () => {
     await waitFor(() => expect(statusCalls).toBe(2));
     expect(screen.getByTestId("folder-err")).toHaveTextContent("");
   });
+
+  function SettingsProbe() {
+    const app = useApp();
+    return (
+      <div>
+        <span data-testid="settings-format">
+          {app.appState?.settings.outputFormat ?? ""}
+        </span>
+        <span data-testid="settings-device">
+          {app.appState?.settings.device ?? ""}
+        </span>
+        <span data-testid="settings-folder">
+          {app.appState?.settings.outputFolder ?? ""}
+        </span>
+        <span data-testid="device-configured">
+          {app.appState?.device.configured ?? ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFormat: "opus" }).catch(() => {})}
+        >
+          Save Format Opus
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFormat: "wav" }).catch(() => {})}
+        >
+          Save Format Wav
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ device: "cpu" }).catch(() => {})}
+        >
+          Save Device CPU
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFolder: "D:\\Dead" }).catch(() => {})}
+        >
+          Save Folder Dead
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            void app
+              .startBatchAfterSave([
+                {
+                  inputRoot: "D:\\Music",
+                  inputPath: "D:\\Music\\a.mp3",
+                  restoreEnabled: true,
+                },
+              ])
+              .catch(() => {})
+          }
+        >
+          Start After Save
+        </button>
+      </div>
+    );
+  }
+
+  function settingsProbeHarness() {
+    const calls: Array<{
+      patch: Record<string, unknown>;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_settings") {
+        const patch =
+          (args as { patch?: Record<string, unknown> } | undefined)?.patch ?? {};
+        return new Promise<unknown>((resolve, reject) => {
+          calls.push({ patch, resolve, reject });
+        });
+      }
+      if (command === "start_batch") return Promise.resolve({ attemptId: 9 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    return calls;
+  }
+
+  it("issues writes for different settings in parallel and merges each answer into its own field (R74 F3)", async () => {
+    const calls = settingsProbeHarness();
+    render(
+      <AppStateProvider>
+        <SettingsProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Opus" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Device CPU" }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[0].patch).toEqual({ outputFormat: "opus" });
+    expect(calls[1].patch).toEqual({ device: "cpu" });
+
+    // The device answer lands first and still carries the old format.
+    await act(async () => {
+      calls[1].resolve({ ...readyState.settings, device: "cpu" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-device")).toHaveTextContent("cpu");
+      expect(screen.getByTestId("device-configured")).toHaveTextContent("cpu");
+    });
+
+    // The older format answer lands later with the old device; it must not put auto back.
+    await act(async () => {
+      calls[0].resolve({ ...readyState.settings, outputFormat: "opus" });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-format")).toHaveTextContent("opus"),
+    );
+    expect(screen.getByTestId("settings-device")).toHaveTextContent("cpu");
+    expect(screen.getByTestId("device-configured")).toHaveTextContent("cpu");
+
+    // A stuck folder write holds back no device write and no start.
+    fireEvent.click(screen.getByRole("button", { name: "Save Folder Dead" }));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: "Save Device CPU" }));
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3].patch).toEqual({ device: "cpu" });
+    fireEvent.click(screen.getByRole("button", { name: "Start After Save" }));
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter((call) => call[0] === "start_batch"),
+      ).toHaveLength(1),
+    );
+  });
+
+  it("keeps writes to the same setting in order so the last choice is stored (R74 F3)", async () => {
+    const calls = settingsProbeHarness();
+    render(
+      <AppStateProvider>
+        <SettingsProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Opus" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Wav" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].patch).toEqual({ outputFormat: "opus" });
+
+    await act(async () => {
+      calls[0].resolve({ ...readyState.settings, outputFormat: "opus" });
+    });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].patch).toEqual({ outputFormat: "wav" });
+    await act(async () => {
+      calls[1].resolve({ ...readyState.settings, outputFormat: "wav" });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-format")).toHaveTextContent("wav"),
+    );
+  });
 });
