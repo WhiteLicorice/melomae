@@ -146,17 +146,34 @@ impl Blend {
         }
     }
 
-    /// Add one source with a weight. A full blend drops its smallest weight and
-    /// renormalizes, so the weights keep the sum one.
+    /// Add one source with a weight, then renormalize so the weights sum to one.
+    ///
+    /// A source with the same version, gain, and position merges into its slot first. Pure
+    /// switches keep every source at one position, so two versions need at most two slots.
+    /// A full blend folds the weight into the largest surviving source of the same version
+    /// and gain. Only with no such survivor does the smallest weight give way.
     fn add(&mut self, source: Source, weight: f32) {
         if weight <= 0.0 {
             return;
+        }
+        for slot in 0..self.count as usize {
+            let existing = self.sources[slot];
+            if existing.version == source.version
+                && existing.gain.to_bits() == source.gain.to_bits()
+                && existing.pos == source.pos
+            {
+                self.weights[slot] += weight;
+                self.renormalize();
+                return;
+            }
         }
         if (self.count as usize) < MAX_BLEND_SOURCES {
             let slot = self.count as usize;
             self.sources[slot] = source;
             self.weights[slot] = weight;
             self.count += 1;
+        } else if let Some(slot) = self.largest_same_version_slot(source) {
+            self.weights[slot] += weight;
         } else {
             let mut smallest = 0usize;
             for index in 1..MAX_BLEND_SOURCES {
@@ -169,6 +186,26 @@ impl Blend {
                 self.weights[smallest] = weight;
             }
         }
+        self.renormalize();
+    }
+
+    /// The largest-weight slot with the same version and gain as `source`, if any.
+    fn largest_same_version_slot(&self, source: Source) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for slot in 0..self.count as usize {
+            let existing = self.sources[slot];
+            if existing.version == source.version
+                && existing.gain.to_bits() == source.gain.to_bits()
+                && best.is_none_or(|current| self.weights[slot] > self.weights[current])
+            {
+                best = Some(slot);
+            }
+        }
+        best
+    }
+
+    /// Scale the weights so they sum to one.
+    fn renormalize(&mut self) {
         let sum: f32 = self.weights[..self.count as usize].iter().sum();
         if sum > 0.0 {
             for slot in 0..self.count as usize {

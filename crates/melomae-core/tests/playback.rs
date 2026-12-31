@@ -6,12 +6,83 @@
 mod common;
 mod setup;
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// A counting allocator for the allocation tests. It counts only on a thread that enabled
+/// it, so parallel tests on other threads stay invisible to the count.
+struct CountingAllocator;
+
+thread_local! {
+    static COUNTING_ENABLED: Cell<bool> = const { Cell::new(false) };
+}
+
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_CURRENT: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn counting_on() -> bool {
+    COUNTING_ENABLED.try_with(|cell| cell.get()).unwrap_or(false)
+}
+
+fn prime_counting() {
+    let _ = counting_on();
+}
+
+fn reset_counters() {
+    ALLOC_COUNT.store(0, Ordering::Relaxed);
+    ALLOC_CURRENT.store(0, Ordering::Relaxed);
+    ALLOC_PEAK.store(0, Ordering::Relaxed);
+}
+
+fn set_counting(on: bool) {
+    COUNTING_ENABLED.with(|cell| cell.set(on));
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if counting_on() {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let now = ALLOC_CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            ALLOC_PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if counting_on() {
+            ALLOC_CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if !counting_on() {
+            return unsafe { System.realloc(ptr, layout, new_size) };
+        }
+        let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
+            return std::ptr::null_mut();
+        };
+        let new_ptr = unsafe { self.alloc(new_layout) };
+        if new_ptr.is_null() {
+            return new_ptr;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
+            self.dealloc(ptr, layout);
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 use melomae_core::decode::{decode_file, decode_file_with_sha256, AudioBuffer, TARGET_SAMPLE_RATE};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat};
@@ -775,6 +846,159 @@ fn real_device_smoke_with_silent_buffers() {
     );
     session.pause().expect("pause");
     session.detach_device();
+}
+
+#[test]
+fn fast_switches_never_click_at_either_device_rate() {
+    for rate in [44_100u32, 48_000] {
+        let session = Session::from_buffers(
+            dc_stereo(0.99, 0.99, 44_100 * 2),
+            dc_stereo(-0.99, -0.99, 44_100 * 2),
+            BufferOptions::default(),
+        )
+        .expect("build the session");
+        let sink = NullSink::default();
+        let mut engine = session.engine_for(rate, 2);
+        session.play().expect("play");
+        render_frames(&mut engine, &sink, 2_000, 2);
+
+        let mut all = Vec::new();
+        for _ in 0..10 {
+            session.switch();
+            all.extend(render_frames(&mut engine, &sink, 64, 2));
+        }
+        let worst = max_step(&all);
+        eprintln!("fast switches at {rate} Hz: largest step {worst}");
+        assert!(worst < 0.02, "at {rate} Hz a fast switch stepped {worst}");
+    }
+}
+
+#[test]
+fn a_play_press_at_the_end_moment_wins_over_the_block_end() {
+    let mut plane = vec![0.9f32; 44_100];
+    plane.extend(vec![-0.9f32; 44_100]);
+    let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
+    let session =
+        Session::from_buffers(signal.clone(), signal, BufferOptions::default()).expect("build");
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.seek_to(86_200);
+    session.play().expect("play");
+
+    let render_thread = std::thread::spawn(move || {
+        let mut block = vec![0f32; 2_000_000 * 2];
+        engine.render(&mut block);
+        block
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !session.state().ended {
+        assert!(Instant::now() < deadline, "the end flag never showed");
+        std::hint::spin_loop();
+    }
+    session.play().expect("play at the end moment");
+    let _ = render_thread.join().expect("render thread");
+
+    // Render the press result on a fresh core and require playback from zero.
+    let sink2 = NullSink::default();
+    let mut engine2 = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    let first = render_frames(&mut engine2, &sink2, 2_000, 2);
+    let state = session.state();
+    assert!(state.playing, "the press was lost: {state:?}");
+    assert!(!state.ended, "the press was lost: {state:?}");
+    assert!(
+        (first[first.len() - 1] - 0.9).abs() < 1e-4,
+        "playback must restart at frame zero with the first segment"
+    );
+    assert!(state.position_frames < 4_000, "restarted near zero: {}", state.position_frames);
+}
+
+#[test]
+fn new_engines_created_while_switching_settle_on_the_state_version() {
+    use std::sync::Arc;
+    let session = Arc::new(
+        Session::from_buffers(
+            dc_stereo(0.8, 0.8, 44_100),
+            dc_stereo(-0.8, -0.8, 44_100),
+            BufferOptions::default(),
+        )
+        .expect("build the session"),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let toggler = {
+        let shared = session.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                shared.switch();
+            }
+        })
+    };
+    let sink = NullSink::default();
+    for _ in 0..200 {
+        let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+        render_frames(&mut engine, &sink, 64, 2);
+    }
+    stop.store(true, Ordering::Relaxed);
+    toggler.join().expect("toggler");
+
+    let state = session.state();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    let settled = render_frames(&mut engine, &sink, 2_000, 2);
+    let wanted = if state.active_version == VersionId::A { 0.8 } else { -0.8 };
+    assert!(
+        (settled[settled.len() - 1] - wanted).abs() < 1e-4,
+        "a new engine settled off the state version {:?} with {}",
+        state.active_version,
+        settled[settled.len() - 1]
+    );
+}
+
+#[test]
+fn an_over_budget_refusal_allocates_nothing_before_the_check() {
+    let input = dc_stereo(0.5, 0.5, 44_100);
+    let output = dc_stereo(0.5, 0.5, 44_100);
+    let options = BufferOptions {
+        memory_budget_bytes: Some(1_000),
+        ..BufferOptions::default()
+    };
+    prime_counting();
+    reset_counters();
+    set_counting(true);
+    let error = Session::from_buffers(input, output, options).expect_err("over budget");
+    set_counting(false);
+    assert!(matches!(error, LoadError::TooLong { .. }), "{error}");
+    assert_eq!(
+        ALLOC_COUNT.load(Ordering::Relaxed),
+        0,
+        "the refusal allocated {} times before the budget check",
+        ALLOC_COUNT.load(Ordering::Relaxed)
+    );
+}
+
+#[test]
+fn a_same_rate_capped_pair_loads_with_a_peak_near_one_budget() {
+    let dir = TempDir::new("melomae-playback-peak");
+    let input = dir.join("one.wav");
+    write_wav_f32(
+        &input,
+        TARGET_SAMPLE_RATE,
+        &sine_stereo(440.0, 0.4, 44_100 * 6).into_channels(),
+    );
+    let mut request = LoadRequest::new(input.clone(), input);
+    request.memory_budget_bytes = Some(4_500_000);
+    let cancel = AtomicBool::new(false);
+    prime_counting();
+    reset_counters();
+    set_counting(true);
+    let session = Session::load(&request, &cancel, &|_| {}).expect("the pair fits the budget");
+    let peak = ALLOC_PEAK.load(Ordering::Relaxed);
+    set_counting(false);
+    let _ = session;
+    eprintln!("same-rate capped pair peak: {peak} bytes against a 4500000 budget");
+    assert!(
+        peak <= 4_500_000 + 512_000,
+        "peak {peak} passes one budget by more than a packet and slack"
+    );
 }
 
 #[test]
