@@ -2231,7 +2231,11 @@ describe("QueueScreen", () => {
     expect(banner.querySelector("details")).toBeNull();
     expect(screen.queryByRole("button", { name: "Choose folder" })).not.toBeInTheDocument();
 
-    fireEvent.click(banner.querySelector("button") as HTMLButtonElement);
+    const retryBtn1 = banner.querySelector("button") as HTMLButtonElement;
+    expect(retryBtn1).toHaveTextContent("Try again");
+    expect(retryBtn1).toHaveClass("btn");
+    expect(retryBtn1).not.toHaveClass("btn-primary");
+    fireEvent.click(retryBtn1);
     await waitFor(() => expect(resumeCalls).toBe(2));
     expect(document.querySelector(".error-banner")).toBeNull();
 
@@ -2243,9 +2247,12 @@ describe("QueueScreen", () => {
     banner = document.querySelector(".error-banner") as HTMLElement;
     expect(banner.querySelector("details")).toBeNull();
     expect(screen.queryByRole("button", { name: "Choose folder" })).not.toBeInTheDocument();
-    expect(banner.querySelector("button")).toHaveTextContent("Try again");
+    const retryBtn2 = banner.querySelector("button") as HTMLButtonElement;
+    expect(retryBtn2).toHaveTextContent("Try again");
+    expect(retryBtn2).toHaveClass("btn");
+    expect(retryBtn2).not.toHaveClass("btn-primary");
 
-    fireEvent.click(banner.querySelector("button") as HTMLButtonElement);
+    fireEvent.click(retryBtn2);
     await waitFor(() => expect(retryCalls).toBe(2));
     expect(document.querySelector(".error-banner")).toBeNull();
   });

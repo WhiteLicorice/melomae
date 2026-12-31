@@ -1023,7 +1023,12 @@ async function run() {
         const buttons = [...(banner?.querySelectorAll("button") ?? [])].map((b) =>
           b.textContent?.trim(),
         );
-        return { alertText, hasDetails, buttons };
+        const retryBtn = banner?.querySelector("button");
+        const retryIsOutlined =
+          retryBtn !== null &&
+          retryBtn.classList.contains("btn") &&
+          !retryBtn.classList.contains("btn-primary");
+        return { alertText, hasDetails, buttons, retryIsOutlined };
       });
       if (refusedResumeCheck.hasDetails) {
         throw new Error(`Expected no Details disclosure on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
@@ -1031,10 +1036,16 @@ async function run() {
       if (!refusedResumeCheck.buttons.includes("Try again")) {
         throw new Error(`Expected Try again button on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
       }
+      if (!refusedResumeCheck.retryIsOutlined) {
+        throw new Error(`Expected outlined Try again button on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
+      }
       if (refusedResumeCheck.buttons.includes("Choose folder")) {
         throw new Error(`Did not expect Choose folder button on refused resume: ${JSON.stringify(refusedResumeCheck)}`);
       }
       await browser.saveScreenshot(join(SHOT_DIR, "queue-resume-refused-light-1100x720.png"));
+      await setColorScheme(browser, "dark");
+      await browser.saveScreenshot(join(SHOT_DIR, "queue-resume-refused-dark-1100x720.png"));
+      await setColorScheme(browser, "light");
       measurements.refusedResumeCheck = refusedResumeCheck;
     } finally {
       if (existsSync(crashOutDirAside) && !existsSync(crashOutDir)) {

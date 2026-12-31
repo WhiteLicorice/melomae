@@ -845,6 +845,7 @@ export function QueueScreen() {
                 : undefined
           }
           retryLabel="Try again"
+          retryVariant="secondary"
         />
       ) : null}
       <ListErrorAlert

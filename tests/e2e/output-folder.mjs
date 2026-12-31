@@ -334,10 +334,31 @@ async function run() {
     if (!(await restoreChooseBtn.isDisplayed())) {
       throw new Error("Restore folder error missing Choose folder button");
     }
+    await setCssViewport(browser, nativePort, 1100, 720, 1);
+    const restoreAlertsOverflow = await browser.execute(() => {
+      const wrap = document.querySelector(".restore-alerts");
+      return wrap
+        ? { scrollHeight: wrap.scrollHeight, clientHeight: wrap.clientHeight }
+        : null;
+    });
+    if (
+      restoreAlertsOverflow &&
+      restoreAlertsOverflow.scrollHeight > restoreAlertsOverflow.clientHeight
+    ) {
+      throw new Error(
+        `Restore alerts showed a vertical scrollbar at 1100x720: ${JSON.stringify(restoreAlertsOverflow)}`,
+      );
+    }
     measurements.checks.deletedOnRestore = await browser.execute(() => ({
       alert: document.querySelector("[role='alert']")?.textContent?.trim(),
       hasChooseButton: true,
       hasDetails: document.querySelector(".error-banner details") !== null,
+      alertsOverflow: (() => {
+        const wrap = document.querySelector(".restore-alerts");
+        return wrap
+          ? { scrollHeight: wrap.scrollHeight, clientHeight: wrap.clientHeight }
+          : null;
+      })(),
     }));
     await captureSet(browser, nativePort, "OP-restore-missing", measurements);
 

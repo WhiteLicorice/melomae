@@ -80,7 +80,7 @@
 .error-banner {
   border-color: var(--color-danger);
   gap: 0;
-  padding: var(--space-sm) var(--space-md) var(--space-2xs);
+  padding: var(--space-sm) var(--space-md);
 }
 
 .error-banner > .screen-title {

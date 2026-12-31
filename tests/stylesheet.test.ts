@@ -368,6 +368,12 @@ describe("stylesheet contract", () => {
     expect(restoreCss).toMatch(/\.restore-alerts\s*\{[^}]*overflow-y\s*:\s*auto\s*;/);
   });
 
+  it("gives error banners equal top and bottom padding so action buttons clear the border and hit area", () => {
+    expect(cleaned).toMatch(
+      /\.error-banner\s*\{[^}]*padding\s*:\s*var\(--space-sm\)\s+var\(--space-md\)\s*;/,
+    );
+  });
+
   it("uses one flex-filled scroll area in Queue with a three-row list minimum (F28)", () => {
     const queueCss = stripComments(
       readFileSync(join(srcDir, "screens", "QueueScreen.css"), "utf8") as string,
