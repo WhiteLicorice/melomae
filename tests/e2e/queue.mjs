@@ -202,15 +202,16 @@ async function setColorScheme(browser, value) {
   return false;
 }
 
-const SETUP_DONE_JSON = JSON.stringify({
-  completedSteps: ["caveat", "outputFolder", "benchmark"],
-  benchmark: null,
-});
-
 async function markSetupComplete(browser) {
-  await browser.execute((payload) => {
-    window.localStorage.setItem("melomae:mock-setup:v1", payload);
-  }, SETUP_DONE_JSON);
+  await browser.execute(async () => {
+    const invoke = window.__TAURI_INTERNALS__?.invoke;
+    if (typeof invoke !== "function") {
+      throw new Error("Tauri invoke unavailable");
+    }
+    for (const step of ["caveat", "outputFolder", "benchmark"]) {
+      await invoke("complete_setup_step", { step });
+    }
+  });
   await browser.refresh();
   await browser.waitUntil(
     async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
@@ -616,7 +617,6 @@ async function run() {
     const makeReplayScript = (isFallback) => `
 <script>
 (() => {
-  window.localStorage.setItem("melomae:mock-setup:v1", JSON.stringify({ completedSteps: ["caveat", "outputFolder", "benchmark"], benchmark: null }));
   const isFallback = ${isFallback ? "true" : "false"};
   const activePath = isFallback
     ? "D:\\\\Music\\\\Album\\\\04 - Live Session (Tape Master).mp3"
@@ -666,6 +666,9 @@ async function run() {
       return path;
     },
     async invoke(cmd, args) {
+      if (cmd === "get_setup") {
+        return { completedSteps: ["caveat", "outputFolder", "benchmark"], benchmark: null };
+      }
       if (cmd === "get_app_state") {
         return {
           processStartId: 100,
@@ -676,7 +679,7 @@ async function run() {
           settings: { outputFolder: "D:\\\\Out", outputFormat: "flac", restoreDefault: true, device: "auto", volumeMatching: true, invalidKeys: [] },
           device: { configured: "auto", gpuAvailable: true },
           model: { state: "ready", path: "apollo.onnx", expectedSha256: "pin", actualSha256: "pin" },
-          cuda: { consent: "accepted", agreements: [], installed: true, libDir: "C:\\\\cuda" }
+          cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda" }
         };
       }
       if (cmd === "list_jobs") return jobs;
