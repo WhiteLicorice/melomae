@@ -2207,7 +2207,7 @@ mod tests {
 
     #[test]
     fn pipeline_eta_after_a_full_first_channel_and_an_unstored_second_counts_only_computed_chunks()
-     {
+    {
         // The real engine sequence when channel 0 replayed in full and
         // channel 1 stored nothing: the channel 0 end report, then live
         // reports from channel 1 chunk 0. Five chunks per channel, ten

@@ -1236,12 +1236,9 @@ mod tests {
             ..recorded
         };
         for (free, expected) in [(floor_free - 1, None), (floor_free, Some(recorded))] {
-            let budget = crate::inference::chunk_budget::choose_gpu_chunk(
-                Some(free),
-                20_000_000_000,
-                shape,
-            )
-            .expect("the GPU chooser picks a chunk");
+            let budget =
+                crate::inference::chunk_budget::choose_gpu_chunk(Some(free), 20_000_000_000, shape)
+                    .expect("the GPU chooser picks a chunk");
             assert_eq!(budget.chunk_seconds, 6, "the fresh choice drops to 6 s");
             assert_eq!(
                 reusable_sizes(&request, Device::Gpu, fresh, &ChunkChoice::Chosen(budget)),
