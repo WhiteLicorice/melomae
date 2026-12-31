@@ -11,7 +11,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 1. Melomae turns folders of lossy music files into restored files with the same tags, pictures, and folder structure.
 2. Restoration is a first-class pipeline stage. It is not an add-on.
 3. Apollo generates plausible mid- and high-frequency content from patterns in its training data. It does not recover the data that lossy compression discarded. The result is a reconstructed approximation, not a bit-perfect restoration.
-4. The app states the caveat in item 3 in the first-run flow and on the About screen. The copy must not claim "lossless", "original quality", or "recovered".
+4. The app states the caveat in item 3 in the first-run flow and on the About screen. The copy must not claim "original quality" or "recovered". It may call an output file lossless when its format is FLAC or WAV. It must not call the sound lossless.
 5. Melomae does not download audio. The README and the app do not name, link to, or suggest any download tool or streaming service.
 
 ## §2 — Platforms
