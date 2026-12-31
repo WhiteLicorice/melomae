@@ -423,7 +423,7 @@ describe("QueueScreen", () => {
       ch.onmessage?.(progressEvent(2, 2, 2, "encoding"));
     });
 
-    await waitFor(() => expect(screen.getByText("Encode only")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Encoded only")).toBeInTheDocument());
     expect(screen.queryByText("Restoring")).not.toBeInTheDocument();
   });
 
