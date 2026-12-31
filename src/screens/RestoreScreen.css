@@ -927,6 +927,11 @@
 }
 
 @media (forced-colors: active) {
+  .restore-checkbox:disabled,
+  .restore-checkbox[aria-disabled="true"] {
+    opacity: 1;
+  }
+
   .restore-row-selected::before {
     forced-color-adjust: none;
     background-color: Highlight;
