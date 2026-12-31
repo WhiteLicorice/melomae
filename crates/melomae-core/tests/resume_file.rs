@@ -316,8 +316,11 @@ fn each_header_change_starts_from_zero() {
     let dir = TempDir::new("melomae-resume-header");
     let channels = stereo();
     let base_settings = settings(22_050, 4_410, 2_205);
-    // The stop during call 3 stores chunks 0, 1, and 2 of channel 0.
-    let (_, saved) = partial_file(&dir, "saved", &channels, &base_settings, 3);
+    // The stop during call 3 stores chunks 0, 1, and 2 of the only channel.
+    // The saved file comes from the same one channel input the cases resume,
+    // so the channel count and frame counts match and each case fails on its
+    // own mutated field (R53 Finding 5).
+    let (_, saved) = partial_file(&dir, "saved", &channels[..1], &base_settings, 3);
 
     // Each case mutates one key value. The run must call the model for every chunk
     // the case settings make, and still produce that case uninterrupted output.

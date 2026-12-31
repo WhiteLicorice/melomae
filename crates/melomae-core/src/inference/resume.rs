@@ -1133,4 +1133,121 @@ mod tests {
             "the recorded 7 s chunk stands inside the tolerance rule"
         );
     }
+
+    #[test]
+    fn host_floor_rejects_one_byte_under_and_keeps_the_floor_byte() {
+        // The 1 GiB host spare floor at the byte. The chooser cannot reach
+        // this edge, because its half budget binds long before the floor
+        // does, so the budget carries the exact tolerance edge by hand and
+        // only the floor decides between the two runs.
+        use crate::inference::chunk_budget::{ChunkBudget, ChunkBudgetKind};
+        let folder = TempFolder::new("host-floor");
+        let file = folder.path.join("job-1.bin");
+        let mut context = test_context(file.clone());
+        context.channels = 1;
+        context.frames = vec![600_000];
+        let recorded = ChunkSizes {
+            chunk: 12 * 44_100,
+            overlap: 44_100,
+            pad: 44_100,
+        };
+        {
+            let store = ChunkStore::open(&context, recorded, 0).expect("the store opens");
+            drop(store);
+        }
+        let request = ResumeRequest {
+            file: file.clone(),
+            input_sha256: context.input_sha256.clone(),
+            parts: context.parts.clone(),
+            threads: context.threads,
+            sample_rate: context.sample_rate,
+            channels: context.channels,
+            frames: context.frames.clone(),
+            app_version: context.app_version.clone(),
+        };
+        let reserve = 9_600_000u64;
+        let peak_11 = predicted_peak_bytes(11);
+        let peak_12 = predicted_peak_bytes(12);
+        let step = peak_12 - peak_11;
+        let total = reserve + peak_12;
+        let host_budget = total - step;
+        let floor_free = total + 1_073_741_824;
+        let fresh = ChunkSizes {
+            chunk: 11 * 44_100,
+            ..recorded
+        };
+        for (available, expected) in [(floor_free - 1, None), (floor_free, Some(recorded))] {
+            let budget = ChunkBudget {
+                chunk_seconds: 11,
+                reserve_bytes: reserve,
+                predicted_peak_bytes: peak_11,
+                predicted_host_peak_bytes: peak_11,
+                budget_bytes: host_budget,
+                available_bytes: available,
+                host_budget_bytes: host_budget,
+                host_available_bytes: available,
+                kind: ChunkBudgetKind::HostMemory,
+            };
+            assert_eq!(
+                reusable_sizes(&request, Device::Cpu, fresh, &ChunkChoice::Chosen(budget)),
+                expected,
+                "free host memory {available} at the 1 GiB floor edge"
+            );
+        }
+    }
+
+    #[test]
+    fn video_floor_rejects_one_byte_under_and_keeps_the_floor_byte() {
+        // The 256 MiB video spare floor at the byte, with the budget from
+        // the real GPU chooser. The recorded 7 s chunk stands at the floor
+        // byte and falls one byte under it.
+        let folder = TempFolder::new("video-floor");
+        let file = folder.path.join("job-1.bin");
+        let mut context = test_context(file.clone());
+        context.device = Device::Gpu;
+        context.channels = 2;
+        context.frames = vec![2_646_000, 2_646_000];
+        let recorded = ChunkSizes {
+            chunk: 7 * 44_100,
+            overlap: 44_100,
+            pad: 44_100,
+        };
+        {
+            let store = ChunkStore::open(&context, recorded, 0).expect("the store opens");
+            drop(store);
+        }
+        let request = ResumeRequest {
+            file: file.clone(),
+            input_sha256: context.input_sha256.clone(),
+            parts: context.parts.clone(),
+            threads: context.threads,
+            sample_rate: context.sample_rate,
+            channels: context.channels,
+            frames: context.frames.clone(),
+            app_version: context.app_version.clone(),
+        };
+        let shape = FileShape {
+            frames: 2_646_000,
+            channels: 2,
+        };
+        let floor_free = predicted_gpu_peak_bytes(7) + 268_435_456;
+        let fresh = ChunkSizes {
+            chunk: 6 * 44_100,
+            ..recorded
+        };
+        for (free, expected) in [(floor_free - 1, None), (floor_free, Some(recorded))] {
+            let budget = crate::inference::chunk_budget::choose_gpu_chunk(
+                Some(free),
+                20_000_000_000,
+                shape,
+            )
+            .expect("the GPU chooser picks a chunk");
+            assert_eq!(budget.chunk_seconds, 6, "the fresh choice drops to 6 s");
+            assert_eq!(
+                reusable_sizes(&request, Device::Gpu, fresh, &ChunkChoice::Chosen(budget)),
+                expected,
+                "free video memory {free} at the 256 MiB floor edge"
+            );
+        }
+    }
 }
