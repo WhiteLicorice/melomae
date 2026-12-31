@@ -119,8 +119,8 @@ Files in this repository use these licenses:
 | `.vendored/impeccable` and the `impeccable` skill copies | Apache-2.0 |
 | `.vendored/ponytail` and the `ponytail*` skill copies | MIT |
 
-`crates/melomae-core/src/inference/mod.rs` and `tools/export/real_dsp.py` carry
-the Apollo attribution.
+`tools/export/real_dsp.py` carries the Apollo attribution.
+The model notice is in `models/NOTICE.md`.
 
 ## Attribution
 

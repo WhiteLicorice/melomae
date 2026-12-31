@@ -371,7 +371,7 @@ fn parse_segment<R: Read + Seek>(
         // at the Segment end at the latest.
         let child_ancestor = child_end.or(own_end);
         match id {
-            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state)?,
+            ID_TRACKS => parse_tracks(scanner, child_ancestor, child_end, state, cancel)?,
             ID_CLUSTER => parse_cluster(scanner, child_ancestor, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
@@ -383,10 +383,14 @@ fn parse_tracks<R: Read + Seek>(
     ancestor_end: Option<u64>,
     own_end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = own_end.ok_or(Fail::Bad("the Tracks element has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -396,6 +400,7 @@ fn parse_tracks<R: Read + Seek>(
                 scanner,
                 child_end.ok_or(Fail::Bad("a track entry has no size"))?,
                 state,
+                cancel,
             )?;
         } else {
             skip(scanner, body_start, child_end)?;
@@ -408,12 +413,16 @@ fn parse_track_entry<R: Read + Seek>(
     scanner: &mut Scanner<R>,
     end: u64,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let mut number = None;
     let mut is_opus = false;
     let mut delay_ns = 0u64;
     let limit = scanner.limit(None, Some(end));
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -484,7 +493,7 @@ fn parse_cluster<R: Read + Seek>(
                 }
                 scanner.seek(end)?;
             }
-            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state)?,
+            ID_BLOCK_GROUP => parse_block_group(scanner, ancestor_end, child_end, state, cancel)?,
             _ => skip(scanner, body_start, child_end)?,
         }
     }
@@ -511,6 +520,7 @@ fn parse_block_group<R: Read + Seek>(
     ancestor_end: Option<u64>,
     end: Option<u64>,
     state: &mut State,
+    cancel: &AtomicBool,
 ) -> Result<(), Fail> {
     let end = end.ok_or(Fail::Bad("a block group has no size"))?;
     let limit = scanner.limit(ancestor_end, Some(end));
@@ -518,6 +528,9 @@ fn parse_block_group<R: Read + Seek>(
     let mut frames = 1usize;
     let mut padding_ns = 0i64;
     while scanner.pos < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Fail::Cancelled);
+        }
         let (id, _) = read_id(scanner, limit)?.ok_or(Fail::Eof)?;
         let size = read_size(scanner, limit)?;
         let body_start = scanner.pos;
@@ -768,6 +781,66 @@ mod tests {
         )
         .expect_err("a set flag cancels the scan");
         assert_eq!(error.kind(), DecodeErrorKind::Cancelled);
+    }
+
+    fn scanner_state() -> State {
+        State {
+            track: 1,
+            rate: 48_000,
+            max_blocks: MAX_BLOCK_TRIMS,
+            found_track: false,
+            codec_delay_ns: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_tracks_loop_returns_the_cancelled_failure() {
+        let mut tracks_body = Vec::new();
+        tracks_body.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        let end = tracks_body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(tracks_body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_tracks(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the tracks loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_track_entry_loop_returns_the_cancelled_failure() {
+        let body = track_entry(1, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_track_entry(&mut scanner, end, &mut state, &AtomicBool::new(true))
+            .expect_err("a set flag cancels the track entry loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_block_group_loop_returns_the_cancelled_failure() {
+        let body = block_group(0x81, 0);
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_block_group(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the block group loop");
+        assert!(matches!(error, Fail::Cancelled));
     }
 
     /// Read a trim with an explicit block-table budget, so a test can reach the limit cheaply.

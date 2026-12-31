@@ -4,7 +4,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 
 **Version rule.** Every version in this document was current on 2026-09-24. Confirm the current version from its primary registry before you install it. Record the version you install in the task `Outcome`.
 
-**Apollo source.** The owner's clone is `C:\Lab\Apollo`. It is read-only. Do not write to it. When you run Python from it, set `PYTHONDONTWRITEBYTECODE=1`.
+**Apollo source.** The owner's clone at `C:\Lab\Apollo` is gone. The owner deleted it on 2026-12-31. No tool uses that folder. The committed `tools/parity/golden.wav` stays the reference. It came from the stock `inference.py` at upstream commit `e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6` (`tools/export/vendor/PROVENANCE.md`).
 
 ## §A — Shell
 
@@ -41,9 +41,10 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 - The model is channel-independent. `apollo.py:251-253,292,296` fold channels into the batch. The engine runs one channel at a time to halve peak memory. Ticket 01 confirms this numerically (`docs/evidence/01-onnx-spike.md`).
 - Known limitation, accepted by the owner on 2026-09-25: the output is bit-exact on one machine with one thread count, but not across machines. ONNX Runtime CPU output moves by up to 3.4e-5 with the intra-op thread count, which is set to the physical core count. It can also move with the CPU instruction set (inferred). GPU output differs from CPU by up to 7.2e-4 (§K). Tests compare with a tolerance, never a byte hash.
 - ONNX Runtime peak memory is about 0.36 GB plus 0.58 GB per channel-second (ticket 01). This is about 2.2 times the torch figure in §K.
-- The chunking algorithm is a port of `C:\Lab\Apollo\inference.py:86-221`: padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add.
+- The chunking algorithm uses padded chunks, a padded-start clamp at the file end, linear crossfades, and normalized overlap-add. `docs/chunked-inference.md` defines the behavior. Task 67 replaced the earlier ported chunking code with an independent implementation (SRS §11.11).
 - The pipeline calls restore through a file-level `RestoreBackend` trait (task 04). It takes one file's 44.1 kHz float channels, the settings, a progress callback, and a cancel flag. It returns the restored channels. The local ONNX Runtime engine is the only implementation. Chunking stays inside it. The pipeline caches one backend per device for a batch and evicts it after a failed restore (ticket 17). The MVP has no network backend (SRS §2.4). Backlog B-012 holds the hosted option.
 - GPU: ticket 08 picks the execution provider for each OS. Candidates: DirectML (in maintenance mode, WinML is its successor), CUDA, and WinML. `restore_on_device` retries a GPU run once on the CPU after ProviderStart, Run, OutOfMemory, NonFinite, or a host memory refusal (InsufficientMemory) at the settings stage. A double failure returns `BothFailed` with both reasons.
+- Linux GPU (B-069): the engine preloads the CUDA 12 and cuDNN 9 libraries from the caller folder with `RTLD_NOW | RTLD_GLOBAL` in dependency order before ONNX Runtime loads its CUDA provider. No `LD_LIBRARY_PATH` entry is needed. B-069 measured parity within SRS §12.1 in WSL2 (glibc 2.39). The native driver path and the glibc 2.35 baseline stay untested. The consent-gated Linux download is B-071. A developer can point `--onnxruntime` at a flat library folder.
 - Fallback: if spike 01 returns NO-GO, a Python sidecar (standalone Python plus a CPU torch wheel) replaces ONNX Runtime. A board amendment must define it first.
 
 ## §D — Audio I/O
@@ -111,7 +112,7 @@ Ticket 18 adds `pnpm bindings:check`.
 
 ## §K — Evidence and baselines
 
-Measured on 2026-09-24 on the owner's machine. All runs used `C:\Lab\Apollo\asserts\input_wav.wav`, which is stereo, 44.1 kHz, and 6 s long, with SHA-256 `3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771`. The runs computed in memory and wrote no files.
+Measured on 2026-09-24 on the owner's machine. All runs used the 6 s input then at `C:\Lab\Apollo\asserts\input_wav.wav`. The copy now stands in the repository as `tools/parity/input_wav.wav`. It is stereo, 44.1 kHz, and 6 s long, with SHA-256 `3c9a053913c3016b493ddc0b92e21a4e682e8fb5f872dafc945154155bddf771`. The runs computed in memory and wrote no files.
 
 | Item | Value |
 |---|---|
@@ -135,11 +136,11 @@ Derived estimates. These are inferred, not measured:
 
 Facts checked in the Apollo clone:
 
-- The briefer's "known facts" are out of date. `inference.py` is already device-agnostic (`:19-32`). It already uses soundfile for I/O (`:62-83`). It already has padded, chunked inference (`:140-221`).
+- The briefer's "known facts" are out of date. `inference.py` is already device-agnostic. It already uses soundfile for I/O. It already has padded, chunked inference.
 - The local `LICENSE` is CC BY-SA 4.0. The Hugging Face card (`Apollo/README.md`) says `license: cc-by-sa-4.0`.
 - The model math matches upstream `e84bcac`. The only local change (`32a2d35`) removes a `print`.
 - The Apple M3 CPU figure in `MACOS_ARM64.md:82` (316 s for 6 s) does not reproduce on this x86 machine.
-- A pre-existing flaw: the owner's old script `inference2.py:87-133` joins 10 s segments with no crossfade and no edge padding. Each chunk keeps its degraded start edge, and the last segment is padded with silence. Melomae ports upstream's padded algorithm instead.
+- A pre-existing flaw: the owner's old script `inference2.py:87-133` joins 10 s segments with no crossfade and no edge padding. Each chunk keeps its degraded start edge, and the last segment is padded with silence. Melomae formerly ported upstream's padded algorithm instead. Task 67 replaced that code with an independent implementation (§11.11).
 
 The dev machine's toolchain on 2026-09-24: rustc and cargo 1.95.0 (MSVC), Visual Studio 2022 Community with VC tools, Node 24.9.0 through nvm-windows, npm 11.6.0, uv 0.12.11, Python 3.14.7, conda 26.7.1, gh 2.97.0, WSL2 Ubuntu, and Docker 29.8.0.
 
