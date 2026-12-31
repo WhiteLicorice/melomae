@@ -4,7 +4,7 @@ use super::types::{
     CommandError, DeviceSetting, ErrorCode, OutputFolderReason, OutputFolderView, OutputFormatView,
     SettingsPatch, SettingsView,
 };
-use super::{check_output_folder, parse_bridge_path, BridgeService};
+use super::{parse_bridge_path, BridgeService};
 
 const SETTING_OUTPUT_FOLDER: &str = "output_folder";
 const SETTING_OUTPUT_FORMAT: &str = "output_format";
@@ -153,12 +153,13 @@ impl BridgeService {
                     })?;
                     if !text.is_empty() {
                         let path = parse_bridge_path(text)?;
-                        let view = check_output_folder(&path);
+                        let (view, system_text) = self.folder_check(&path, false);
                         if !view.ok {
                             let reason = view.reason.expect("a failed check carries its reason");
                             return Err(CommandError::folder_refusal(
                                 reason.error_code(),
                                 view.message,
+                                &system_text,
                             ));
                         }
                     }
@@ -231,7 +232,7 @@ impl BridgeService {
     /// text fails here. Ticket 41.
     pub fn validate_output_folder(&self, text: &str) -> Result<OutputFolderView, CommandError> {
         let path = parse_bridge_path(text)?;
-        let mut view = check_output_folder(&path);
+        let mut view = self.folder_check(&path, false).0;
         view.path = text.to_string();
         Ok(view)
     }
@@ -246,7 +247,7 @@ impl BridgeService {
         };
         match parse_bridge_path(&text) {
             Ok(path) => {
-                let mut view = check_output_folder(&path);
+                let mut view = self.folder_check(&path, false).0;
                 view.path = text;
                 Ok(Some(view))
             }

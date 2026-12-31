@@ -275,7 +275,7 @@ impl BridgeService {
         // The consent read and the slot take share one lock hold. A
         // decline that lands before this block is seen in the read. A
         // decline after it sets the cancel flag of the running slot.
-        let (attempt_id, hub, cancel) = {
+        let (attempt_id, hub, cancel, mut claim_guard) = {
             let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
                 return Err(CommandError::new(
@@ -302,7 +302,7 @@ impl BridgeService {
                 ));
             }
             let attempt_id = self.mint_attempt();
-            self.claim_run(attempt_id, ClaimKind::Cuda)?;
+            let claim_guard = self.claim_run_guarded(attempt_id, ClaimKind::Cuda)?;
             let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
             hub.add_sink(sink);
             let cancel = Arc::new(AtomicBool::new(false));
@@ -311,7 +311,7 @@ impl BridgeService {
                 cancel: cancel.clone(),
                 attempt_id,
             });
-            (attempt_id, hub, cancel)
+            (attempt_id, hub, cancel, claim_guard)
         };
         *self.last_cuda_hub.lock().unwrap_or_else(|p| p.into_inner()) =
             Some((attempt_id, hub.clone()));
@@ -323,6 +323,7 @@ impl BridgeService {
             self.clear_cuda_slot(attempt_id);
             return Err(error);
         }
+        claim_guard.disarm();
         Ok(CudaAck { attempt_id })
     }
 
