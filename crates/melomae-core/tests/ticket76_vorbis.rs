@@ -136,7 +136,7 @@ fn ticket76_vorbis_round_trip_lengths_align_and_keep_every_choice() {
 }
 
 #[test]
-fn ticket76_vorbis_mean_bitrate_on_the_music_fixture_is_within_ten_percent() {
+fn ticket76_vorbis_mean_bitrate_on_the_synthetic_fixture_stays_near_the_choice() {
     let dir = TempDir::new("melomae-vorbis-bitrate");
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/ori_wav.wav")
@@ -153,7 +153,7 @@ fn ticket76_vorbis_mean_bitrate_on_the_music_fixture_is_within_ten_percent() {
         let error = (mean_kbps - f64::from(kbps)).abs() / f64::from(kbps);
         assert!(
             error <= 0.10,
-            "Ogg Vorbis at {kbps} kb/s measured {mean_kbps:.1} kb/s ({:.1}% away)",
+            "Ogg Vorbis at about {kbps} kb/s measured {mean_kbps:.1} kb/s on the synthetic fixture ({:.1}% away)",
             error * 100.0
         );
     }

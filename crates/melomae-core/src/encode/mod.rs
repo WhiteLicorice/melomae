@@ -311,6 +311,33 @@ impl From<String> for EncodeFailure {
 /// One encoder's result, before the caller adds the target path.
 type WriteResult = Result<EncodeOutcome, EncodeFailure>;
 
+#[cfg(test)]
+thread_local! {
+    static PANIC_WRITER: std::cell::Cell<Option<OutputFormat>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test seam: make the next writer call for `format` panic inside the writer.
+#[cfg(test)]
+pub(crate) fn panic_next_writer_for_test(format: OutputFormat) {
+    PANIC_WRITER.with(|slot| slot.set(Some(format)));
+}
+
+#[cfg(test)]
+pub(crate) fn maybe_panic_writer_for_test(format: OutputFormat) {
+    let fire = PANIC_WRITER.with(|slot| {
+        if slot.get() == Some(format) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if fire {
+        panic!("simulated panic inside the {} writer", format.extension());
+    }
+}
+
 /// The one sample rate the output formats are defined at. Every input is checked against it.
 pub const INPUT_SAMPLE_RATE: u32 = 44_100;
 

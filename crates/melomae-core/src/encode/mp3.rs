@@ -108,6 +108,8 @@ pub(super) fn write_with_options<W: Write + Seek>(
     cancel: &AtomicBool,
     options: Mp3Options,
 ) -> WriteResult {
+    #[cfg(test)]
+    super::maybe_panic_writer_for_test(OutputFormat::Mp3);
     let channels = source.channel_count();
     let mode = match channels {
         1 => lame::MPEG_mode::MONO,

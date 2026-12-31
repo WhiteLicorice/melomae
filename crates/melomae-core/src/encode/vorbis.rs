@@ -4,8 +4,9 @@
 //! The encoder uses libvorbis pure quality VBR mode (`QualityVbr`), not the nominal bitrate mode:
 //! the nominal bitrate mode fails for mono at 256 kb/s and above because libvorbis divides the
 //! requested rate by the channel count and the uncoupled setup template stops at 240 kb/s per
-//! channel. Quality mode accepts every choice for mono and stereo. The quality for each choice is
-//! calibrated so a 44.1 kHz stereo music fixture comes close to the chosen mean bitrate:
+//! channel. Quality mode accepts every choice for mono and stereo. The choices name libvorbis
+//! quality presets, not exact mean rates: Ogg Vorbis is variable bitrate, so the mean bitrate is
+//! content dependent and often lower than the nominal number.
 //!
 //! | Choice | libvorbis quality |
 //! |---|---|
@@ -13,7 +14,7 @@
 //! | 192 | 0.6 |
 //! | 256 | 0.8 |
 //! | 320 | 0.9 |
-//! | 500 | 1.0 (quality 10, around 500 kb/s stereo) |
+//! | 500 | 1.0 (quality 10, top preset; mean varies with content) |
 //!
 //! The libvorbis Ogg writer sets the final page granule position to the exact sample count, so a
 //! decoder returns the exact input length. The input samples are not clamped: Vorbis is a floating
@@ -76,6 +77,8 @@ pub(super) fn write_with_quality(
     cancel: &AtomicBool,
     quality_override: Option<f32>,
 ) -> WriteResult {
+    #[cfg(test)]
+    super::maybe_panic_writer_for_test(OutputFormat::Vorbis);
     let channels = source.channel_count();
     if channels == 0 || channels > 2 {
         return Err(EncodeFailure::Message(format!(

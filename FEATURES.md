@@ -72,7 +72,7 @@ The finished Evensong lands in the output folder you picked, on the same shelf p
 | Out | FLAC, 24-bit, 44.1 kHz (default) |
 | Out | WAV, 32-bit float, 44.1 kHz |
 | Out | MP3, 44.1 kHz, 320 kb/s constant bitrate by default (128, 192, 256, 320) |
-| Out | Ogg Vorbis, 44.1 kHz, 320 kb/s variable bitrate by default (128, 192, 256, 320, 500) |
+| Out | Ogg Vorbis, 44.1 kHz, variable bitrate, about 320 kb/s by default (about 128, 192, 256, 320, 500) |
 | Out | Opus in Ogg, 48 kHz, 256 kb/s variable bitrate by default (128, 192, 256, 320) |
 
 ## Systems

@@ -37,8 +37,11 @@ import {
   FORMAT_DETAILS,
   FORMAT_LABEL,
   bitrateForFormat,
+  bitrateChoiceAriaLabel,
+  bitrateChoiceLabel,
   bitratePatch,
   isLossyFormat,
+  type LossyFormat,
 } from "./outputFormat";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./SettingsScreen.css";
@@ -642,7 +645,11 @@ export function SettingsForm({
     isLossyFormat(current.outputFormat)
       ? BITRATE_CHOICES[current.outputFormat].map((kbps) => ({
           value: String(kbps),
-          label: String(kbps),
+          label: bitrateChoiceLabel(current.outputFormat as LossyFormat, kbps),
+          ariaLabel: bitrateChoiceAriaLabel(
+            current.outputFormat as LossyFormat,
+            kbps,
+          ),
         }))
       : [];
 
@@ -799,7 +806,11 @@ export function SettingsForm({
                   />
                   <span
                     id="setting-bitrate-unit"
-                    className="muted-text mono setting-meta"
+                    className={
+                      current.outputFormat === "ogg"
+                        ? "sr-only"
+                        : "muted-text mono setting-meta"
+                    }
                   >
                     kb/s
                   </span>

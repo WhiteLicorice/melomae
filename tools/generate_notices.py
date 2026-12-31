@@ -168,6 +168,14 @@ LICENSE_IDS = {
     ("ogg_next_sys", "ogg_vendor/COPYING"): "BSD-3-Clause",
 }
 
+# The compiled native crates, the source folder the build.rs compiles from,
+# and the build.rs variable name that points at it.
+NATIVE_COMPILED = {
+    "mp3lame-sys": ("lame", "lame_dir"),
+    "aotuv_lancer_vorbis_sys": ("vorbis_vendor", "vorbis_vendor_path"),
+    "ogg_next_sys": ("ogg_vendor", "ogg_vendor_path"),
+}
+
 # Where the bundled native codec sources live and where upstream keeps them.
 NATIVE_SOURCE_NOTES = [
     "The bundled LAME 4.1 encoder source is the `lame/` folder of the",
@@ -470,6 +478,75 @@ def component_texts(groups: dict, component: dict) -> None:
         add_text(groups, spdx_text(identifier), component=key, spdx=identifier, no_file=True)
 
 
+def leading_comments(path: Path) -> list[str]:
+    """The leading block comments of a C source or header, verbatim."""
+    text = read_text(path)
+    blocks: list[str] = []
+    position = 0
+    while True:
+        match = re.match(r"\s*(/\*.*?\*/)", text[position:], re.S)
+        if match is None:
+            break
+        blocks.append(match.group(1).rstrip())
+        position += match.end()
+    if not blocks:
+        raise SystemExit(f"compiled C source has no header comment: {path}")
+    return blocks
+
+
+def leading_comment(path: Path) -> str:
+    """The first leading block comment of a C source or header, verbatim."""
+    return leading_comments(path)[0]
+
+
+def compiled_c_sources(crate: str, directory: Path) -> list[tuple[Path, str]]:
+    """The C files that a bundled native crate's build.rs compiles."""
+    spec = NATIVE_COMPILED.get(crate)
+    if spec is None:
+        return []
+    base, _variable = spec
+    build_rs = directory / "build.rs"
+    if not build_rs.is_file():
+        raise SystemExit(f"bundled native crate has no build.rs: {directory}")
+    text = build_rs.read_text(encoding="utf-8", errors="replace")
+    found: list[tuple[Path, str]] = []
+    for line in text.splitlines():
+        if ".file(" not in line or '.c"' not in line:
+            continue
+        join_match = re.search(r'\.join\("([^"]+\.c)"\)', line)
+        if join_match is not None:
+            relative = join_match.group(1)
+        else:
+            direct = re.search(r'"([^"]+\.c)"', line)
+            if direct is None:
+                raise SystemExit(f"cannot read compiled C path from: {line.strip()}")
+            relative = direct.group(1)
+        path = directory / base / relative
+        if not path.is_file():
+            raise SystemExit(f"compiled C source missing: {path}")
+        found.append((path, f"{base}/{relative}"))
+    if not found:
+        raise SystemExit(f"no compiled C sources found for bundled crate: {crate}")
+    return found
+
+
+def native_header_license(path: Path, label: str) -> str:
+    """Classify a compiled C file's header license or notice."""
+    flat = re.sub(r"[*\s]+", " ", "\n".join(leading_comments(path)))
+    if "GNU Lesser General Public License" in flat and "2.1" in flat:
+        return "LGPL-2.1-or-later"
+    if "GNU Library General Public License" in flat:
+        return "LGPL-2.0-or-later"
+    if "Ron Mayer" in flat:
+        return "LAME-FFT-NOTICE"
+    if "BSD-STYLE SOURCE LICENSE" in flat:
+        return "BSD-3-Clause"
+    raise SystemExit(
+        f"compiled C source {label} carries a license header the notices do not recognize: "
+        f"{flat[:120]}"
+    )
+
+
 def vendored_texts(groups: dict, components: list[dict]) -> None:
     """Add the license files of the native libraries a crate vendors and links."""
     by_name = {component["name"]: component for component in components}
@@ -488,6 +565,67 @@ def vendored_texts(groups: dict, components: list[dict]) -> None:
                 filename=relative,
                 spdx=spdx,
             )
+
+    required_ids: set[str] = set()
+    for crate in NATIVE_COMPILED:
+        component = by_name.get(crate)
+        if component is None:
+            continue
+        key = (component["name"], component["version"])
+        base, _variable = NATIVE_COMPILED[crate]
+        fft_notice_added = False
+        for path, label in compiled_c_sources(crate, component["directory"]):
+            kind = native_header_license(path, label)
+            if kind == "LGPL-2.1-or-later":
+                add_text(
+                    groups,
+                    spdx_text(kind),
+                    component=key,
+                    filename=label,
+                    spdx=kind,
+                )
+                required_ids.add(kind)
+            elif kind == "LAME-FFT-NOTICE":
+                if not fft_notice_added:
+                    fft_path = component["directory"] / base / "libmp3lame/fft.c"
+                    pvt_path = component["directory"] / base / "libmp3lame/fft_pvt.h"
+                    if not fft_path.is_file() or not pvt_path.is_file():
+                        raise SystemExit(
+                            f"the LAME FFT notice files are missing: {fft_path}, {pvt_path}"
+                        )
+                    fft_header = leading_comment(fft_path)
+                    pvt_header = leading_comment(pvt_path)
+                    if "Ron Mayer" not in fft_header or "The notice at the top of fft.c applies to this file" not in pvt_header:
+                        raise SystemExit(f"the LAME FFT notice changed in {fft_path} or {pvt_path}")
+                    notice_text = (
+                        "The bundled LAME source files lame/libmp3lame/fft.c and "
+                        "lame/libmp3lame/fft_pvt.h carry this notice verbatim:\n\n"
+                        "lame/libmp3lame/fft.c\n"
+                        f"{fft_header}\n\n"
+                        "lame/libmp3lame/fft_pvt.h\n"
+                        f"{pvt_header}"
+                    )
+                    add_text(
+                        groups,
+                        clean_text(notice_text),
+                        component=key,
+                        filename="lame/libmp3lame/fft.c + lame/libmp3lame/fft_pvt.h",
+                        spdx=None,
+                    )
+                    fft_notice_added = True
+            else:
+                required_ids.add(kind)
+
+    present_ids: set[str] = set()
+    for entry in groups.values():
+        present_ids |= entry["spdx"]
+    missing_ids = sorted(required_ids - present_ids)
+    if missing_ids:
+        raise SystemExit(
+            "compiled native C headers require license texts the notices do not hold: "
+            + ", ".join(missing_ids)
+        )
+
     sqlite = by_name.get("libsqlite3-sys")
     if sqlite is not None:
         add_text(

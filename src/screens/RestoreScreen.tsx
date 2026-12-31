@@ -40,6 +40,8 @@ import { StatusChip } from "../components/StatusChip";
 import {
   BITRATE_CHOICES,
   FORMAT_LABEL,
+  bitrateChoiceAriaLabel,
+  bitrateChoiceLabel,
   bitrateForFormat,
   bitratePatch,
   isLossyFormat,
@@ -2030,12 +2032,24 @@ export function RestoreScreenView({
                     }}
                   >
                     {BITRATE_CHOICES[displayOutputFormat].map((kbps) => (
-                      <option key={kbps} value={String(kbps)}>
-                        {kbps}
+                      <option
+                        key={kbps}
+                        value={String(kbps)}
+                        aria-label={bitrateChoiceAriaLabel(
+                          displayOutputFormat as LossyFormat,
+                          kbps,
+                        )}
+                      >
+                        {bitrateChoiceLabel(
+                          displayOutputFormat as LossyFormat,
+                          kbps,
+                        )}
                       </option>
                     ))}
                   </select>
-                  <span className="muted-text mono setting-meta">kb/s</span>
+                  {displayOutputFormat !== "ogg" ? (
+                    <span className="muted-text mono setting-meta">kb/s</span>
+                  ) : null}
                 </label>
               ) : null}
 

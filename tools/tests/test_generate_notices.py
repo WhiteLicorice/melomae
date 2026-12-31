@@ -162,8 +162,42 @@ def test_the_committed_notice_names_the_bundled_components() -> None:
         "https://crates.io/crates/ogg_next_sys/0.1.5",
         "GNU LESSER GENERAL PUBLIC LICENSE",
         "GNU LIBRARY GENERAL PUBLIC LICENSE",
+        "Version 2.1, February 1999",
+        "lame/libmp3lame/gain_analysis.c",
+        "lame/libmp3lame/fft.c",
+        "lame/libmp3lame/fft_pvt.h",
+        "Ron Mayer",
+        "Takehiro Tominaga",
+        "R. Bracewell",
+        "O. Buneman",
+        "The notice at the top of fft.c applies to this file",
     ):
         assert expected in text, expected
+
+
+def test_a_compiled_c_file_with_an_unlisted_license_fails(tmp_path) -> None:
+    module = load_module()
+    directory = tmp_path / "badlame"
+    (directory / "lame" / "libmp3lame").mkdir(parents=True)
+    (directory / "LICENSE").write_text("GNU LGPL 3 text\n", encoding="utf-8")
+    (directory / "lame" / "COPYING").write_text("GNU Library GPL 2 text\n", encoding="utf-8")
+    (directory / "build.rs").write_text(
+        'cc::Build::new().file(lame_dir.join("libmp3lame/new.c"));\n', encoding="utf-8"
+    )
+    (directory / "lame" / "libmp3lame" / "new.c").write_text(
+        "/*\n * Copyright 2026 Example\n * This file is under the Mozilla Public License 2.0.\n */\nint x;\n",
+        encoding="utf-8",
+    )
+    components = [
+        {
+            "name": "mp3lame-sys",
+            "version": "9.9.9",
+            "license": "LGPL-3.0",
+            "directory": directory,
+        }
+    ]
+    with pytest.raises(SystemExit):
+        module.vendored_texts({}, components)
 
 
 def test_e2e_the_committed_notice_matches_the_dependency_trees() -> None:

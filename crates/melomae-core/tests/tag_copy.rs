@@ -2778,7 +2778,7 @@ fn movement_values_survive_or_are_reported() {
 }
 
 #[test]
-fn ticket76_mp3_carries_a_5mb_cover_lyrics_two_artists_and_non_latin_text() {
+fn ticket76_mp3_ogg_and_opus_carry_a_5mb_cover_lyrics_two_artists_and_non_latin_text() {
     let dir = setup::TempDir::new("melomae-ticket76-big-tags");
     let source = dir.join("source.mp3");
     let title = "Café 日本語 Привет";
@@ -2815,73 +2815,108 @@ fn ticket76_mp3_carries_a_5mb_cover_lyrics_two_artists_and_non_latin_text() {
 
     let tags = read_tags(&source).expect("read the source tags");
     let audio = decode_file(&source).expect("decode the source");
-    let target = dir.join("out.mp3");
-    let (_, report) =
-        encode(&audio, &target, OutputFormat::Mp3, Some(&tags), None).expect("encode the MP3");
-    assert!(
-        report.is_empty(),
-        "the MP3 output reports losses: {report:?}"
-    );
-
-    let written = read_tags(&target).expect("read the MP3 tags back");
-    let texts: Vec<String> = written
-        .standard()
-        .iter()
-        .filter_map(|item| item.value().text().map(str::to_string))
-        .collect();
-    assert!(texts.contains(&title.to_string()), "{texts:?}");
-    assert!(texts.contains(&artist_one.to_string()), "{texts:?}");
-    assert!(texts.contains(&artist_two.to_string()), "{texts:?}");
-    assert!(texts.contains(&lyrics.to_string()), "{texts:?}");
-    let pictures = written.pictures();
-    assert_eq!(pictures.len(), 1);
-    assert_eq!(pictures[0].data(), cover.as_slice());
-    assert_eq!(pictures[0].pic_type(), PictureType::CoverFront);
-    assert_eq!(pictures[0].description(), Some("Front 5 MB"));
-
-    let pairs = native_pairs(&target, NativeKind::Mp3);
-    assert!(
-        pairs.contains(&("TIT2".to_string(), title.to_string())),
-        "{pairs:?}"
-    );
-    assert!(
-        pairs.contains(&("TPE1".to_string(), artist_one.to_string()))
-            && pairs.contains(&("TPE1".to_string(), artist_two.to_string())),
-        "{pairs:?}"
-    );
-
-    let output = std::process::Command::new(ffprobe())
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-show_entries",
-            "format_tags:stream_tags:stream=codec_name:stream_disposition=attached_pic",
-            "-of",
-            "default=noprint_wrappers=1",
-        ])
-        .arg(&target)
-        .output()
-        .expect("run the pinned ffprobe");
-    let dump = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        output.status.success(),
-        "ffprobe failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // ffprobe's ID3 reader prints only the first value of a multi-value TPE1 frame, so the two
-    // artists are proven by lofty and the native frame walk above. ffprobe checks the rest.
-    for needle in [
-        title,
-        artist_one,
-        "The second line",
-        "第一行",
-        "attached_pic=1",
+    for (format, extension, kind) in [
+        (OutputFormat::Mp3, "mp3", NativeKind::Mp3),
+        (OutputFormat::Vorbis, "ogg", NativeKind::Vorbis),
+        (OutputFormat::Opus, "opus", NativeKind::Opus),
     ] {
+        let target = dir.join(&format!("out.{extension}"));
+        let (_, report) =
+            encode(&audio, &target, format, Some(&tags), None).expect("encode the tagged output");
         assert!(
-            dump.contains(needle),
-            "ffprobe did not report {needle:?}\n{dump}"
+            report.is_empty(),
+            "the {extension} output reports losses: {report:?}"
         );
+
+        let written = read_tags(&target).expect("read the output tags back");
+        let texts: Vec<String> = written
+            .standard()
+            .iter()
+            .filter_map(|item| item.value().text().map(str::to_string))
+            .collect();
+        assert!(texts.contains(&title.to_string()), "{extension}: {texts:?}");
+        assert!(
+            texts.contains(&artist_one.to_string()),
+            "{extension}: {texts:?}"
+        );
+        assert!(
+            texts.contains(&artist_two.to_string()),
+            "{extension}: {texts:?}"
+        );
+        assert!(
+            texts.contains(&lyrics.to_string()),
+            "{extension}: {texts:?}"
+        );
+        let pictures = written.pictures();
+        assert_eq!(pictures.len(), 1, "{extension}");
+        assert_eq!(pictures[0].data(), cover.as_slice(), "{extension}");
+        assert_eq!(
+            pictures[0].pic_type(),
+            PictureType::CoverFront,
+            "{extension}"
+        );
+        assert_eq!(pictures[0].description(), Some("Front 5 MB"), "{extension}");
+
+        let pairs = native_pairs(&target, kind);
+        match kind {
+            NativeKind::Mp3 => {
+                assert!(
+                    pairs.contains(&("TIT2".to_string(), title.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+                assert!(
+                    pairs.contains(&("TPE1".to_string(), artist_one.to_string()))
+                        && pairs.contains(&("TPE1".to_string(), artist_two.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+            }
+            NativeKind::Vorbis | NativeKind::Opus => {
+                assert!(
+                    pairs.contains(&("TITLE".to_string(), title.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+                assert!(
+                    pairs.contains(&("ARTIST".to_string(), artist_one.to_string()))
+                        && pairs.contains(&("ARTIST".to_string(), artist_two.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let output = std::process::Command::new(ffprobe())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags:stream_tags:stream=codec_name:stream_disposition=attached_pic",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&target)
+            .output()
+            .expect("run the pinned ffprobe");
+        let dump = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{extension}: ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // ffprobe's ID3 reader prints only the first value of a multi-value TPE1 frame, so the two
+        // artists are proven by lofty and the native frame walk above. ffprobe checks the rest.
+        for needle in [
+            title,
+            artist_one,
+            "The second line",
+            "第一行",
+            "attached_pic=1",
+        ] {
+            assert!(
+                dump.contains(needle),
+                "{extension}: ffprobe did not report {needle:?}\n{dump}"
+            );
+        }
     }
 }
 

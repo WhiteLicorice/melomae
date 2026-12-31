@@ -549,25 +549,20 @@ fn each_output_format_lines_up_at_sample_zero_by_correlation() {
             reference.frames(),
             decoded.frames()
         );
-        let tolerance = if format == OutputFormat::Opus { 1 } else { 0 };
-        assert!(
-            lag.abs() <= tolerance,
+        assert_eq!(
+            lag,
+            0,
             "{}: lag {lag} samples, frames {} vs {}",
             format.extension(),
             reference.frames(),
             decoded.frames()
         );
-        if format != OutputFormat::Opus {
-            assert_eq!(
-                decoded.frames(),
-                reference.frames(),
-                "{}",
-                format.extension()
-            );
-        } else {
-            let drift = (decoded.frames() as i64 - reference.frames() as i64).abs();
-            assert!(drift <= 2, "opus frame drift {drift}");
-        }
+        assert_eq!(
+            decoded.frames(),
+            reference.frames(),
+            "{}",
+            format.extension()
+        );
     }
 }
 

@@ -78,7 +78,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 3. MP3, 44.1 kHz, constant bitrate, with the LAME Xing/Info tag for exact length. Joint stereo for stereo and mono for mono.
 4. Ogg Vorbis, 44.1 kHz, variable bitrate.
 5. Opus in Ogg, 48 kHz, variable bitrate.
-6. MP3 and Opus take 128, 192, 256, and 320 kb/s. Ogg Vorbis takes 128, 192, 256, 320, and 500 kb/s. FLAC and WAV have no bitrate choice. The defaults are 320 kb/s for MP3 and Ogg Vorbis, and 256 kb/s for Opus. Melomae remembers the choice of each lossy format. A job keeps the format and bitrate that it started with through a stop, resume, or retry.
+6. MP3 and Opus take 128, 192, 256, and 320 kb/s. Ogg Vorbis is variable bitrate and takes quality presets of about 128, 192, 256, 320, and 500 kb/s. FLAC and WAV have no bitrate choice. The defaults are 320 kb/s for MP3 and Ogg Vorbis, and 256 kb/s for Opus. Melomae remembers the choice of each lossy format. A job keeps the format and bitrate that it started with through a stop, resume, or retry.
 7. For an integer format (FLAC and MP3), samples outside ±1.0 are clamped. The job reports how many samples were clamped. WAV, Ogg Vorbis, and Opus store floating-point samples and keep their range.
 8. Melomae writes each output to a temporary file first. It moves the file into place only when the file is complete.
 

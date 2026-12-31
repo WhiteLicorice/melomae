@@ -61,13 +61,10 @@ fn ticket76_opus_takes_each_bitrate_for_stereo_and_measures_the_mean() {
         assert_eq!(clamped, 0);
         let decoded = decode_file(&target).expect("decode Opus");
         assert_eq!(decoded.sample_rate(), 44_100);
-        assert!(decoded.frames().abs_diff(source.frames()) <= 2);
+        assert_eq!(decoded.frames(), source.frames());
         let ff = ffmpeg_frames(&target, 2, &dir);
-        let expected_48k = (source.frames() as f64 * 48_000.0 / 44_100.0).round() as usize;
-        assert!(
-            ff.abs_diff(expected_48k) <= 2,
-            "ffmpeg {ff} vs {expected_48k}"
-        );
+        let expected_48k = (source.frames() as u128 * 48_000u128).div_ceil(44_100u128) as usize;
+        assert_eq!(ff, expected_48k, "ffmpeg length");
         let bytes = std::fs::metadata(&target).expect("size").len() as f64;
         let mean_kbps = bytes * 8.0 / seconds / 1000.0;
         println!(
@@ -111,13 +108,10 @@ fn ticket76_opus_mono_takes_each_bitrate_without_a_failure_and_keeps_the_length(
         encode_opus(&mono, &target, kbps);
         let decoded = decode_file(&target).expect("decode Opus mono");
         assert_eq!(decoded.channel_count(), 1);
-        assert!(decoded.frames().abs_diff(mono.frames()) <= 2);
+        assert_eq!(decoded.frames(), mono.frames());
         let ff = ffmpeg_frames(&target, 1, &dir);
-        let expected_48k = (mono.frames() as f64 * 48_000.0 / 44_100.0).round() as usize;
-        assert!(
-            ff.abs_diff(expected_48k) <= 2,
-            "ffmpeg {ff} vs {expected_48k}"
-        );
+        let expected_48k = (mono.frames() as u128 * 48_000u128).div_ceil(44_100u128) as usize;
+        assert_eq!(ff, expected_48k, "ffmpeg length");
         let bytes = std::fs::metadata(&target).expect("size").len() as f64;
         println!(
             "opus mono {kbps}: mean {:.1} kb/s cutoff {:.0} Hz",

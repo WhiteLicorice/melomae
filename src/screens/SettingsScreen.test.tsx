@@ -167,15 +167,20 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "ogg" });
     });
-    const oggBitrate = await screen.findByRole("radiogroup", { name: "Bitrate kb/s" });
+    const oggBitrate = await screen.findByRole("radiogroup", {
+      name: "Bitrate kb/s",
+    });
     expect(
       within(oggBitrate)
         .getAllByRole("radio")
         .map((radio) => radio.textContent),
-    ).toEqual(["128", "192", "256", "320", "500"]);
+    ).toEqual(["~128 kb/s", "~192 kb/s", "~256 kb/s", "~320 kb/s", "~500 kb/s"]);
     expect(
-      within(oggBitrate).getByRole("radio", { name: "320" }),
+      within(oggBitrate).getByRole("radio", { name: "about 320 kb/s" }),
     ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(oggBitrate).getByRole("radio", { name: "about 500 kb/s" }),
+    ).toHaveTextContent("~500 kb/s");
 
     fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
     await waitFor(() => {
@@ -215,11 +220,13 @@ describe("SettingsForm", () => {
     );
     const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate kb/s" });
     expect(
-      within(bitrateGroup).getByRole("radio", { name: "500" }),
+      within(bitrateGroup).getByRole("radio", { name: "about 500 kb/s" }),
     ).toHaveAttribute("aria-checked", "true");
 
     // A bitrate save carries the explicit format field and its own row status.
-    fireEvent.click(within(bitrateGroup).getByRole("radio", { name: "256" }));
+    fireEvent.click(
+      within(bitrateGroup).getByRole("radio", { name: "about 256 kb/s" }),
+    );
     expect(onSave).toHaveBeenCalledWith({ oggBitrate: 256 });
     const bitrateRow = bitrateGroup.closest(".setting-row-block") as HTMLElement;
     expect(await within(bitrateRow).findByText("Saved")).toBeInTheDocument();
@@ -250,7 +257,7 @@ describe("SettingsForm", () => {
       fireEvent.keyDown(document.activeElement!, { key });
     };
     const selected = (value: string) =>
-      within(group).getByRole("radio", { name: value });
+      within(group).getByRole("radio", { name: `about ${value} kb/s` });
 
     selected("320").focus();
     press("ArrowRight");

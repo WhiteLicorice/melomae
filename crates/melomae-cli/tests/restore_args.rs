@@ -28,10 +28,7 @@ fn an_existing_file() -> PathBuf {
 
 /// Run the CLI binary at the given path with the given arguments and capture its output.
 fn run_exe(exe: &Path, args: &[&str]) -> Output {
-    Command::new(exe)
-        .args(args)
-        .output()
-        .expect("run the CLI")
+    Command::new(exe).args(args).output().expect("run the CLI")
 }
 
 /// Run the CLI with the given arguments and capture its output.
@@ -234,6 +231,16 @@ fn restore_names_the_default_model_beside_the_executable() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("apollo.onnx"), "{stderr}");
     assert!(stderr.contains("--model"), "{stderr}");
+}
+
+#[test]
+fn restore_help_says_ogg_vorbis_is_variable_and_about() {
+    let output = run(&["restore", "--help"]);
+    assert!(output.status.success(), "restore --help must succeed");
+    let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    assert!(text.contains("variable bitrate"), "{text}");
+    assert!(text.contains("about 128"), "{text}");
+    assert!(text.contains("about 500"), "{text}");
 }
 
 /// A missing input file exits 1 and names the file. The model and runtime checks pass,

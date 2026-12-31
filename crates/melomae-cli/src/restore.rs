@@ -76,19 +76,19 @@ impl Format {
 /// The bitrate choice of a lossy output (SRS §7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum BitrateChoice {
-    /// 128 kb/s.
+    /// 128 kb/s (about 128 kb/s for variable-bitrate Ogg Vorbis).
     #[value(name = "128")]
     Kbps128,
-    /// 192 kb/s.
+    /// 192 kb/s (about 192 kb/s for variable-bitrate Ogg Vorbis).
     #[value(name = "192")]
     Kbps192,
-    /// 256 kb/s.
+    /// 256 kb/s (about 256 kb/s for variable-bitrate Ogg Vorbis).
     #[value(name = "256")]
     Kbps256,
-    /// 320 kb/s.
+    /// 320 kb/s (about 320 kb/s for variable-bitrate Ogg Vorbis).
     #[value(name = "320")]
     Kbps320,
-    /// 500 kb/s. Ogg Vorbis only.
+    /// 500 kb/s. Ogg Vorbis only, about 500 kb/s.
     #[value(name = "500")]
     Kbps500,
 }
@@ -152,7 +152,8 @@ pub struct RestoreArgs {
     #[arg(long, value_enum, default_value = "flac")]
     pub format: Format,
     /// The bitrate in kb/s for MP3, Ogg Vorbis, or Opus. Defaults to 320 for MP3 and Ogg, and to
-    /// 256 for Opus.
+    /// 256 for Opus. Ogg Vorbis is variable bitrate, so its choices are about 128, 192, 256, 320,
+    /// or 500 kb/s.
     #[arg(long, value_enum, value_name = "KBPS")]
     pub bitrate: Option<BitrateChoice>,
     /// The execution device.

@@ -3611,7 +3611,10 @@ mod tests {
 
         // The running batch keeps its own format and bitrate.
         let during = service.list_jobs().expect("jobs read while held");
-        assert_eq!(during[0].output_path.as_deref(), Some(planned_output.as_str()));
+        assert_eq!(
+            during[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
         assert_eq!(during[0].output_format, Some(OutputFormatView::Flac));
         assert_eq!(during[0].bitrate_kbps, None);
 
@@ -3622,7 +3625,10 @@ mod tests {
         assert_eq!(report.outcomes[0].result, JobResultView::Restored);
 
         let after = service.list_jobs().expect("jobs read after finish");
-        assert_eq!(after[0].output_path.as_deref(), Some(planned_output.as_str()));
+        assert_eq!(
+            after[0].output_path.as_deref(),
+            Some(planned_output.as_str())
+        );
         assert_eq!(after[0].output_format, Some(OutputFormatView::Flac));
         assert_eq!(after[0].bitrate_kbps, None);
         let history = service.list_history(10, 0).expect("history read");

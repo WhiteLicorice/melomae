@@ -2275,6 +2275,102 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    struct UnusedOpener;
+
+    impl BackendOpener for UnusedOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Err(InferenceError::Model(
+                "the test encodes with restore off".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn a_panic_inside_the_mp3_or_vorbis_writer_leaves_no_output_and_recovery_removes_the_temp() {
+        use std::sync::atomic::AtomicU64;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "melomae-writer-panic-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create the test folder");
+        let input_dir = dir.join("in");
+        let input = input_dir.join("song.wav");
+        let audio = crate::decode::AudioBuffer::new(
+            44_100,
+            vec![vec![0.05f32; 4_410], vec![0.05f32; 4_410]],
+        );
+        crate::encode::encode(&audio, &input, OutputFormat::Wav, None, None)
+            .expect("write the test input");
+        for format in [OutputFormat::Mp3, OutputFormat::Vorbis] {
+            let extension = format.extension();
+            let output_root = dir.join(format!("out-{extension}"));
+            let store = Store::open(dir.join(format!("{extension}.db"))).expect("open the store");
+            let config = PipelineConfig {
+                output_root: output_root.clone(),
+                format,
+                bitrate: Some(Bitrate::Kbps320),
+                device: Device::Cpu,
+                chunk_seconds: None,
+            };
+            let item = PipelineItem {
+                input_root: input_dir.clone(),
+                input_path: input.clone(),
+                verdict: None,
+                restore_enabled: false,
+            };
+            crate::encode::panic_next_writer_for_test(format);
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_batch(
+                    &store,
+                    &config,
+                    &[item],
+                    &UnusedOpener,
+                    &BatchHandle::new(),
+                    &mut |_| {},
+                )
+            }));
+            assert!(crashed.is_err(), "{extension}: the writer panic unwinds");
+            let output = output_root.join(format!("song.{extension}"));
+            assert!(
+                !output.exists(),
+                "{extension}: no output file under the final name"
+            );
+            let jobs = store.jobs().expect("read the job row");
+            assert_eq!(jobs.len(), 1);
+            let job = &jobs[0];
+            let temp_path = PathBuf::from(
+                job.temp_path
+                    .as_deref()
+                    .expect("the temporary path was recorded before the encode"),
+            );
+            assert!(
+                temp_path.exists(),
+                "{extension}: the partial temporary file is present after the panic"
+            );
+            let recovery = recover_and_clean(&store).expect("recover after the writer panic");
+            assert_eq!(recovery.requeued, 1, "{extension}: {recovery:?}");
+            assert!(
+                !temp_path.exists(),
+                "{extension}: recovery removes the recorded temporary file"
+            );
+            assert!(
+                !output.exists(),
+                "{extension}: recovery never publishes the output"
+            );
+            assert_eq!(
+                store.job(job.id).expect("read the recovered job").state,
+                JobState::Queued,
+                "{extension}: the job is ready to resume"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ticket76_an_old_opus_job_with_no_stored_bitrate_resolves_to_256() {
         assert_eq!(

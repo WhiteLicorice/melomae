@@ -63,6 +63,29 @@ export function bitratePatch(
   return { [bitrateSettingKey(format)]: kbps };
 }
 
+export function bitrateValueLabel(
+  format: OutputFormatView | string | null | undefined,
+  kbps: number | null | undefined,
+): string | null {
+  if (typeof kbps !== "number" || !Number.isFinite(kbps) || kbps <= 0) {
+    return null;
+  }
+  const clean = String(Math.round(kbps));
+  return format === "ogg" ? `~${clean}` : clean;
+}
+
+export function bitrateChoiceLabel(format: LossyFormat, kbps: number): string {
+  const value = bitrateValueLabel(format, kbps) ?? String(kbps);
+  return format === "ogg" ? `${value} kb/s` : value;
+}
+
+export function bitrateChoiceAriaLabel(
+  format: LossyFormat,
+  kbps: number,
+): string | undefined {
+  return format === "ogg" ? `about ${Math.round(kbps)} kb/s` : undefined;
+}
+
 export function formatWithBitrate(
   format: OutputFormatView | string | null | undefined,
   bitrateKbps: number | null | undefined,
@@ -75,12 +98,7 @@ export function formatWithBitrate(
     return null;
   }
   if (isLossyFormat(format as OutputFormatView)) {
-    const clean =
-      typeof bitrateKbps === "number" &&
-      Number.isFinite(bitrateKbps) &&
-      bitrateKbps > 0
-        ? String(Math.round(bitrateKbps))
-        : null;
+    const clean = bitrateValueLabel(format, bitrateKbps);
     return clean !== null ? `${label} ${clean}` : label;
   }
   return label;
