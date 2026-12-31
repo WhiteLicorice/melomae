@@ -685,6 +685,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_nonexistent_preload_folder_names_the_missing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-preload-nofolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = preload_cuda_dylibs(&dir).expect_err("a missing folder must fail");
+        let missing = dir.join(preload_library_names()[0]);
+        assert!(
+            matches!(error, InferenceError::ProviderStart(_)),
+            "a missing folder must be a provider start failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "the error must name the missing file {}, got: {error}",
+            missing.display()
+        );
+    }
+
+    #[test]
+    fn a_single_missing_preload_library_names_that_file() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-preload-onemiss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create the preload folder");
+        // Stand in for the first library with a system library that loads.
+        // The second library stays missing on purpose.
+        #[cfg(windows)]
+        let stand_in = {
+            let windir = std::env::var_os("WINDIR").expect("WINDIR must be set on Windows");
+            Path::new(&windir).join("System32").join("kernel32.dll")
+        };
+        #[cfg(unix)]
+        let stand_in = [
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/libc.so.6",
+            "/lib64/libc.so.6",
+        ]
+        .iter()
+        .map(Path::new)
+        .find(|candidate| candidate.exists())
+        .expect("a libc shared object must exist on this Unix system")
+        .to_path_buf();
+        let names = preload_library_names();
+        std::fs::copy(&stand_in, dir.join(names[0]))
+            .expect("copy the stand-in for the first library");
+        let error = preload_cuda_dylibs(&dir).expect_err("one missing library must fail");
+        let missing = dir.join(names[1]);
+        assert!(
+            matches!(error, InferenceError::ProviderStart(_)),
+            "a missing library must be a provider start failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "the error must name the missing file {}, got: {error}",
+            missing.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_unix_preload_flags_are_global_and_eager() {

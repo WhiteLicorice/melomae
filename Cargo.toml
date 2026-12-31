@@ -5,6 +5,7 @@ members = ["crates/melomae-core", "crates/melomae-cli", "src-tauri"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+# Additional permission (GPLv3 section 7): see LICENSE-EXCEPTIONS.
 license = "GPL-3.0-only"
 
 [profile.release]
