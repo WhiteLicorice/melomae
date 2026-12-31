@@ -84,7 +84,7 @@ The validator rejects any other status value.
 
 | Task | Status | Notes |
 | --- | --- | --- |
-| [Bootstrap handoff](mvp/bootstrap-task.md) | TODO | The GitHub repository, the app identifier, code signing, and the name check. Items 1 and 5 were withdrawn on 2026-10-10. Agents instruct the owner but do not perform these actions. |
+| [Bootstrap handoff](mvp/bootstrap-task.md) | DONE | The GitHub repository, the app identifier, code signing, and the name check. Items 1 and 5 were withdrawn on 2026-10-10. Agents instruct the owner but do not perform these actions. |
 
 ## Phase 0 — Foundation and go/no-go spikes
 

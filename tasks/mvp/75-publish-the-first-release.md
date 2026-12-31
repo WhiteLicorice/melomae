@@ -15,9 +15,8 @@ Put the installer on GitHub Releases, and make each document true from that minu
 
 ## Blocking inputs
 
-- The owner confirms the app identifier (bootstrap item 3).
-- The owner completes the name check (bootstrap item 6).
-- The owner approves the publication.
+- The Linux packages (task 28) are part of this release. The owner decided on 2026-12-31 that only a genuine blocker leaves them out.
+- The owner approves the publication. The report of the finished release candidate comes first.
 
 ## Scope
 
