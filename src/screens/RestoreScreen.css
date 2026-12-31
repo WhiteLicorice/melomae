@@ -756,30 +756,6 @@
   line-height: 30px;
 }
 
-/* The Saving chip sits over the right end of its own field. It takes no
-   layout space, so the controls never move while a save is in flight, and
-   it stays inside the field so it covers no neighbour. */
-.restore-field-saving {
-  position: absolute;
-  top: 50%;
-  right: 0;
-  transform: translateY(-50%);
-  display: inline-flex;
-  align-items: center;
-  pointer-events: none;
-  z-index: 1;
-}
-
-.restore-field-saving:empty {
-  display: none;
-}
-
-.restore-field-saving .status-chip {
-  background-color: var(--color-surface);
-  gap: 2px;
-  padding: 2px var(--space-2xs);
-}
-
 .restore-bottom-bar .restore-output-btn {
   flex: 0 1 auto;
   min-width: 0;
@@ -940,35 +916,39 @@
   }
 }
 
-/* From 640 px the bar fits one row with the Format and Bitrate labels shown.
-   The labels hide again below 640 px, where the bar wraps. */
+/* The bar is tight here. The menus speak for themselves without the Format
+   and Bitrate labels, and the count already says that nothing is selected. */
 @media (min-width: 640px) and (max-width: 960px) {
   .restore-bottom-bar {
-    gap: 4px;
-    padding: var(--space-2xs);
+    gap: 8px;
+    padding: var(--space-2xs) var(--space-xs);
   }
 
   .restore-bottom-group {
-    gap: 4px;
+    gap: 8px;
   }
 
-  .restore-bar-field-format .label-text,
-  .restore-bar-field-bitrate .label-text {
-    position: static;
-    width: auto;
-    height: auto;
-    overflow: visible;
-    clip: auto;
-    white-space: nowrap;
+  .restore-bar-field {
+    gap: var(--space-2xs);
   }
 
-  .restore-bar-select {
-    padding: 0 2px;
+  .restore-reason-none-selected {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+
+/* From 780 px every state fits one row. The Output name gives way first. */
+@media (min-width: 780px) and (max-width: 960px) {
+  .restore-bottom-group {
+    flex-wrap: nowrap;
   }
 
   .restore-bottom-bar .restore-output-btn {
-    padding-left: var(--space-2xs);
-    padding-right: var(--space-2xs);
+    min-width: 64px;
   }
 }
 

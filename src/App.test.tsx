@@ -1162,9 +1162,7 @@ describe("App", () => {
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
 
-    expect(
-      await screen.findByText("Saving", { selector: ".status-chip" }),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("Saving")).toHaveClass("sr-only");
     expect(screen.getByText("Starting")).toBeInTheDocument();
     const startBtn = screen.getByRole("button", { name: "Restore 1" });
     expect(startBtn).toHaveAttribute("aria-disabled", "true");
