@@ -34,6 +34,7 @@ Take a new user from install to a working app, and credit Apollo as its license 
 10. Store each completed step. When the user closes the window before the end, the next launch resumes at the first incomplete step.
 11. The About screen names each downloaded NVIDIA component and links its agreement (SRS §11.12, Decision 3 of task 38). It shows them only when the user accepted the CUDA download. The consent choice comes from the settings store (task 37).
 12. After a completed CUDA download, the consent screen can open the `licenses` folder of the installed library set (task 37). That folder holds the exact license text of each downloaded archive.
+13. The NVIDIA consent screen is a separate screen. It shows only for the optional CUDA download (task 37, SRS §11.12). It never appears in the first-run flow of scope items 1 to 10 and never blocks it. The screen names each NVIDIA agreement and links to it (the `agreements()` data of task 37). The user can accept or decline. On decline the app downloads nothing and the job runs on the CPU. The app records the choice in the settings store (task 37) and does not ask again. The app installs and runs with no acceptance and with no NVIDIA library on the machine.
 
 `tasks/ux/interface-proposal.md` section 3.1 proposes the layout and the copy. Read its MVP ruling first. The ruling wins over the section.
 
@@ -54,6 +55,10 @@ Run the tests. They fail because the flow does not exist.
 
 ## Acceptance criteria
 
+- [ ] The NVIDIA consent screen is separate from the first-run flow. It shows only before the first CUDA download. It names each NVIDIA agreement with its link. Accept downloads the pinned set. Decline downloads nothing and the job runs on the CPU.
+- [ ] The app installs and completes a CPU restore with no acceptance recorded and no NVIDIA library on the machine.
+- [ ] The recorded consent choice persists. The screen does not ask again after a choice.
+- [ ] The About screen names each downloaded NVIDIA component and links its agreement only when the user accepted the download (scope item 11).
 - [ ] A fresh profile completes the flow in the built app with the network turned off.
 - [ ] A forced benchmark failure still completes the first run.
 - [ ] The new tests failed first for the expected reason.

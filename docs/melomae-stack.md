@@ -59,7 +59,7 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 | Encode Opus | libopus, in an Ogg container | BSD-3-Clause |
 
 - Symphonia has no Opus decoder. Its Opus work was an open WIP pull request (#398) on 2026-09-24. Do not use a partial Opus decoder.
-- Opus always decodes at 48 kHz. Melomae resamples it to 44.1 kHz for Apollo. The owner's old pipeline resampled with ffmpeg swr at `filter_size=256:phase_shift=24:cutoff=0.98` (`C:\Lab\Apollo\inference2.py:39`). Ticket 03 measures rubato against that reference.
+- Opus always decodes at 48 kHz. Melomae resamples it to 44.1 kHz for Apollo. The owner's old pipeline resampled with ffmpeg swr at `filter_size=256:phase_shift=24:cutoff=0.98` (`C:\Lab\Apollo\inference2.py:39`). Ticket 03 measured rubato against that reference. The folder that held it no longer exists.
 - The shipped app does not use ffmpeg. The conda ffmpeg is a dev-only test oracle.
 
 ## §E — Acquisition (removed)

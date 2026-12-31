@@ -762,14 +762,9 @@ mod tests {
 
     #[test]
     fn a_cancelled_scan_returns_the_cancelled_error() {
-        let mut tracks = Vec::new();
-        tracks.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
-        let mut segment = Vec::new();
-        segment.extend_from_slice(&element(ID_TRACKS, &tracks));
-        let mut data = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
-        data.extend_from_slice(&id(ID_SEGMENT));
-        data.extend_from_slice(&size_vint(segment.len()));
-        data.extend_from_slice(&segment);
+        // An EBML header and nothing else. No Segment follows, so only the
+        // scan loop's own check can return the cancelled failure.
+        let data = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
 
         let mut cursor = Cursor::new(data);
         let error = opus_trim(
@@ -796,8 +791,12 @@ mod tests {
 
     #[test]
     fn a_cancelled_tracks_loop_returns_the_cancelled_failure() {
+        // Only Void elements. No TrackEntry follows, so no entry loop can
+        // return the failure. The tracks loop check must do it.
         let mut tracks_body = Vec::new();
-        tracks_body.extend_from_slice(&element(ID_TRACK_ENTRY, &track_entry(1, 0)));
+        for _ in 0..3 {
+            tracks_body.extend_from_slice(&element(ID_VOID, &[1, 2, 3, 4]));
+        }
         let end = tracks_body.len() as u64;
         let mut scanner = Scanner::new(Cursor::new(tracks_body)).expect("open the scanner");
         let mut state = scanner_state();
@@ -810,6 +809,51 @@ mod tests {
             &AtomicBool::new(true),
         )
         .expect_err("a set flag cancels the tracks loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_segment_loop_returns_the_cancelled_failure() {
+        // Only Void elements. The segment loop skips them itself, so its
+        // own check must return the failure.
+        let mut body = Vec::new();
+        for _ in 0..3 {
+            body.extend_from_slice(&element(ID_VOID, &[1, 2, 3, 4]));
+        }
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_segment(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the segment loop");
+        assert!(matches!(error, Fail::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_cluster_loop_returns_the_cancelled_failure() {
+        // Only Void elements, which the cluster loop skips itself.
+        let mut body = Vec::new();
+        for _ in 0..3 {
+            body.extend_from_slice(&element(ID_VOID, &[1, 2, 3, 4]));
+        }
+        let end = body.len() as u64;
+        let mut scanner = Scanner::new(Cursor::new(body)).expect("open the scanner");
+        let mut state = scanner_state();
+
+        let error = parse_cluster(
+            &mut scanner,
+            None,
+            Some(end),
+            &mut state,
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the cluster loop");
         assert!(matches!(error, Fail::Cancelled));
     }
 
