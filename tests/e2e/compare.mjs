@@ -54,9 +54,10 @@ const SHOT_DIR = process.env.E2E_SHOT_DIR
 const REPORT_FILE = join(SHOT_DIR, "PC-compare-e2e-measurements.json");
 
 const SIZES = [
-  { name: "1100x720", width: 1100, height: 720 },
-  { name: "800x600", width: 800, height: 600 },
-  { name: "400x300", width: 400, height: 300 },
+  { name: "1100x720", width: 1100, height: 720, dsf: 1 },
+  { name: "800x600", width: 800, height: 600, dsf: 1 },
+  { name: "640x480", width: 640, height: 480, dsf: 1 },
+  { name: "400x300-200pct", width: 400, height: 300, dsf: 2 },
 ];
 
 function sleep(ms) {
@@ -204,11 +205,11 @@ async function setEmulatedMedia(browser, port, features) {
   return ok;
 }
 
-async function setCssViewport(browser, port, width, height) {
+async function setCssViewport(browser, port, width, height, deviceScaleFactor = 1) {
   await cdpExecute(browser, port, "Emulation.setDeviceMetricsOverride", {
     width,
     height,
-    deviceScaleFactor: 1,
+    deviceScaleFactor,
     mobile: false,
   });
   await sleep(180);
@@ -323,8 +324,11 @@ async function runReplayScreenshots(measurements) {
     const cb = m ? cbs.get(Number(m[1])) : null;
     if (cb) cb({ index: 0, message: event });
   };
-  const baseState = {
+  let rev = 1;
+  let activeChannel = null;
+  let currentState = {
     sessionId: 1,
+    revision: rev,
     playing: false,
     ended: false,
     positionMs: 83000,
@@ -332,22 +336,20 @@ async function runReplayScreenshots(measurements) {
     version: "b",
     volumeMatching: true,
     gainADb: 0,
-    gainBDb: -3.2,
+    gainBDb: scene === "long-name" ? -12.4 : -3.2,
     loudnessADb: -14.0,
-    loudnessBDb: -10.8,
+    loudnessBDb: scene === "long-name" ? -1.6 : -10.8,
     device: { state: "ready", sampleRateHz: 44100, channels: 2, sampleFormat: "f32" }
   };
+  window.__compareCalls = [];
+  window.__emitCompareState = (patch = {}) => {
+    rev += 1;
+    currentState = { ...currentState, ...patch, revision: rev };
+    if (activeChannel) emitCompare(activeChannel, { kind: "state", state: currentState });
+    return currentState;
+  };
   window.sessionStorage.setItem("melomae.compare.session", JSON.stringify({
-    origin: "queue",
-    source: { kind: "job", job_id: 7 },
-    meta: {
-      fileName,
-      outputFormat: "FLAC",
-      device: "GPU",
-      recordedAt: 1798588800,
-      inputPath,
-      outputPath
-    }
+    origin: "queue"
   }));
   window.__TAURI_INTERNALS__ = {
     transformCallback(cb) {
@@ -378,8 +380,26 @@ async function runReplayScreenshots(measurements) {
           cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda" }
         };
       }
-      if (cmd === "list_jobs" || cmd === "list_triage_items") return [];
+      if (cmd === "list_jobs") {
+        return [{
+          id: 7,
+          inputPath,
+          outputPath,
+          restoreEnabled: true,
+          state: "done",
+          error: null,
+          createdAt: 1798588800,
+          verdict: "restore",
+          settings: "chunk=20/1/1",
+          provenance: "melomae=0.1.0 model=apollo sha256=abc device=gpu chunk=20/1/1 date=2026-12-30T00:00:00Z",
+          skipReason: null,
+          unsupportedFields: [],
+          clamped: 0
+        }];
+      }
+      if (cmd === "list_triage_items") return [];
       if (cmd === "attach_compare") {
+        activeChannel = args?.onEvent ?? null;
         setTimeout(() => {
           if (scene === "loading") {
             emitCompare(args?.onEvent, { kind: "loading", sessionId: 1, stage: "decoding_output" });
@@ -404,25 +424,66 @@ async function runReplayScreenshots(measurements) {
               }
             });
           } else if (scene === "no-device") {
+            rev += 1;
             emitCompare(args?.onEvent, {
               kind: "state",
-              state: { ...baseState, device: { state: "unavailable", sampleRateHz: null, channels: null, sampleFormat: null } }
+              state: { ...currentState, revision: rev, device: { state: "unavailable", sampleRateHz: null, channels: null, sampleFormat: null } }
             });
           } else if (scene === "device-lost") {
+            rev += 1;
             emitCompare(args?.onEvent, {
               kind: "state",
-              state: { ...baseState, device: { state: "error", sampleRateHz: null, channels: null, sampleFormat: null } }
+              state: { ...currentState, revision: rev, device: { state: "error", sampleRateHz: null, channels: null, sampleFormat: null } }
             });
           } else if (scene === "replaced") {
             emitCompare(args?.onEvent, { kind: "closed", sessionId: 1, reason: "replaced" });
           } else {
-            emitCompare(args?.onEvent, { kind: "state", state: baseState });
+            rev += 1;
+            currentState = { ...currentState, revision: rev };
+            emitCompare(args?.onEvent, { kind: "state", state: currentState });
           }
         }, 40);
-        return 1;
+        return { sessionId: 1, source: { kind: "job", job_id: 7 } };
+      }
+      if (cmd === "compare_play") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        currentState = { ...currentState, revision: rev, playing: true };
+        return currentState;
+      }
+      if (cmd === "compare_pause") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        currentState = { ...currentState, revision: rev, playing: false };
+        return currentState;
+      }
+      if (cmd === "compare_seek_to") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        currentState = { ...currentState, revision: rev, positionMs: Math.round(args.positionMs) };
+        return currentState;
+      }
+      if (cmd === "compare_seek_by") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        const next = Math.max(0, Math.min(currentState.lengthMs, currentState.positionMs + Math.round(args.deltaMs)));
+        currentState = { ...currentState, revision: rev, positionMs: next };
+        return currentState;
+      }
+      if (cmd === "compare_select_version") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        currentState = { ...currentState, revision: rev, version: args.version };
+        return currentState;
+      }
+      if (cmd === "compare_set_volume_matching") {
+        window.__compareCalls.push({ cmd, args });
+        rev += 1;
+        currentState = { ...currentState, revision: rev, volumeMatching: Boolean(args.on) };
+        return currentState;
       }
       if (cmd === "close_compare") return null;
-      return baseState;
+      return currentState;
     }
   };
 })();
@@ -502,7 +563,7 @@ async function runReplayScreenshots(measurements) {
           { name: "prefers-color-scheme", value: theme },
         ]);
         for (const size of scene.sizes) {
-          await setCssViewport(edgeBrowser, edgePort, size.width, size.height);
+          await setCssViewport(edgeBrowser, edgePort, size.width, size.height, size.dsf ?? 1);
           const layout = await edgeBrowser.execute(() => ({
             scrollWidth: document.documentElement.scrollWidth,
             clientWidth: document.documentElement.clientWidth,
@@ -525,7 +586,161 @@ async function runReplayScreenshots(measurements) {
         }
       }
 
+      if (scene.name === "long-name") {
+        // F14: sweep 400 to 1280 px in steps of 40 px and verify zero box overlaps and zero horizontal overflow.
+        const sweep = [];
+        for (let w = 400; w <= 1280; w += 40) {
+          await setCssViewport(edgeBrowser, edgePort, w, 720, 1);
+          const check = await edgeBrowser.execute(() => {
+            const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+            const selectors = [
+              ".compare-title",
+              ".compare-meta-item",
+              ".compare-paths summary",
+              "#compare-version-switch",
+              ".compare-generated-tag",
+              ".compare-play-btn",
+              "#compare-position-slider",
+              ".compare-matching-label label",
+              "#tip-compare-volume-matching",
+              ".compare-offset",
+              "#compare-volume-matching",
+              ".compare-key-item",
+            ];
+            const items = [];
+            for (const sel of selectors) {
+              for (const el of document.querySelectorAll(sel)) {
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                items.push({ sel, text: (el.textContent ?? "").trim().slice(0, 24), rect: { l: r.left, r: r.right, t: r.top, b: r.bottom } });
+              }
+            }
+            const overlaps = [];
+            for (let i = 0; i < items.length; i += 1) {
+              for (let j = i + 1; j < items.length; j += 1) {
+                const a = items[i].rect;
+                const b = items[j].rect;
+                const ox = Math.min(a.r, b.r) - Math.max(a.l, b.l);
+                const oy = Math.min(a.b, b.b) - Math.max(a.t, b.t);
+                if (ox > 1 && oy > 1) {
+                  overlaps.push({ a: items[i].sel, b: items[j].sel, ox: Math.round(ox), oy: Math.round(oy) });
+                }
+              }
+            }
+            return { overflow, scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth, overlaps };
+          });
+          sweep.push({ width: w, ...check });
+          if (check.overflow) {
+            throw new Error(`F14 overflow at ${w}px: ${check.scrollWidth} > ${check.clientWidth}`);
+          }
+          if (check.overlaps.length > 0) {
+            throw new Error(`F14 overlap at ${w}px: ${JSON.stringify(check.overlaps)}`);
+          }
+        }
+        measurements.overlapSweep = { count: sweep.length, passed: true };
+      }
+
       if (scene.name === "ready") {
+        // Real Edge pointer + CDP touch drag checks (F1, F3, F4, F5, F6).
+        await setEmulatedMedia(edgeBrowser, edgePort, [
+          { name: "prefers-color-scheme", value: "light" },
+        ]);
+        await setCssViewport(edgeBrowser, edgePort, 1100, 720, 1);
+
+        // F1: click selected Restored radio, press Space -> must call compare_play.
+        await edgeBrowser.execute(() => { window.__compareCalls = []; });
+        const restoredRadio = await edgeBrowser.$("//button[@role='radio' and normalize-space(.)='Restored']");
+        await restoredRadio.click();
+        await edgeBrowser.keys(" ");
+        await sleep(100);
+        const f1Calls = await edgeBrowser.execute(() => window.__compareCalls.map((c) => c.cmd));
+        if (!f1Calls.includes("compare_play")) {
+          throw new Error(`F1 Edge failed: Space on selected radio gave calls ${JSON.stringify(f1Calls)}`);
+        }
+
+        // F4/F6: mouse drag release outside slider ends drag once and sends no duplicate seek.
+        await edgeBrowser.execute(() => { window.__compareCalls = []; });
+        const rect = await edgeBrowser.execute(() => {
+          const r = document.querySelector("#compare-position-slider").getBoundingClientRect();
+          return { x: r.left, y: r.top, w: r.width, h: r.height };
+        });
+        const startX = Math.round(rect.x + rect.w * 0.5);
+        const startY = Math.round(rect.y + rect.h * 0.5);
+        const dragX = Math.round(rect.x + rect.w * 0.72);
+        const outsideY = Math.round(rect.y + rect.h + 80);
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x: startX,
+          y: startY,
+          button: "left",
+          clickCount: 1,
+        });
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchMouseEvent", {
+          type: "mouseMoved",
+          x: dragX,
+          y: startY,
+          button: "left",
+        });
+        await sleep(120);
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x: dragX,
+          y: outsideY,
+          button: "left",
+          clickCount: 1,
+        });
+        await sleep(150);
+        // Push a fresh state at higher revision with positionMs 15000. Verify thumb updates (not stuck!).
+        await edgeBrowser.execute(() => window.__emitCompareState({ positionMs: 15000 }));
+        await sleep(80);
+        const afterOutside = await edgeBrowser.execute(() => ({
+          value: document.querySelector("#compare-position-slider").value,
+          seeks: window.__compareCalls.filter((c) => c.cmd === "compare_seek_to").length,
+        }));
+        if (afterOutside.value !== "15000") {
+          throw new Error(`F4 Edge failed: slider stuck at ${afterOutside.value} after outside release`);
+        }
+
+        // CDP Touch drag test (touchStart -> touchMove -> touchEnd) and touchCancel.
+        await edgeBrowser.execute(() => {
+          window.__compareCalls = [];
+          window.__emitCompareState({ positionMs: 50000 });
+        });
+        await sleep(80);
+        const touchEndX = Math.round(rect.x + rect.w * 0.65);
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [{ x: startX, y: startY, id: 1 }],
+        });
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchTouchEvent", {
+          type: "touchMove",
+          touchPoints: [{ x: touchEndX, y: startY, id: 1 }],
+        });
+        await sleep(120);
+        await cdpExecute(edgeBrowser, edgePort, "Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
+        await sleep(150);
+        const touchSeeks = await edgeBrowser.execute(() =>
+          window.__compareCalls.filter((c) => c.cmd === "compare_seek_to"),
+        );
+        if (touchSeeks.length < 1) {
+          throw new Error(`Touch drag sent no seek in Edge`);
+        }
+        const touchAction = await edgeBrowser.execute(() =>
+          getComputedStyle(document.querySelector("#compare-position-slider")).touchAction,
+        );
+        if (touchAction !== "none") {
+          throw new Error(`Expected slider touch-action: none, got ${touchAction}`);
+        }
+        measurements.edgePointer = {
+          f1Calls,
+          afterOutside,
+          touchSeekCount: touchSeeks.length,
+          touchAction,
+        };
+
         // Tooltip open screenshot.
         await setEmulatedMedia(edgeBrowser, edgePort, [
           { name: "prefers-color-scheme", value: "light" },

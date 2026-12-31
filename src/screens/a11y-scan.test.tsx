@@ -1205,6 +1205,7 @@ describe("accessibility scans of all screens and states", () => {
     };
     const readyState = {
       sessionId: 1,
+      revision: 1,
       playing: false,
       ended: false,
       positionMs: 83_000,
@@ -1309,7 +1310,7 @@ describe("accessibility scans of all screens and states", () => {
         <CompareScreenView {...baseCompare} status="replaced" state={null} />
       </AppShell>,
     );
-    expect(screen.getByText("Another compare replaced this one.")).toBeInTheDocument();
+    expect(screen.getByText("Another compare replaced this one.", { selector: "p" })).toBeInTheDocument();
     await scanScreen(document.body);
 
     // Loading after 1 s

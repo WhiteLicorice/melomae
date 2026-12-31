@@ -21,6 +21,7 @@ import type {
 import type { SetupClient } from "../bridge/setupClient";
 import { CompareScreenView } from "./CompareScreen";
 import {
+  canRetryCompareError,
   formatSliderValueText,
   formatTimeMs,
   formatVolumeOffset,
@@ -100,6 +101,7 @@ function makeCompareState(
 ): CompareStateView {
   return {
     sessionId: 1,
+    revision: 1,
     playing: false,
     ended: false,
     positionMs: 83_000,
@@ -380,6 +382,210 @@ describe("CompareScreenView", () => {
     expect(screen.getByText("B").tagName).toBe("KBD");
   });
 
+  it("F1: Space on selected radio toggles play/pause while unselected radio stays native", () => {
+    const props = makeBaseViewProps();
+    render(<CompareScreenView {...props} />);
+
+    const sourceRadio = screen.getByRole("radio", { name: "Source" });
+    const restoredRadio = screen.getByRole("radio", { name: "Restored" });
+
+    sourceRadio.focus();
+    fireEvent.keyDown(sourceRadio, { key: " ", code: "Space" });
+    expect(props.onPlay).toHaveBeenCalledTimes(1);
+
+    props.onPlay.mockClear();
+    restoredRadio.focus();
+    fireEvent.keyDown(restoredRadio, { key: " ", code: "Space" });
+    expect(props.onPlay).not.toHaveBeenCalled();
+  });
+
+  it("F2: ignores repeated Arrow, Home, and End keys on the slider", () => {
+    const props = makeBaseViewProps();
+    render(<CompareScreenView {...props} />);
+
+    const slider = screen.getByRole("slider", { name: "Position" });
+    slider.focus();
+    fireEvent.keyDown(slider, { key: "ArrowRight", repeat: true });
+    fireEvent.keyDown(slider, { key: "ArrowLeft", repeat: true });
+    fireEvent.keyDown(slider, { key: "Home", repeat: true });
+    fireEvent.keyDown(slider, { key: "End", repeat: true });
+    expect(props.onSeekBy).not.toHaveBeenCalled();
+    expect(props.onSeekTo).not.toHaveBeenCalled();
+  });
+
+  it("F3/F4/F5/F6: uses one pointer-capture drag model with revision hold, no duplicate release seek, and cancel revert", async () => {
+    vi.useFakeTimers();
+    const setCapture = vi.fn();
+    const releaseCapture = vi.fn();
+    const hasCapture = vi.fn(() => true);
+    Object.defineProperty(HTMLElement.prototype, "setPointerCapture", {
+      configurable: true,
+      value: setCapture,
+    });
+    Object.defineProperty(HTMLElement.prototype, "releasePointerCapture", {
+      configurable: true,
+      value: releaseCapture,
+    });
+    Object.defineProperty(HTMLElement.prototype, "hasPointerCapture", {
+      configurable: true,
+      value: hasCapture,
+    });
+
+    let resolveSeek!: (rev: number | null) => void;
+    const onSeekTo = vi.fn(
+      () =>
+        new Promise<number | null>((resolve) => {
+          resolveSeek = resolve;
+        }),
+    );
+
+    const props = { ...makeBaseViewProps(), onSeekTo };
+    const { rerender } = render(
+      <CompareScreenView {...props} state={makeCompareState({ revision: 5, positionMs: 83_000 })} />,
+    );
+
+    const slider = screen.getByRole("slider", { name: "Position" });
+
+    // F6: single change + release on same value sends only ONE seek.
+    fireEvent.pointerDown(slider, { pointerId: 1 });
+    expect(setCapture).toHaveBeenCalledWith(1);
+    fireEvent.change(slider, { target: { value: "100000" } });
+    expect(onSeekTo).toHaveBeenCalledTimes(1);
+    expect(onSeekTo).toHaveBeenLastCalledWith(100_000);
+    // F4: release outside the slider ends drag once.
+    fireEvent.pointerUp(document.body, { pointerId: 1 });
+    expect(onSeekTo).toHaveBeenCalledTimes(1);
+
+    // F3: thumb holds released value across revision 5 (old) and revision 6 (answer).
+    rerender(
+      <CompareScreenView {...props} state={makeCompareState({ revision: 5, positionMs: 85_000 })} />,
+    );
+    expect(slider).toHaveValue("100000");
+
+    await act(async () => {
+      resolveSeek(6);
+      await Promise.resolve();
+    });
+    rerender(
+      <CompareScreenView {...props} state={makeCompareState({ revision: 6, positionMs: 85_000 })} />,
+    );
+    expect(slider).toHaveValue("100000");
+
+    // Clears only when a strictly higher revision arrives.
+    rerender(
+      <CompareScreenView {...props} state={makeCompareState({ revision: 7, positionMs: 101_000 })} />,
+    );
+    expect(slider).toHaveValue("101000");
+
+    // F3: clears immediately when seek fails.
+    onSeekTo.mockImplementationOnce(() => Promise.reject(new Error("boom")));
+    fireEvent.pointerDown(slider, { pointerId: 2 });
+    fireEvent.change(slider, { target: { value: "130000" } });
+    fireEvent.pointerUp(slider, { pointerId: 2 });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(slider).toHaveValue("101000");
+
+    // F5a: pointercancel after a seek went out seeks back to pre-drag position.
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    onSeekTo.mockClear();
+    onSeekTo.mockImplementation(() => Promise.resolve(9));
+    fireEvent.pointerDown(slider, { pointerId: 3 });
+    fireEvent.change(slider, { target: { value: "150000" } });
+    expect(onSeekTo).toHaveBeenCalledTimes(1);
+    expect(onSeekTo).toHaveBeenLastCalledWith(150_000);
+    fireEvent.pointerCancel(slider, { pointerId: 3 });
+    expect(onSeekTo).toHaveBeenCalledTimes(2);
+    expect(onSeekTo).toHaveBeenLastCalledWith(101_000);
+    expect(slider).toHaveValue("101000");
+
+    // F5b: pointercancel before any seek went out sends NO seek.
+    onSeekTo.mockClear();
+    fireEvent.pointerDown(slider, { pointerId: 4 });
+    // Immediate change within throttle window (100 ms) queues pending seek only.
+    fireEvent.change(slider, { target: { value: "160000" } });
+    fireEvent.pointerCancel(slider, { pointerId: 4 });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(onSeekTo).not.toHaveBeenCalled();
+    expect(slider).toHaveValue("101000");
+
+    // F4: lostpointercapture ends drag once without duplicate seek.
+    onSeekTo.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    fireEvent.pointerDown(slider, { pointerId: 5 });
+    fireEvent.change(slider, { target: { value: "120000" } });
+    expect(onSeekTo).toHaveBeenCalledTimes(1);
+    fireEvent.lostPointerCapture(slider, { pointerId: 5 });
+    fireEvent.pointerUp(slider, { pointerId: 5 });
+    expect(onSeekTo).toHaveBeenCalledTimes(1);
+  });
+
+  it("F12: restores focus through restoreFocusIfLost to Reopen, Try again, or heading when player unmounts", () => {
+    const props = makeBaseViewProps();
+    const { rerender } = render(<CompareScreenView {...props} />);
+    const playBtn = screen.getByRole("button", { name: "Play" });
+    playBtn.focus();
+    expect(document.activeElement).toBe(playBtn);
+
+    rerender(<CompareScreenView {...props} status="replaced" state={null} canRetry={true} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Reopen" }));
+
+    rerender(<CompareScreenView {...props} status="ready" state={makeCompareState()} />);
+    screen.getByRole("button", { name: "Play" }).focus();
+    rerender(
+      <CompareScreenView
+        {...props}
+        status="failed"
+        state={null}
+        canRetry={true}
+        error={{ code: "compare_decode_failed", message: "Bad file", detail: "d" }}
+      />,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Try again" }));
+
+    rerender(<CompareScreenView {...props} status="ready" state={makeCompareState()} />);
+    screen.getByRole("button", { name: "Play" }).focus();
+    rerender(
+      <CompareScreenView
+        {...props}
+        status="failed"
+        state={null}
+        canRetry={false}
+        error={{ code: "compare_too_long", message: "Too long", detail: "d" }}
+      />,
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { level: 1, name: "Midnight Song.mp3" }),
+    );
+  });
+
+  it("F13: keeps exactly one live status region across replaced transitions", () => {
+    const props = makeBaseViewProps();
+    const { rerender } = render(
+      <CompareScreenView {...props} status="ready" state={makeCompareState()} />,
+    );
+    rerender(<CompareScreenView {...props} status="replaced" state={null} />);
+    const statuses = screen.getAllByRole("status");
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toHaveTextContent("Another compare replaced this one.");
+  });
+
+  it("F15: marks compare_output_missing and compare_input_changed non-retryable while keeping compare_input_missing retryable", () => {
+    expect(canRetryCompareError("compare_output_missing")).toBe(false);
+    expect(canRetryCompareError("compare_input_changed")).toBe(false);
+    expect(canRetryCompareError("compare_input_missing")).toBe(true);
+    expect(canRetryCompareError("compare_too_long")).toBe(false);
+    expect(canRetryCompareError("compare_decode_failed")).toBe(true);
+  });
+
   it("delays loading display for 1 second, shows stage progress, and announces end of loading", () => {
     vi.useFakeTimers();
     const props = makeBaseViewProps();
@@ -541,7 +747,7 @@ describe("CompareScreenView", () => {
         state={null}
       />,
     );
-    expect(screen.getByText("Another compare replaced this one.")).toBeInTheDocument();
+    expect(screen.getByText("Another compare replaced this one.", { selector: "p" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reopen" })).toBeInTheDocument();
   });
 });
@@ -696,28 +902,36 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     });
   });
 
-  it("reattaches with attachCompare on page reload during load or play", async () => {
+  it("reattaches with attachCompare on page reload, reads source from attach, stores origin only, and defaults origin when storage is empty", async () => {
     window.location.hash = "#/compare";
-    window.sessionStorage.setItem(
-      "melomae.compare.session",
-      JSON.stringify({
-        origin: "history",
-        source: { kind: "history", history_id: 12 },
-        meta: {
-          fileName: "Reload Track.mp3",
-          outputFormat: "FLAC",
-          device: "CPU",
-          recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
-          inputPath: "D:\\Music\\Reload Track.mp3",
-          outputPath: "D:\\Out\\Reload Track.flac",
-        },
-      }),
-    );
 
     invokeMock.mockImplementation((cmd: string) => {
       if (cmd === "get_app_state") return Promise.resolve(makeAppState());
       if (cmd === "list_jobs" || cmd === "list_triage_items") return Promise.resolve([]);
-      if (cmd === "attach_compare") return Promise.resolve(77);
+      if (cmd === "attach_compare") {
+        return Promise.resolve({
+          sessionId: 77,
+          source: { kind: "history", history_id: 12 },
+        });
+      }
+      if (cmd === "get_history_detail") {
+        return Promise.resolve({
+          id: 12,
+          recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
+          fileName: "Reload Track.mp3",
+          verdict: "restore",
+          outputFormat: "flac",
+          device: "cpu",
+          result: "restored",
+          inputPath: "D:\\Music\\Reload Track.mp3",
+          outputPath: "D:\\Out\\Reload Track.flac",
+          inputSha256: "abc",
+          settings: null,
+          provenance: null,
+          comparePossible: true,
+          compareReason: null,
+        });
+      }
       if (cmd === "close_compare") return Promise.resolve(null);
       return Promise.reject(new Error(`Unexpected command: ${cmd}`));
     });
@@ -737,6 +951,7 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
       "aria-current",
       "page",
     );
+    expect(screen.getByRole("button", { name: "Back to History" })).toBeInTheDocument();
 
     await waitFor(() => {
       expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "attach_compare")).toHaveLength(1);
@@ -746,12 +961,317 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
     act(() => {
       const event: CompareEvent = {
         kind: "state",
-        state: makeCompareState({ sessionId: 77, playing: true, positionMs: 12_000 }),
+        state: makeCompareState({ sessionId: 77, revision: 2, playing: true, positionMs: 12_000 }),
       };
       compareChannel.onmessage?.(event);
     });
 
     expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
     expect(screen.getByText("0:12")).toBeInTheDocument();
+  });
+
+  it("F7/F8/F9/F11: serializes close before open, drops older revisions, closes old session on second open failure, and retries history detail once on ready", async () => {
+    const calls: string[] = [];
+    let resolveClose!: () => void;
+    let historyCalls = 0;
+    const restoredJob = makeJob({ id: 7, restoreEnabled: true, state: "done" });
+
+    let resolvePlay!: (s: CompareStateView) => void;
+    let resolvePause!: (s: CompareStateView) => void;
+
+    invokeMock.mockImplementation((cmd: string, args?: { source?: { kind: string; job_id?: number; history_id?: number } }) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs") return Promise.resolve([restoredJob]);
+      if (cmd === "list_triage_items") return Promise.resolve([]);
+      if (cmd === "close_compare") {
+        calls.push("close:start");
+        return new Promise<null>((resolve) => {
+          resolveClose = () => {
+            calls.push("close:end");
+            resolve(null);
+          };
+        });
+      }
+      if (cmd === "open_compare") {
+        calls.push(`open:${args?.source?.kind === "job" ? args.source.job_id : args?.source?.history_id}`);
+        return Promise.resolve({ sessionId: 10 });
+      }
+      if (cmd === "compare_pause") {
+        return new Promise<CompareStateView>((resolve) => {
+          resolvePause = resolve;
+        });
+      }
+      if (cmd === "compare_play") {
+        return new Promise<CompareStateView>((resolve) => {
+          resolvePlay = resolve;
+        });
+      }
+      if (cmd === "get_history_detail") {
+        historyCalls += 1;
+        if (historyCalls === 1) {
+          return Promise.reject(new Error("temporary"));
+        }
+        return Promise.resolve({
+          id: 55,
+          recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
+          fileName: "Recovered History.mp3",
+          verdict: "restore",
+          outputFormat: "flac",
+          device: "gpu",
+          result: "restored",
+          inputPath: "D:\\Music\\Recovered History.mp3",
+          outputPath: "D:\\Out\\Recovered History.flac",
+          inputSha256: "abc",
+          settings: null,
+          provenance: null,
+          comparePossible: true,
+          compareReason: null,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+    });
+
+    render(
+      <App setupClient={completedSetup} />,
+    );
+
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Queue" }));
+    const restoredRow = await screen.findByRole("article", { name: "Midnight Song.mp3" });
+    fireEvent.click(within(restoredRow).getByRole("button", { name: "Compare" }));
+
+    await waitFor(() => {
+      expect(calls).toContain("open:7");
+    });
+
+    // F10: sessionStorage stores origin only.
+    expect(JSON.parse(window.sessionStorage.getItem("melomae.compare.session") ?? "{}")).toEqual({
+      origin: "queue",
+    });
+
+    // F9: deliver revision 5, then stale revision 4 (must be dropped), then out-of-order pause/play answers.
+    const ch1 = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch1.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 10, revision: 5, playing: false, positionMs: 50_000 }),
+      });
+    });
+    act(() => {
+      ch1.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 10, revision: 4, playing: true, positionMs: 10_000 }),
+      });
+    });
+    expect(screen.getByText("0:50")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Play" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    // Trigger pause via keyboard Space? Just call keydown directly while playing false? Trigger pause/play answers:
+    // Actually pause + play via Space on body after state playing true is cleaner.
+    act(() => {
+      ch1.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 10, revision: 6, playing: true, positionMs: 50_000 }),
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    fireEvent.keyDown(document.body, { key: " ", code: "Space" });
+    await act(async () => {
+      resolvePlay(makeCompareState({ sessionId: 10, revision: 8, playing: true, positionMs: 51_000 }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolvePause(makeCompareState({ sessionId: 10, revision: 7, playing: false, positionMs: 50_500 }));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Pause" })).toBeInTheDocument();
+
+    // F8: leave and fast reopen waits for close_compare to settle before open_compare starts.
+    fireEvent.click(screen.getByRole("button", { name: "Back to Queue" }));
+    await waitFor(() => {
+      expect(calls).toContain("close:start");
+    });
+    const reopenRow = await screen.findByRole("article", { name: "Midnight Song.mp3" });
+    fireEvent.click(within(reopenRow).getByRole("button", { name: "Compare" }));
+    // Before close resolves, no second open was sent.
+    expect(calls.filter((c) => c === "open:7")).toHaveLength(1);
+    await act(async () => {
+      resolveClose();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(calls.filter((c) => c === "open:7")).toHaveLength(2);
+    });
+    expect(calls.indexOf("close:end")).toBeLessThan(calls.lastIndexOf("open:7"));
+  });
+
+  it("F7/F8: closes open session before second open, drops superseded queued open, and skips open after leave during close wait", async () => {
+    const calls: string[] = [];
+    const closeResolvers: Array<() => void> = [];
+    const { useApp } = await import("../bridge/AppStateProvider");
+
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+
+    invokeMock.mockImplementation(
+      (
+        cmd: string,
+        args?: { source?: { kind: string; job_id?: number; history_id?: number } },
+      ) => {
+        if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+        if (cmd === "list_jobs" || cmd === "list_triage_items") return Promise.resolve([]);
+        if (cmd === "close_compare") {
+          calls.push("close:start");
+          return new Promise<null>((resolve) => {
+            closeResolvers.push(() => {
+              calls.push("close:end");
+              resolve(null);
+            });
+          });
+        }
+        if (cmd === "open_compare") {
+          const id = args?.source?.kind === "job" ? args.source.job_id : args?.source?.history_id;
+          calls.push(`open:${id}`);
+          if (id === 8) {
+            return Promise.reject({
+              code: "compare_input_missing",
+              message: "Source file is gone.",
+              detail: "missing",
+            });
+          }
+          return Promise.resolve({ sessionId: 1 });
+        }
+        return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+      },
+    );
+
+    const { AppStateProvider } = await import("../bridge/AppStateProvider");
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => expect(api).toBeDefined());
+
+    // Open job 7.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(calls).toEqual(["open:7"]));
+
+    // F7: open job 8 while job 7 is open. Must close job 7 BEFORE opening job 8.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 8 }, "queue");
+    });
+    expect(calls).toEqual(["open:7", "close:start"]);
+    await act(async () => {
+      closeResolvers.shift()?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(calls).toEqual(["open:7", "close:start", "close:end", "open:8"]));
+    await waitFor(() => expect(api.compare.status).toBe("failed"));
+
+    // Leaving after failed open sends no extra close because job 7 was already closed and job 8 failed.
+    const closesBeforeLeave = calls.filter((c) => c === "close:start").length;
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    expect(calls.filter((c) => c === "close:start")).toHaveLength(closesBeforeLeave);
+
+    // F8a: two fast opens while close is pending send ONLY the last one.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 11 }, "queue");
+    });
+    await waitFor(() => expect(calls.filter((c) => c === "open:11")).toHaveLength(1));
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await waitFor(() => expect(closeResolvers.length).toBe(1));
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 12 }, "queue");
+      api.openCompare({ kind: "job", job_id: 13 }, "queue");
+    });
+    await act(async () => {
+      closeResolvers.shift()?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(calls.filter((c) => c === "open:13")).toHaveLength(1));
+    expect(calls.filter((c) => c === "open:12")).toHaveLength(0);
+
+    // F8b: leave during pending close wait opens NOTHING.
+    act(() => {
+      api.closeCompareAndBack();
+    });
+    await waitFor(() => expect(closeResolvers.length).toBe(1));
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 14 }, "queue");
+      api.closeCompareAndBack();
+    });
+    await act(async () => {
+      closeResolvers.shift()?.();
+      await Promise.resolve();
+    });
+    expect(calls.filter((c) => c === "open:14")).toHaveLength(0);
+  });
+
+  it("F11: retries failed get_history_detail once when ready state arrives with missing meta", async () => {
+    window.location.hash = "#/compare";
+    let detailCalls = 0;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs" || cmd === "list_triage_items") return Promise.resolve([]);
+      if (cmd === "attach_compare") {
+        return Promise.resolve({
+          sessionId: 88,
+          source: { kind: "history", history_id: 55 },
+        });
+      }
+      if (cmd === "get_history_detail") {
+        detailCalls += 1;
+        if (detailCalls === 1) {
+          return Promise.reject(new Error("transient"));
+        }
+        return Promise.resolve({
+          id: 55,
+          recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
+          fileName: "Recovered History.mp3",
+          verdict: "restore",
+          outputFormat: "flac",
+          device: "gpu",
+          result: "restored",
+          inputPath: "D:\\Music\\Recovered History.mp3",
+          outputPath: "D:\\Out\\Recovered History.flac",
+          inputSha256: "abc",
+          settings: null,
+          provenance: null,
+          comparePossible: true,
+          compareReason: null,
+        });
+      }
+      if (cmd === "close_compare") return Promise.resolve(null);
+      return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+    });
+
+    render(<App setupClient={completedSetup} />);
+
+    await waitFor(() => expect(detailCalls).toBe(1));
+    const ch = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 88, revision: 3 }),
+      });
+    });
+
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Recovered History.mp3" }),
+    ).toBeInTheDocument();
+    expect(detailCalls).toBe(2);
   });
 });

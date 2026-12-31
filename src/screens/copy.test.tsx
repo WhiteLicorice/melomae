@@ -200,6 +200,7 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
         stage={null}
         state={{
           sessionId: 1,
+          revision: 1,
           playing: false,
           ended: false,
           positionMs: 83_000,
