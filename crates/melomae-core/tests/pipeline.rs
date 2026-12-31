@@ -3483,8 +3483,10 @@ fn pipeline_recovery_deletes_resume_files_without_a_job_row() {
 }
 
 /// The resume sweep runs ahead of the repair writes, so a refused repair cannot
-/// strand an orphan resume file. The refused job keeps its temporary and its own
-/// resume file, as its row stays active for the next start.
+/// strand an orphan resume file. The final pipeline sweeps the recorded temporary
+/// before the finish write, so the temporary goes even though the finish was
+/// refused. The refused job keeps its own resume file, as its row stays active
+/// for the next start.
 #[test]
 fn pipeline_recovery_sweeps_resume_files_before_a_refused_repair() {
     let dir = TempDir::new("melomae-pipeline-resume-refused");
@@ -3525,8 +3527,8 @@ fn pipeline_recovery_sweeps_resume_files_before_a_refused_repair() {
     );
     assert!(live.is_file(), "the active job keeps its resume file");
     assert!(
-        temp_path.is_file(),
-        "the refused repair deletes no temporary"
+        !temp_path.exists(),
+        "the temporary sweep runs before the refused finish"
     );
 }
 

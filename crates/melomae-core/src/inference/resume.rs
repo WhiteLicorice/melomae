@@ -904,8 +904,12 @@ mod tests {
         // truncate at open the file keeps this length, because the next append
         // rewrites only the first torn record in place (R50 finding 8).
         {
-            let mut tail = OpenOptions::new().append(true).open(&file).expect("open to append");
-            tail.write_all(&vec![0xABu8; 4096]).expect("write the torn tail");
+            let mut tail = OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .expect("open to append");
+            tail.write_all(&vec![0xABu8; 4096])
+                .expect("write the torn tail");
         }
         assert_eq!(
             fs::metadata(&file).expect("read the length").len(),
@@ -914,7 +918,9 @@ mod tests {
         let reopened = ChunkStore::open(&context, sizes, 0).expect("the store reopens");
         drop(reopened);
         assert_eq!(
-            fs::metadata(&file).expect("read the length after open").len(),
+            fs::metadata(&file)
+                .expect("read the length after open")
+                .len(),
             good_len,
             "open truncates the torn tail to the last good record"
         );
