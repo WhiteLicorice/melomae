@@ -203,13 +203,14 @@ async function setColorScheme(browser, value) {
 }
 
 async function markSetupComplete(browser) {
+  await browser.waitUntil(
+    async () =>
+      browser.execute(() => typeof window.__TAURI_INTERNALS__?.invoke === "function"),
+    { timeout: 15000, timeoutMsg: "Tauri invoke did not initialize" },
+  );
   await browser.execute(async () => {
-    const invoke = window.__TAURI_INTERNALS__?.invoke;
-    if (typeof invoke !== "function") {
-      throw new Error("Tauri invoke unavailable");
-    }
     for (const step of ["caveat", "outputFolder", "benchmark"]) {
-      await invoke("complete_setup_step", { step });
+      await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
     }
   });
   await browser.refresh();
@@ -614,36 +615,62 @@ async function run() {
     //    (a) active GPU restore job above the fixed-column list
     //    (b) active job after GPU-to-CPU fallback ("CPU instead of GPU")
     const distDir = join(repoRoot, "dist");
-    const makeReplayScript = (isFallback) => `
+    const makeReplayScript = (scene) => {
+      const isFallback = scene === "active-fallback" || scene === "active-full-list";
+      const isReading = scene === "active-reading";
+      const isFullList = scene === "active-full-list";
+      return `
 <script>
 (() => {
   const isFallback = ${isFallback ? "true" : "false"};
+  const isReading = ${isReading ? "true" : "false"};
+  const isFullList = ${isFullList ? "true" : "false"};
   const activePath = isFallback
     ? "D:\\\\Music\\\\Album\\\\04 - Live Session (Tape Master).mp3"
     : "D:\\\\Music\\\\Album\\\\01 - Midnight Signal.mp3";
   const longName = "D:\\\\Music\\\\VeryLongFolderNameThatGoesOnAndOn\\\\02_An_Extremely_Long_Audio_File_Name_To_Verify_Ellipsis_In_Its_Fixed_Column.mp3";
   const longErr = "decode error: symphonia::core::errors::Error::DecodeError: invalid MPEG audio frame header at byte offset 0x0048A21F";
   const jobs = [
-    { id: 1, inputPath: activePath, outputPath: "D:\\\\Out\\\\active.flac", restoreEnabled: true, state: "restoring", error: null, createdAt: 1700000001, verdict: "restore", settings: "chunk=20/1/1", provenance: null },
+    { id: 1, inputPath: activePath, outputPath: "D:\\\\Out\\\\active.flac", restoreEnabled: true, state: isReading ? "decoding" : "restoring", error: null, createdAt: 1700000001, verdict: "restore", settings: "chunk=20/1/1", provenance: null },
     { id: 2, inputPath: longName, outputPath: null, restoreEnabled: true, state: "queued", error: null, createdAt: 1700000002, verdict: "restore", settings: null, provenance: null },
     { id: 3, inputPath: "D:\\\\Music\\\\Finished Song.mp3", outputPath: "D:\\\\Out\\\\Finished Song.flac", restoreEnabled: true, state: "done", error: null, createdAt: 1700000003, verdict: "low-benefit", settings: "chunk=20/1/1", provenance: "melomae=0.1.0 model=apollo sha256=abc device=cpu chunk=20/1/1 date=2026-12-30T00:00:00Z" },
     { id: 4, inputPath: "D:\\\\Music\\\\Broken Track.mp3", outputPath: null, restoreEnabled: true, state: "failed", error: longErr, createdAt: 1700000004, verdict: "restore", settings: null, provenance: null },
     { id: 5, inputPath: "D:\\\\Music\\\\Cancelled Track.mp3", outputPath: null, restoreEnabled: true, state: "cancelled", error: null, createdAt: 1700000005, verdict: "suspect-lossless", settings: null, provenance: null }
   ];
+  if (isFullList) {
+    for (let i = 6; i <= 30; i++) {
+      jobs.push({
+        id: i,
+        inputPath: "D:\\\\Music\\\\Album\\\\Track " + String(i).padStart(2, "0") + ".mp3",
+        outputPath: null,
+        restoreEnabled: true,
+        state: "queued",
+        error: null,
+        createdAt: 1700000000 + i,
+        verdict: "restore",
+        settings: null,
+        provenance: null
+      });
+    }
+  }
   const triage = [
     { path: activePath, sizeBytes: 4200000, modifiedAt: 1, container: "mp3", codec: "mp3", bitrateKbps: 128, sampleRateHz: 44100, bitDepth: null, durationSeconds: 242, spectralCutoffHz: 15800, verdict: "restore", reason: null, scannedAt: 1 }
   ];
   const cbs = new Map();
   let nextCbId = 1;
   const emitStream = (rawChannel) => {
-    const events = isFallback
+    const events = isReading
       ? [
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080 } } }
+          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "decoding", payload: { kind: "batchProgress", event: { stage: "decoding", chunk: null, chunks: null, channel: null, channels: null, etaSeconds: null } } }
         ]
-      : [
-          { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 7, chunks: 12, channel: 0, channels: 2, etaSeconds: 312 } } }
-        ];
+      : isFallback
+        ? [
+            { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
+            { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080 } } }
+          ]
+        : [
+            { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 7, chunks: 12, channel: 0, channels: 2, etaSeconds: 312 } } }
+          ];
     if (rawChannel && typeof rawChannel.onmessage === "function") {
       events.forEach((env) => rawChannel.onmessage(env));
       return;
@@ -693,6 +720,7 @@ async function run() {
   };
 })();
 </script>`;
+    };
     const indexHtml = readFileSync(join(distDir, "index.html"), "utf8");
     const mimeFor = (p) =>
       p.endsWith(".js")
@@ -703,12 +731,14 @@ async function run() {
             ? "image/svg+xml"
             : "application/octet-stream";
 
-    for (const scene of ["active-gpu", "active-fallback"]) {
-      const isFallback = scene === "active-fallback";
+    for (const scene of ["active-gpu", "active-fallback", "active-full-list", "active-reading"]) {
+      const isFallback = scene === "active-fallback" || scene === "active-full-list";
+      const isReading = scene === "active-reading";
+      const isFullList = scene === "active-full-list";
       const server = createServer((req, res) => {
         const reqPath = (req.url ?? "/").split("?")[0];
         if (reqPath === "/" || reqPath === "/index.html") {
-          const html = indexHtml.replace("</head>", `${makeReplayScript(isFallback)}</head>`);
+          const html = indexHtml.replace("</head>", `${makeReplayScript(scene)}</head>`);
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(html);
           return;
@@ -758,18 +788,22 @@ async function run() {
             if (text.includes("Ch 2")) {
               throw new Error(`Unexpected 'Ch 2' label in active card: ${text}`);
             }
-            return isFallback
-              ? text.includes("CPU instead of GPU") && text.includes("16 / 24")
-              : text.includes("8 / 24");
+            return isReading
+              ? text.includes("Reading")
+              : isFallback
+                ? text.includes("CPU instead of GPU") && text.includes("16 / 24")
+                : text.includes("8 / 24");
           },
           { timeout: 10000, timeoutMsg: `Recorded stream did not render for ${scene}` },
         );
-        const sceneSizes = isFallback
-          ? [
-              { name: "1100x720", width: 1100, height: 720 },
-              { name: "800x600", width: 800, height: 600 },
-            ]
-          : [{ name: "1100x720", width: 1100, height: 720 }];
+        const sceneSizes = isFullList
+          ? SIZES
+          : isFallback
+            ? [
+                { name: "1100x720", width: 1100, height: 720 },
+                { name: "800x600", width: 800, height: 600 },
+              ]
+            : [{ name: "1100x720", width: 1100, height: 720 }];
         for (const theme of ["light", "dark"]) {
           let themeOk = false;
           for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
@@ -793,13 +827,42 @@ async function run() {
           for (const size of sceneSizes) {
             await edgeBrowser.setWindowSize(size.width, size.height);
             await sleep(200);
-            const layout = await edgeBrowser.execute(() => ({
-              scrollWidth: document.documentElement.scrollWidth,
-              clientWidth: document.documentElement.clientWidth,
-              activeCardText: document.querySelector(".queue-active-card")?.textContent ?? "",
-            }));
+            const layout = await edgeBrowser.execute(() => {
+              const main = document.querySelector(".app-main");
+              const list = document.querySelector(".queue-list-viewport");
+              const card = document.querySelector(".queue-active-card");
+              const stageMatches = card
+                ? [...card.querySelectorAll(".status-chip, .progress-stage")].filter((s) =>
+                    s.textContent?.includes("Reading"),
+                  ).length
+                : 0;
+              return {
+                scrollWidth: document.documentElement.scrollWidth,
+                clientWidth: document.documentElement.clientWidth,
+                mainScrollHeight: main ? main.scrollHeight : 0,
+                mainClientHeight: main ? main.clientHeight : 0,
+                listHeight: list ? Math.round(list.getBoundingClientRect().height) : 0,
+                listScrollHeight: list ? list.scrollHeight : 0,
+                listClientHeight: list ? list.clientHeight : 0,
+                readingSpanCount: stageMatches,
+                activeCardText: card?.textContent ?? "",
+              };
+            });
             if (layout.scrollWidth > layout.clientWidth) {
               throw new Error(`Horizontal overflow in queue-${scene}-${theme}-${size.name}`);
+            }
+            if (isReading && layout.readingSpanCount !== 1) {
+              throw new Error(`Expected exactly 1 'Reading' span in active card, got ${layout.readingSpanCount}`);
+            }
+            if (isFullList && size.name !== "800x600-200pct" && layout.mainScrollHeight > layout.mainClientHeight) {
+              throw new Error(
+                `Expected single scroll area in queue-${scene}-${theme}-${size.name}: main ${layout.mainScrollHeight} > ${layout.mainClientHeight}`,
+              );
+            }
+            if (isFullList && size.name === "800x600-200pct" && layout.listHeight < 150) {
+              throw new Error(
+                `Expected >=3-row list minimum height at 200% zoom in queue-${scene}-${theme}-${size.name}: got ${layout.listHeight}px`,
+              );
             }
             const file = join(SHOT_DIR, `queue-${scene}-${theme}-${size.name}.png`);
             await edgeBrowser.saveScreenshot(file);
