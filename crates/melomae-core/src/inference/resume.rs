@@ -362,8 +362,11 @@ fn disk_too_small(path: &Path, expected_bytes: u64, already: u64) -> bool {
 /// each `(channel, chunk)` pair, the offset just after the last good record, and the
 /// payload offset of every kept record. The scan stops at the first torn or bad
 /// record. The payload bytes stream through the CRC and never sit in memory whole.
-fn scan_records(file: &mut File, header_len: usize) -> (HashMap<(u32, u32), (u64, u32)>, u64) {
-    let mut index: HashMap<(u32, u32), (u64, u32)> = HashMap::new();
+/// The record index of an open store: first payload offset and length per chunk.
+type ChunkIndex = HashMap<(u32, u32), (u64, u32)>;
+
+fn scan_records(file: &mut File, header_len: usize) -> (ChunkIndex, u64) {
+    let mut index: ChunkIndex = HashMap::new();
     let mut good_end = header_len as u64;
     let mut position = good_end;
     let mut header = [0u8; RECORD_HEADER_LEN];
@@ -416,7 +419,7 @@ fn write_header(file: &mut File, key: &ResumeKey) -> io::Result<u64> {
 /// records into it.
 pub struct ChunkStore {
     file: File,
-    index: HashMap<(u32, u32), (u64, u32)>,
+    index: ChunkIndex,
     end: u64,
     enabled: bool,
 }
@@ -597,7 +600,7 @@ pub fn describe_choice(
     recorded: ChunkSizes,
 ) -> String {
     match choice {
-        ChunkChoice::Chosen(mut budget) if recorded.chunk % SAMPLE_RATE as usize == 0 => {
+        ChunkChoice::Chosen(mut budget) if recorded.chunk.is_multiple_of(SAMPLE_RATE as usize) => {
             let seconds = (recorded.chunk / SAMPLE_RATE as usize) as u64;
             budget.chunk_seconds = seconds;
             budget.predicted_peak_bytes = match device {

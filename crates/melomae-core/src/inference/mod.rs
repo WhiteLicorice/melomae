@@ -422,18 +422,27 @@ pub struct ChunkedInference<M: Model> {
 /// asked yet, so a whole-file restore never creates a resume file.
 type StoreSlot = Option<Option<resume::ChunkStore>>;
 
-/// Open the store on first use. A failed open stays in the slot as `None`, so later
-/// chunks do not retry the folder and file work for every chunk.
-fn store_for<'a>(
+/// What a chunked restore needs to open its store once: the slot and the pending ask.
+struct StoreState<'a> {
     slot: &'a mut StoreSlot,
-    pending: &Option<(ResumeContext, ChunkSizes, u64)>,
-) -> Option<&'a mut resume::ChunkStore> {
-    if slot.is_none() {
-        *slot = Some(pending.as_ref().and_then(|(context, sizes, expected)| {
-            resume::ChunkStore::open(context, *sizes, *expected)
-        }));
+    pending: &'a Option<(ResumeContext, ChunkSizes, u64)>,
+}
+
+impl StoreState<'_> {
+    /// Open the store on first use. A failed open stays in the slot as `None`, so
+    /// later chunks do not retry the folder and file work for every chunk.
+    fn store(&mut self) -> Option<&mut resume::ChunkStore> {
+        if self.slot.is_none() {
+            *self.slot = Some(
+                self.pending
+                    .as_ref()
+                    .and_then(|(context, sizes, expected)| {
+                        resume::ChunkStore::open(context, *sizes, *expected)
+                    }),
+            );
+        }
+        self.slot.as_mut().and_then(|held| held.as_mut())
     }
-    slot.as_mut().and_then(|held| held.as_mut())
 }
 
 /// The payload bytes a full store of `channels` needs, with room for record headers.
@@ -478,6 +487,10 @@ impl<M: Model> ChunkedInference<M> {
             sizes.map(|chunk_sizes| (context.clone(), chunk_sizes, expected_store_bytes(channels)))
         });
         let mut slot: StoreSlot = None;
+        let mut state = StoreState {
+            slot: &mut slot,
+            pending: &pending,
+        };
         let mut restored: Vec<Vec<f32>> = Vec::with_capacity(channels.len());
         for (channel, input) in channels.iter().enumerate() {
             match restore_channel(
@@ -487,8 +500,7 @@ impl<M: Model> ChunkedInference<M> {
                 sizes,
                 progress,
                 cancel,
-                &mut slot,
-                &pending,
+                &mut state,
             )? {
                 Some(done) => restored.push(done),
                 None => return Ok(RestoreOutcome::Cancelled),
@@ -586,13 +598,12 @@ fn restore_channel<M: Model>(
     sizes: Option<ChunkSizes>,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
-    slot: &mut StoreSlot,
-    pending: &Option<(ResumeContext, ChunkSizes, u64)>,
+    state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     match sizes {
-        Some(sizes) if input.len() > sizes.chunk => restore_chunked(
-            model, input, channel, sizes, progress, cancel, slot, pending,
-        ),
+        Some(sizes) if input.len() > sizes.chunk => {
+            restore_chunked(model, input, channel, sizes, progress, cancel, state)
+        }
         _ => restore_whole_file(model, input, channel, progress, cancel),
     }
 }
@@ -676,14 +687,13 @@ fn restore_chunked<M: Model>(
     sizes: ChunkSizes,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
-    slot: &mut StoreSlot,
-    pending: &Option<(ResumeContext, ChunkSizes, u64)>,
+    state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     let windows = windows_for(input.len(), sizes);
     let count = windows.len();
     let mut output = vec![0.0f32; input.len()];
     let mut weight_sum = vec![0.0f32; input.len()];
-    let mut store = store_for(slot, pending);
+    let mut store = state.store();
     for (index, window) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
