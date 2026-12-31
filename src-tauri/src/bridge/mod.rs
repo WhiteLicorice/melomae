@@ -560,6 +560,32 @@ fn file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
         .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
 }
 
+/// A held run claim with a release on drop. Every starter holds
+/// one from its claim until its worker thread takes the run. An
+/// early return, a refusal, and a panic all drop the guard and
+/// release. `disarm` stands only at the handover to a worker, so
+/// the worker alone releases at its end.
+pub(crate) struct RunClaimGuard<'a> {
+    service: &'a BridgeService,
+    attempt_id: i64,
+    armed: bool,
+}
+
+impl RunClaimGuard<'_> {
+    /// Hand the claim to the worker that releases it at its end.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RunClaimGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service.release_run(self.attempt_id);
+        }
+    }
+}
+
 impl BridgeService {
     /// Open the service on one database file. The parent folder is created.
     pub fn new(
@@ -727,6 +753,23 @@ impl BridgeService {
         }
         *held = Some((attempt_id, kind));
         Ok(())
+    }
+
+    /// Claim the run slot and bind its release to a guard. The
+    /// guard releases on drop, panic included. It disarms only
+    /// when a worker thread took the run and releases the claim
+    /// at its own end. No early return can forget the release.
+    fn claim_run_guarded(
+        &self,
+        attempt_id: i64,
+        kind: ClaimKind,
+    ) -> Result<RunClaimGuard<'_>, CommandError> {
+        self.claim_run(attempt_id, kind)?;
+        Ok(RunClaimGuard {
+            service: self,
+            attempt_id,
+            armed: true,
+        })
     }
 
     /// Release the run claim of `attempt_id` when it still holds it.
@@ -3298,6 +3341,143 @@ mod tests {
         service
             .open_cuda_licenses()
             .expect("the licenses folder opens for a complete install");
+    }
+
+    #[test]
+    fn run_claim_guard_releases_on_drop_and_on_panic_and_stays_when_disarmed() {
+        let work = TempWorkspace::new("run-claim-guard");
+        let service = service_in(&work);
+        let claim_free = |service: &Arc<BridgeService>| {
+            let claimed = service.claim_run(9100, ClaimKind::Batch);
+            if claimed.is_ok() {
+                service.release_run(9100);
+            }
+            claimed.is_ok()
+        };
+        assert!(claim_free(&service), "no claim stands at the start");
+        {
+            let _guard = service
+                .claim_run_guarded(9200, ClaimKind::Batch)
+                .expect("the guard claims");
+            assert!(!claim_free(&service), "the guard holds the claim");
+        }
+        assert!(claim_free(&service), "the drop released the claim");
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = service
+                .claim_run_guarded(9300, ClaimKind::Batch)
+                .expect("the guard claims");
+            panic!("guard panic probe");
+        }));
+        assert!(outcome.is_err());
+        assert!(claim_free(&service), "the panic drop released the claim");
+
+        {
+            let mut guard = service
+                .claim_run_guarded(9400, ClaimKind::Batch)
+                .expect("the guard claims");
+            guard.disarm();
+        }
+        assert!(
+            !claim_free(&service),
+            "a disarmed guard keeps the claim for its worker"
+        );
+        service.release_run(9400);
+        assert!(claim_free(&service));
+    }
+
+    #[test]
+    fn resume_store_read_failure_releases_the_run_claim() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("resume-claim-release");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        // The folder check seam drops the jobs table during the
+        // check. The store read after the claim then fails.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seam_dropped = dropped.clone();
+        let db_path = work.db_path();
+        service.set_folder_check_seam(Some(Arc::new(move || {
+            if !seam_dropped.swap(true, Ordering::Relaxed) {
+                let connection = rusqlite::Connection::open(&db_path).expect("second connection");
+                connection
+                    .execute_batch("DROP TABLE jobs;")
+                    .expect("drop the jobs table");
+            }
+        })));
+        let error = service
+            .resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("the store read behind resume fails");
+        assert_eq!(error.code, ErrorCode::StoreError);
+        assert!(
+            error.message.contains("could not read"),
+            "the read text stands: {}",
+            error.message
+        );
+        let claimed = service.claim_run(9500, ClaimKind::Batch);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9500);
+    }
+
+    #[test]
+    fn batch_prepare_refusal_releases_the_run_claim() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("prepare-claim-release");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let item = crate::bridge::BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_dir.join("song.wav").to_string_lossy().into_owned(),
+            restore_enabled: false,
+        };
+        let error = service
+            .start_batch_with_opener(
+                vec![item],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("an unscanned item refuses the start");
+        assert_eq!(error.code, ErrorCode::NotScanned);
+        let claimed = service.claim_run(9600, ClaimKind::Batch);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9600);
+    }
+
+    #[test]
+    fn scan_start_refusal_at_the_occupied_slot_releases_the_claim() {
+        let work = TempWorkspace::new("scan-claim-release");
+        let service = service_in(&work);
+        {
+            let mut slot = service.scan_slot.lock().expect("scan slot");
+            *slot = Some(RunningScan {
+                hub: Arc::new(EventHub::new(98, RunKind::Scan)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                attempt_id: 98,
+            });
+        }
+        let root = work.dir("library");
+        let error = service
+            .start_scan(
+                vec![root.to_string_lossy().into_owned()],
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("the occupied slot refuses the scan");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        let claimed = service.claim_run(9700, ClaimKind::Scan);
+        assert!(claimed.is_ok(), "no claim stays behind: {claimed:?}");
+        service.release_run(9700);
     }
 
     #[test]

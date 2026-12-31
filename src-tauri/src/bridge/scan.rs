@@ -85,7 +85,7 @@ impl BridgeService {
             ));
         }
         let attempt_id = self.mint_attempt();
-        self.claim_run(attempt_id, ClaimKind::Scan)?;
+        let mut claim_guard = self.claim_run_guarded(attempt_id, ClaimKind::Scan)?;
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Scan));
         hub.add_sink(sink);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -94,7 +94,6 @@ impl BridgeService {
             if let Some(running) = slot.as_ref() {
                 let holder = running.attempt_id;
                 drop(slot);
-                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::ScanAlreadyRunning,
                     format!("scan attempt {holder} is running"),
@@ -116,6 +115,7 @@ impl BridgeService {
             self.clear_scan_slot(attempt_id);
             return Err(error);
         }
+        claim_guard.disarm();
         Ok(ScanAck { attempt_id })
     }
 

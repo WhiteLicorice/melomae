@@ -492,8 +492,10 @@ impl BridgeService {
             waiting = self.waiting_snapshot(resume, retry)?;
             self.check_waiting_output_roots(&waiting)?;
         }
+        // The guard releases the claim on every path out of this
+        // function until the worker takes the run at the spawn.
+        let mut claim_guard = Some(self.claim_run_guarded(attempt_id, ClaimKind::Batch)?);
         loop {
-            self.claim_run(attempt_id, ClaimKind::Batch)?;
             if !(resume || retry.is_some()) {
                 break;
             }
@@ -509,11 +511,11 @@ impl BridgeService {
                 }
                 Ok((fresh, false)) => {
                     waiting = fresh;
-                    self.release_run(attempt_id);
+                    drop(claim_guard.take());
                     self.check_waiting_output_roots(&waiting)?;
+                    claim_guard = Some(self.claim_run_guarded(attempt_id, ClaimKind::Batch)?);
                 }
                 Err(error) => {
-                    self.release_run(attempt_id);
                     return Err(error);
                 }
             }
@@ -523,7 +525,6 @@ impl BridgeService {
             if let Some(running) = slot.as_ref() {
                 let holder = running.attempt_id;
                 drop(slot);
-                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
                     format!("batch attempt {holder} is running"),
@@ -541,7 +542,6 @@ impl BridgeService {
             match self.prepare_batch_items(&items) {
                 Ok((prepared, _missing)) => BatchKind::Start(prepared),
                 Err(error) => {
-                    self.release_run(attempt_id);
                     return Err(error);
                 }
             }
@@ -554,7 +554,6 @@ impl BridgeService {
             if let Some(running) = slot.as_ref() {
                 let holder = running.attempt_id;
                 drop(slot);
-                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
                     format!("batch attempt {holder} is running"),
@@ -579,6 +578,9 @@ impl BridgeService {
         }) {
             self.clear_batch_slot(attempt_id);
             return Err(error);
+        }
+        if let Some(guard) = claim_guard.as_mut() {
+            guard.disarm();
         }
         Ok(attempt_id)
     }
