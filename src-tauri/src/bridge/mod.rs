@@ -1348,6 +1348,30 @@ mod tests {
         assert_eq!(outcome.reason, Some(UseCpuReasonView::NoCudaDevice));
     }
 
+    #[test]
+    fn cuda_view_reports_remaining_download_bytes_and_free_disk_space() {
+        let work = TempWorkspace::new("cuda-sizes");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let total: u64 = plan
+            .archives
+            .iter()
+            .fold(0u64, |sum, archive| sum.saturating_add(archive.size));
+        assert_eq!(view.download_bytes, Some(total));
+        assert!(
+            view.free_disk_bytes.is_some_and(|bytes| bytes > 0),
+            "free disk bytes: {:?}",
+            view.free_disk_bytes
+        );
+        let lib_dir = work.root.join("cache").join(plan.tag).join("lib");
+        fs::create_dir_all(&lib_dir).expect("lib dir");
+        fs::write(lib_dir.join(runtime_library_name()), b"fake").expect("fake runtime");
+        let view = service.get_cuda_state().expect("cuda state installed");
+        assert!(view.installed);
+        assert_eq!(view.download_bytes, Some(0));
+    }
+
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {

@@ -17,6 +17,7 @@ use super::types::{
     BenchmarkStage, BenchmarkView, CommandError, ErrorCode, LinkId, ModelState, SetupStep,
     SetupView,
 };
+use super::worker_failed_error;
 
 const SETTING_SETUP_STEPS: &str = "setup_completed_steps";
 const SETTING_SETUP_BENCHMARK: &str = "setup_benchmark";
@@ -297,7 +298,12 @@ impl super::BridgeService {
                 cancel: cancel.clone(),
             });
         }
-        let result = self.execute_benchmark(opener.as_ref(), &on_stage, &cancel);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
+        })) {
+            Ok(value) => value,
+            Err(payload) => Err(worker_failed_error(payload)),
+        };
         *self
             .benchmark_slot
             .lock()
@@ -445,9 +451,9 @@ impl super::BridgeService {
         }
         #[cfg(debug_assertions)]
         {
-            return Path::new(env!("CARGO_MANIFEST_DIR"))
+            Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("..")
-                .join(relative);
+                .join(relative)
         }
         #[cfg(not(debug_assertions))]
         {
@@ -591,6 +597,7 @@ mod tests {
         chunks: usize,
         delay: Duration,
         fail: bool,
+        panic: bool,
     }
 
     impl RestoreBackend for FakeBackend {
@@ -617,6 +624,9 @@ mod tests {
                 if self.fail {
                     return Err(InferenceError::Run("fake run failure".to_string()));
                 }
+                if self.panic {
+                    panic!("fake benchmark backend panic");
+                }
             }
             if cancel.load(Ordering::Relaxed) {
                 return Ok(RestoreOutcome::Cancelled);
@@ -642,6 +652,7 @@ mod tests {
                     chunks,
                     delay,
                     fail: false,
+                    panic: false,
                 },
                 fail_cpu: false,
                 fail_gpu: false,
@@ -673,10 +684,10 @@ mod tests {
         }
     }
 
-    fn stage_sink() -> (
-        Arc<Mutex<Vec<BenchmarkStage>>>,
-        Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
-    ) {
+    type StageSink = Arc<dyn Fn(BenchmarkStage) + Send + Sync>;
+    type StageRecorder = (Arc<Mutex<Vec<BenchmarkStage>>>, StageSink);
+
+    fn stage_sink() -> StageRecorder {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_in = seen.clone();
         let sink = Arc::new(move |stage: BenchmarkStage| {
@@ -855,6 +866,31 @@ mod tests {
             .expect_err("cpu open failure must fail the benchmark");
         assert_eq!(error.code, ErrorCode::BenchmarkFailed);
         assert!(!service.benchmark_running());
+    }
+
+    #[test]
+    fn benchmark_panic_and_backend_error_free_the_slot() {
+        let work = TempDir::new("bench-panic");
+        let service = service_in(&work);
+        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
+
+        let mut panicking = FakeOpener::new(1, Duration::ZERO);
+        panicking.backend.panic = true;
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, Arc::new(panicking))
+            .expect_err("panic must end the benchmark");
+        assert_eq!(error.code, ErrorCode::WorkerFailed);
+        assert!(!service.benchmark_running(), "slot must clear after panic");
+
+        let mut failing = FakeOpener::new(1, Duration::ZERO);
+        failing.backend.fail = true;
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, Arc::new(failing))
+            .expect_err("backend error must end the benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert!(!service.benchmark_running(), "slot must clear after error");
     }
 
     #[test]

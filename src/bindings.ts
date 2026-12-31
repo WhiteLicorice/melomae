@@ -285,6 +285,10 @@ export type CudaView = {
 	installed: boolean,
 	/**  The library folder text, when a finished set is installed. */
 	libDir?: string | null,
+	/**  Sum of the pinned archive sizes not installed yet, in bytes. */
+	downloadBytes?: number | null,
+	/**  Free bytes on the drive that holds the CUDA cache folder. */
+	freeDiskBytes?: number | null,
 };
 
 /**  The configured device word. Auto picks the GPU when one can start. */
