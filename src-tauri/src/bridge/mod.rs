@@ -1856,6 +1856,37 @@ mod tests {
         service.release_run(13);
     }
 
+    #[test]
+    fn cuda_view_other_components_cover_every_plan_archive() {
+        let work = TempWorkspace::new("cuda-other");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let agreements = melomae_core::cuda_download::agreements();
+        for archive in &plan.archives {
+            let in_agreements = agreements
+                .iter()
+                .any(|agreement| agreement.component == archive.component);
+            let in_other = view.other_components.iter().any(|other| {
+                archive.component.starts_with(&other.name)
+                    && archive.component.contains(&other.version)
+            });
+            assert!(
+                in_agreements ^ in_other,
+                "archive {} is covered exactly once",
+                archive.component
+            );
+        }
+        let onnx = view
+            .other_components
+            .iter()
+            .find(|other| other.name == "ONNX Runtime")
+            .expect("onnx runtime is listed");
+        assert_eq!(onnx.version, "1.31.1");
+        assert_eq!(onnx.publisher, "Microsoft");
+        assert_eq!(onnx.license, "MIT");
+    }
+
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {

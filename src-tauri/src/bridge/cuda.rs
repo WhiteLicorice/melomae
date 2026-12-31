@@ -14,6 +14,7 @@ use melomae_core::store::Store;
 use super::hub::EventHub;
 use super::types::{
     BridgeEventPayload, CommandError, ConsentView, CudaAck, CudaAgreementView, CudaView,
+    OtherComponentView,
     DownloadProgressView, DownloadStageView, EnsureKindView, EnsureOutcomeView, ErrorCode,
     EventStage, RunKind, UseCpuReasonView,
 };
@@ -22,6 +23,53 @@ use super::{
     EventSink,
     RunningCuda,
 };
+
+/// The plan archives that no agreement covers, named with publisher
+/// and license. The name and version come from the plan component
+/// text. The publisher and license map by component name.
+fn other_components() -> Vec<OtherComponentView> {
+    let covered: Vec<&str> = cuda_agreements()
+        .iter()
+        .map(|agreement| agreement.component)
+        .collect();
+    default_plan()
+        .archives
+        .iter()
+        .filter(|archive| !covered.contains(&archive.component.as_str()))
+        .map(|archive| {
+            let (name, version) = split_component_version(&archive.component);
+            let (publisher, license) = match name.as_str() {
+                "ONNX Runtime" => ("Microsoft", "MIT"),
+                _ => ("", ""),
+            };
+            OtherComponentView {
+                name,
+                version,
+                publisher: publisher.to_string(),
+                license: license.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Split a plan component text into its name and version tokens. The
+/// version token starts with a digit and holds a dot. Text after the
+/// version drops out of the name.
+fn split_component_version(component: &str) -> (String, String) {
+    let mut name: Vec<&str> = Vec::new();
+    let mut version = String::new();
+    for token in component.split_whitespace() {
+        let is_version = version.is_empty()
+            && token.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && token.contains('.');
+        if is_version {
+            version = token.to_string();
+        } else if version.is_empty() {
+            name.push(token);
+        }
+    }
+    (name.join(" "), version)
+}
 
 fn download_progress_view(progress: DownloadProgress) -> DownloadProgressView {
     DownloadProgressView {
@@ -109,6 +157,7 @@ impl BridgeService {
                     url: agreement.url.to_string(),
                 })
                 .collect(),
+            other_components: other_components(),
             installed,
             lib_dir: lib_dir.as_deref().map(display_path),
             download_bytes: Some(download_bytes),

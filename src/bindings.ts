@@ -286,6 +286,11 @@ export type CudaView = {
 	consent: ConsentView,
 	/**  The agreement names and links of the pinned download. */
 	agreements: CudaAgreementView[],
+	/**
+	 *  The plan components outside the agreements, with publisher and
+	 *  license. Built from the download plan.
+	 */
+	otherComponents: OtherComponentView[],
 	/**  True when a finished library set sits in the cache. */
 	installed: boolean,
 	/**  The library folder text, when a finished set is installed. */
@@ -630,6 +635,22 @@ export type ModelView = {
 	expectedSha256: string,
 	/**  The SHA-256 hex of the file, when it was hashed. */
 	actualSha256?: string | null,
+};
+
+/**
+ *  One downloaded component that no NVIDIA agreement covers, such as
+ *  ONNX Runtime. The consent screen names it with its publisher and
+ *  license.
+ */
+export type OtherComponentView = {
+	/**  The component name without its version. */
+	name: string,
+	/**  The component version from the download plan. */
+	version: string,
+	/**  The publisher of the component. */
+	publisher: string,
+	/**  The license name of the component. */
+	license: string,
 };
 
 /**  The result of one output folder check. A failed check is a command error. */

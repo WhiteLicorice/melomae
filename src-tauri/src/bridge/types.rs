@@ -681,6 +681,22 @@ pub struct CudaAgreementView {
     pub url: String,
 }
 
+/// One downloaded component that no NVIDIA agreement covers, such as
+/// ONNX Runtime. The consent screen names it with its publisher and
+/// license.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherComponentView {
+    /// The component name without its version.
+    pub name: String,
+    /// The component version from the download plan.
+    pub version: String,
+    /// The publisher of the component.
+    pub publisher: String,
+    /// The license name of the component.
+    pub license: String,
+}
+
 /// The CUDA setup state: consent, agreements, and the installed library set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +705,9 @@ pub struct CudaView {
     pub consent: ConsentView,
     /// The agreement names and links of the pinned download.
     pub agreements: Vec<CudaAgreementView>,
+    /// The plan components outside the agreements, with publisher and
+    /// license. Built from the download plan.
+    pub other_components: Vec<OtherComponentView>,
     /// True when a finished library set sits in the cache.
     pub installed: bool,
     /// The library folder text, when a finished set is installed.
