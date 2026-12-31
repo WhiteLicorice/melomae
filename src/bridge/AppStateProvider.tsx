@@ -50,6 +50,7 @@ import {
   type CompareOrigin,
   type CompareStatus,
 } from "../screens/compare/compareModel";
+import { clearHistoryViewSnapshot } from "../screens/history/historyModel";
 import { restoreFocus } from "../components/focus";
 import {
   applyEnvelope,
@@ -642,6 +643,9 @@ export function AppStateProvider({
         compareOpenerRef.current = null;
         setPendingCompareOpener(null);
       }
+      if (next !== "history" && next !== "compare") {
+        clearHistoryViewSnapshot();
+      }
       shouldFocusHeading.current = true;
       routeRef.current = next;
       setRoute(next);
@@ -721,6 +725,13 @@ export function AppStateProvider({
           const stored = loadCompareSession();
           const origin: CompareOrigin =
             stored?.origin ?? (ack.source.kind === "history" ? "history" : "queue");
+          if (compareOpenerRef.current === null) {
+            compareOpenerRef.current = {
+              origin,
+              source: ack.source,
+              selector: `[data-compare-source="${compareSourceKey(ack.source)}"]`,
+            };
+          }
           setCompare((prev) => {
             const next = { ...prev, origin, source: ack.source };
             compareRef.current = next;
@@ -753,6 +764,9 @@ export function AppStateProvider({
       if (parsed !== null) {
         if (routeRef.current === "compare" && parsed !== "compare") {
           leaveCompare();
+        }
+        if (parsed !== "history" && parsed !== "compare") {
+          clearHistoryViewSnapshot();
         }
         shouldFocusHeading.current = true;
         routeRef.current = parsed;

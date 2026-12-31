@@ -8,21 +8,42 @@ import type { BridgeState } from "../../bridge/reducer";
 import { formatCount } from "../restore/triageModel";
 
 export const HISTORY_PAGE_SIZE = 100;
+export const HISTORY_END_PAGE_SIZE = 500;
 export const HISTORY_ROW_HEIGHT = 36;
 export const HISTORY_COMPACT_ROW_HEIGHT = 68;
 export const HISTORY_TINY_ROW_HEIGHT = 88;
 export const HISTORY_PREFETCH_ROWS = 25;
 export const HISTORY_LOADING_DELAY_MS = 1000;
 export const HISTORY_MAX_HEAD_PAGES = 10;
+export const HISTORY_COMPACT_BREAKPOINT = 828;
+export const HISTORY_TINY_BREAKPOINT = 480;
+export const HISTORY_VIEW_STORAGE_KEY = "melomae.history.view";
+
+export type HistoryRowMode = "wide" | "compact" | "tiny";
+
+export function historyRowModeForWidth(width: number): HistoryRowMode {
+  if (width > 0 && width <= HISTORY_TINY_BREAKPOINT) {
+    return "tiny";
+  }
+  if (width > 0 && width <= HISTORY_COMPACT_BREAKPOINT) {
+    return "compact";
+  }
+  return "wide";
+}
+
+export function historyRowHeightForMode(mode: HistoryRowMode): number {
+  switch (mode) {
+    case "tiny":
+      return HISTORY_TINY_ROW_HEIGHT;
+    case "compact":
+      return HISTORY_COMPACT_ROW_HEIGHT;
+    case "wide":
+      return HISTORY_ROW_HEIGHT;
+  }
+}
 
 export function historyRowHeightForWidth(width: number): number {
-  if (width > 0 && width <= 480) {
-    return HISTORY_TINY_ROW_HEIGHT;
-  }
-  if (width > 0 && width <= 720) {
-    return HISTORY_COMPACT_ROW_HEIGHT;
-  }
-  return HISTORY_ROW_HEIGHT;
+  return historyRowHeightForMode(historyRowModeForWidth(width));
 }
 
 export type HistoryResultKind = "restored" | "encode-only" | "skipped" | "failed";
@@ -98,7 +119,7 @@ export function compareReasonShort(
     case "output_missing":
       return "Output missing";
     case "encode_only":
-      return "Encode only";
+      return "Encoded only";
     case "not_restored":
       return "Not restored";
     default:
@@ -182,8 +203,21 @@ export interface HistoryViewSnapshot {
   unfilteredTotal: number | null;
   loaded: boolean;
   scrollTop: number;
+  rowHeight?: number;
   focusedId: number | null;
   openDetailId: number | null;
+  refreshSignal: string;
+}
+
+export interface HistoryStoredSnapshot {
+  filterText: string;
+  scrollTop: number;
+  rowHeight: number;
+  focusedId: number | null;
+  openDetailId: number | null;
+  loadedCount: number;
+  total: number;
+  unfilteredTotal: number | null;
   refreshSignal: string;
 }
 
@@ -193,8 +227,91 @@ export function getHistoryViewSnapshot(): HistoryViewSnapshot | null {
   return savedSnapshot;
 }
 
+export function loadHistoryStoredSnapshot(): HistoryStoredSnapshot | null {
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) {
+      return null;
+    }
+    const raw = window.sessionStorage.getItem(HISTORY_VIEW_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as Partial<HistoryStoredSnapshot>;
+    if (typeof parsed.filterText !== "string") {
+      return null;
+    }
+    return {
+      filterText: parsed.filterText,
+      scrollTop:
+        typeof parsed.scrollTop === "number" && Number.isFinite(parsed.scrollTop)
+          ? Math.max(0, parsed.scrollTop)
+          : 0,
+      rowHeight:
+        typeof parsed.rowHeight === "number" &&
+        Number.isFinite(parsed.rowHeight) &&
+        parsed.rowHeight > 0
+          ? parsed.rowHeight
+          : HISTORY_ROW_HEIGHT,
+      focusedId: typeof parsed.focusedId === "number" ? parsed.focusedId : null,
+      openDetailId:
+        typeof parsed.openDetailId === "number" ? parsed.openDetailId : null,
+      loadedCount:
+        typeof parsed.loadedCount === "number" &&
+        Number.isFinite(parsed.loadedCount)
+          ? Math.max(0, Math.floor(parsed.loadedCount))
+          : 0,
+      total:
+        typeof parsed.total === "number" && Number.isFinite(parsed.total)
+          ? Math.max(0, Math.floor(parsed.total))
+          : 0,
+      unfilteredTotal:
+        typeof parsed.unfilteredTotal === "number" &&
+        Number.isFinite(parsed.unfilteredTotal)
+          ? Math.max(0, Math.floor(parsed.unfilteredTotal))
+          : null,
+      refreshSignal:
+        typeof parsed.refreshSignal === "string" ? parsed.refreshSignal : "0",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function saveHistoryViewSnapshot(snapshot: HistoryViewSnapshot): void {
   savedSnapshot = snapshot;
+  try {
+    if (typeof window === "undefined" || !window.sessionStorage) {
+      return;
+    }
+    const stored: HistoryStoredSnapshot = {
+      filterText: snapshot.filterText,
+      scrollTop: snapshot.scrollTop,
+      rowHeight: snapshot.rowHeight ?? HISTORY_ROW_HEIGHT,
+      focusedId: snapshot.focusedId,
+      openDetailId: snapshot.openDetailId,
+      loadedCount: snapshot.rows.length,
+      total: snapshot.total,
+      unfilteredTotal: snapshot.unfilteredTotal,
+      refreshSignal: snapshot.refreshSignal,
+    };
+    window.sessionStorage.setItem(
+      HISTORY_VIEW_STORAGE_KEY,
+      JSON.stringify(stored),
+    );
+  } catch {
+    // Ignore storage quota or privacy mode errors.
+  }
+}
+
+export function clearHistoryViewSnapshot(): void {
+  savedSnapshot = null;
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.removeItem(HISTORY_VIEW_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
 }
 
 export function resetHistoryViewState(): void {

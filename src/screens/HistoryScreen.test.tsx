@@ -11,7 +11,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CompareSource, HistoryListView, HistoryRowView } from "../bindings";
 import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
-import { resetHistoryViewState } from "./history/historyModel";
+import {
+  clearHistoryViewSnapshot,
+  historyRowHeightForWidth,
+  resetHistoryViewState,
+} from "./history/historyModel";
 
 const mockListHistoryPage = vi.fn();
 const mockGetHistoryDetail = vi.fn();
@@ -97,7 +101,7 @@ describe("HistoryScreen", () => {
   );
 
   beforeEach(() => {
-    resetHistoryViewState();
+    clearHistoryViewSnapshot();
     mockListHistoryPage.mockReset();
     mockGetHistoryDetail.mockReset();
     mockListHistory.mockReset();
@@ -280,6 +284,7 @@ describe("HistoryScreen", () => {
     // Unavailable compare rows show plain reason text and no button in the list.
     expect(within(renderedRows[3]).queryByRole("button", { name: /Compare/i })).not.toBeInTheDocument();
     expect(within(renderedRows[3]).getByText("Not restored")).toBeInTheDocument();
+    expect(within(renderedRows[2]).getAllByText("Encoded only")).toHaveLength(2);
 
     expect(renderedRows[4]).toHaveTextContent("Can't read");
     expect(renderedRows[4]).toHaveTextContent("Failed");
@@ -726,5 +731,354 @@ describe("HistoryScreen", () => {
       expect(viewport.scrollTop).toBe(432);
     });
     expect(screen.getByText("22 songs")).toBeInTheDocument();
+  });
+
+  it("coalesces 50 rapid finishes during a slow refresh and never drops the last finish (F1, F4)", async () => {
+    const initialRows = Array.from({ length: 20 }, (_, i) =>
+      makeRow({ id: 20 - i, fileName: `base-${20 - i}.mp3` }),
+    );
+    let currentDbRows = initialRows.slice();
+    const pendingDefers: Array<{ resolve: (v: HistoryListView) => void; limit: number }> = [];
+    const listHistoryPage = vi.fn((limit: number, cursor: number | null) => {
+      if (cursor === null && pendingDefers.length === 0 && currentDbRows.length === 20) {
+        return Promise.resolve(makePage(initialRows, null, 20));
+      }
+      const d = makeDeferred<HistoryListView>();
+      pendingDefers.push({ resolve: d.resolve, limit });
+      return d.promise;
+    });
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={async (id) => currentDbRows.find((r) => r.id === id)!}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState={false}
+      />,
+    );
+
+    expect(await screen.findByText("base-20.mp3")).toBeInTheDocument();
+    const viewport = document.querySelector(".history-grid-viewport") as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 180 } });
+
+    // Fire 50 finishes while the first head refresh stays slow/pending.
+    for (let i = 1; i <= 50; i++) {
+      currentDbRows = [
+        makeRow({ id: 20 + i, fileName: `new-${20 + i}.mp3` }),
+        ...currentDbRows,
+      ];
+      rerender(
+        <HistoryScreenView
+          listHistoryPage={listHistoryPage}
+          getHistoryDetail={async (id) => currentDbRows.find((r) => r.id === id)!}
+          onOpenCompare={mockOpenCompare}
+          onNavigateRestore={mockNavigate}
+          refreshSignal={String(i)}
+          persistState={false}
+        />,
+      );
+    }
+
+    // Only one refresh should be in flight for all 50 signals so far.
+    expect(pendingDefers).toHaveLength(1);
+    const snapshotAfterFirst = currentDbRows.slice(0, 100);
+    // Resolve the slow first refresh with only the first new row.
+    await act(async () => {
+      pendingDefers[0].resolve(makePage([makeRow({ id: 21, fileName: "new-21.mp3" }), ...initialRows], null, 21));
+    });
+
+    // Exactly one queued follow-up refresh runs to catch up through id 70.
+    await waitFor(() => {
+      expect(pendingDefers).toHaveLength(2);
+    });
+    await act(async () => {
+      pendingDefers[1].resolve(makePage(snapshotAfterFirst, null, 70));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("70 songs")).toBeInTheDocument();
+    });
+    // Initial load (1) + slow refresh (1) + coalesced final refresh (1) = 3 calls total.
+    expect(listHistoryPage).toHaveBeenCalledTimes(3);
+    // Reading position shifted by 50 * 36 = 1800 px.
+    expect(viewport.scrollTop).toBe(1980);
+  });
+
+  it("refreshes the filtered denominator and hides non-matching arrivals (F2, M5)", async () => {
+    const initialAll = [
+      makeRow({ id: 5, fileName: "song-one.mp3" }),
+      makeRow({ id: 4, fileName: "other-a.mp3" }),
+      makeRow({ id: 3, fileName: "song-two.mp3" }),
+      makeRow({ id: 2, fileName: "other-b.mp3" }),
+      makeRow({ id: 1, fileName: "other-c.mp3" }),
+    ];
+    let db = initialAll.slice();
+    const listHistoryPage = vi.fn(
+      async (limit: number, cursor: number | null, nameFilter: string | null) => {
+        const matched = nameFilter
+          ? db.filter((r) => r.fileName.toLowerCase().includes(nameFilter.toLowerCase()))
+          : db;
+        const start = cursor === null ? 0 : matched.findIndex((r) => r.id < cursor);
+        const slice = start === -1 ? [] : matched.slice(start, start + limit);
+        const nextCursor =
+          start !== -1 && start + limit < matched.length
+            ? slice[slice.length - 1].id
+            : null;
+        return makePage(slice, nextCursor, matched.length);
+      },
+    );
+
+    const { rerender } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={async (id) => db.find((r) => r.id === id)!}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="0"
+        persistState={false}
+      />,
+    );
+
+    expect(await screen.findByText("5 songs")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Find"), { target: { value: "song" } });
+    expect(await screen.findByText("2 of 5")).toBeInTheDocument();
+
+    // A non-matching row arrives.
+    db = [makeRow({ id: 6, fileName: "ambient-noise.mp3" }), ...db];
+    rerender(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={async (id) => db.find((r) => r.id === id)!}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        refreshSignal="1"
+        persistState={false}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("2 of 6")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("ambient-noise.mp3")).not.toBeInTheDocument();
+  });
+
+  it("jumps to the oldest song on End using max page size 500 and cancels on key press (F3)", async () => {
+    const allRows = Array.from({ length: 1200 }, (_, i) =>
+      makeRow({ id: 1200 - i, fileName: `end-${1200 - i}.mp3` }),
+    );
+    const listHistoryPage = vi.fn(
+      async (limit: number, cursor: number | null) => {
+        const start = cursor === null ? 0 : allRows.findIndex((r) => r.id < cursor);
+        const slice = start === -1 ? [] : allRows.slice(start, start + limit);
+        const nextCursor =
+          start !== -1 && start + limit < allRows.length
+            ? slice[slice.length - 1].id
+            : null;
+        return makePage(slice, nextCursor, allRows.length);
+      },
+    );
+
+    render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={async (id) => allRows.find((r) => r.id === id)!}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        persistState={false}
+      />,
+    );
+
+    const grid = await screen.findByRole("grid", { name: "History" });
+    expect(await screen.findByText("end-1200.mp3")).toBeInTheDocument();
+    const firstRow = grid.querySelector('[tabindex="0"]') as HTMLElement;
+    firstRow.focus();
+
+    fireEvent.keyDown(firstRow, { key: "End" });
+    await waitFor(() => {
+      expect(listHistoryPage).toHaveBeenCalledWith(500, 1101, null);
+    });
+    await waitFor(() => {
+      expect(listHistoryPage).toHaveBeenCalledWith(500, 601, null);
+    });
+    await waitFor(() => {
+      expect(listHistoryPage).toHaveBeenCalledWith(500, 101, null);
+    });
+    const viewport = grid.querySelector(".history-grid-viewport") as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 1200 * 36 } });
+    await waitFor(() => {
+      expect(document.activeElement).toHaveTextContent("end-1.mp3");
+    });
+  });
+
+  it("cancels an in-flight End jump on key press and keeps arrived rows (F3)", async () => {
+    const allRows = Array.from({ length: 1200 }, (_, i) =>
+      makeRow({ id: 1200 - i, fileName: `cancel-${1200 - i}.mp3` }),
+    );
+    const secondPage = makeDeferred<HistoryListView>();
+    const listHistoryPage = vi.fn(
+      (limit: number, cursor: number | null) => {
+        if (cursor === null) {
+          return Promise.resolve(makePage(allRows.slice(0, limit), allRows[limit - 1].id, allRows.length));
+        }
+        if (cursor === 1101) {
+          return Promise.resolve(makePage(allRows.slice(100, 100 + limit), allRows[100 + limit - 1].id, allRows.length));
+        }
+        return secondPage.promise;
+      },
+    );
+
+    render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={async (id) => allRows.find((r) => r.id === id)!}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        persistState={false}
+      />,
+    );
+
+    const grid = await screen.findByRole("grid", { name: "History" });
+    const firstRow = grid.querySelector('[tabindex="0"]') as HTMLElement;
+    firstRow.focus();
+
+    fireEvent.keyDown(firstRow, { key: "End" });
+    await waitFor(() => {
+      expect(listHistoryPage).toHaveBeenCalledWith(500, 601, null);
+    });
+
+    // User presses ArrowDown while the second 500-row batch is still pending.
+    fireEvent.keyDown(firstRow, { key: "ArrowDown" });
+    await act(async () => {
+      secondPage.resolve(makePage(allRows.slice(600, 1100), 101, allRows.length));
+    });
+
+    // It must not request the third batch (cursor 101) after cancellation.
+    expect(listHistoryPage).not.toHaveBeenCalledWith(500, 101, null);
+    // Rows that already arrived (600) stay loaded.
+    expect(grid.getAttribute("aria-rowcount")).toBe("1201");
+    expect(grid.querySelector('[data-history-id="1199"]')).toHaveFocus();
+  });
+
+  it("opens details with Space on a row (F6)", async () => {
+    const row = makeRow({ id: 7, fileName: "space-song.mp3" });
+    mockListHistoryPage.mockResolvedValue(makePage([row], null, 1));
+    mockGetHistoryDetail.mockResolvedValue(row);
+
+    render(<HistoryScreen />);
+    const gridRow = (await screen.findByText("space-song.mp3")).closest(
+      "[role='row']",
+    ) as HTMLElement;
+    gridRow.focus();
+
+    const event = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    const notCancelled = gridRow.dispatchEvent(event);
+    expect(notCancelled).toBe(false);
+    expect(
+      await screen.findByRole("region", { name: "Details for space-song.mp3" }),
+    ).toBeInTheDocument();
+  });
+
+  it("marks table inert and moves focus to details when overlay opens at narrow widths (F7)", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("959px"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const rows = [
+        makeRow({ id: 2, fileName: "top-row.mp3" }),
+        makeRow({ id: 1, fileName: "second-row.mp3" }),
+      ];
+      mockListHistoryPage.mockResolvedValue(makePage(rows, null, 2));
+      mockGetHistoryDetail.mockImplementation(async (id: number) =>
+        rows.find((r) => r.id === id)!,
+      );
+
+      render(<HistoryScreen />);
+      const topRow = (await screen.findByText("top-row.mp3")).closest(
+        "[role='row']",
+      ) as HTMLElement;
+      fireEvent.click(topRow);
+
+      const panel = await screen.findByRole("region", {
+        name: "Details for top-row.mp3",
+      });
+      const tableWrap = document.querySelector(".history-table-wrap") as HTMLElement;
+      expect(tableWrap.hasAttribute("inert")).toBe(true);
+      expect(panel.contains(document.activeElement)).toBe(true);
+
+      fireEvent.keyDown(panel, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByRole("region", { name: "Details for top-row.mp3" })).not.toBeInTheDocument();
+      });
+      expect(tableWrap.hasAttribute("inert")).toBe(false);
+      expect(topRow).toHaveFocus();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it("uses compact row height for container widths up to the wide grid minimum (F8)", () => {
+    expect(historyRowHeightForWidth(750)).toBe(68);
+    expect(historyRowHeightForWidth(800)).toBe(68);
+    expect(historyRowHeightForWidth(900)).toBe(36);
+  });
+
+  it("persists History filter, scroll, open details, and focus in sessionStorage across reload (F5)", async () => {
+    window.sessionStorage.clear();
+    const rows = [
+      makeRow({ id: 2, fileName: "saved-song.mp3" }),
+      makeRow({ id: 1, fileName: "other-song.mp3" }),
+    ];
+    const listHistoryPage = vi.fn().mockResolvedValue(makePage(rows, null, 2));
+    const getHistoryDetail = vi.fn(async (id: number) => rows.find((r) => r.id === id)!);
+
+    const { unmount } = render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={getHistoryDetail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        persistState
+      />,
+    );
+
+    expect(await screen.findByText("saved-song.mp3")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Find"), { target: { value: "saved" } });
+    const rowEl = (await screen.findByText("saved-song.mp3")).closest(
+      "[role='row']",
+    ) as HTMLElement;
+    fireEvent.click(rowEl);
+    await screen.findByRole("region", { name: "Details for saved-song.mp3" });
+    unmount();
+
+    // Simulate a full page reload: clear in-memory module state only, keep sessionStorage.
+    resetHistoryViewState();
+    render(
+      <HistoryScreenView
+        listHistoryPage={listHistoryPage}
+        getHistoryDetail={getHistoryDetail}
+        onOpenCompare={mockOpenCompare}
+        onNavigateRestore={mockNavigate}
+        persistState
+      />,
+    );
+
+    expect(await screen.findByLabelText("Find")).toHaveValue("saved");
+    expect(
+      await screen.findByRole("region", { name: "Details for saved-song.mp3" }),
+    ).toBeInTheDocument();
   });
 });

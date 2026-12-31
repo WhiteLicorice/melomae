@@ -34,17 +34,29 @@ import {
   formatOutputFormat,
   formatRecordedAt,
   getHistoryViewSnapshot,
+  HISTORY_END_PAGE_SIZE,
   HISTORY_LOADING_DELAY_MS,
   HISTORY_MAX_HEAD_PAGES,
   HISTORY_PAGE_SIZE,
   HISTORY_PREFETCH_ROWS,
   HISTORY_ROW_HEIGHT,
   historyResultMeta,
-  historyRowHeightForWidth,
+  historyRowHeightForMode,
+  historyRowModeForWidth,
+  loadHistoryStoredSnapshot,
   mergeUniqueById,
   saveHistoryViewSnapshot,
+  type HistoryRowMode,
+  type HistoryStoredSnapshot,
 } from "./history/historyModel";
 import "./HistoryScreen.css";
+
+function getOverlayMediaMatch(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(max-width: 959px)").matches;
+}
 
 function EmptyCell({ label }: { label: string }) {
   return (
@@ -81,15 +93,21 @@ export function HistoryScreenView({
   persistState = true,
 }: HistoryScreenViewProps) {
   const signalText = String(refreshSignal);
-  const initialSnapshot = useMemo(
-    () => (persistState ? getHistoryViewSnapshot() : null),
+  const initialMountState = useMemo(() => {
+    if (!persistState) {
+      return { snapshot: null, stored: null };
+    }
+    const snapshot = getHistoryViewSnapshot();
+    const stored = snapshot ? null : loadHistoryStoredSnapshot();
+    return { snapshot, stored };
     // Read snapshot once on mount only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [],
-  );
+  }, []);
+  const initialSnapshot = initialMountState.snapshot;
+  const initialStored = initialMountState.stored;
 
   const [filterText, setFilterText] = useState(
-    () => initialSnapshot?.filterText ?? "",
+    () => initialSnapshot?.filterText ?? initialStored?.filterText ?? "",
   );
   const [rows, setRows] = useState<HistoryRowView[]>(
     () => initialSnapshot?.rows ?? [],
@@ -98,10 +116,10 @@ export function HistoryScreenView({
     () => initialSnapshot?.nextCursor ?? null,
   );
   const [total, setTotal] = useState<number>(
-    () => initialSnapshot?.total ?? 0,
+    () => initialSnapshot?.total ?? initialStored?.total ?? 0,
   );
   const [unfilteredTotal, setUnfilteredTotal] = useState<number | null>(
-    () => initialSnapshot?.unfilteredTotal ?? null,
+    () => initialSnapshot?.unfilteredTotal ?? initialStored?.unfilteredTotal ?? null,
   );
   const [loaded, setLoaded] = useState<boolean>(
     () => initialSnapshot?.loaded ?? false,
@@ -118,7 +136,7 @@ export function HistoryScreenView({
     null,
   );
   const [openDetailId, setOpenDetailId] = useState<number | null>(
-    () => initialSnapshot?.openDetailId ?? null,
+    () => initialSnapshot?.openDetailId ?? initialStored?.openDetailId ?? null,
   );
   const [detailRow, setDetailRow] = useState<HistoryRowView | null>(() => {
     if (!initialSnapshot || initialSnapshot.openDetailId === null) {
@@ -131,16 +149,26 @@ export function HistoryScreenView({
   });
   const [detailError, setDetailError] = useState<CommandError | null>(null);
   const [focusedId, setFocusedId] = useState<number | null>(
-    () => initialSnapshot?.focusedId ?? null,
+    () => initialSnapshot?.focusedId ?? initialStored?.focusedId ?? null,
   );
   const [pendingFocusId, setPendingFocusId] = useState<number | null>(null);
-  const [rowHeight, setRowHeight] = useState<number>(HISTORY_ROW_HEIGHT);
+  const [rowMode, setRowMode] = useState<HistoryRowMode>("wide");
+  const [layoutReady, setLayoutReady] = useState(false);
+  const [isOverlayViewport, setIsOverlayViewport] = useState<boolean>(
+    getOverlayMediaMatch,
+  );
+  const rowHeight = historyRowHeightForMode(rowMode);
 
   const aliveRef = useRef(true);
   const filterGenRef = useRef(0);
   const detailGenRef = useRef(0);
   const loadingMoreRef = useRef(false);
   const headRefreshingRef = useRef(false);
+  const endJumpGenRef = useRef(0);
+  const endJumpActiveRef = useRef(false);
+  const [pendingEndFocus, setPendingEndFocus] = useState(false);
+  const pendingSignalRef = useRef(signalText);
+  const startHeadRefreshRef = useRef<() => void>(() => {});
   const filterTextRef = useRef(filterText);
   const rowsRef = useRef(rows);
   const nextCursorRef = useRef(nextCursor);
@@ -149,18 +177,30 @@ export function HistoryScreenView({
   const loadedRef = useRef(loaded);
   const focusedIdRef = useRef(focusedId);
   const openDetailIdRef = useRef(openDetailId);
-  const scrollTopRef = useRef(initialSnapshot?.scrollTop ?? 0);
+  const rowHeightRef = useRef(rowHeight);
+  const savedRowHeightRef = useRef<number | null>(
+    initialSnapshot?.rowHeight ?? initialStored?.rowHeight ?? null,
+  );
+  const scrollTopRef = useRef(
+    initialSnapshot?.scrollTop ?? initialStored?.scrollTop ?? 0,
+  );
   const pendingScrollRestoreRef = useRef<number | null>(
-    initialSnapshot && initialSnapshot.scrollTop > 0
-      ? initialSnapshot.scrollTop
+    (initialSnapshot?.scrollTop ?? initialStored?.scrollTop ?? 0) > 0
+      ? (initialSnapshot?.scrollTop ?? initialStored?.scrollTop ?? 0)
       : null,
   );
   const pendingScrollAdjustRef = useRef(0);
   const lastHandledSignalRef = useRef(
-    initialSnapshot ? initialSnapshot.refreshSignal : signalText,
+    initialSnapshot
+      ? initialSnapshot.refreshSignal
+      : initialStored
+        ? initialStored.refreshSignal
+        : signalText,
   );
   const hasMountedFetchRef = useRef(initialSnapshot?.loaded ?? false);
   const focusDetailOnOpenRef = useRef(false);
+  const lastScrolledOpenerKeyRef = useRef<string | null>(null);
+  const openerMissingTimerRef = useRef<number | null>(null);
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -180,6 +220,7 @@ export function HistoryScreenView({
   loadedRef.current = loaded;
   focusedIdRef.current = focusedId;
   openDetailIdRef.current = openDetailId;
+  rowHeightRef.current = rowHeight;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -187,6 +228,12 @@ export function HistoryScreenView({
       aliveRef.current = false;
       filterGenRef.current += 1;
       detailGenRef.current += 1;
+      endJumpGenRef.current += 1;
+      endJumpActiveRef.current = false;
+      if (openerMissingTimerRef.current !== null) {
+        window.clearTimeout(openerMissingTimerRef.current);
+        openerMissingTimerRef.current = null;
+      }
       if (persistState) {
         saveHistoryViewSnapshot({
           filterText: filterTextRef.current,
@@ -196,6 +243,7 @@ export function HistoryScreenView({
           unfilteredTotal: unfilteredTotalRef.current,
           loaded: loadedRef.current,
           scrollTop: scrollTopRef.current,
+          rowHeight: rowHeightRef.current,
           focusedId: focusedIdRef.current,
           openDetailId: openDetailIdRef.current,
           refreshSignal: lastHandledSignalRef.current,
@@ -204,16 +252,38 @@ export function HistoryScreenView({
     };
   }, [persistState]);
 
-  // Measure table container width so JS rowHeight matches CSS container breakpoints exactly.
+  // Track overlay breakpoint (< 960 px) so covered table becomes inert.
   useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(max-width: 959px)");
+    const onChange = () => {
+      setIsOverlayViewport(mq.matches);
+    };
+    onChange();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+
+  // Measure table container width before paint so JS rowMode class and rowHeight share one source.
+  useLayoutEffect(() => {
     const el = tableWrapRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
+    if (!el) {
       return;
     }
     const update = () => {
-      setRowHeight(historyRowHeightForWidth(el.clientWidth));
+      setRowMode(historyRowModeForWidth(el.clientWidth));
+      setLayoutReady(true);
     };
     update();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
     const observer = new ResizeObserver(update);
     observer.observe(el);
     return () => observer.disconnect();
@@ -221,9 +291,22 @@ export function HistoryScreenView({
 
   const activeFilter = filterText.length > 0 ? filterText : null;
 
+  const cancelEndJump = useCallback(() => {
+    if (endJumpActiveRef.current) {
+      endJumpActiveRef.current = false;
+      endJumpGenRef.current += 1;
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+      setPendingEndFocus(false);
+    }
+  }, []);
+
   const fetchFirstPage = useCallback(
     async (filterValue: string | null) => {
       const gen = ++filterGenRef.current;
+      endJumpGenRef.current += 1;
+      endJumpActiveRef.current = false;
+      setPendingEndFocus(false);
       loadingMoreRef.current = false;
       headRefreshingRef.current = false;
       setLoadingInitial(true);
@@ -233,15 +316,26 @@ export function HistoryScreenView({
       setHeadRefreshError(null);
 
       try {
-        const page = await listHistoryPage(HISTORY_PAGE_SIZE, null, filterValue);
+        const shouldReadUnfiltered =
+          filterValue !== null && unfilteredTotalRef.current === null;
+        const [page, unfilteredPage] = await Promise.all([
+          listHistoryPage(HISTORY_PAGE_SIZE, null, filterValue),
+          shouldReadUnfiltered
+            ? listHistoryPage(1, null, null)
+            : Promise.resolve(null),
+        ]);
         if (!aliveRef.current || gen !== filterGenRef.current) {
           return;
         }
+        rowsRef.current = page.rows;
+        nextCursorRef.current = page.nextCursor ?? null;
         setRows(page.rows);
         setNextCursor(page.nextCursor ?? null);
         setTotal(page.total);
         if (filterValue === null) {
           setUnfilteredTotal(page.total);
+        } else if (unfilteredPage !== null) {
+          setUnfilteredTotal(unfilteredPage.total);
         }
         setLoaded(true);
         setLoadingInitial(false);
@@ -273,11 +367,97 @@ export function HistoryScreenView({
     [listHistoryPage],
   );
 
+  const restoreFromStorage = useCallback(
+    async (stored: HistoryStoredSnapshot) => {
+      const gen = ++filterGenRef.current;
+      const filterValue =
+        stored.filterText.length > 0 ? stored.filterText : null;
+      const targetCount = Math.max(stored.loadedCount, HISTORY_PAGE_SIZE);
+      setLoadingInitial(true);
+      setInitialError(null);
+      try {
+        const collected: HistoryRowView[] = [];
+        const seenIds = new Set<number>();
+        let cursor: number | null = null;
+        let lastTotal = stored.total;
+        let lastUnfiltered: number | null = stored.unfilteredTotal;
+        let pageIndex = 0;
+
+        while (collected.length < targetCount) {
+          const [page, unfilteredPage]: [HistoryListView, HistoryListView | null] =
+            await Promise.all([
+              listHistoryPage(HISTORY_END_PAGE_SIZE, cursor, filterValue),
+              pageIndex === 0 && filterValue !== null
+                ? listHistoryPage(1, null, null)
+                : Promise.resolve(null),
+            ]);
+          if (!aliveRef.current || gen !== filterGenRef.current) {
+            return;
+          }
+          for (const row of page.rows) {
+            if (!seenIds.has(row.id)) {
+              seenIds.add(row.id);
+              collected.push(row);
+            }
+          }
+          lastTotal = page.total;
+          if (filterValue === null) {
+            lastUnfiltered = page.total;
+          } else if (unfilteredPage !== null) {
+            lastUnfiltered = unfilteredPage.total;
+          }
+          cursor = page.nextCursor ?? null;
+          pageIndex += 1;
+          if (cursor === null || page.rows.length === 0) {
+            break;
+          }
+        }
+
+        setRows(collected);
+        rowsRef.current = collected;
+        nextCursorRef.current = cursor;
+        setNextCursor(cursor);
+        setTotal(lastTotal);
+        if (lastUnfiltered !== null) {
+          setUnfilteredTotal(lastUnfiltered);
+        }
+        setLoaded(true);
+        setLoadingInitial(false);
+        setInitialError(null);
+        setFocusedId((prev) => {
+          if (prev !== null && collected.some((r) => r.id === prev)) {
+            return prev;
+          }
+          return collected[0]?.id ?? null;
+        });
+        if (stored.openDetailId !== null) {
+          const match = collected.find((r) => r.id === stored.openDetailId);
+          if (match) {
+            setDetailRow(match);
+          }
+        }
+      } catch (caught: unknown) {
+        if (!aliveRef.current || gen !== filterGenRef.current) {
+          return;
+        }
+        setLoadingInitial(false);
+        setInitialError(
+          toCommandError(caught, "Melomae could not read history. Try again."),
+        );
+      }
+    },
+    [listHistoryPage],
+  );
+
   // Initial load on mount unless restored from snapshot.
   useEffect(() => {
     if (!hasMountedFetchRef.current) {
       hasMountedFetchRef.current = true;
-      void fetchFirstPage(activeFilter);
+      if (initialStored !== null) {
+        void restoreFromStorage(initialStored);
+      } else {
+        void fetchFirstPage(activeFilter);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -348,41 +528,70 @@ export function HistoryScreenView({
   }, [listHistoryPage]);
 
   const refreshHead = useCallback(async () => {
-    if (headRefreshingRef.current) {
+    if (headRefreshingRef.current || !loadedRef.current) {
       return;
     }
     const gen = filterGenRef.current;
     const filterValue =
       filterTextRef.current.length > 0 ? filterTextRef.current : null;
     const existing = rowsRef.current;
-
-    if (!loadedRef.current) {
-      return;
-    }
-
-    if (existing.length === 0) {
-      await fetchFirstPage(filterValue);
-      return;
-    }
-
+    const targetSignal = pendingSignalRef.current;
+    lastHandledSignalRef.current = targetSignal;
     headRefreshingRef.current = true;
     setHeadRefreshError(null);
+
     try {
+      if (existing.length === 0) {
+        const [page, unfilteredPage] = await Promise.all([
+          listHistoryPage(HISTORY_PAGE_SIZE, null, filterValue),
+          filterValue !== null
+            ? listHistoryPage(1, null, null)
+            : Promise.resolve(null),
+        ]);
+        if (!aliveRef.current || gen !== filterGenRef.current) {
+          return;
+        }
+        rowsRef.current = page.rows;
+        nextCursorRef.current = page.nextCursor ?? null;
+        setRows(page.rows);
+        setNextCursor(page.nextCursor ?? null);
+        setTotal(page.total);
+        if (filterValue === null) {
+          setUnfilteredTotal(page.total);
+        } else if (unfilteredPage !== null) {
+          setUnfilteredTotal(unfilteredPage.total);
+        }
+        setHeadRefreshError(null);
+        return;
+      }
+
       const previousMaxId = existing[0].id;
       const existingIds = new Set(existing.map((r) => r.id));
       const collected: HistoryRowView[] = [];
       let cursor: number | null = null;
       let latestTotal = totalRef.current;
+      let latestUnfilteredTotal = unfilteredTotalRef.current;
       let overlapped = false;
       let lastNextCursor: number | null = null;
 
       for (let pageIndex = 0; pageIndex < HISTORY_MAX_HEAD_PAGES; pageIndex++) {
-        const page = await listHistoryPage(HISTORY_PAGE_SIZE, cursor, filterValue);
+        const [page, unfilteredPage]: [HistoryListView, HistoryListView | null] =
+          await Promise.all([
+            listHistoryPage(HISTORY_PAGE_SIZE, cursor, filterValue),
+            pageIndex === 0 && filterValue !== null
+              ? listHistoryPage(1, null, null)
+              : Promise.resolve(null),
+          ]);
         if (!aliveRef.current || gen !== filterGenRef.current) {
           return;
         }
         if (pageIndex === 0) {
           latestTotal = page.total;
+          if (filterValue === null) {
+            latestUnfilteredTotal = page.total;
+          } else if (unfilteredPage !== null) {
+            latestUnfilteredTotal = unfilteredPage.total;
+          }
         }
         lastNextCursor = page.nextCursor ?? null;
 
@@ -401,15 +610,30 @@ export function HistoryScreenView({
 
       if (!overlapped && collected.length >= HISTORY_PAGE_SIZE * HISTORY_MAX_HEAD_PAGES) {
         // Large gap: reload first page so no row is skipped.
-        await fetchFirstPage(filterValue);
+        const [page, unfilteredPage] = await Promise.all([
+          listHistoryPage(HISTORY_PAGE_SIZE, null, filterValue),
+          filterValue !== null
+            ? listHistoryPage(1, null, null)
+            : Promise.resolve(null),
+        ]);
+        if (!aliveRef.current || gen !== filterGenRef.current) {
+          return;
+        }
+        rowsRef.current = page.rows;
+        nextCursorRef.current = page.nextCursor ?? null;
+        setRows(page.rows);
+        setNextCursor(page.nextCursor ?? null);
+        setTotal(page.total);
+        if (filterValue === null) {
+          setUnfilteredTotal(page.total);
+        } else if (unfilteredPage !== null) {
+          setUnfilteredTotal(unfilteredPage.total);
+        }
+        setHeadRefreshError(null);
         return;
       }
 
       if (collected.length > 0) {
-        const prevScrollTop = scrollRef.current?.scrollTop ?? scrollTopRef.current;
-        if (prevScrollTop > 0) {
-          pendingScrollAdjustRef.current += collected.length * rowHeight;
-        }
         const uniqueCollected: HistoryRowView[] = [];
         const seenNew = new Set<number>();
         for (const row of collected) {
@@ -418,11 +642,20 @@ export function HistoryScreenView({
             uniqueCollected.push(row);
           }
         }
-        setRows((prev) => [...uniqueCollected, ...prev]);
+        const prevScrollTop = scrollRef.current?.scrollTop ?? scrollTopRef.current;
+        if (prevScrollTop > 0) {
+          pendingScrollAdjustRef.current += uniqueCollected.length * rowHeight;
+        }
+        const nextRows = [
+          ...uniqueCollected,
+          ...rowsRef.current.filter((r) => !seenNew.has(r.id)),
+        ];
+        rowsRef.current = nextRows;
+        setRows(nextRows);
       }
       setTotal(latestTotal);
-      if (filterValue === null) {
-        setUnfilteredTotal(latestTotal);
+      if (latestUnfilteredTotal !== null) {
+        setUnfilteredTotal(latestUnfilteredTotal);
       }
       setHeadRefreshError(null);
     } catch (caught: unknown) {
@@ -438,14 +671,25 @@ export function HistoryScreenView({
     } finally {
       if (aliveRef.current && gen === filterGenRef.current) {
         headRefreshingRef.current = false;
+        if (pendingSignalRef.current !== lastHandledSignalRef.current) {
+          startHeadRefreshRef.current();
+        }
       }
     }
-  }, [fetchFirstPage, rowHeight, listHistoryPage]);
+  }, [rowHeight, listHistoryPage]);
+
+  startHeadRefreshRef.current = () => {
+    void refreshHead();
+  };
 
   // Refresh head when a job finishes while the screen is open or while away.
+  // Coalesce overlapping finishes so only one refresh runs at a time and none is lost.
   useEffect(() => {
-    if (signalText !== lastHandledSignalRef.current) {
-      lastHandledSignalRef.current = signalText;
+    pendingSignalRef.current = signalText;
+    if (
+      signalText !== lastHandledSignalRef.current &&
+      !headRefreshingRef.current
+    ) {
       void refreshHead();
     }
   }, [signalText, refreshHead]);
@@ -470,7 +714,7 @@ export function HistoryScreenView({
   const openDetailsForRow = useCallback(
     (row: HistoryRowView, focusPanel: boolean) => {
       const gen = ++detailGenRef.current;
-      focusDetailOnOpenRef.current = focusPanel;
+      focusDetailOnOpenRef.current = focusPanel || isOverlayViewport;
       setFocusedId(row.id);
       setOpenDetailId(row.id);
       setDetailRow(row);
@@ -499,16 +743,27 @@ export function HistoryScreenView({
           );
         });
     },
-    [getHistoryDetail],
+    [getHistoryDetail, isOverlayViewport],
   );
 
-  // Move focus to the detail heading only when opened by Enter.
+  // Move focus to the detail heading when opened by keyboard or as an overlay.
   useEffect(() => {
     if (openDetailId !== null && focusDetailOnOpenRef.current) {
       focusDetailOnOpenRef.current = false;
       detailHeadingRef.current?.focus();
     }
   }, [openDetailId]);
+
+  // If viewport shrinks into overlay mode while details are open, move focus out of the inert table.
+  useEffect(() => {
+    if (
+      isOverlayViewport &&
+      openDetailId !== null &&
+      tableWrapRef.current?.contains(document.activeElement)
+    ) {
+      detailHeadingRef.current?.focus();
+    }
+  }, [isOverlayViewport, openDetailId]);
 
   const safeFocusedIndex = useMemo(() => {
     if (rows.length === 0) {
@@ -523,7 +778,7 @@ export function HistoryScreenView({
     return 0;
   }, [rows, focusedId]);
 
-  const isCompactLayout = rowHeight > HISTORY_ROW_HEIGHT;
+  const isCompactLayout = rowMode !== "wide";
 
   // TanStack Virtual returns non-memoizable helpers by design.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -533,7 +788,8 @@ export function HistoryScreenView({
     estimateSize: () => rowHeight,
     getItemKey: (index) => rows[index]?.id ?? index,
     overscan: 8,
-    initialOffset: initialSnapshot?.scrollTop ?? 0,
+    initialOffset:
+      initialSnapshot?.scrollTop ?? initialStored?.scrollTop ?? 0,
     scrollPaddingStart: isCompactLayout ? 0 : HISTORY_ROW_HEIGHT,
     initialRect: { width: 820, height: 460 },
     observeElementRect: (instance, cb) => {
@@ -574,38 +830,55 @@ export function HistoryScreenView({
     }
   }, [rows]);
 
-  // Restore saved scroll position when returning from Compare.
+  // Restore saved scroll position when returning from Compare or after reload.
+  // Scale proportionally if the window crossed a row-height breakpoint while away.
   useLayoutEffect(() => {
     if (
       loaded &&
+      layoutReady &&
       rows.length > 0 &&
       pendingScrollRestoreRef.current !== null &&
       scrollRef.current
     ) {
-      const target = pendingScrollRestoreRef.current;
+      const savedTop = pendingScrollRestoreRef.current;
+      const savedHeight = savedRowHeightRef.current;
       pendingScrollRestoreRef.current = null;
+      const target =
+        savedHeight && savedHeight > 0 && savedHeight !== rowHeight
+          ? Math.round((savedTop / savedHeight) * rowHeight)
+          : savedTop;
       scrollRef.current.scrollTop = target;
       scrollTopRef.current = target;
     }
-  }, [loaded, rows.length]);
+  }, [loaded, layoutReady, rows.length, rowHeight]);
 
   // Restore focus to the Compare button (or row) when returning from Compare.
+  // Wait for layoutReady so breakpoint-crossing resizes scroll with the true rowHeight.
   useEffect(() => {
     if (
       !pendingCompareOpener ||
       pendingCompareOpener.origin !== "history" ||
       pendingCompareOpener.source.kind !== "history" ||
-      !loaded
+      !loaded ||
+      !layoutReady
     ) {
       return;
     }
     const targetHistoryId = pendingCompareOpener.source.history_id;
     const listIdx = rows.findIndex((r) => r.id === targetHistoryId);
+    const clearMissingTimer = () => {
+      if (openerMissingTimerRef.current !== null) {
+        window.clearTimeout(openerMissingTimerRef.current);
+        openerMissingTimerRef.current = null;
+      }
+    };
     const focusTarget = () => {
       const btn = document.querySelector<HTMLElement>(
         `[data-compare-source="history:${targetHistoryId}"]`,
       );
       if (btn && btn.isConnected) {
+        clearMissingTimer();
+        lastScrolledOpenerKeyRef.current = null;
         btn.focus();
         onConsumeCompareOpener?.();
         return true;
@@ -614,6 +887,8 @@ export function HistoryScreenView({
         `[data-history-id="${targetHistoryId}"]`,
       );
       if (rowEl && rowEl.isConnected) {
+        clearMissingTimer();
+        lastScrolledOpenerKeyRef.current = null;
         rowEl.focus();
         onConsumeCompareOpener?.();
         return true;
@@ -626,18 +901,36 @@ export function HistoryScreenView({
     }
     if (listIdx >= 0) {
       setFocusedId(targetHistoryId);
-      virtualizer.scrollToIndex(listIdx, { align: "auto" });
-      const timer = window.setTimeout(() => {
+      const scrollKey = `${targetHistoryId}:${rowHeight}`;
+      if (lastScrolledOpenerKeyRef.current !== scrollKey) {
+        lastScrolledOpenerKeyRef.current = scrollKey;
+        virtualizer.scrollToIndex(listIdx, { align: "auto" });
+      }
+      clearMissingTimer();
+      openerMissingTimerRef.current = window.setTimeout(() => {
+        openerMissingTimerRef.current = null;
         if (!focusTarget()) {
+          lastScrolledOpenerKeyRef.current = null;
           onConsumeCompareOpener?.();
           document.getElementById("heading-history")?.focus();
         }
-      }, 0);
-      return () => window.clearTimeout(timer);
+      }, 150);
+      return clearMissingTimer;
     }
+    clearMissingTimer();
+    lastScrolledOpenerKeyRef.current = null;
     onConsumeCompareOpener?.();
     document.getElementById("heading-history")?.focus();
-  }, [pendingCompareOpener, loaded, rows, virtualizer, onConsumeCompareOpener]);
+  }, [
+    pendingCompareOpener,
+    loaded,
+    layoutReady,
+    rows,
+    rowHeight,
+    virtualRows,
+    virtualizer,
+    onConsumeCompareOpener,
+  ]);
 
   // Prefetch next cursor page before reaching the end.
   useEffect(() => {
@@ -696,23 +989,11 @@ export function HistoryScreenView({
     [rows, virtualizer],
   );
 
-  const focusRowById = useCallback(
-    (id: number) => {
-      const index = rowsRef.current.findIndex((r) => r.id === id);
-      if (index !== -1) {
-        focusRowByIndex(index);
-        return;
-      }
-      restoreFocusIfLost(
-        document.getElementById("heading-history"),
-        "#heading-history",
-      );
-    },
-    [focusRowByIndex],
-  );
-
   useEffect(() => {
     if (pendingFocusId === null) {
+      return;
+    }
+    if (openDetailId !== null && isOverlayViewport) {
       return;
     }
     const el = scrollRef.current?.querySelector<HTMLElement>(
@@ -722,7 +1003,7 @@ export function HistoryScreenView({
       setPendingFocusId(null);
       el.focus();
     }
-  }, [pendingFocusId, virtualRows]);
+  }, [pendingFocusId, virtualRows, openDetailId, isOverlayViewport]);
 
   const closeDetails = useCallback(() => {
     const closingId = openDetailIdRef.current;
@@ -731,18 +1012,147 @@ export function HistoryScreenView({
     setDetailRow(null);
     setDetailError(null);
     if (closingId !== null) {
-      focusRowById(closingId);
+      const index = rowsRef.current.findIndex((r) => r.id === closingId);
+      if (index !== -1) {
+        setFocusedId(closingId);
+        virtualizer.scrollToIndex(index);
+        setPendingFocusId(closingId);
+      } else {
+        restoreFocusIfLost(
+          document.getElementById("heading-history"),
+          "#heading-history",
+        );
+      }
     }
-  }, [focusRowById]);
+  }, [virtualizer]);
+
+  const jumpToOldestRow = useCallback(async () => {
+    if (nextCursorRef.current === null) {
+      if (rowsRef.current.length > 0) {
+        const lastIdx = rowsRef.current.length - 1;
+        const lastRow = rowsRef.current[lastIdx];
+        setFocusedId(lastRow.id);
+        setPendingEndFocus(true);
+      }
+      return;
+    }
+    if (endJumpActiveRef.current || loadingMoreRef.current) {
+      return;
+    }
+    const filterGen = filterGenRef.current;
+    const jumpGen = ++endJumpGenRef.current;
+    const filterValue =
+      filterTextRef.current.length > 0 ? filterTextRef.current : null;
+    endJumpActiveRef.current = true;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    setLoadMoreError(null);
+
+    try {
+      const seenIds = new Set<number>(rowsRef.current.map((r) => r.id));
+      while (nextCursorRef.current !== null) {
+        const cursor = nextCursorRef.current;
+        const page = await listHistoryPage(
+          HISTORY_END_PAGE_SIZE,
+          cursor,
+          filterValue,
+        );
+        if (
+          !aliveRef.current ||
+          jumpGen !== endJumpGenRef.current ||
+          filterGen !== filterGenRef.current
+        ) {
+          return;
+        }
+        const added: HistoryRowView[] = [];
+        for (const row of page.rows) {
+          if (!seenIds.has(row.id)) {
+            seenIds.add(row.id);
+            added.push(row);
+          }
+        }
+        if (added.length > 0) {
+          const merged = rowsRef.current.concat(added);
+          rowsRef.current = merged;
+          setRows(merged);
+        }
+        nextCursorRef.current = page.nextCursor ?? null;
+        setNextCursor(nextCursorRef.current);
+        setTotal(page.total);
+        if (filterValue === null) {
+          setUnfilteredTotal(page.total);
+        }
+        if (page.rows.length === 0) {
+          nextCursorRef.current = null;
+          setNextCursor(null);
+          break;
+        }
+      }
+      setLoadMoreError(null);
+      if (rowsRef.current.length > 0) {
+        setPendingEndFocus(true);
+      }
+    } catch (caught: unknown) {
+      if (
+        !aliveRef.current ||
+        jumpGen !== endJumpGenRef.current ||
+        filterGen !== filterGenRef.current
+      ) {
+        return;
+      }
+      setLoadMoreError(
+        toCommandError(
+          caught,
+          "Melomae could not load more history. Try again.",
+        ),
+      );
+    } finally {
+      if (
+        aliveRef.current &&
+        jumpGen === endJumpGenRef.current &&
+        filterGen === filterGenRef.current
+      ) {
+        endJumpActiveRef.current = false;
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      }
+    }
+  }, [listHistoryPage]);
+
+  useEffect(() => {
+    if (!pendingEndFocus || rows.length === 0) {
+      return;
+    }
+    setPendingEndFocus(false);
+    const lastIdx = rows.length - 1;
+    const lastRow = rows[lastIdx];
+    setFocusedId(lastRow.id);
+    virtualizer.scrollToIndex(lastIdx);
+    const el = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-history-id="${lastRow.id}"]`,
+    );
+    if (el) {
+      setPendingFocusId(null);
+      el.focus();
+    } else {
+      setPendingFocusId(lastRow.id);
+    }
+  }, [pendingEndFocus, rows, virtualizer]);
 
   const handleGridKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
       if (rows.length === 0) {
         return;
       }
+      if (event.key !== "End") {
+        cancelEndJump();
+      }
       if (event.key === "Escape" && openDetailIdRef.current !== null) {
         event.preventDefault();
         closeDetails();
+        return;
+      }
+      if (openDetailIdRef.current !== null && isOverlayViewport) {
         return;
       }
 
@@ -801,8 +1211,16 @@ export function HistoryScreenView({
         focusRowByIndex(0);
       } else if (event.key === "End") {
         event.preventDefault();
-        focusRowByIndex(rows.length - 1);
-      } else if (event.key === "Enter" && rowEl && !compareBtn) {
+        if (nextCursorRef.current !== null) {
+          void jumpToOldestRow();
+        } else {
+          focusRowByIndex(rows.length - 1);
+        }
+      } else if (
+        (event.key === "Enter" || event.key === " " || event.key === "Spacebar") &&
+        rowEl &&
+        !compareBtn
+      ) {
         const row = rows[current];
         if (row) {
           event.preventDefault();
@@ -810,7 +1228,7 @@ export function HistoryScreenView({
         }
       }
     },
-    [rows, safeFocusedIndex, rowHeight, closeDetails, focusRowByIndex, openDetailsForRow],
+    [rows, safeFocusedIndex, rowHeight, isOverlayViewport, cancelEndJump, closeDetails, focusRowByIndex, jumpToOldestRow, openDetailsForRow],
   );
 
   const hasFilter = filterText.length > 0;
@@ -924,7 +1342,11 @@ export function HistoryScreenView({
               : "history-content"
           }
         >
-          <div ref={tableWrapRef} className="history-table-wrap">
+          <div
+            ref={tableWrapRef}
+            className={`history-table-wrap history-layout-${rowMode}`}
+            inert={activeDetailRow !== null && isOverlayViewport ? true : undefined}
+          >
             <div
               role="grid"
               aria-label="History"
@@ -936,6 +1358,9 @@ export function HistoryScreenView({
                 ref={setViewportRef}
                 className="history-grid-viewport"
                 onScroll={handleViewportScroll}
+                onWheel={cancelEndJump}
+                onPointerDown={cancelEndJump}
+                onTouchMove={cancelEndJump}
               >
                 <div
                   role="row"
