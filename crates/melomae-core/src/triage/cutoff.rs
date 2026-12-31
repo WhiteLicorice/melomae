@@ -30,6 +30,14 @@ const MIN_FRAMES: usize = 1024;
 /// The rate the frame length and the frame floor are stated at.
 const REFERENCE_RATE_HZ: f64 = 44_100.0;
 
+/// The largest frame length. Rates to 384 kHz keep the scaled length. A higher
+/// rate keeps this cap, so a header rate cannot force a huge FFT.
+const MAX_WINDOW: usize = 65_536;
+
+/// The largest frame floor. Rates to 384 kHz keep the scaled floor. A higher
+/// rate keeps this cap.
+const MAX_MIN_FRAMES: usize = 16_384;
+
 /// The shortest FFT the measurement trusts, in samples. The scaled frame floor
 /// keeps real files far above it.
 const MIN_WINDOW: usize = 64;
@@ -82,7 +90,12 @@ pub fn measure_cutoff_hz_at(audio: &AudioBuffer, drop_db: f64) -> f64 {
         return 0.0;
     };
     let top_bin = spectrum.top_bin();
-    let peak = spectrum.smoothed[..=top_bin]
+    if top_bin < 2 {
+        return 0.0;
+    }
+    // Bins 0 and 1 hold DC under the periodic Hann window. They sit out of the
+    // peak fold, so an offset cannot become the reference.
+    let peak = spectrum.smoothed[2..=top_bin]
         .iter()
         .copied()
         .fold(0.0f64, f64::max);
@@ -182,10 +195,21 @@ fn averaged_spectrum(audio: &AudioBuffer) -> Option<Spectrum> {
     for bin in &mut power {
         *bin /= turns as f64;
     }
+    let bin_width = rate / window as f64;
+    let band_top_hz = MEASURED_BAND_TOP_HZ.min(rate / 2.0);
+    let top_bin = ((band_top_hz / bin_width).floor() as usize).min(bins - 1);
+    // DC sits in bins 0 and 1 under the periodic Hann window. Zero both before
+    // smoothing, so an offset cannot become the peak or lift the bins beside it.
+    power[0] = 0.0;
+    if power.len() > 1 {
+        power[1] = 0.0;
+    }
     Some(Spectrum {
-        smoothed: moving_average(&power, SMOOTH_BINS),
-        bin_width: rate / window as f64,
-        band_top_hz: MEASURED_BAND_TOP_HZ.min(rate / 2.0),
+        // Only in-band bins enter the smoothing. Nothing above the band can lift
+        // the peak or the threshold at the band edge.
+        smoothed: moving_average(&power[..=top_bin], SMOOTH_BINS),
+        bin_width,
+        band_top_hz,
     })
 }
 
@@ -227,7 +251,8 @@ fn analysis_starts(frames: usize, window: usize) -> Vec<usize> {
 /// rate. The frame spans about 186 ms at every rate. The bin width, the smoothing
 /// span in Hertz, and the minimum band in bins then stay near their 44.1 kHz
 /// values at every rate. A fixed sample count would halve the time at 96 kHz and
-/// double the bin width.
+/// double the bin width. The length stops at [`MAX_WINDOW`]. A rate past 384 kHz
+/// keeps the cap, so a header rate cannot force a huge FFT.
 fn window_for_rate(rate: u32) -> usize {
     let ideal = f64::from(rate) * WINDOW as f64 / REFERENCE_RATE_HZ;
     if ideal < 1.0 {
@@ -235,16 +260,17 @@ fn window_for_rate(rate: u32) -> usize {
     }
     let exponent = ideal.log2().round();
     let window = 1usize << (exponent as u32);
-    window.max(MIN_WINDOW)
+    window.clamp(MIN_WINDOW, MAX_WINDOW)
 }
 
 /// The fewest frames the measurement trusts at `rate`.
 ///
 /// The floor scales with the rate. It spans about 23 ms at every rate. That
 /// matches the old path, which resampled first and counted frames at 44.1 kHz.
+/// The floor stops at [`MAX_MIN_FRAMES`] for the same reason as the window cap.
 fn min_frames_for_rate(rate: u32) -> usize {
     let scaled = f64::from(rate) * MIN_FRAMES as f64 / REFERENCE_RATE_HZ;
-    (scaled.ceil() as usize).max(1)
+    (scaled.ceil() as usize).clamp(1, MAX_MIN_FRAMES)
 }
 
 /// The largest power of two that is no greater than `value`.
@@ -417,6 +443,50 @@ mod tests {
     }
 
     #[test]
+    fn a_tone_just_above_the_band_does_not_move_the_cutoff() {
+        use std::f64::consts::PI;
+
+        // The 20 dB drop isolates the peak. At the production 80 dB drop the tone
+        // leakage inside the top edge bins can form its own run at the band top.
+        // No in-band bin may lift the peak, so the 20 dB cutoff stays put.
+        let clean_samples = band_limited_noise(48_000, 48_000, 16_000.0);
+        let clean = AudioBuffer::new(48_000, vec![clean_samples.clone()]);
+        let mut dirty_samples = clean_samples;
+        for (index, sample) in dirty_samples.iter_mut().enumerate() {
+            let t = index as f64 / 48_000.0;
+            *sample += (2.0 * PI * 22_060.0 * t).sin() as f32 * 0.9;
+        }
+        let dirty = AudioBuffer::new(48_000, vec![dirty_samples]);
+        let clean_cutoff = measure_cutoff_hz_at(&clean, 20.0);
+        let dirty_cutoff = measure_cutoff_hz_at(&dirty, 20.0);
+        assert!(
+            (dirty_cutoff - clean_cutoff).abs() < 6.0,
+            "clean {clean_cutoff} Hz, with a 22.06 kHz tone {dirty_cutoff} Hz"
+        );
+    }
+
+    #[test]
+    fn a_dc_offset_does_not_become_the_reference_peak() {
+        let quiet: Vec<f32> = noise(48_000, 0x5eed_0006)
+            .iter()
+            .map(|sample| sample * 0.0034)
+            .collect();
+        let clean = AudioBuffer::new(48_000, vec![quiet.clone()]);
+        let dirty: Vec<f32> = quiet.iter().map(|sample| sample + 0.5).collect();
+        let dirty = AudioBuffer::new(48_000, vec![dirty]);
+        let clean_cutoff = measure_cutoff_hz(&clean);
+        let dirty_cutoff = measure_cutoff_hz(&dirty);
+        assert!(
+            clean_cutoff > 21_000.0,
+            "quiet noise measured {clean_cutoff} Hz"
+        );
+        assert!(
+            (dirty_cutoff - clean_cutoff).abs() < 1_000.0,
+            "clean {clean_cutoff} Hz, with a DC offset {dirty_cutoff} Hz"
+        );
+    }
+
+    #[test]
     fn the_window_and_the_frame_floor_scale_with_the_rate() {
         assert_eq!(window_for_rate(44_100), 8192);
         assert_eq!(window_for_rate(48_000), 8192);
@@ -428,6 +498,11 @@ mod tests {
         assert_eq!(min_frames_for_rate(48_000), 1115);
         assert_eq!(min_frames_for_rate(96_000), 2230);
         assert_eq!(min_frames_for_rate(8_000), 186);
+        // Rates to 384 kHz keep the scaled window and floor. Absurd rates stop at the caps.
+        assert_eq!(window_for_rate(384_000), 65_536);
+        assert_eq!(window_for_rate(4_000_000_000), 65_536);
+        assert_eq!(min_frames_for_rate(384_000), 8_917);
+        assert_eq!(min_frames_for_rate(4_000_000_000), 16_384);
     }
 
     #[test]

@@ -299,6 +299,55 @@ fn triage_scan_removes_rows_for_deleted_files() {
 }
 
 #[test]
+fn an_he_aac_file_stores_the_container_rate() {
+    use std::process::Command;
+
+    let dir = TempDir::new("melomae-heaac");
+    let rate = 24_000u32;
+    let frames = (rate * 4) as usize;
+    let sweep = log_sweep(rate, 20.0, 8_000.0, 0.4, frames);
+    let source = dir.join("core24.wav");
+    write_wav_f32(&source, rate, &[sweep.clone(), sweep]);
+    let target = dir.join("core24.m4a");
+    let output = Command::new(setup::ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-i", &source.display().to_string()])
+        .args(["-c:a", "aac", "-b:a", "64k"])
+        .arg(&target)
+        .output()
+        .expect("run ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Stand in for implicit HE-AAC signaling. The decoder keeps the 24 kHz core
+    // rate. The container sample entry then carries twice that rate, as an
+    // SBR stream signals it.
+    let mut bytes = fs::read(&target).expect("read the AAC file");
+    let mp4a = bytes
+        .windows(4)
+        .position(|window| window == b"mp4a")
+        .expect("find the mp4a sample entry");
+    let core_rate_field: [u8; 4] = [0x5D, 0xC0, 0x00, 0x00];
+    let at = bytes[mp4a..]
+        .windows(4)
+        .position(|window| window == core_rate_field)
+        .map(|index| index + mp4a)
+        .expect("find the sample-rate field");
+    bytes[at..at + 4].copy_from_slice(&[0xBB, 0x80, 0x00, 0x00]);
+    fs::write(&target, &bytes).expect("write the patched AAC file");
+
+    let item = triage_file(&target).expect("triage the stand-in");
+    assert_eq!(item.sample_rate_hz, Some(48_000));
+    let duration = item.duration_seconds.expect("a duration");
+    assert!(
+        (duration - 4.0).abs() < 0.1,
+        "duration {duration} s comes from the decoded frames"
+    );
+}
+
+#[test]
 fn e2e_triage_scan_a_folder_into_the_store() {
     let calibration = Calibration::build();
     let db = TempDb::new("e2e");

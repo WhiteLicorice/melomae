@@ -288,10 +288,14 @@ fn triage_file_with(
                 container: source.as_ref().and_then(|s| s.container.clone()),
                 codec: source.as_ref().and_then(|s| s.codec.clone()),
                 bitrate_kbps: bitrate_kbps(size_bytes, duration_seconds),
-                // The decoded rate wins over the probe rate. A container can
-                // signal a rate the decoder does not produce, such as a
-                // 96 kHz AAC track that the probe reads at 48 kHz.
-                sample_rate_hz: Some(i64::from(audio.sample_rate())),
+                // The stored rate is the higher of the decoded rate and the container
+                // rate. HE-AAC decodes at its core rate under a container rate twice as
+                // high. A 96 kHz AAC track probes low while it decodes at 96 kHz. The
+                // duration and the measurement use the decoded rate.
+                sample_rate_hz: Some(match source.as_ref().and_then(|s| s.sample_rate_hz) {
+                    Some(probe_rate) => i64::from(audio.sample_rate()).max(probe_rate),
+                    None => i64::from(audio.sample_rate()),
+                }),
                 bit_depth: source.as_ref().and_then(|s| s.bit_depth),
                 duration_seconds,
                 spectral_cutoff_hz: Some(spectral_cutoff_hz),
@@ -1107,23 +1111,15 @@ struct Collected {
 fn invalid_root_failure(
     root: &Path,
     skipped: &mut Vec<ScanSkip>,
+    invalid_names: &mut Vec<Vec<String>>,
     first_failure: &mut Option<TriageError>,
 ) {
     skipped.push(invalid_unicode_skip(root));
+    invalid_names.push(path_key(root));
     first_failure.get_or_insert_with(|| TriageError::Io {
         path: root.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidData, INVALID_NAME_REASON),
     });
-}
-
-/// The path keys of the invalid-name skips in `skipped`. One producer writes the reason,
-/// so the reason text identifies each such skip.
-fn invalid_name_keys(skipped: &[ScanSkip]) -> Vec<Vec<String>> {
-    skipped
-        .iter()
-        .filter(|skip| skip.reason == INVALID_NAME_REASON)
-        .map(|skip| path_key(&skip.path))
-        .collect()
 }
 
 /// Collect the files under `roots`, deduplicated and sorted.
@@ -1139,6 +1135,7 @@ fn collect_files(
 ) -> Result<Collected, TriageError> {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
+    let mut invalid_names: Vec<Vec<String>> = Vec::new();
     let mut seen = HashSet::new();
     let mut opened = 0usize;
     let mut first_failure: Option<TriageError> = None;
@@ -1152,7 +1149,12 @@ fn collect_files(
         match fs::metadata(root) {
             Ok(metadata) if metadata.is_file() => {
                 if root.to_str().is_none() {
-                    invalid_root_failure(root, &mut skipped, &mut first_failure);
+                    invalid_root_failure(
+                        root,
+                        &mut skipped,
+                        &mut invalid_names,
+                        &mut first_failure,
+                    );
                 } else {
                     opened += 1;
                     if seen.insert(root.clone()) {
@@ -1164,7 +1166,12 @@ fn collect_files(
             }
             Ok(metadata) if metadata.is_dir() => {
                 if root.to_str().is_none() {
-                    invalid_root_failure(root, &mut skipped, &mut first_failure);
+                    invalid_root_failure(
+                        root,
+                        &mut skipped,
+                        &mut invalid_names,
+                        &mut first_failure,
+                    );
                 } else {
                     match walk(
                         root,
@@ -1175,7 +1182,10 @@ fn collect_files(
                         cancel,
                         &mut state,
                     ) {
-                        Ok(()) => opened += 1,
+                        Ok(walk_invalid_names) => {
+                            invalid_names.extend(walk_invalid_names);
+                            opened += 1;
+                        }
                         Err(error) => {
                             first_failure.get_or_insert(error);
                         }
@@ -1206,7 +1216,7 @@ fn collect_files(
     if cancelled {
         return Ok(Collected {
             files,
-            invalid_names: invalid_name_keys(&skipped),
+            invalid_names,
             skipped,
             cancelled: true,
         });
@@ -1221,14 +1231,14 @@ fn collect_files(
     if cancel.load(Ordering::Relaxed) {
         return Ok(Collected {
             files,
-            invalid_names: invalid_name_keys(&skipped),
+            invalid_names,
             skipped,
             cancelled: true,
         });
     }
     Ok(Collected {
         files,
-        invalid_names: invalid_name_keys(&skipped),
+        invalid_names,
         skipped,
         cancelled: false,
     })
@@ -1238,7 +1248,8 @@ fn collect_files(
 ///
 /// A folder that cannot be opened is one recorded skip: this function records it and returns the
 /// error, so the caller decides whether the failure is fatal. A subfolder that cannot be opened is
-/// recorded too, and the walk continues with the other entries.
+/// recorded too, and the walk continues with the other entries. The return holds the path
+/// keys of the invalid names in this subtree.
 fn walk(
     dir: &Path,
     files: &mut Vec<PathBuf>,
@@ -1247,7 +1258,8 @@ fn walk(
     progress: &mut dyn FnMut(ScanProgress),
     cancel: &AtomicBool,
     state: &mut ProgressState,
-) -> Result<(), TriageError> {
+) -> Result<Vec<Vec<String>>, TriageError> {
+    let mut invalid_names: Vec<Vec<String>> = Vec::new();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(source) => {
@@ -1266,7 +1278,7 @@ fn walk(
     };
     for entry in entries {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(invalid_names);
         }
         let entry = match entry {
             Ok(entry) => entry,
@@ -1298,13 +1310,16 @@ fn walk(
             // no audio extension makes no row in any case, so it passes in silence.
             if entry_is_dir || has_audio_extension(&path) {
                 skipped.push(invalid_unicode_skip(&path));
+                invalid_names.push(path_key(&path));
             }
             continue;
         }
         match fs::metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {
                 // A subfolder that cannot be opened is one recorded skip. The walk continues.
-                let _ = walk(&path, files, seen, skipped, progress, cancel, state);
+                if let Ok(child_keys) = walk(&path, files, seen, skipped, progress, cancel, state) {
+                    invalid_names.extend(child_keys);
+                }
             }
             Ok(metadata) if metadata.is_file() => {
                 if has_audio_extension(&path) && seen.insert(path.clone()) {
@@ -1378,7 +1393,7 @@ fn walk(
             state.maybe_report_found(files.len(), elapsed, progress);
         }
     }
-    Ok(())
+    Ok(invalid_names)
 }
 
 /// The duration of decoded audio in seconds.
