@@ -756,12 +756,30 @@ export function RestoreScreenView({
         if (row) {
           toggleSingleRow(row);
         }
+      } else if (event.key === "Enter") {
+        const row = visibleRows[current];
+        if (!row) {
+          return;
+        }
+        const outcome = outcomesByPath.get(row.path);
+        const rawReason =
+          row.verdict === "unreadable"
+            ? row.reason ?? "Cannot decode"
+            : outcome
+              ? outcomeReason(outcome)
+              : null;
+        const info = rawReason ? humanizeRowReason(rawReason) : null;
+        if (info?.detail) {
+          event.preventDefault();
+          setOpenDetailPath((prev) => (prev === row.path ? null : row.path));
+        }
       }
     },
     [
       visibleRows,
       visibleSelectable,
       safeFocusedIndex,
+      outcomesByPath,
       focusRowElement,
       selectRangeTo,
       toggleSingleRow,
@@ -950,7 +968,14 @@ export function RestoreScreenView({
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        const closedPath = openDetailPath;
         setOpenDetailPath(null);
+        const rowIdx = visibleRows.findIndex((row) => row.path === closedPath);
+        if (rowIdx !== -1) {
+          scrollRef.current
+            ?.querySelector<HTMLElement>(`[data-row-index="${rowIdx}"]`)
+            ?.focus();
+        }
       }
     };
     const onMouseDown = (event: MouseEvent) => {
@@ -965,7 +990,7 @@ export function RestoreScreenView({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("mousedown", onMouseDown);
     };
-  }, [openDetailPath]);
+  }, [openDetailPath, visibleRows]);
 
   const hasRows = triageItems.length > 0;
   const scanPercent =
@@ -1385,7 +1410,9 @@ export function RestoreScreenView({
                             {reasonInfo.detail ? (
                               <button
                                 type="button"
+                                tabIndex={-1}
                                 className="restore-row-details-btn"
+                                aria-label={`Details for ${name}`}
                                 aria-expanded={detailOpen}
                                 onClick={(event) => {
                                   event.stopPropagation();

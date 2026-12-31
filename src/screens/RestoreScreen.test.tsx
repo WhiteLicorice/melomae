@@ -741,7 +741,7 @@ describe("RestoreScreen", () => {
     expect(row.querySelector(".restore-cell-format")).toBeNull();
     expect(row.querySelector(".restore-cell-cutoff")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Details for broken.mp3" }));
     expect(
       screen.getByText("unsupported feature: core (probe): no suitable format reader found"),
     ).toBeInTheDocument();
@@ -1371,5 +1371,38 @@ describe("RestoreScreen", () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(addFolderBtn);
     });
+  });
+
+  it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus (F3)", () => {
+    renderScreen({
+      triageItems: [
+        makeRow({
+          path: "D:\\Music\\first.mp3",
+          verdict: "unreadable",
+          reason: "unsupported feature: core (probe): no suitable format reader found",
+        }),
+        makeRow({
+          path: "D:\\Music\\second.mp3",
+          verdict: "unreadable",
+          reason: "unsupported feature: core (probe): no suitable format reader found",
+        }),
+      ],
+    });
+
+    const firstBtn = screen.getByRole("button", { name: "Details for first.mp3" });
+    const secondBtn = screen.getByRole("button", { name: "Details for second.mp3" });
+    expect(firstBtn).toHaveAttribute("tabindex", "-1");
+    expect(secondBtn).toHaveAttribute("tabindex", "-1");
+
+    const row0 = firstBtn.closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    fireEvent.keyDown(row0, { key: "Enter" });
+    expect(screen.getByRole("region", { name: "Details for first.mp3" })).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Details for first.mp3" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(row0);
   });
 });
