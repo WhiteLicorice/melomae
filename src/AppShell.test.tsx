@@ -1,4 +1,11 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
@@ -176,6 +183,142 @@ describe("App shell", () => {
       screen.getByRole("heading", { level: 1, name: "Settings" }),
     ).toBeInTheDocument();
     expect(document.activeElement).toBe(screen.getByRole("main"));
+  });
+
+  it("renders Website and GitHub icon links after the menu items, outside the nav list and before the content", async () => {
+    render(<App setupClient={completedSetup} />);
+
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    const navButtons = within(nav).getAllByRole("button");
+    const website = screen.getByRole("button", { name: "Website" });
+    const github = screen.getByRole("button", { name: "GitHub" });
+    const main = screen.getByRole("main");
+
+    expect(navButtons.map((button) => button.textContent)).toEqual([
+      "Restore",
+      "Queue",
+      "History",
+      "Settings",
+    ]);
+    expect(nav).not.toContainElement(website);
+    expect(nav).not.toContainElement(github);
+    expect(website.querySelector("svg")).not.toBeNull();
+    expect(github.querySelector("svg")).not.toBeNull();
+
+    const follows = (first: Element, second: Element) =>
+      (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect(follows(navButtons[3], website)).toBe(true);
+    expect(follows(website, github)).toBe(true);
+    expect(follows(github, main)).toBe(true);
+  });
+
+  it("opens melomaeWebsite and melomaeSource when the icon links are activated", async () => {
+    const openLink = vi.fn(async () => {});
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Website" }));
+    expect(openLink).toHaveBeenCalledWith("melomaeWebsite");
+
+    fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+    expect(openLink).toHaveBeenCalledWith("melomaeSource");
+  });
+
+  it("shows a tooltip on hover and focus for each icon link", async () => {
+    render(<App setupClient={completedSetup} />);
+
+    const website = await screen.findByRole("button", { name: "Website" });
+    const github = screen.getByRole("button", { name: "GitHub" });
+    const websiteTip = document.getElementById("tip-shell-website");
+    const githubTip = document.getElementById("tip-shell-github");
+
+    expect(websiteTip).toHaveAttribute("role", "tooltip");
+    expect(websiteTip).toHaveTextContent("Website");
+    expect(websiteTip).toHaveAttribute("hidden");
+    expect(githubTip).toHaveAttribute("role", "tooltip");
+    expect(githubTip).toHaveTextContent("GitHub");
+    expect(githubTip).toHaveAttribute("hidden");
+
+    fireEvent.mouseEnter(website);
+    expect(websiteTip).not.toHaveAttribute("hidden");
+    expect(website).toHaveAttribute("aria-describedby", "tip-shell-website");
+    fireEvent.mouseLeave(website);
+    fireEvent.blur(website);
+    expect(websiteTip).toHaveAttribute("hidden");
+
+    fireEvent.focus(github);
+    expect(githubTip).not.toHaveAttribute("hidden");
+    expect(github).toHaveAttribute("aria-describedby", "tip-shell-github");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(githubTip).toHaveAttribute("hidden");
+  });
+
+  it("shows the shell error when a link cannot open and clears it after the next success", async () => {
+    const openLink = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This link is not available yet.",
+        detail: "opener missing",
+      })
+      .mockResolvedValueOnce(undefined);
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Website" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This link is not available yet.",
+    );
+    expect(screen.getByText("opener missing")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+  });
+
+  it("shows the fallback shell error for a non-structured failure", async () => {
+    const openLink = vi.fn().mockRejectedValueOnce(new Error("no browser"));
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "GitHub" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This link is not available yet.",
+    );
+    expect(screen.getByText("Error: no browser")).toBeInTheDocument();
+  });
+
+  it("keeps a late link failure from returning after a newer link succeeds", async () => {
+    let rejectWebsite: (reason?: unknown) => void = () => {};
+    let resolveGithub: () => void = () => {};
+    const openLink = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_, reject) => {
+            rejectWebsite = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveGithub = resolve;
+          }),
+      );
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Website" }));
+    fireEvent.click(screen.getByRole("button", { name: "GitHub" }));
+    resolveGithub();
+    await waitFor(() => {
+      expect(openLink).toHaveBeenCalledTimes(2);
+    });
+    rejectWebsite({
+      code: "link_unavailable",
+      message: "This link is not available yet.",
+      detail: "late failure",
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
   });
 
   it("updates the window title and moves focus to the screen heading on navigation", async () => {
