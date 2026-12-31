@@ -3156,8 +3156,8 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
         .expect("the resumed run reports progress");
     assert_eq!(
         (first_progress.channel, first_progress.chunk),
-        (1, 0),
-        "progress starts at channel 1, the first unstored chunk"
+        (0, 1),
+        "the replay report carries the stored channel 0 position first"
     );
     assert!(!file.exists(), "a restored ending deletes the resume file");
     assert_eq!(
@@ -3356,5 +3356,66 @@ fn pipeline_recovery_sweeps_resume_files_before_a_refused_repair() {
     assert!(
         temp_path.is_file(),
         "the refused repair deletes no temporary"
+    );
+}
+
+/// A recovery repair ends the job as done outside the job runner, so the repair
+/// branch removes the resume file itself. The sweep also deletes the file of a
+/// row that already stands in a terminal state.
+#[test]
+fn pipeline_recovery_repair_and_terminal_rows_lose_their_resume_files() {
+    let dir = TempDir::new("melomae-pipeline-resume-repair");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let store = Store::open(dir.join("store.db")).expect("open the store");
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let repaired_file = resume_file(dir.path(), job_id);
+    fs::create_dir_all(repaired_file.parent().expect("the resume folder"))
+        .expect("create the folder");
+    fs::write(&repaired_file, b"chunks").expect("write the resume file");
+
+    // A second row already done, with a resume file the next sweep must delete.
+    let done_ids = store
+        .insert_jobs(&[(
+            dir.join("done.wav").to_string_lossy().into_owned(),
+            true,
+            Some(dir.join("done.flac").to_string_lossy().into_owned()),
+            None,
+        )])
+        .expect("insert the done job");
+    let connection =
+        rusqlite::Connection::open(dir.join("store.db")).expect("open the raw database");
+    connection
+        .execute(
+            "UPDATE jobs SET state = 'done' WHERE id = ?1",
+            rusqlite::params![done_ids[0]],
+        )
+        .expect("mark the row done");
+    drop(connection);
+    let done_file = resume_file(dir.path(), done_ids[0]);
+    fs::write(&done_file, b"chunks").expect("write the done resume file");
+
+    let report = recover_and_clean(&store).expect("recovery runs");
+    assert_eq!(report.repaired, 1, "the crashed job repairs");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+    assert!(
+        !repaired_file.exists(),
+        "the repair removes the resume file of the job it ends"
+    );
+    assert!(
+        !done_file.exists(),
+        "the sweep deletes the resume file of a terminal row"
     );
 }

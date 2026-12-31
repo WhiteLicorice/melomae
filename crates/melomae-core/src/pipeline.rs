@@ -484,6 +484,9 @@ impl BackendOpener for CachedOpener<'_> {
 struct EtaTracker {
     started: Option<Instant>,
     channels: usize,
+    basis: usize,
+    baselined: bool,
+    expect_replay: bool,
 }
 
 impl EtaTracker {
@@ -491,21 +494,48 @@ impl EtaTracker {
         Self {
             started: None,
             channels: channels.max(1),
+            basis: 0,
+            baselined: false,
+            expect_replay: false,
         }
     }
 
     fn reset(&mut self) {
         self.started = None;
+        self.basis = 0;
+        self.baselined = false;
     }
 
     fn on_progress(&mut self, report: RestoreProgress, now: Instant) -> Option<Duration> {
-        let started = *self.started.get_or_insert(now);
         // The total covers every channel of the file from the first report.
         // Counting only the channels seen so far would leave the later
         // channels out of the first channel estimate.
         let completed = report.channel * report.chunks + report.chunk;
         let total = report.chunks * self.channels;
-        eta_for(started, completed.min(total), total, now)
+        if self.started.is_none() && !self.baselined && self.expect_replay && completed > 0 {
+            // The replay report of a resumed run: it carries the stored position
+            // and sets the baseline, but it does not start the clock (R50 F6 and
+            // check 7). The pipeline sets expect_replay only when a resume file
+            // is present, so a first report past chunk zero in a fresh run still
+            // measures normally. Only the chunks this run computes count.
+            self.basis = completed;
+            self.baselined = true;
+            return None;
+        }
+        if self.started.is_none() {
+            self.started = Some(now);
+            // A fresh run measures from chunk zero, so its basis stays zero. A
+            // resumed run already set the basis at its replay report.
+            self.baselined = true;
+        }
+        let started = self.started.expect("the clock was just set");
+        let done_this_run = completed.saturating_sub(self.basis);
+        eta_for(
+            started,
+            done_this_run,
+            total.saturating_sub(self.basis),
+            now,
+        )
     }
 }
 
@@ -1263,6 +1293,13 @@ fn run_restored(
             parts: opener.resume_parts(),
             threads: current_threads(),
             sample_rate: audio.sample_rate(),
+            channels: audio.channels().len() as u32,
+            frames: audio
+                .channels()
+                .iter()
+                .map(|channel| channel.len() as u64)
+                .collect(),
+            app_version: crate::VERSION.to_string(),
         });
         // The settings text lands in the job row when the choice is made. A
         // refusal is stashed and stops the batch after the restore call.
@@ -1286,7 +1323,7 @@ fn run_restored(
             if config.chunk_seconds.is_none() {
                 if let Some(request) = &resume_request {
                     let fresh = settings.chunk_sizes()?.expect("the choice chunks");
-                    if let Some(recorded) = reusable_sizes(request, device, fresh) {
+                    if let Some(recorded) = reusable_sizes(request, device, fresh, &choice) {
                         if recorded != fresh {
                             settings.chunk_seconds =
                                 Some(recorded.chunk as f64 / f64::from(SAMPLE_RATE));
@@ -1307,9 +1344,13 @@ fn run_restored(
         // tracker, and the fallback reason. Each callback borrows them one at
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
-        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(
-            audio.channel_count(),
-        )));
+        let mut eta_tracker = EtaTracker::new(audio.channel_count());
+        // A resume file on disk means this run may open with a replay report.
+        // The tracker then baselines on it instead of starting its clock (R50 F6).
+        eta_tracker.expect_replay = resume_request
+            .as_ref()
+            .is_some_and(|request| request.file.is_file());
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(eta_tracker));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
         let progress_sink = &sink;
@@ -1777,11 +1818,20 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .cloned()
         .collect();
 
-    // Delete the resume file of every job whose row is gone (ticket 71 scope 7). The
-    // sweep runs here, ahead of every repair write, so a refused repair cannot strand
-    // an orphan resume file. A file whose ID still has a row stays, because the
-    // requeued job resumes from it.
-    let known: HashSet<JobId> = all_jobs.iter().map(|job| job.id).collect();
+    // Delete the resume file of every job whose row is gone or terminal (ticket 71
+    // scope 7, R50 F4). The sweep runs here, ahead of every repair write, so a
+    // refused repair cannot strand an orphan resume file. A file of a queued or
+    // active row stays, because the requeued job resumes from it.
+    let known: HashSet<JobId> = all_jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.state,
+                JobState::Queued | JobState::Restoring | JobState::Encoding | JobState::Tagging
+            )
+        })
+        .map(|job| job.id)
+        .collect();
     sweep_resume_files(store, &known);
 
     let mut removed_temporaries: Vec<PathBuf> = Vec::new();
@@ -1843,6 +1893,10 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         store
             .finish_job(job.id, Some(&row), JobState::Done, None)
             .map_err(PipelineError::Store)?;
+        // The repair ends the job as done outside the job runner, so it removes
+        // the resume file itself (R50 F4). The sweep above already ran and keeps
+        // files of rows that were active at the read.
+        let _ = fs::remove_file(resume_file_for(store, job.id));
         repaired_outputs.insert(resolved);
         repaired_ids.insert(job.id);
         // Sweep now, not after the loop. A later refusal must not strand
@@ -2009,6 +2063,38 @@ mod tests {
             ),
             Some(Duration::from_secs(8)),
             "two of four chunks done leaves the elapsed time once"
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_resume_counts_only_the_chunks_this_run_computed() {
+        // A resumed run first sends a replay report at channel 1 chunk 0 with
+        // three chunks per channel. It sets the baseline without starting the
+        // clock. The live report for the same chunk starts the clock, and only
+        // the chunks this run computes count as measured work.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 3,
+            channel: 1,
+        };
+        assert_eq!(
+            tracker.on_progress(report(0), start),
+            None,
+            "the replay report starts no clock and no measurement"
+        );
+        assert_eq!(
+            tracker.on_progress(report(0), start),
+            None,
+            "the first live report has no computed chunk yet"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1), at(10)),
+            Some(Duration::from_secs(20)),
+            "one chunk computed in ten seconds leaves two chunks at twenty seconds"
         );
     }
 
