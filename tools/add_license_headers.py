@@ -2,10 +2,10 @@
 """Add the two-line license header for the GPLv3 section 7 permission.
 
 GPLv3 section 7 asks for a statement of the additional terms in the
-relevant source files. No Melomae source file carries a license header
-yet (task 66). This script prepares that mechanical change. It is a
-dry run by default: it prints the files that would change and writes
-nothing. Pass `--apply` to write the headers.
+relevant source files (task 66). This script adds that header to each
+source file that lacks it. It is a dry run by default: it prints the
+files that would change and writes nothing. Pass `--apply` to write
+the headers.
 
 Each changed file gets this header at its top:
 
