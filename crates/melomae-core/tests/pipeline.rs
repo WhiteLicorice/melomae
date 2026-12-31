@@ -3607,6 +3607,119 @@ fn pipeline_a_job_stopped_on_the_gpu_restarts_from_zero_on_the_cpu() {
 }
 
 #[test]
+fn pipeline_a_claim_in_the_decode_error_window_counts_cancelled_and_the_batch_goes_on() {
+    let dir = TempDir::new("melomae-pipeline-claim-decode-window");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first = input_root.join("a.wav");
+    let second = input_root.join("b.wav");
+    let third = input_root.join("c.wav");
+    write_tone_wav(&first);
+    write_tone_wav(&third);
+    if let Some(parent) = second.parent() {
+        fs::create_dir_all(parent).expect("create the input folder");
+    }
+    fs::write(&second, b"this is not audio at all").expect("write the corrupt input");
+
+    let db = TempDb::new("claim-decode-window");
+    let store = db.open();
+    let claim_store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let seen: Arc<Mutex<Vec<(JobId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_in = seen.clone();
+    let claimed = Arc::new(AtomicBool::new(false));
+    let claimed_in = claimed.clone();
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, first.clone()),
+            item(&input_root, second.clone()),
+            item(&input_root, third.clone()),
+        ],
+        &opener,
+        &handle,
+        &mut move |event| {
+            seen_in
+                .lock()
+                .expect("seen lock")
+                .push((event.job_id, format!("{:?}", event.stage)));
+            // The claim lands in the window after the last cancel flag
+            // check and before the failed ending write: the store write
+            // alone, with no flag set, is that interleaving compressed.
+            // The decode of the corrupt input then fails in that window.
+            if !claimed_in.load(Ordering::Relaxed) && event.stage == Stage::Decoding {
+                let waiting = claim_store
+                    .jobs()
+                    .expect("read the jobs")
+                    .into_iter()
+                    .filter(|job| job.state == JobState::Queued)
+                    .min_by_key(|job| job.id)
+                    .expect("a queued job waits");
+                if waiting.input_path.ends_with("b.wav") {
+                    claimed_in.store(true, Ordering::Relaxed);
+                    assert!(
+                        claim_store
+                            .finish_cancelled_if_queued(waiting.id)
+                            .expect("the claim writes"),
+                        "the claim writes the cancelled ending"
+                    );
+                }
+            }
+        },
+    )
+    .expect("the batch runs");
+
+    assert!(
+        claimed.load(Ordering::Relaxed),
+        "the claim ran in the decode window"
+    );
+    assert!(report.store_failure.is_none(), "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 2, "{report:?}");
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Failed), 0, "{report:?}");
+    let second_outcome = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.input_path.ends_with("b.wav"))
+        .expect("the claimed job outcome");
+    assert_eq!(second_outcome.result, JobResult::Cancelled);
+    let third_outcome = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.input_path.ends_with("c.wav"))
+        .expect("the third job outcome");
+    assert_eq!(
+        third_outcome.result,
+        JobResult::Restored,
+        "the third job still runs after the claimed ending"
+    );
+    let job = store.job(second_outcome.job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
+    let seen = seen.lock().expect("seen lock");
+    let second_events: Vec<&String> = seen
+        .iter()
+        .filter(|(job_id, _)| *job_id == second_outcome.job_id)
+        .map(|(_, stage)| stage)
+        .collect();
+    assert_eq!(
+        second_events,
+        vec!["Decoding"],
+        "the stood-down ending emits no second event: {second_events:?}"
+    );
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 2, "only the restored jobs write history");
+    assert!(
+        history.iter().all(|row| !row.input_path.ends_with("b.wav")),
+        "the claimed job writes no history row"
+    );
+    assert!(output_root.join("a.flac").exists());
+    assert!(output_root.join("c.flac").exists());
+    assert!(!output_root.join("b.flac").exists());
+}
+
+#[test]
 fn pipeline_failed_job_deletes_the_resume_file() {
     let dir = TempDir::new("melomae-pipeline-resume-failed");
     let input_root = dir.join("in");

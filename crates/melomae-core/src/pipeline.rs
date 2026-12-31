@@ -1050,7 +1050,11 @@ fn finish_and_sweep_temp(
 /// Ends a job failed in one transaction and builds its outcome.
 ///
 /// A refused write stops the batch instead. No failed outcome or final
-/// event exists then, because the store holds neither.
+/// event exists then, because the store holds neither. One refusal
+/// stands down quietly: the store already holds the cancelled ending,
+/// because a cancel claim ended the queued job and emitted its event.
+/// The loop then returns the cancelled outcome for the count and emits
+/// nothing more, as in `finish_cancelled`.
 fn finish_failed(
     store: &Store,
     spec: &JobSpec,
@@ -1061,7 +1065,7 @@ fn finish_failed(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
-    finish_and_sweep_temp(store, spec.job_id, |keep| {
+    match finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(
             spec.job_id,
             Some(&row),
@@ -1069,21 +1073,31 @@ fn finish_failed(
             Some(&reason),
             keep,
         )
-    })
-    .map_err(|error| stop(spec, error))?;
-    emit(
-        events,
-        spec.job_id,
-        Stage::Failed,
-        None,
-        None,
-        Some(reason.clone()),
-    );
-    Ok(JobOutcome {
-        error: Some(reason),
-        result: JobResult::Failed,
-        ..base.clone()
-    })
+    }) {
+        Ok(()) => {
+            emit(
+                events,
+                spec.job_id,
+                Stage::Failed,
+                None,
+                None,
+                Some(reason.clone()),
+            );
+            Ok(JobOutcome {
+                error: Some(reason),
+                result: JobResult::Failed,
+                ..base.clone()
+            })
+        }
+        Err(StoreError::IllegalTransition {
+            from: JobState::Cancelled,
+            ..
+        }) => Ok(JobOutcome {
+            result: JobResult::Cancelled,
+            ..base.clone()
+        }),
+        Err(error) => Err(stop(spec, error)),
+    }
 }
 
 /// Ends a job cancelled. No history row is written for a cancelled job.
@@ -1123,7 +1137,9 @@ fn finish_cancelled(
 
 /// Ends a job skipped in one transaction, with its reason on the outcome.
 ///
-/// A refused write stops the batch instead.
+/// A refused write stops the batch instead. One refusal stands down
+/// quietly on a claimed cancel, as in `finish_cancelled`: the
+/// cancelled outcome, and no second event.
 fn finish_skipped(
     store: &Store,
     spec: &JobSpec,
@@ -1133,23 +1149,33 @@ fn finish_skipped(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
-    finish_and_sweep_temp(store, spec.job_id, |keep| {
+    match finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
-    })
-    .map_err(|error| stop(spec, error))?;
-    emit(
-        events,
-        spec.job_id,
-        Stage::Skipped,
-        None,
-        None,
-        Some(reason.clone()),
-    );
-    Ok(JobOutcome {
-        result: JobResult::Skipped,
-        skip_reason: Some(reason),
-        ..base.clone()
-    })
+    }) {
+        Ok(()) => {
+            emit(
+                events,
+                spec.job_id,
+                Stage::Skipped,
+                None,
+                None,
+                Some(reason.clone()),
+            );
+            Ok(JobOutcome {
+                result: JobResult::Skipped,
+                skip_reason: Some(reason),
+                ..base.clone()
+            })
+        }
+        Err(StoreError::IllegalTransition {
+            from: JobState::Cancelled,
+            ..
+        }) => Ok(JobOutcome {
+            result: JobResult::Cancelled,
+            ..base.clone()
+        }),
+        Err(error) => Err(stop(spec, error)),
+    }
 }
 
 /// Runs one job and deletes its resume file at every terminal ending (ticket 71
@@ -2520,5 +2546,113 @@ mod tests {
             "with no session the value is read live again"
         );
         assert_eq!(fake.read_count(), 2);
+    }
+
+    #[test]
+    fn finish_skipped_and_failed_stand_down_on_a_claimed_cancel() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "melomae-fix5-probe-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let store = Store::open(&db_path).expect("open probe store");
+        let ids = store
+            .insert_jobs(&[
+                (
+                    "C:\\music\\a.wav".to_string(),
+                    true,
+                    Some("C:\\out\\a.flac".to_string()),
+                    None,
+                ),
+                (
+                    "C:\\music\\b.wav".to_string(),
+                    true,
+                    Some("C:\\out\\b.flac".to_string()),
+                    None,
+                ),
+            ])
+            .expect("insert probe jobs");
+        let base = JobOutcome {
+            job_id: ids[0],
+            input_path: PathBuf::from("C:\\music\\a.wav"),
+            output_path: Some(PathBuf::from("C:\\out\\a.flac")),
+            result: JobResult::Failed,
+            error: None,
+            skip_reason: None,
+            unsupported_fields: Vec::new(),
+            clamped: 0,
+            device: None,
+            fallback_reason: None,
+            tag_warning: None,
+        };
+        let mut event_count = 0usize;
+        let mut events = |_: PipelineEvent| {
+            event_count += 1;
+        };
+        assert!(
+            store.finish_cancelled_if_queued(ids[0]).expect("claim one"),
+            "the claim writes the cancelled ending"
+        );
+        let spec1 = JobSpec {
+            job_id: ids[0],
+            input_path: PathBuf::from("C:\\music\\a.wav"),
+            output_path: Some(PathBuf::from("C:\\out\\a.flac")),
+            verdict: None,
+            restore_enabled: true,
+        };
+        let skipped = finish_skipped(
+            &store,
+            &spec1,
+            "abc123".to_string(),
+            "exists already".to_string(),
+            &mut events,
+            &base,
+        );
+        let skipped_ok = matches!(
+            &skipped,
+            Ok(outcome) if outcome.result == JobResult::Cancelled
+        );
+        assert!(
+            store.finish_cancelled_if_queued(ids[1]).expect("claim two"),
+            "the claim writes the cancelled ending"
+        );
+        let spec2 = JobSpec {
+            job_id: ids[1],
+            input_path: PathBuf::from("C:\\music\\b.wav"),
+            output_path: Some(PathBuf::from("C:\\out\\b.flac")),
+            verdict: None,
+            restore_enabled: true,
+        };
+        let failed = finish_failed(
+            &store,
+            &spec2,
+            Some("abc123".to_string()),
+            None,
+            "decode broke".to_string(),
+            &mut events,
+            &base,
+        );
+        let failed_ok = matches!(
+            &failed,
+            Ok(outcome) if outcome.result == JobResult::Cancelled
+        );
+        drop(events);
+        let _ = std::fs::remove_file(&db_path);
+        let skipped_text = match &skipped {
+            Ok(outcome) => format!("Ok({:?})", outcome.result),
+            Err(_) => "Err(stop)".to_string(),
+        };
+        let failed_text = match &failed {
+            Ok(outcome) => format!("Ok({:?})", outcome.result),
+            Err(_) => "Err(stop)".to_string(),
+        };
+        assert!(
+            skipped_ok && failed_ok,
+            "both endings stand down on a claimed cancel: skipped={skipped_text} failed={failed_text}"
+        );
+        assert_eq!(event_count, 0, "a stood-down ending emits no second event");
     }
 }
