@@ -85,6 +85,21 @@ def compose_encoded_rustflags(
     return "\x1f".join(rustflags_list(existing, remaps))
 
 
+def encoded_rustflags_error(env: dict) -> str | None:
+    """An error text when CARGO_ENCODED_RUSTFLAGS stands in the env.
+
+    The release build writes its own encoded value. An existing
+    value would get lost without a word. The caller fails then.
+    """
+    if "CARGO_ENCODED_RUSTFLAGS" in env:
+        return (
+            "CARGO_ENCODED_RUSTFLAGS is set. Unset it before the "
+            "release build. This tool writes its own encoded flags "
+            "and would drop the ones it finds."
+        )
+    return None
+
+
 def c_pathmap_flags(remaps: list[tuple[str, str]]) -> str:
     """The MSVC flags that remap source paths in C and C++ builds.
 
@@ -258,7 +273,7 @@ def powershell_json(power: str, script: str) -> str:
 def vc_findings(payload: Path, vc_files: tuple[str, ...]) -> list[str]:
     """Findings for version and signature of the runtime files.
 
-    Each of the four needed runtime files must carry a valid
+    Each shipped runtime file must carry a valid
     Microsoft signature and a version at or over the floor. The
     check asks PowerShell for both facts. It prints each file with
     its version and signer, so the release log holds the numbers.
@@ -336,6 +351,10 @@ def main(argv: list[str] | None = None) -> int:
     import check_installer  # noqa: E402
 
     env = dict(os.environ)
+    encoded_error = encoded_rustflags_error(env)
+    if encoded_error is not None:
+        print(encoded_error)
+        return 1
     existing_flags = env.pop("RUSTFLAGS", "")
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     prefixes = remap_prefixes(root)

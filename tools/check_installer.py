@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import struct
 import sys
@@ -62,8 +63,10 @@ ONNX_SHARED_SHA256 = "8cea20be64259950cda8643af0ed42c2a424400fc3bb9bb29f9a35cee6
 
 # The Visual C++ runtime DLLs of the redistributable folder. The
 # bundler copies every dll of that folder when bundleVCRuntime is
-# on. The files stand beside the exe, unmodified. Their licence
-# terms stand in THIRD_PARTY_NOTICES.md.
+# on. The whole folder ships on purpose. A list of single files
+# breaks at the next ONNX Runtime update, and the extra files
+# save about 1 MB. The files stand beside the exe, unmodified.
+# Their licence terms stand in THIRD_PARTY_NOTICES.md.
 VC_RUNTIME_FILES = (
     "concrt140.dll",
     "msvcp140.dll",
@@ -272,14 +275,25 @@ def parse_imports(data: bytes) -> list[str]:
 
 
 def machine_path_needles() -> list[bytes]:
-    """The home folder spellings a build can leave in a binary.
+    """The machine folder spellings a build can leave in a binary.
 
     Rust panic locations hold the cargo registry path under the
-    home folder. The release build remaps those prefixes. This
+    home folder. The release build remaps the same prefixes
+    (`remap_prefixes` in release_windows.py): the cargo home, the
+    rustup home, the repository folder, and the user folder. This
     scan fails the check when a remap is missing.
     """
-    home = str(Path.home())
-    variants = {home, home.replace("\\", "/")}
+    home = Path.home()
+    prefixes = [
+        str(Path(os.environ.get("CARGO_HOME") or str(home / ".cargo"))),
+        str(Path(os.environ.get("RUSTUP_HOME") or str(home / ".rustup"))),
+        str(Path(__file__).resolve().parents[1]),
+        str(home),
+    ]
+    variants: set[str] = set()
+    for prefix in prefixes:
+        variants.add(prefix)
+        variants.add(prefix.replace("\\", "/"))
     needles: list[bytes] = []
     for variant in variants:
         needles.append(variant.encode("utf-8"))
