@@ -106,12 +106,16 @@ Keep `--depth 1`. A full clone of impeccable downloads more than 850 MB.
 Melomae is licensed under the GNU General Public License, version 3 only.
 Some files in this repository use other licenses. README.md lists them.
 Copyright (C) 2026 Rene Andre Bedonia Jocsing. The full text is in `LICENSE`.
+`LICENSE-EXCEPTIONS` states an additional permission under section 7 of
+that License. It covers the NVIDIA libraries that Melomae loads at run
+time for its CUDA path. It applies only to Melomae code that the project
+holds or has the right to license under `CLA.md`.
 
 Files in this repository use these licenses:
 
 | Path | License |
 | --- | --- |
-| The Melomae code | GPL-3.0-only |
+| The Melomae code | GPL-3.0-only with the section 7 permission in `LICENSE-EXCEPTIONS` |
 | `models/apollo.onnx` | CC BY-SA 4.0 |
 | `tools/export/vendor/` | CC BY-SA 4.0 |
 | `fixtures/ori_wav.wav` | CC BY-SA 4.0 |

@@ -567,6 +567,73 @@ mod tests {
         );
     }
 
+    /// A file name that is not valid Unicode, with `suffix` on it.
+    #[cfg(any(windows, unix))]
+    fn invalid_unicode_name(suffix: &str) -> std::ffi::OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_wide(&[0xD800]);
+            name.push(suffix);
+            name
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut name = std::ffi::OsString::from_vec(vec![0xFF]);
+            name.push(suffix);
+            name
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_invalid_unicode_name_in_both_cases_is_the_input() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let dir = std::env::temp_dir().join(format!("melomae-cli-casefold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the folder");
+        let upper = dir.join(std::ffi::OsString::from_wide(&[
+            'B' as u16, 'A' as u16, 'D' as u16, 0xD800, '.' as u16, 'W' as u16, 'A' as u16,
+            'V' as u16,
+        ]));
+        let lower_same = dir.join(std::ffi::OsString::from_wide(&[
+            'b' as u16, 'a' as u16, 'd' as u16, 0xD800, '.' as u16, 'w' as u16, 'a' as u16,
+            'v' as u16,
+        ]));
+        let lower_other = dir.join(std::ffi::OsString::from_wide(&[
+            'b' as u16, 'a' as u16, 'd' as u16, 0xDC00, '.' as u16, 'w' as u16, 'a' as u16,
+            'v' as u16,
+        ]));
+        assert!(
+            resolves_to_the_input(&upper, &lower_same),
+            "case variants of one invalid name are the same output"
+        );
+        assert!(
+            !resolves_to_the_input(&upper, &lower_other),
+            "a different invalid unit stays a different output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn an_invalid_unicode_output_name_is_not_the_input() {
+        let dir = std::env::temp_dir().join(format!("melomae-cli-invalid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the folder");
+        let invalid = dir.join(invalid_unicode_name(".wav"));
+        let neighbour = dir.join("\u{FFFD}.wav");
+        assert!(
+            !resolves_to_the_input(&invalid, &neighbour),
+            "a replacement-name neighbour is a different output"
+        );
+        assert!(
+            resolves_to_the_input(&invalid, &invalid),
+            "the same invalid name is the same output"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_explicit_path_wins() {
         let existing = crate_directory().join("Cargo.toml");

@@ -31,6 +31,18 @@ const CHUNK_FRAMES: usize = 1024;
 /// The half-length of the fractional-delay correction filter, in samples.
 const CORRECTION_HALF_LEN: i64 = 64;
 
+#[cfg(test)]
+thread_local! {
+    /// The count of real resamples on this thread. A test seam for the triage scan.
+    static RESAMPLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The count of real resamples on this thread. Test seam only.
+#[cfg(test)]
+pub(crate) fn resample_calls_for_test() -> usize {
+    RESAMPLE_CALLS.with(|calls| calls.get())
+}
+
 /// Resample planar channels from `from_rate` to `to_rate`.
 ///
 /// The output is aligned to the input timeline, so output frame `n` holds the input at time
@@ -53,6 +65,8 @@ pub(crate) fn planar_with_cancel(
     to_rate: u32,
     cancel: &AtomicBool,
 ) -> Option<Vec<Vec<f32>>> {
+    #[cfg(test)]
+    RESAMPLE_CALLS.with(|calls| calls.set(calls.get() + 1));
     let channels = input.len();
     let frames = input.first().map_or(0, Vec::len);
     let ratio = f64::from(to_rate) / f64::from(from_rate);
