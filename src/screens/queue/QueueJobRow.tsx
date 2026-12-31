@@ -147,7 +147,16 @@ export function QueueJobRow({
 
       <div className="queue-row-actions">
         {isCancelled || isFailed ? (
-          <button type="button" className="btn" disabled={isBusy} onClick={() => onRetry(item.id)}>
+          <button
+            type="button"
+            className="btn"
+            aria-disabled={isBusy ? "true" : undefined}
+            onClick={() => {
+              if (!isBusy) {
+                onRetry(item.id);
+              }
+            }}
+          >
             Retry
           </button>
         ) : null}

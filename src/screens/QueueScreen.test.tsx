@@ -1588,4 +1588,353 @@ describe("QueueScreen", () => {
     const card = await screen.findByRole("article", { name: "gpu-track.wav" });
     expect(within(card).getByText("1 / 8")).toBeInTheDocument();
   });
+
+  it("moves focus to the Queue heading when Continue disappears after resuming", async () => {
+    setupInvoke({
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
+      resumeBatch: async () => ({ attemptId: 77 }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const cont = await screen.findByRole("button", { name: "Continue" });
+    cont.focus();
+    fireEvent.click(cont);
+
+    const heading = screen.getByRole("heading", { level: 1, name: "Queue" });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(heading);
+    });
+  });
+
+  it("keeps focus on Retry while saving and when Retry fails", async () => {
+    let rejectRetry: (err: unknown) => void = () => {};
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "cancelled",
+          inputPath: "D:\\Music\\cancelled.mp3",
+          outputPath: "D:\\Out\\cancelled.flac",
+        }),
+      ],
+      retryJob: async () =>
+        new Promise<{ attemptId: number; oldJobId: number }>((_, reject) => {
+          rejectRetry = reject;
+        }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute("aria-disabled", "true");
+    });
+    expect(document.activeElement).toBe(retryBtn);
+
+    await act(async () => {
+      rejectRetry({ code: "batch_running", message: "A batch is already running." });
+    });
+    await waitFor(() => {
+      expect(retryBtn).not.toHaveAttribute("aria-disabled");
+    });
+    expect(document.activeElement).toBe(retryBtn);
+  });
+
+  it("moves focus off body when Retry succeeds and removes the Retry button", async () => {
+    let currentJobs = [
+      makeJob({
+        id: 1,
+        state: "cancelled",
+        inputPath: "D:\\Music\\cancelled.mp3",
+        outputPath: "D:\\Out\\cancelled.flac",
+      }),
+      makeJob({
+        id: 2,
+        state: "queued",
+        inputPath: "D:\\Music\\waiting.mp3",
+      }),
+    ];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_app_state":
+          return makeAppState();
+        case "list_jobs":
+          return currentJobs;
+        case "list_triage_items":
+          return [];
+        case "retry_job":
+          currentJobs = [
+            makeJob({
+              id: 1,
+              state: "queued",
+              inputPath: "D:\\Music\\cancelled.mp3",
+              outputPath: "D:\\Out\\cancelled.flac",
+            }),
+            makeJob({
+              id: 2,
+              state: "queued",
+              inputPath: "D:\\Music\\waiting.mp3",
+            }),
+          ];
+          return { attemptId: 99, oldJobId: 1 };
+        default:
+          return null;
+      }
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(document.activeElement).not.toBe(document.body);
+    });
+  });
+
+  it("moves focus to the list row when a focused active card moves back to the list", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 55, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\track-01.mp3" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    const row = await screen.findByLabelText("track-01.mp3");
+    row.focus();
+    expect(document.activeElement).toBe(row);
+
+    // Promote job 1 from waiting list row to active card.
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 55, 1, "decoding"));
+    });
+    await waitFor(() => {
+      const card = document.querySelector<HTMLElement>("article.queue-active-card[data-job-id='1']");
+      expect(card).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+    });
+
+    // Move job 1 from active card back to list row (cancelled).
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 55, 2, "cancelled"));
+    });
+    await waitFor(() => {
+      const backRow = document.querySelector<HTMLElement>("article.queue-row[data-job-id='1']");
+      expect(backRow).not.toBeNull();
+      expect(document.activeElement).toBe(backRow);
+    });
+  });
+
+  it("does not steal focus from another control when Continue resolves late (F2)", async () => {
+    let resolveResume!: (ack: { attemptId: number }) => void;
+    setupInvoke({
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
+      resumeBatch: async () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveResume = resolve;
+        }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const cont = await screen.findByRole("button", { name: "Continue" });
+    const cancelAll = screen.getByRole("button", { name: "Cancel all" });
+    cont.focus();
+    fireEvent.click(cont);
+    cancelAll.focus();
+    expect(document.activeElement).toBe(cancelAll);
+
+    await act(async () => {
+      resolveResume({ attemptId: 77 });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(cancelAll);
+  });
+
+  it("does not steal focus from an open dialog when Continue resolves late (F2)", async () => {
+    let resolveResume!: (ack: { attemptId: number }) => void;
+    setupInvoke({
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
+      resumeBatch: async () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveResume = resolve;
+        }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const cont = await screen.findByRole("button", { name: "Continue" });
+    const cancelAll = screen.getByRole("button", { name: "Cancel all" });
+    cont.focus();
+    fireEvent.click(cont);
+    fireEvent.click(cancelAll);
+    const keepRunning = await screen.findByRole("button", { name: "Keep running" });
+    expect(document.activeElement).toBe(keepRunning);
+
+    await act(async () => {
+      resolveResume({ attemptId: 77 });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(keepRunning);
+  });
+
+  it("does not steal focus from another control when Retry resolves late (F3)", async () => {
+    let resolveRetry!: (ack: { attemptId: number; oldJobId: number }) => void;
+    let currentJobs = [
+      makeJob({
+        id: 1,
+        state: "cancelled",
+        inputPath: "D:\\Music\\cancelled.mp3",
+        outputPath: "D:\\Out\\cancelled.flac",
+      }),
+      makeJob({
+        id: 2,
+        state: "queued",
+        inputPath: "D:\\Music\\waiting.mp3",
+      }),
+    ];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_app_state":
+          return makeAppState();
+        case "list_jobs":
+          return currentJobs;
+        case "list_triage_items":
+          return [];
+        case "retry_job":
+          return new Promise<{ attemptId: number; oldJobId: number }>((resolve) => {
+            resolveRetry = (ack) => {
+              currentJobs = [
+                makeJob({
+                  id: 1,
+                  state: "queued",
+                  inputPath: "D:\\Music\\cancelled.mp3",
+                  outputPath: "D:\\Out\\cancelled.flac",
+                }),
+                makeJob({
+                  id: 2,
+                  state: "queued",
+                  inputPath: "D:\\Music\\waiting.mp3",
+                }),
+              ];
+              resolve(ack);
+            };
+          });
+        default:
+          return null;
+      }
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    const cancelAll = screen.getByRole("button", { name: "Cancel all" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+    cancelAll.focus();
+    expect(document.activeElement).toBe(cancelAll);
+
+    await act(async () => {
+      resolveRetry({ attemptId: 99, oldJobId: 1 });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(cancelAll);
+  });
+
+  it("does not steal focus from an open dialog when Retry resolves late (F3)", async () => {
+    let resolveRetry!: (ack: { attemptId: number; oldJobId: number }) => void;
+    let currentJobs = [
+      makeJob({
+        id: 1,
+        state: "cancelled",
+        inputPath: "D:\\Music\\cancelled.mp3",
+        outputPath: "D:\\Out\\cancelled.flac",
+      }),
+      makeJob({
+        id: 2,
+        state: "queued",
+        inputPath: "D:\\Music\\waiting.mp3",
+      }),
+    ];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_app_state":
+          return makeAppState();
+        case "list_jobs":
+          return currentJobs;
+        case "list_triage_items":
+          return [];
+        case "retry_job":
+          return new Promise<{ attemptId: number; oldJobId: number }>((resolve) => {
+            resolveRetry = (ack) => {
+              currentJobs = [
+                makeJob({
+                  id: 1,
+                  state: "queued",
+                  inputPath: "D:\\Music\\cancelled.mp3",
+                  outputPath: "D:\\Out\\cancelled.flac",
+                }),
+                makeJob({
+                  id: 2,
+                  state: "queued",
+                  inputPath: "D:\\Music\\waiting.mp3",
+                }),
+              ];
+              resolve(ack);
+            };
+          });
+        default:
+          return null;
+      }
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    const cancelAll = screen.getByRole("button", { name: "Cancel all" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+    fireEvent.click(cancelAll);
+    const keepRunning = await screen.findByRole("button", { name: "Keep running" });
+    expect(document.activeElement).toBe(keepRunning);
+
+    await act(async () => {
+      resolveRetry({ attemptId: 99, oldJobId: 1 });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).toBe(keepRunning);
+  });
 });

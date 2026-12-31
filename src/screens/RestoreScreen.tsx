@@ -320,7 +320,9 @@ export function RestoreScreenView({
   const [restoreTouched, setRestoreTouched] = useState(false);
   const [startingBatch, setStartingBatch] = useState(false);
   const [batchStartAccepted, setBatchStartAccepted] = useState(false);
-  const [savingFormat, setSavingFormat] = useState(false);
+  const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
+    null,
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -328,6 +330,8 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
+  const savingFormatRef = useRef<boolean>(false);
+  const pendingFormatRef = useRef<OutputFormatView | null>(null);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
 
@@ -967,16 +971,36 @@ export function RestoreScreenView({
 
   const handleFormatChange = useCallback(
     async (format: OutputFormatView) => {
-      setSavingFormat(true);
+      pendingFormatRef.current = format;
+      setPendingFormat(format);
       setActionError(null);
+      if (savingFormatRef.current) {
+        return;
+      }
+      savingFormatRef.current = true;
       try {
-        await onSaveSettings({ outputFormat: format });
-      } catch (caught: unknown) {
-        setActionError(
-          toCommandError(caught, "Melomae could not save the output format."),
-        );
+        while (pendingFormatRef.current !== null) {
+          const nextFormat = pendingFormatRef.current;
+          pendingFormatRef.current = null;
+          try {
+            await onSaveSettings({ outputFormat: nextFormat });
+            if (pendingFormatRef.current === null) {
+              setPendingFormat(null);
+            }
+          } catch (caught: unknown) {
+            if (pendingFormatRef.current === null) {
+              setPendingFormat(null);
+              setActionError(
+                toCommandError(
+                  caught,
+                  "Melomae could not save the output format.",
+                ),
+              );
+            }
+          }
+        }
       } finally {
-        setSavingFormat(false);
+        savingFormatRef.current = false;
       }
     },
     [onSaveSettings],
@@ -1775,13 +1799,12 @@ export function RestoreScreenView({
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
-                  value={outputFormat}
-                  disabled={savingFormat}
-                  onChange={(event) =>
+                  value={pendingFormat ?? outputFormat}
+                  onChange={(event) => {
                     void handleFormatChange(
                       event.target.value as OutputFormatView,
-                    )
-                  }
+                    );
+                  }}
                 >
                   <option value="flac">FLAC</option>
                   <option value="wav">WAV</option>
@@ -1811,7 +1834,7 @@ export function RestoreScreenView({
                 title={outputFolder ?? undefined}
                 aria-label={
                   outputFolder
-                    ? `Output folder: ${outputFolder}`
+                    ? `${outputFolderLabel}, ${outputFolder}`
                     : "Output folder"
                 }
                 onClick={() => void handlePickOutputFolder()}

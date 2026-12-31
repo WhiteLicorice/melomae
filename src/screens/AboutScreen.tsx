@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import pkg from "../../package.json";
+import { version } from "../../package.json";
 import type { CudaView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import {
@@ -284,7 +284,7 @@ export function AboutScreen() {
 
   return (
     <AboutView
-      version={pkg.version}
+      version={version}
       cuda={appState.cuda}
       onOpenLink={openLink}
       onOpenCudaAgreement={openCudaAgreement}

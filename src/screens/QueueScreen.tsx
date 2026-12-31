@@ -8,7 +8,7 @@ import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { ListErrorAlert } from "../components/ListErrorAlert";
-import { restoreFocus } from "../components/focus";
+import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -95,8 +95,10 @@ export function QueueScreen() {
   const pendingFocusJobRef = useRef<number | "empty" | null>(null);
   const pendingFallbackJobRef = useRef<number | null>(null);
   const pendingRowFocusIdRef = useRef<number | null>(null);
+  const pendingContinueFocusRef = useRef(false);
   const pendingChipResetFocusRef = useRef(false);
   const prevListIdsRef = useRef<Set<number>>(new Set());
+  const prevActiveIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     void refreshJobs().catch(() => {});
@@ -309,10 +311,7 @@ export function QueueScreen() {
   useEffect(() => {
     if (filter === null && pendingChipResetFocusRef.current) {
       pendingChipResetFocusRef.current = false;
-      const activeEl = document.activeElement;
-      if (!activeEl || activeEl === document.body || !activeEl.isConnected) {
-        restoreFocus(null, "#heading-queue");
-      }
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [filter]);
 
@@ -393,22 +392,29 @@ export function QueueScreen() {
     [visibleItems, filter],
   );
 
-  // Move focus to the active card when a focused list row promotes to active (F18).
+  // Move focus between the list row and active card when a focused job promotes or returns (F18).
   useEffect(() => {
     const prevListIds = prevListIdsRef.current;
+    const prevActiveIds = prevActiveIdsRef.current;
     prevListIdsRef.current = new Set(listItems.map((item) => item.id));
-    if (
-      focusedJobId === null ||
-      document.activeElement !== document.body ||
-      !prevListIds.has(focusedJobId) ||
-      !activeItems.some((item) => item.id === focusedJobId)
-    ) {
+    prevActiveIdsRef.current = new Set(activeItems.map((item) => item.id));
+    if (focusedJobId === null || !isFocusLost() || pendingFocusJobRef.current !== null) {
       return;
     }
-    const card = document.querySelector<HTMLElement>(
-      `article.queue-active-card[data-job-id='${focusedJobId}']`,
-    );
-    restoreFocus(card, "#heading-queue");
+    if (prevListIds.has(focusedJobId) && activeItems.some((item) => item.id === focusedJobId)) {
+      const card = document.querySelector<HTMLElement>(
+        `article.queue-active-card[data-job-id='${focusedJobId}']`,
+      );
+      restoreFocusIfLost(card, "#heading-queue");
+    } else if (
+      prevActiveIds.has(focusedJobId) &&
+      listItems.some((item) => item.id === focusedJobId)
+    ) {
+      const row = document.querySelector<HTMLElement>(
+        `article.queue-row[data-job-id='${focusedJobId}']`,
+      );
+      restoreFocusIfLost(row, "#heading-queue");
+    }
   }, [focusedJobId, listItems, activeItems]);
 
   const activeRovingId = useMemo(() => {
@@ -430,7 +436,7 @@ export function QueueScreen() {
     initialRect: { width: 800, height: 480 },
   });
 
-  // Restore focus after a cancel moves focus or when the empty state is not shown (F5).
+  // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
   useEffect(() => {
     const target = pendingFocusJobRef.current;
     if (target === null) {
@@ -439,36 +445,39 @@ export function QueueScreen() {
     const fallbackId = pendingFallbackJobRef.current;
     pendingFocusJobRef.current = null;
     pendingFallbackJobRef.current = null;
+    if (!isFocusLost()) {
+      return;
+    }
     if (target === "empty") {
       if (emptyActionRef.current) {
-        emptyActionRef.current.focus();
+        restoreFocusIfLost(emptyActionRef.current, "#heading-queue");
         return;
       }
       if (fallbackId !== null) {
         const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
         if (selfEl) {
           setFocusedJobId(fallbackId);
-          selfEl.focus();
+          restoreFocusIfLost(selfEl, "#heading-queue");
           return;
         }
       }
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
       return;
     }
     const el = document.querySelector<HTMLElement>(`[data-job-id='${target}']`);
     if (el) {
       setFocusedJobId(target);
-      el.focus();
+      restoreFocusIfLost(el, "#heading-queue");
     } else if (fallbackId !== null) {
       const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
       if (selfEl) {
         setFocusedJobId(fallbackId);
-        selfEl.focus();
+        restoreFocusIfLost(selfEl, "#heading-queue");
       } else {
-        document.getElementById("heading-queue")?.focus();
+        restoreFocusIfLost(null, "#heading-queue");
       }
     } else {
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [jobs, visibleItems]);
 
@@ -600,16 +609,25 @@ export function QueueScreen() {
       }
       setJobBusy(jobId, true);
       setBannerError(null);
+      const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
+      const nextItem =
+        currentIdx >= 0
+          ? visibleItems[currentIdx + 1] ?? visibleItems[currentIdx - 1] ?? null
+          : null;
+      pendingFocusJobRef.current = nextItem ? nextItem.id : "empty";
+      pendingFallbackJobRef.current = jobId;
       try {
         await retryJob(jobId);
         await refreshJobs();
       } catch (caught: unknown) {
+        pendingFocusJobRef.current = null;
+        pendingFallbackJobRef.current = null;
         setBannerError(toCommandError(caught, "Could not retry this job."));
       } finally {
         setJobBusy(jobId, false);
       }
     },
-    [retryJob, refreshJobs, setJobBusy],
+    [visibleItems, retryJob, refreshJobs, setJobBusy],
   );
 
   const handleContinue = useCallback(async () => {
@@ -622,10 +640,12 @@ export function QueueScreen() {
     try {
       const ack = await resumeBatch();
       continueAttemptIdRef.current = ack.attemptId;
+      pendingContinueFocusRef.current = true;
       setContinueStarted(true);
       await refresh();
     } catch (caught: unknown) {
       continueAttemptIdRef.current = null;
+      pendingContinueFocusRef.current = false;
       setContinueStarted(false);
       setBannerError(toCommandError(caught, "Could not continue the batch."));
     } finally {
@@ -682,6 +702,13 @@ export function QueueScreen() {
 
   const hasCancellable = counts.active + counts.waiting > 0;
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
+
+  useEffect(() => {
+    if (!canContinue && pendingContinueFocusRef.current) {
+      pendingContinueFocusRef.current = false;
+      restoreFocusIfLost(null, "#heading-queue");
+    }
+  }, [canContinue]);
   const visibleChips =
     items.length === 0
       ? []

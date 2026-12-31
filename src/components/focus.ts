@@ -24,6 +24,38 @@ function findFallbackFocusTarget(fallbackSelector?: string): HTMLElement | null 
 }
 
 /**
+ * Return true when keyboard focus is on nothing (no active element, page body,
+ * or a detached element) and no modal dialog is open.
+ */
+export function isFocusLost(): boolean {
+  if (document.querySelector("dialog[open]") !== null) {
+    return false;
+  }
+  const active = document.activeElement;
+  return (
+    !active ||
+    active === document.body ||
+    active === document.documentElement ||
+    !active.isConnected
+  );
+}
+
+/**
+ * Focus `target` (or fallback) only when keyboard focus is currently lost and
+ * no modal dialog is open. Use after async commands or stream events so focus
+ * is never stolen from another control or an open dialog.
+ */
+export function restoreFocusIfLost(
+  target: HTMLElement | null | undefined,
+  fallbackSelector?: string,
+): HTMLElement | null {
+  if (!isFocusLost()) {
+    return null;
+  }
+  return restoreFocus(target, fallbackSelector);
+}
+
+/**
  * Focus `target` when it is connected and enabled. When `target` is missing,
  * detached, disabled, or refuses focus, move focus to the fallback element so
  * keyboard focus never falls to `document.body`.

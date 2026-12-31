@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
-import pkg from "../../package.json";
+import { version } from "../../package.json";
 import type {
   CommandError,
   CudaView,
@@ -528,7 +528,7 @@ export function SettingsForm({
               <span className="setting-label field-label">Melomae</span>
               <div className="setting-control">
                 <span className="muted-text mono tabular setting-meta">
-                  {pkg.version}
+                  {version}
                 </span>
                 <button
                   type="button"

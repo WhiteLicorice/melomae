@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { AppStateProvider, useApp } from "./bridge/AppStateProvider";
 import {
@@ -65,6 +65,18 @@ function AppContent() {
     (appState === null && error === null) ||
     (appState !== null && !setupLoaded && setupError === null);
   const [loadingTimerElapsed, setLoadingTimerElapsed] = useState(false);
+  const inFirstRun = appState !== null && setupLoaded && !isSetupComplete(setup);
+  const setupFinished = appState !== null && setupLoaded && isSetupComplete(setup);
+  const wasInFirstRunRef = useRef(false);
+
+  useEffect(() => {
+    if (inFirstRun) {
+      wasInFirstRunRef.current = true;
+    } else if (setupFinished && wasInFirstRunRef.current) {
+      wasInFirstRunRef.current = false;
+      document.getElementById(`heading-${route}`)?.focus();
+    }
+  }, [inFirstRun, setupFinished, route]);
 
   useEffect(() => {
     if (!isInitialLoading) {
