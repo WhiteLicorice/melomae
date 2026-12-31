@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use melomae_core::cuda_download::{
     agreements as cuda_agreements, consent_from_store, default_plan, ensure_cuda_libraries,
-    record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe, DownloadProgress,
-    EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
+    free_space, record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe,
+    DownloadProgress, EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
 };
 use melomae_core::store::Store;
 
@@ -18,7 +18,8 @@ use super::types::{
     EventStage, RunKind, UseCpuReasonView,
 };
 use super::{
-    display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, EventSink,
+    display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, ClaimKind,
+    EventSink,
     RunningCuda,
 };
 
@@ -85,6 +86,15 @@ impl BridgeService {
     pub fn get_cuda_state(&self) -> Result<CudaView, CommandError> {
         let consent = self.store_retry(consent_from_store)?;
         let lib_dir = self.installed_cuda_lib_dir();
+        let installed = lib_dir.is_some();
+        let download_bytes = if installed {
+            0
+        } else {
+            default_plan()
+                .archives
+                .iter()
+                .fold(0u64, |total, archive| total.saturating_add(archive.size))
+        };
         Ok(CudaView {
             consent: match consent {
                 CudaConsent::NotAsked => ConsentView::NotAsked,
@@ -99,8 +109,10 @@ impl BridgeService {
                     url: agreement.url.to_string(),
                 })
                 .collect(),
-            installed: lib_dir.is_some(),
+            installed,
             lib_dir: lib_dir.as_deref().map(display_path),
+            download_bytes: Some(download_bytes),
+            free_disk_bytes: free_space(&self.cache_dir),
         })
     }
 
@@ -123,13 +135,16 @@ impl BridgeService {
     }
 
     fn clear_cuda_slot(&self, attempt_id: i64) {
-        let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|run| run.attempt_id == attempt_id)
         {
-            *slot = None;
+            let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| run.attempt_id == attempt_id)
+            {
+                *slot = None;
+            }
         }
+        self.release_run(attempt_id);
     }
 
     /// Start the CUDA download. No download starts before the stored
@@ -172,6 +187,7 @@ impl BridgeService {
                 ));
             }
             let attempt_id = self.mint_attempt();
+            self.claim_run(attempt_id, ClaimKind::Cuda)?;
             let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
             hub.add_sink(sink);
             let cancel = Arc::new(AtomicBool::new(false));

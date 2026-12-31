@@ -1,0 +1,1101 @@
+//! First-run setup state, speed benchmark, and fixed links (ticket 25, lane BM).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use melomae_core::inference::chunk_budget::{
+    choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
+};
+use melomae_core::inference::{
+    chunk_settings, BackendOpener, Device, OnnxOpener, RestoreBackend, RestoreOutcome,
+    RestoreSettings, SAMPLE_RATE,
+};
+
+use super::types::{
+    BenchmarkStage, BenchmarkView, CommandError, ErrorCode, LinkId, ModelState, SetupStep,
+    SetupView,
+};
+use super::panic_detail;
+use super::ClaimKind;
+
+const SETTING_SETUP_STEPS: &str = "setup_completed_steps";
+const SETTING_SETUP_BENCHMARK: &str = "setup_benchmark";
+const BENCHMARK_SECONDS: f64 = 2.0;
+const TRACK_SECONDS: usize = 240;
+const BENCHMARK_CHANNELS: usize = 2;
+
+/// A backend opener for the speed benchmark.
+pub trait LinkOpener: Send + Sync {
+    /// Open a URL in the default browser.
+    fn open_url(&self, url: &str) -> Result<(), String>;
+    /// Open a file or folder with the default handler.
+    fn open_path(&self, path: &Path) -> Result<(), String>;
+}
+
+/// The fixed user message when the GPU benchmark try failed.
+pub const GPU_FAILED_MESSAGE: &str =
+    "The GPU speed test failed. Melomae will use the CPU on this computer.";
+
+/// The Apollo source repository URL.
+pub const APOLLO_SOURCE_URL: &str = "https://github.com/JusperLee/Apollo";
+/// The Apollo model page URL.
+pub const APOLLO_MODEL_URL: &str = "https://huggingface.co/JusperLee/Apollo";
+/// The CC BY-SA 4.0 license text URL.
+pub const CC_BY_SA_4_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0/legalcode";
+/// The Melomae source repository URL.
+pub const MELOMAE_SOURCE_URL: &str = "https://github.com/WhiteLicorice/melomae";
+/// The GNU GPL version 3 license text URL.
+pub const GPL3_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
+
+/// Expected minutes for a 4-minute track from one measured chunk time.
+///
+/// The measured time covers one 2 s input. The estimate scales it to a full
+/// padded chunk of `chunk + 2 * pad` seconds for every chunk of the 4-minute
+/// chunk schedule, then converts seconds to minutes and rounds to one decimal.
+pub fn estimate_four_minute_minutes(
+    measured_seconds: f64,
+    chunk_seconds: f64,
+    overlap_seconds: f64,
+    pad_seconds: f64,
+) -> f64 {
+    let settings = RestoreSettings {
+        chunk_seconds: Some(chunk_seconds),
+        overlap_seconds,
+        chunk_pad_seconds: pad_seconds,
+    };
+    let Ok(Some(sizes)) = settings.chunk_sizes() else {
+        return 0.0;
+    };
+    let track_frames = TRACK_SECONDS * SAMPLE_RATE as usize;
+    let chunks = window_count(track_frames, sizes.chunk, sizes.overlap);
+    let padded_seconds = (sizes.chunk + 2 * sizes.pad) as f64 / f64::from(SAMPLE_RATE);
+    let processed_seconds = chunks as f64 * padded_seconds;
+    let total_seconds = measured_seconds * processed_seconds / BENCHMARK_SECONDS;
+    let minutes = total_seconds / 60.0;
+    (minutes * 10.0).round() / 10.0
+}
+
+/// The number of chunk windows over `total` samples. Each next window
+/// starts one hop after the past one. The count stops when a window
+/// reaches the end.
+fn window_count(total: usize, chunk: usize, overlap: usize) -> usize {
+    let hop = chunk.saturating_sub(overlap).max(1);
+    let mut count = 1usize;
+    let mut start = 0usize;
+    while start + chunk < total {
+        start += hop;
+        count += 1;
+    }
+    count
+}
+
+fn step_word(step: SetupStep) -> &'static str {
+    match step {
+        SetupStep::Caveat => "caveat",
+        SetupStep::OutputFolder => "outputFolder",
+        SetupStep::Benchmark => "benchmark",
+    }
+}
+
+fn parse_step(word: &str) -> Option<SetupStep> {
+    match word {
+        "caveat" => Some(SetupStep::Caveat),
+        "outputFolder" => Some(SetupStep::OutputFolder),
+        "benchmark" => Some(SetupStep::Benchmark),
+        _ => None,
+    }
+}
+
+fn benchmark_signal() -> Vec<Vec<f32>> {
+    let frames = (BENCHMARK_SECONDS * f64::from(SAMPLE_RATE)) as usize;
+    let rate = f64::from(SAMPLE_RATE);
+    (0..BENCHMARK_CHANNELS)
+        .map(|channel| {
+            let tone = 220.0 + 110.0 * channel as f64;
+            (0..frames)
+                .map(|index| {
+                    let t = index as f64 / rate;
+                    (0.25 * (2.0 * std::f64::consts::PI * tone * t).sin()) as f32
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn cancel_error() -> CommandError {
+    CommandError::new(ErrorCode::Cancelled, "the setup benchmark was cancelled")
+}
+
+fn minutes_from_settings(measured_seconds: f64, settings: &RestoreSettings) -> f64 {
+    let chunk_seconds = settings.chunk_seconds.unwrap_or(TRACK_SECONDS as f64);
+    estimate_four_minute_minutes(
+        measured_seconds,
+        chunk_seconds,
+        settings.overlap_seconds,
+        settings.chunk_pad_seconds,
+    )
+}
+
+fn time_restore(
+    backend: &dyn RestoreBackend,
+    channels: &[Vec<f32>],
+    settings: &RestoreSettings,
+    cancel: &AtomicBool,
+) -> Result<f64, CommandError> {
+    let started = Instant::now();
+    let outcome = backend
+        .restore(channels, settings, &mut |_| {}, cancel)
+        .map_err(|error| CommandError::new(ErrorCode::BenchmarkFailed, error.to_string()))?;
+    let elapsed = started.elapsed().as_secs_f64();
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancel_error());
+    }
+    match outcome {
+        RestoreOutcome::Complete(_) => Ok(elapsed),
+        RestoreOutcome::Cancelled => Err(cancel_error()),
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn now_iso8601() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        of_day / 3_600,
+        (of_day % 3_600) / 60,
+        of_day % 60
+    )
+}
+
+/// The running benchmark slot: its cancel flag.
+pub struct RunningBenchmark {
+    pub(crate) cancel: Arc<AtomicBool>,
+}
+
+impl super::BridgeService {
+    /// Whether a benchmark currently holds the model.
+    pub(crate) fn benchmark_running(&self) -> bool {
+        self.benchmark_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// Read the stored setup state.
+    pub fn get_setup(&self) -> Result<SetupView, CommandError> {
+        let (steps_raw, benchmark_raw) = self.store_retry(|store| {
+            Ok((
+                store.setting(SETTING_SETUP_STEPS)?,
+                store.setting(SETTING_SETUP_BENCHMARK)?,
+            ))
+        })?;
+        let mut completed: Vec<SetupStep> = steps_raw
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(parse_step)
+            .collect();
+        completed.sort();
+        completed.dedup();
+        let benchmark =
+            benchmark_raw.and_then(|text| serde_json::from_str::<BenchmarkView>(&text).ok());
+        Ok(SetupView {
+            completed_steps: completed,
+            benchmark,
+        })
+    }
+
+    /// Store one completed setup step.
+    pub fn complete_setup_step(&self, step: SetupStep) -> Result<SetupView, CommandError> {
+        let mut view = self.get_setup()?;
+        if !view.completed_steps.contains(&step) {
+            view.completed_steps.push(step);
+            view.completed_steps.sort();
+            view.completed_steps.dedup();
+            let text = view
+                .completed_steps
+                .iter()
+                .map(|item| step_word(*item))
+                .collect::<Vec<_>>()
+                .join(",");
+            self.store_retry(|store| store.set_setting(SETTING_SETUP_STEPS, &text))?;
+        }
+        self.get_setup()
+    }
+
+    fn check_benchmark_prerequisites(&self) -> Result<(), CommandError> {
+        let model = self.model_state();
+        match model.state {
+            ModelState::Ready => {}
+            ModelState::Missing => {
+                return Err(CommandError::new(
+                    ErrorCode::ModelMissing,
+                    format!(
+                        "model file does not exist: {}",
+                        self.resolve_model_path().display()
+                    ),
+                ))
+            }
+            ModelState::WrongHash => {
+                return Err(CommandError::new(
+                    ErrorCode::BenchmarkFailed,
+                    format!(
+                        "model hash does not match the pin: expected {}, got {}",
+                        model.expected_sha256,
+                        model.actual_sha256.as_deref().unwrap_or("unreadable")
+                    ),
+                ))
+            }
+        }
+        let runtime = self.batch_runtime_path();
+        if !runtime.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::RuntimeMissing,
+                format!("runtime library does not exist: {}", runtime.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Run the speed benchmark and send each stage to the callback.
+    pub fn run_benchmark(
+        &self,
+        on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
+    ) -> Result<BenchmarkView, CommandError> {
+        self.check_benchmark_prerequisites()?;
+        let opener = Arc::new(OnnxOpener {
+            runtime: self.batch_runtime_path(),
+            model: self.resolve_model_path(),
+        });
+        self.run_benchmark_with_opener(on_stage, opener)
+    }
+
+    /// Run the benchmark with a caller opener. Tests pass fakes here.
+    pub fn run_benchmark_with_opener(
+        &self,
+        on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
+        opener: Arc<dyn BackendOpener + Send + Sync>,
+    ) -> Result<BenchmarkView, CommandError> {
+        let claim_id = self.mint_attempt();
+        self.claim_run(claim_id, ClaimKind::Benchmark)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = self
+                .benchmark_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if slot.is_some() {
+                drop(slot);
+                self.release_run(claim_id);
+                return Err(CommandError::new(
+                    ErrorCode::BenchmarkRunning,
+                    "a setup benchmark is running",
+                ));
+            }
+            *slot = Some(RunningBenchmark {
+                cancel: cancel.clone(),
+            });
+        }
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
+        })) {
+            Ok(value) => value,
+            Err(payload) => Err(CommandError::new(
+                ErrorCode::BenchmarkFailed,
+                panic_detail(payload),
+            )),
+        };
+        *self
+            .benchmark_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.release_run(claim_id);
+        result
+    }
+
+    fn execute_benchmark(
+        &self,
+        opener: &(dyn BackendOpener + Send + Sync),
+        on_stage: &Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
+        cancel: &AtomicBool,
+    ) -> Result<BenchmarkView, CommandError> {
+        on_stage(BenchmarkStage::Opening);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancel_error());
+        }
+        let shape = FileShape {
+            frames: (TRACK_SECONDS * SAMPLE_RATE as usize) as u64,
+            channels: BENCHMARK_CHANNELS as u64,
+        };
+        let signal = benchmark_signal();
+
+        on_stage(BenchmarkStage::Cpu);
+        let (cpu_settings, _cpu_line) =
+            chunk_settings(None, shape, Device::Cpu, || choose_chunk_for_machine(shape)).map_err(
+                |error| {
+                    CommandError::new(
+                        ErrorCode::BenchmarkFailed,
+                        format!("cpu chunk settings failed: {error}"),
+                    )
+                },
+            )?;
+        let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
+            CommandError::new(
+                ErrorCode::BenchmarkFailed,
+                format!("cpu session open failed: {error}"),
+            )
+        })?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancel_error());
+        }
+        let cpu_seconds = time_restore(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
+        let cpu_minutes = minutes_from_settings(cpu_seconds, &cpu_settings);
+
+        let mut gpu_minutes = None;
+        let mut gpu_failed = None;
+        if self.gpu_available() {
+            on_stage(BenchmarkStage::Gpu);
+            if cancel.load(Ordering::Relaxed) {
+                return Err(cancel_error());
+            }
+            let gpu_try = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<f64, CommandError> {
+                let (gpu_settings, _gpu_line) = chunk_settings(None, shape, Device::Gpu, || {
+                    choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+                })
+                .map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::BenchmarkFailed,
+                        format!("gpu chunk settings failed: {error}"),
+                    )
+                })?;
+                let gpu_backend = opener.open(Device::Gpu).map_err(|error| {
+                    CommandError::new(
+                        ErrorCode::BenchmarkFailed,
+                        format!("gpu session open failed: {error}"),
+                    )
+                })?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancel_error());
+                }
+                let seconds = time_restore(gpu_backend.as_ref(), &signal, &gpu_settings, cancel)?;
+                Ok(minutes_from_settings(seconds, &gpu_settings))
+                },
+            )) {
+                Ok(result) => result,
+                Err(_) => Err(CommandError::new(
+                    ErrorCode::BenchmarkFailed,
+                    "gpu benchmark panicked",
+                )),
+            };
+            match gpu_try {
+                Ok(minutes) => gpu_minutes = Some(minutes),
+                Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
+                Err(_) => gpu_failed = Some(GPU_FAILED_MESSAGE.to_string()),
+            }
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancel_error());
+        }
+        let view = BenchmarkView {
+            cpu_minutes,
+            gpu_minutes,
+            gpu_failed,
+            measured_at: now_iso8601(),
+        };
+        let text = serde_json::to_string(&view).map_err(|error| {
+            CommandError::new(
+                ErrorCode::Internal,
+                format!("cannot encode benchmark result: {error}"),
+            )
+        })?;
+        self.store_retry(|store| store.set_setting(SETTING_SETUP_BENCHMARK, &text))?;
+        Ok(view)
+    }
+
+    /// Install the link opener the production app uses.
+    pub fn set_link_opener(&self, opener: Arc<dyn LinkOpener + Send + Sync>) {
+        *self.link_opener.lock().unwrap_or_else(|p| p.into_inner()) = Some(opener);
+    }
+
+    /// Override the notice file root in tests.
+    #[cfg(test)]
+    pub fn set_notice_root_for_test(&self, root: std::path::PathBuf) {
+        *self
+            .notice_root_for_test
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(root);
+    }
+
+    /// Cancel the running benchmark.
+    pub fn cancel_benchmark(&self) -> Result<(), CommandError> {
+        let slot = self
+            .benchmark_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(running) = slot.as_ref() {
+            running.cancel.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn link_opener(&self) -> Result<Arc<dyn LinkOpener + Send + Sync>, CommandError> {
+        self.link_opener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                CommandError::new(ErrorCode::LinkUnavailable, "no link opener is installed")
+            })
+    }
+
+    fn notice_path(&self, relative: &str) -> PathBuf {
+        #[cfg(test)]
+        if let Some(root) = self
+            .notice_root_for_test
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return root.join(relative);
+        }
+        #[cfg(debug_assertions)]
+        {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(relative)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let bundled = self.exe_dir.join("resources").join(relative);
+            if bundled.is_file() {
+                bundled
+            } else {
+                self.exe_dir.join(relative)
+            }
+        }
+    }
+
+    /// Open one fixed link or notice file.
+    pub fn open_link(&self, link: LinkId) -> Result<(), CommandError> {
+        let opener = self.link_opener()?;
+        let url = match link {
+            LinkId::ApolloSource => Some(APOLLO_SOURCE_URL),
+            LinkId::ApolloModel => Some(APOLLO_MODEL_URL),
+            LinkId::CcBySa4 => Some(CC_BY_SA_4_URL),
+            LinkId::MelomaeSource => Some(MELOMAE_SOURCE_URL),
+            LinkId::Gpl3 => Some(GPL3_URL),
+            LinkId::ThirdPartyNotices | LinkId::ModelNotice | LinkId::LicenseExceptions => None,
+        };
+        if let Some(url) = url {
+            return opener
+                .open_url(url)
+                .map_err(|error| CommandError::new(ErrorCode::LinkUnavailable, error));
+        }
+        let relative = match link {
+            LinkId::ThirdPartyNotices => "THIRD_PARTY_NOTICES.md",
+            LinkId::ModelNotice => "models/NOTICE.md",
+            LinkId::LicenseExceptions => "LICENSE-EXCEPTION",
+            _ => unreachable!("url links returned above"),
+        };
+        let path = self.notice_path(relative);
+        if !path.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::LinkUnavailable,
+                format!("notice file does not exist: {}", path.display()),
+            ));
+        }
+        opener
+            .open_path(&path)
+            .map_err(|error| CommandError::new(ErrorCode::LinkUnavailable, error))
+    }
+
+    /// Open one NVIDIA agreement link.
+    pub fn open_cuda_agreement(&self, index: usize) -> Result<(), CommandError> {
+        let opener = self.link_opener()?;
+        let agreement = melomae_core::cuda_download::agreements()
+            .get(index)
+            .ok_or_else(|| {
+                CommandError::new(
+                    ErrorCode::LinkUnavailable,
+                    format!("no NVIDIA agreement at index {index}"),
+                )
+            })?;
+        opener
+            .open_url(agreement.url)
+            .map_err(|error| CommandError::new(ErrorCode::LinkUnavailable, error))
+    }
+
+    /// Open the licenses folder of the installed CUDA library set.
+    pub fn open_cuda_licenses(&self) -> Result<(), CommandError> {
+        let opener = self.link_opener()?;
+        let lib_dir = self.installed_cuda_lib_dir().ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::LinkUnavailable,
+                "no installed CUDA library set exists",
+            )
+        })?;
+        let licenses = lib_dir.join("licenses");
+        if !licenses.is_dir() {
+            return Err(CommandError::new(
+                ErrorCode::LinkUnavailable,
+                format!("licenses folder does not exist: {}", licenses.display()),
+            ));
+        }
+        opener
+            .open_path(&licenses)
+            .map_err(|error| CommandError::new(ErrorCode::LinkUnavailable, error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::types::*;
+    use crate::bridge::{BridgeService, CollectSink, EXPECTED_MODEL_SHA256};
+    use melomae_core::inference::{
+        BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
+        RestoreSettings,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct TempDir {
+        root: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "melomae-bm-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).expect("create temp root");
+            Self { root }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn service_in(work: &TempDir) -> Arc<BridgeService> {
+        Arc::new(
+            BridgeService::new(
+                work.root.join("melomae.db"),
+                work.root.join("exe"),
+                work.root.join("cache"),
+            )
+            .expect("service opens"),
+        )
+    }
+
+    fn seed_gpu(service: &BridgeService, available: bool) {
+        *service.gpu_cache.lock().expect("gpu cache") =
+            Some(crate::bridge::GpuCacheEntry {
+                model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
+                runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
+                available,
+            });
+    }
+
+    #[derive(Clone)]
+    struct FakeBackend {
+        calls: Arc<AtomicUsize>,
+        chunks: usize,
+        delay: Duration,
+        fail: bool,
+        panic: bool,
+    }
+
+    impl RestoreBackend for FakeBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            for chunk in 0..self.chunks {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(RestoreOutcome::Cancelled);
+                }
+                progress(RestoreProgress {
+                    chunk,
+                    chunks: self.chunks,
+                    channel: 0,
+                });
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                if self.fail {
+                    return Err(InferenceError::Run("fake run failure".to_string()));
+                }
+                if self.panic {
+                    panic!("fake benchmark backend panic");
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(RestoreOutcome::Cancelled);
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct FakeOpener {
+        devices: Arc<Mutex<Vec<Device>>>,
+        backend: FakeBackend,
+        fail_cpu: bool,
+        fail_gpu: bool,
+        panic_gpu_open: bool,
+        vram: Option<u64>,
+    }
+
+    impl FakeOpener {
+        fn new(chunks: usize, delay: Duration) -> Self {
+            Self {
+                devices: Arc::new(Mutex::new(Vec::new())),
+                backend: FakeBackend {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    chunks,
+                    delay,
+                    fail: false,
+                    panic: false,
+                },
+                fail_cpu: false,
+                fail_gpu: false,
+                panic_gpu_open: false,
+                vram: Some(6 * 1024 * 1024 * 1024),
+            }
+        }
+    }
+
+    impl BackendOpener for FakeOpener {
+        fn gpu_available(&self) -> bool {
+            true
+        }
+
+        fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            self.devices.lock().expect("devices lock").push(device);
+            match device {
+                Device::Cpu if self.fail_cpu => Err(InferenceError::ProviderStart(
+                    "fake cpu open failure".to_string(),
+                )),
+                Device::Gpu if self.fail_gpu => Err(InferenceError::ProviderStart(
+                    "fake gpu open failure".to_string(),
+                )),
+                Device::Gpu if self.panic_gpu_open => panic!("fake gpu open panic"),
+                _ => Ok(Box::new(self.backend.clone())),
+            }
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            self.vram
+        }
+    }
+
+    type StageSink = Arc<dyn Fn(BenchmarkStage) + Send + Sync>;
+    type StageRecorder = (Arc<Mutex<Vec<BenchmarkStage>>>, StageSink);
+
+    fn stage_sink() -> StageRecorder {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        let sink = Arc::new(move |stage: BenchmarkStage| {
+            seen_in.lock().expect("stages lock").push(stage);
+        });
+        (seen, sink)
+    }
+
+    #[test]
+    fn setup_state_starts_empty_and_stores_steps_in_order_across_restart() {
+        let work = TempDir::new("state");
+        let service = service_in(&work);
+        let first = service.get_setup().expect("setup reads");
+        assert!(first.completed_steps.is_empty());
+        assert!(first.benchmark.is_none());
+
+        service
+            .complete_setup_step(SetupStep::Benchmark)
+            .expect("benchmark step stores");
+        let after = service
+            .complete_setup_step(SetupStep::Caveat)
+            .expect("caveat step stores");
+        assert_eq!(
+            after.completed_steps,
+            vec![SetupStep::Caveat, SetupStep::Benchmark]
+        );
+        let again = service
+            .complete_setup_step(SetupStep::Caveat)
+            .expect("repeat step is idempotent");
+        assert_eq!(again.completed_steps, after.completed_steps);
+
+        let reopened = service_in(&work);
+        let persisted = reopened.get_setup().expect("setup reads after restart");
+        assert_eq!(persisted.completed_steps, after.completed_steps);
+    }
+
+    #[test]
+    fn estimate_four_minute_minutes_uses_the_chunk_schedule() {
+        assert_eq!(estimate_four_minute_minutes(2.0, 4.0, 1.0, 1.0), 8.0);
+        assert_eq!(estimate_four_minute_minutes(2.0, 17.0, 1.0, 1.0), 4.8);
+        assert_ne!(estimate_four_minute_minutes(2.0, 4.0, 1.0, 1.0), 4.0);
+    }
+
+    #[test]
+    fn benchmark_runs_cpu_and_sends_stages_without_gpu() {
+        let work = TempDir::new("bench-cpu");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        let opener = Arc::new(FakeOpener::new(2, Duration::from_millis(50)));
+        let (stages, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect("cpu benchmark succeeds");
+        assert!(view.cpu_minutes > 0.0, "cpu minutes: {}", view.cpu_minutes);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(view.gpu_failed, None);
+        assert_eq!(view.measured_at.len(), 20, "ISO 8601: {}", view.measured_at);
+        assert!(view.measured_at.ends_with('Z'));
+        assert_eq!(*opener.devices.lock().expect("devices"), vec![Device::Cpu]);
+        assert_eq!(
+            *stages.lock().expect("stages"),
+            vec![BenchmarkStage::Opening, BenchmarkStage::Cpu]
+        );
+        let stored = service.get_setup().expect("setup reads").benchmark;
+        assert_eq!(stored, Some(view));
+    }
+
+    #[test]
+    fn gpu_runs_when_available_and_a_gpu_failure_gives_cpu_result_and_gpu_failed() {
+        let work = TempDir::new("bench-gpu");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));
+        let (stages, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect("gpu benchmark succeeds");
+        assert!(view.cpu_minutes > 0.0);
+        assert!(view.gpu_minutes.is_some());
+        assert_eq!(view.gpu_failed, None);
+        assert_eq!(
+            *opener.devices.lock().expect("devices"),
+            vec![Device::Cpu, Device::Gpu]
+        );
+        assert_eq!(
+            *stages.lock().expect("stages"),
+            vec![
+                BenchmarkStage::Opening,
+                BenchmarkStage::Cpu,
+                BenchmarkStage::Gpu
+            ]
+        );
+
+        let mut failing = FakeOpener::new(1, Duration::from_millis(50));
+        failing.fail_gpu = true;
+        let failing = Arc::new(failing);
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, failing)
+            .expect("gpu failure keeps the cpu result");
+        assert!(view.cpu_minutes > 0.0);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
+    }
+
+    #[test]
+    fn a_gpu_panic_keeps_the_cpu_result_and_gives_gpu_failed() {
+        let work = TempDir::new("bench-gpu-panic");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let mut opener = FakeOpener::new(1, Duration::from_millis(50));
+        opener.panic_gpu_open = true;
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, Arc::new(opener))
+            .expect("a gpu panic keeps the cpu result");
+        assert!(view.cpu_minutes > 0.0);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
+        assert!(!service.benchmark_running(), "slot must clear after the panic");
+    }
+
+    #[test]
+    fn benchmark_and_batch_refuse_each_other() {
+        let work = TempDir::new("bench-batch");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        service
+            .claim_run(41, ClaimKind::Batch)
+            .expect("batch claim");
+        let opener = Arc::new(FakeOpener::new(1, Duration::ZERO));
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect_err("benchmark must refuse beside a batch");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        service.release_run(41);
+
+        service
+            .claim_run(42, ClaimKind::Benchmark)
+            .expect("benchmark claim");
+        let input_dir = work.root.join("in");
+        fs::create_dir_all(&input_dir).expect("input dir");
+        let input_file = input_dir.join("a.flac");
+        fs::write(&input_file, b"fake").expect("input file");
+        let output_dir = work.root.join("out");
+        fs::create_dir_all(&output_dir).expect("output dir");
+        let patch =
+            serde_json::json!({ "output_folder": output_dir.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+        let item = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_file.to_string_lossy().into_owned(),
+            restore_enabled: true,
+        };
+        let error = service
+            .start_batch_with_opener(vec![item], opener, Arc::new(CollectSink::default()))
+            .expect_err("batch must refuse beside a benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
+        service.release_run(42);
+    }
+
+    #[test]
+    fn cancel_stops_at_the_next_chunk_and_clears_the_slot() {
+        let work = TempDir::new("bench-cancel");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        let opener = Arc::new(FakeOpener::new(5, Duration::from_millis(80)));
+        let calls = opener.backend.calls.clone();
+        let worker_service = service.clone();
+        let (_, sink) = stage_sink();
+        let handle =
+            std::thread::spawn(move || worker_service.run_benchmark_with_opener(sink, opener));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        service.cancel_benchmark().expect("cancel sets the flag");
+        let result = handle.join().expect("benchmark thread");
+        let error = result.expect_err("cancel must stop the benchmark");
+        assert_eq!(error.code, ErrorCode::Cancelled);
+        assert!(
+            calls.load(Ordering::SeqCst) < 5,
+            "cancel must stop before the last chunk"
+        );
+        assert!(!service.benchmark_running(), "slot must clear after cancel");
+    }
+
+    #[test]
+    fn cpu_failure_gives_benchmark_failed() {
+        let work = TempDir::new("bench-fail");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+        let mut opener = FakeOpener::new(1, Duration::ZERO);
+        opener.fail_cpu = true;
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, Arc::new(opener))
+            .expect_err("cpu open failure must fail the benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert!(!service.benchmark_running());
+    }
+
+    #[test]
+    fn benchmark_panic_and_backend_error_free_the_slot() {
+        let work = TempDir::new("bench-panic");
+        let service = service_in(&work);
+        seed_gpu(&service, false);
+
+        let mut panicking = FakeOpener::new(1, Duration::ZERO);
+        panicking.backend.panic = true;
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, Arc::new(panicking))
+            .expect_err("panic must end the benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert!(!service.benchmark_running(), "slot must clear after panic");
+
+        let mut failing = FakeOpener::new(1, Duration::ZERO);
+        failing.backend.fail = true;
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark_with_opener(sink, Arc::new(failing))
+            .expect_err("backend error must end the benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert!(!service.benchmark_running(), "slot must clear after error");
+    }
+
+    #[test]
+    fn missing_or_changed_model_and_missing_runtime_give_typed_errors() {
+        let work = TempDir::new("bench-files");
+        let service = service_in(&work);
+        let (_, sink) = stage_sink();
+        let error = service
+            .run_benchmark(sink.clone())
+            .expect_err("missing model must fail");
+        assert_eq!(error.code, ErrorCode::ModelMissing);
+
+        let exe = work.root.join("exe");
+        fs::create_dir_all(&exe).expect("exe dir");
+        let model = exe.join("apollo.onnx");
+        fs::write(&model, b"not the pinned model").expect("write bad model");
+        let error = service
+            .run_benchmark(sink.clone())
+            .expect_err("changed model must fail");
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
+        assert!(error.detail.contains("hash"), "detail: {}", error.detail);
+
+        let key = fs::metadata(&model)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())));
+        *service.model_cache.lock().expect("model cache") = Some((
+            key,
+            ModelView {
+                state: ModelState::Ready,
+                path: Some(model.to_string_lossy().into_owned()),
+                expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+                actual_sha256: Some(EXPECTED_MODEL_SHA256.to_string()),
+            },
+        ));
+        let error = service
+            .run_benchmark(sink)
+            .expect_err("missing runtime must fail");
+        assert_eq!(error.code, ErrorCode::RuntimeMissing);
+    }
+
+    struct FakeLinkOpener {
+        urls: Mutex<Vec<String>>,
+        paths: Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeLinkOpener {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                urls: Mutex::new(Vec::new()),
+                paths: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl LinkOpener for FakeLinkOpener {
+        fn open_url(&self, url: &str) -> Result<(), String> {
+            self.urls.lock().expect("urls").push(url.to_string());
+            Ok(())
+        }
+
+        fn open_path(&self, path: &Path) -> Result<(), String> {
+            self.paths.lock().expect("paths").push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn links_open_fixed_urls_and_notice_files_and_cuda_agreements() {
+        let work = TempDir::new("links");
+        let service = service_in(&work);
+        let error = service
+            .open_link(LinkId::ApolloSource)
+            .expect_err("no opener installed is link_unavailable");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+
+        let opener = FakeLinkOpener::new();
+        service.set_link_opener(opener.clone());
+        let cases = [
+            (LinkId::ApolloSource, APOLLO_SOURCE_URL),
+            (LinkId::ApolloModel, APOLLO_MODEL_URL),
+            (LinkId::CcBySa4, CC_BY_SA_4_URL),
+            (LinkId::MelomaeSource, MELOMAE_SOURCE_URL),
+            (LinkId::Gpl3, GPL3_URL),
+        ];
+        for (id, expected) in cases {
+            service.open_link(id).expect("url link opens");
+            assert_eq!(
+                opener.urls.lock().expect("urls").last().map(String::as_str),
+                Some(expected)
+            );
+        }
+
+        let notices = work.root.join("notices");
+        fs::create_dir_all(notices.join("models")).expect("notice dirs");
+        fs::write(notices.join("THIRD_PARTY_NOTICES.md"), b"notices").expect("write notices");
+        fs::write(notices.join("models").join("NOTICE.md"), b"model notice")
+            .expect("write model notice");
+        fs::write(notices.join("LICENSE-EXCEPTION"), b"exception").expect("write exception");
+        service.set_notice_root_for_test(notices.clone());
+        for (id, rel) in [
+            (LinkId::ThirdPartyNotices, "THIRD_PARTY_NOTICES.md"),
+            (LinkId::ModelNotice, "models/NOTICE.md"),
+            (LinkId::LicenseExceptions, "LICENSE-EXCEPTION"),
+        ] {
+            service.open_link(id).expect("notice file opens");
+            assert_eq!(
+                opener.paths.lock().expect("paths").last(),
+                Some(&notices.join(rel))
+            );
+        }
+        fs::remove_file(notices.join("LICENSE-EXCEPTION")).expect("remove exception");
+        let error = service
+            .open_link(LinkId::LicenseExceptions)
+            .expect_err("missing notice file is link_unavailable");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+
+        service
+            .open_cuda_agreement(0)
+            .expect("first agreement opens");
+        let expected = melomae_core::cuda_download::agreements()[0].url;
+        assert_eq!(
+            opener.urls.lock().expect("urls").last().map(String::as_str),
+            Some(expected)
+        );
+        let error = service
+            .open_cuda_agreement(999)
+            .expect_err("bad index is link_unavailable");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+
+        let error = service
+            .open_cuda_licenses()
+            .expect_err("no installed set is link_unavailable");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+        let tag = melomae_core::cuda_download::default_plan().tag;
+        let lib_dir = work.root.join("cache").join(tag).join("lib");
+        fs::create_dir_all(lib_dir.join("licenses")).expect("licenses dir");
+        fs::write(lib_dir.join(crate::bridge::runtime_library_name()), b"fake")
+            .expect("fake runtime");
+        service.open_cuda_licenses().expect("licenses folder opens");
+        assert_eq!(
+            opener.paths.lock().expect("paths").last(),
+            Some(&lib_dir.join("licenses"))
+        );
+    }
+}

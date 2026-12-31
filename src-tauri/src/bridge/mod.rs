@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod hub;
 pub mod scan;
 pub mod settings;
+pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
@@ -219,14 +220,18 @@ pub fn compute_model_state(model_path: &Path) -> ModelView {
 }
 
 fn worker_failed_error(panic: Box<dyn std::any::Any + Send>, kind: RunKind) -> CommandError {
-    let detail = if let Some(text) = panic.downcast_ref::<&str>() {
+    CommandError::new(worker_failure_code(kind), panic_detail(panic))
+}
+
+/// The raw panic text for the detail field of a failure.
+fn panic_detail(panic: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
         format!("worker thread panicked: {text}")
     } else if let Some(text) = panic.downcast_ref::<String>() {
         format!("worker thread panicked: {text}")
     } else {
         "worker thread panicked".to_string()
-    };
-    CommandError::new(worker_failure_code(kind), detail)
+    }
 }
 
 /// The failure code of one run kind. Its message names that kind.
@@ -375,6 +380,11 @@ pub struct BridgeService {
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<GpuCacheEntry>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
+    benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
+    link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
+    #[cfg(test)]
+    notice_root_for_test: Mutex<Option<PathBuf>>,
+    run_claim: Mutex<Option<(i64, ClaimKind)>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -383,6 +393,15 @@ type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
 
 fn default_reveal_opener() -> Arc<RevealOpener> {
     Arc::new(|_| Ok(()))
+}
+
+/// The kind of run that holds the single run claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimKind {
+    Batch,
+    Scan,
+    Cuda,
+    Benchmark,
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -436,6 +455,11 @@ impl BridgeService {
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
             reveal_opener: Mutex::new(default_reveal_opener()),
+            benchmark_slot: Mutex::new(None),
+            link_opener: Mutex::new(None),
+            #[cfg(test)]
+            notice_root_for_test: Mutex::new(None),
+            run_claim: Mutex::new(None),
         })
     }
 
@@ -452,6 +476,38 @@ impl BridgeService {
 
     fn mint_attempt(&self) -> i64 {
         self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Claim the single run slot for `attempt_id`. A batch, a retry,
+    /// a scan, a CUDA setup, and the setup benchmark exclude each
+    /// other. The check and the claim share one lock hold, so no gap
+    /// lets two starters pass together.
+    fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((holder, holder_kind)) = *held {
+            let code = match (kind, holder_kind) {
+                (ClaimKind::Batch, ClaimKind::Benchmark) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Benchmark, ClaimKind::Batch) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Benchmark, _) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Batch, _) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Scan, _) => ErrorCode::ScanAlreadyRunning,
+                (ClaimKind::Cuda, _) => ErrorCode::CudaAlreadyRunning,
+            };
+            return Err(CommandError::new(
+                code,
+                format!("run attempt {holder} is running"),
+            ));
+        }
+        *held = Some((attempt_id, kind));
+        Ok(())
+    }
+
+    /// Release the run claim of `attempt_id` when it still holds it.
+    fn release_run(&self, attempt_id: i64) {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if held.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+            *held = None;
+        }
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -1738,6 +1794,66 @@ mod tests {
         service.set_cuda_consent(false).expect("decline records");
         assert!(decline_sets_cancel(&store, &cancel));
         assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cuda_view_reports_remaining_download_bytes_and_free_disk_space() {
+        let work = TempWorkspace::new("cuda-sizes");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let total: u64 = plan
+            .archives
+            .iter()
+            .fold(0u64, |sum, archive| sum.saturating_add(archive.size));
+        assert_eq!(view.download_bytes, Some(total));
+        assert!(
+            view.free_disk_bytes.is_some_and(|bytes| bytes > 0),
+            "free disk bytes: {:?}",
+            view.free_disk_bytes
+        );
+        let lib_dir = work.root.join("cache").join(plan.tag).join("lib");
+        fs::create_dir_all(&lib_dir).expect("lib dir");
+        fs::write(lib_dir.join(runtime_library_name()), b"fake").expect("fake runtime");
+        let view = service.get_cuda_state().expect("cuda state installed");
+        assert!(view.installed);
+        assert_eq!(view.download_bytes, Some(0));
+    }
+
+    #[test]
+    fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
+        let work = TempWorkspace::new("run-claim");
+        let service = service_in(&work);
+        service.claim_run(10, ClaimKind::Batch).expect("batch claims");
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("benchmark beside a batch");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        let error = service
+            .claim_run(12, ClaimKind::Scan)
+            .expect_err("scan beside a batch");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        let error = service
+            .claim_run(13, ClaimKind::Cuda)
+            .expect_err("cuda beside a batch");
+        assert_eq!(error.code, ErrorCode::CudaAlreadyRunning);
+        service.release_run(999);
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("a foreign release keeps the claim");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        service.release_run(10);
+
+        service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect("benchmark claims after release");
+        let error = service
+            .claim_run(12, ClaimKind::Batch)
+            .expect_err("batch beside a benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
+        service.release_run(11);
+        service.claim_run(13, ClaimKind::Cuda).expect("cuda claims");
+        service.release_run(13);
     }
 
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {

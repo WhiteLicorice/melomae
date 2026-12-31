@@ -19,6 +19,7 @@ use super::types::{
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
+    ClaimKind,
     EventSink, RunningBatch,
 };
 
@@ -285,13 +286,16 @@ impl BridgeService {
     }
 
     fn clear_batch_slot(&self, attempt_id: i64) {
-        let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|run| run.attempt_id == attempt_id)
         {
-            *slot = None;
+            let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| run.attempt_id == attempt_id)
+            {
+                *slot = None;
+            }
         }
+        self.release_run(attempt_id);
     }
 
     fn start_batch_inner(
@@ -324,15 +328,19 @@ impl BridgeService {
             BatchKind::Start(self.prepare_batch_items(&items)?.0)
         };
         let attempt_id = self.mint_attempt();
+        self.claim_run(attempt_id, ClaimKind::Batch)?;
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
         {
             let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
+                let holder = running.attempt_id;
+                drop(slot);
+                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
-                    format!("batch attempt {} is running", running.attempt_id),
+                    format!("batch attempt {holder} is running"),
                 ));
             }
             *slot = Some(RunningBatch {

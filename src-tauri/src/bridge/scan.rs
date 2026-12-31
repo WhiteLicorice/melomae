@@ -13,7 +13,8 @@ use super::types::{
     ScanProgressKindView, ScanProgressView, ScanReportView, ScanSkipView,
 };
 use super::{
-    display_path, parse_bridge_path, spawn_named, worker_failed_error, BridgeService, EventSink,
+    display_path, parse_bridge_path, spawn_named, worker_failed_error, BridgeService, ClaimKind,
+    EventSink,
     RunningScan,
 };
 
@@ -71,15 +72,19 @@ impl BridgeService {
             ));
         }
         let attempt_id = self.mint_attempt();
+        self.claim_run(attempt_id, ClaimKind::Scan)?;
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Scan));
         hub.add_sink(sink);
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
+                let holder = running.attempt_id;
+                drop(slot);
+                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::ScanAlreadyRunning,
-                    format!("scan attempt {} is running", running.attempt_id),
+                    format!("scan attempt {holder} is running"),
                 ));
             }
             *slot = Some(RunningScan {
@@ -136,13 +141,16 @@ impl BridgeService {
     }
 
     fn clear_scan_slot(&self, attempt_id: i64) {
-        let mut slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|run| run.attempt_id == attempt_id)
         {
-            *slot = None;
+            let mut slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| run.attempt_id == attempt_id)
+            {
+                *slot = None;
+            }
         }
+        self.release_run(attempt_id);
     }
 }
 

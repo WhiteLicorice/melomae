@@ -6,8 +6,8 @@
 **SRS:** §1, §3, §11
 **Stack:** §A
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31 07:25
+**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR.
 
 ## Goal
 
