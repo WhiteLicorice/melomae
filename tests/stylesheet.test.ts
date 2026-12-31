@@ -359,6 +359,15 @@ describe("stylesheet contract", () => {
     );
   });
 
+  it("caps stacked Restore alerts in one scrollable container", () => {
+    const restoreCss = stripComments(
+      readFileSync(join(srcDir, "screens", "RestoreScreen.css"), "utf8") as string,
+    );
+    expect(restoreCss).toMatch(/\.restore-alerts\s*\{[^}]*flex\s*:\s*0\s+0\s+auto\s*;/);
+    expect(restoreCss).toMatch(/\.restore-alerts\s*\{[^}]*max-height\s*:\s*180px\s*;/);
+    expect(restoreCss).toMatch(/\.restore-alerts\s*\{[^}]*overflow-y\s*:\s*auto\s*;/);
+  });
+
   it("uses one flex-filled scroll area in Queue with a three-row list minimum (F28)", () => {
     const queueCss = stripComments(
       readFileSync(join(srcDir, "screens", "QueueScreen.css"), "utf8") as string,
@@ -369,5 +378,11 @@ describe("stylesheet contract", () => {
     expect(queueCss).toMatch(/\.queue-screen\s*\{[^}]*min-height\s*:\s*0\s*;/);
     expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*flex\s*:\s*0\s+1\s+auto\s*;/);
     expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*min-height\s*:\s*156px\s*;/);
+    expect(queueCss).toMatch(
+      /\.queue-list-viewport\[data-few-rows="1"\]\s*\{[^}]*min-height\s*:\s*52px\s*;/,
+    );
+    expect(queueCss).toMatch(
+      /\.queue-list-viewport\[data-few-rows="2"\]\s*\{[^}]*min-height\s*:\s*104px\s*;/,
+    );
   });
 });

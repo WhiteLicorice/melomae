@@ -4,6 +4,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -39,10 +40,17 @@ const invokeMock = vi.hoisted(() => vi.fn());
 const mockOpenDialog = vi.hoisted(() => vi.fn());
 const mockOnDragDropEvent = vi.hoisted(() => vi.fn());
 
+const createdChannels = vi.hoisted(
+  () => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>,
+);
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   Channel: class {
     onmessage: ((e: Envelope) => void) | null = null;
+    constructor() {
+      createdChannels.push(this);
+    }
   },
 }));
 
@@ -825,6 +833,285 @@ describe("accessibility scans of all screens and states", () => {
       </AppShell>,
     );
     expect(screen.getByRole("dialog", { name: "Cancel batch?" })).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans the shell scan error with the Open Restore link off Restore", async () => {
+    createdChannels.length = 0;
+    window.location.hash = "#/queue";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            running: [{ kind: "scan", attemptId: 9, lastSeq: 0 }],
+          }),
+        );
+      }
+      if (command === "attach_scan") return Promise.resolve(9);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient()} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Queue" }),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    act(() => {
+      createdChannels[0].onmessage?.({
+        jobId: null,
+        runKind: "scan",
+        attemptId: 9,
+        seq: 1,
+        stage: "failed",
+        payload: {
+          kind: "failed",
+          error: {
+            code: "scan_failed",
+            message: "Melomae could not finish scanning. Try again.",
+            detail: "permission denied",
+          },
+        },
+      });
+    });
+    expect(
+      await screen.findByRole("button", { name: "Open Restore" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans First run Cancelling and cancelled states", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
+    render(
+      <FirstRunScreen
+        initialStep="benchmark"
+        initialOutputFolder="D:\\Output"
+        initialBenchmark={null}
+        completeStep={vi.fn(async () => ({
+          completedSteps: ["caveat" as const],
+          benchmark: null,
+        }))}
+        validateOutputFolder={vi.fn(async (path: string) => ({ path, ok: true }))}
+        saveOutputFolder={vi.fn(async () => {})}
+        cancelBenchmark={vi.fn(async () => {})}
+        onFinished={vi.fn()}
+        runBenchmark={(onStage: (stage: BenchmarkStage) => void) =>
+          new Promise<BenchmarkView>((_, reject) => {
+            onStage("cpu");
+            rejectBench = reject;
+          })
+        }
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "How fast" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    act(() => {
+      rejectBench({
+        code: "cancelled",
+        message: "Speed test cancelled.",
+        detail: "Cancelled by user.",
+      });
+    });
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans Restore with several alerts in a keyboard-focusable alert area", async () => {
+    mockOpenDialog.mockRejectedValueOnce(new Error("picker down"));
+    render(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          appState={makeAppState()}
+          bridge={makeScanBridge({
+            jobId: null,
+            runKind: "scan",
+            attemptId: 1,
+            seq: 3,
+            stage: "failed",
+            payload: {
+              kind: "failed",
+              error: {
+                code: "store_error",
+                message: "Melomae could not finish scanning. Try again.",
+                detail: "permission denied",
+              },
+            },
+          })}
+          triageItems={FIVE_VERDICT_ROWS.slice(0, 1)}
+          triageError={{
+            code: "store_error",
+            message: "Melomae could not read the scanned files. Try again.",
+            detail: "database is locked",
+          }}
+          onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+          onCancelScan={vi.fn().mockResolvedValue(null)}
+          onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+          onSaveSettings={vi.fn().mockResolvedValue(makeAppState().settings)}
+          onValidateOutputFolder={vi.fn().mockResolvedValue({ path: "D:\\Output", ok: true })}
+          onNavigateQueue={vi.fn()}
+          onNavigateSettings={vi.fn()}
+          onRefreshTriage={vi.fn().mockResolvedValue([])}
+          initialRoots={["D:\\Music"]}
+        />
+      </AppShell>,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Output: Output, D:\\Output" }),
+    );
+    expect(
+      await screen.findByText("Melomae could not open the folder picker."),
+    ).toBeInTheDocument();
+    const wrap = document.querySelector(".restore-alerts") as HTMLElement;
+    expect(wrap).not.toBeNull();
+    expect(wrap.querySelectorAll('[role="alert"]')).toHaveLength(3);
+    expect(wrap).toHaveAttribute("tabindex", "0");
+    wrap.focus();
+    expect(document.activeElement).toBe(wrap);
+    await scanScreen(document.body);
+  });
+
+  it("scans Cancelling states in Queue, GPU download, and scan", async () => {
+    // Queue active card
+    createdChannels.length = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({ running: [{ kind: "batch", attemptId: 7, lastSeq: 0 }] }),
+        );
+      }
+      if (command === "list_jobs") {
+        return Promise.resolve([
+          makeJob({ id: 1, state: "restoring", inputPath: "D:\\Music\\active.mp3" }),
+        ]);
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "attach_batch") return Promise.resolve(7);
+      if (command === "cancel_job") return Promise.resolve(null);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    const { unmount: unmountQueue } = render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="queue" onNavigate={() => {}}>
+          <QueueScreen />
+        </AppShell>
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 7,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId: 1,
+            stage: "restoring",
+            chunk: 0,
+            chunks: 4,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+            message: null,
+          },
+        },
+      });
+    });
+    const card = await screen.findByRole("article", { name: "active.mp3" });
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(
+        within(card).getByText("Cancelling", { selector: ".status-chip" }),
+      ).toBeInTheDocument();
+    });
+    await scanScreen(document.body);
+    unmountQueue();
+
+    // GPU download
+    const gpuProps = {
+      onSetConsent: vi.fn().mockResolvedValue({ ...readyCuda, consent: "accepted" }),
+      onStartDownload: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelDownload: vi.fn().mockResolvedValue(undefined),
+      onOpenAgreement: vi.fn().mockResolvedValue(undefined),
+      onOpenLicenses: vi.fn().mockResolvedValue(undefined),
+      onBack: vi.fn(),
+    };
+    const { unmount: unmountGpu } = render(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...gpuProps}
+          cuda={{ ...readyCuda, consent: "accepted" }}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={{
+            jobId: null,
+            runKind: "cuda",
+            attemptId: 1,
+            seq: 2,
+            stage: "downloading",
+            payload: {
+              kind: "cudaProgress",
+              progress: {
+                stage: "downloading",
+                archiveIndex: 1,
+                archiveCount: 3,
+                bytesDone: 100 * 1024 * 1024,
+                bytesTotal: 512 * 1024 * 1024,
+              },
+            },
+          }}
+        />
+      </AppShell>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmountGpu();
+
+    // Scan
+    render(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          appState={makeAppState()}
+          bridge={makeScanBridge({
+            jobId: null,
+            runKind: "scan",
+            attemptId: 1,
+            seq: 2,
+            stage: "scanning",
+            payload: {
+              kind: "scanProgress",
+              progress: { kind: "visiting", found: null, done: 3, total: 10 },
+            },
+          })}
+          triageItems={FIVE_VERDICT_ROWS.slice(0, 1)}
+          onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+          onCancelScan={vi.fn().mockResolvedValue(null)}
+          onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+          onSaveSettings={vi.fn().mockResolvedValue(makeAppState().settings)}
+          onValidateOutputFolder={vi.fn().mockResolvedValue({ path: "D:\\Output", ok: true })}
+          onNavigateQueue={vi.fn()}
+          onNavigateSettings={vi.fn()}
+          onRefreshTriage={vi.fn().mockResolvedValue([])}
+          initialRoots={["D:\\Music"]}
+        />
+      </AppShell>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
     await scanScreen(document.body);
   });
 });

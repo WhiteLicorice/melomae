@@ -12,7 +12,7 @@ import type {
 } from "../../bindings";
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
-import { VERDICT_META } from "../restore/triageModel";
+import { VERDICT_META, formatCodecBitrate } from "../restore/triageModel";
 
 /**
  * Stall timeout for a running job with no incoming event.
@@ -84,9 +84,16 @@ export interface QueueJobItem {
   isStalled: boolean;
 }
 
+/** Smallest step shown while a restoring job still waits for its next report. */
+export const MIN_ETA_STEP_SECONDS = 5;
+
+/** Ignore upward rate jitter within this fraction of the previous remaining time. */
+const UPWARD_JITTER_FRACTION = 0.15;
+
 export interface EtaRecord {
   attemptId: number;
-  smoothedSeconds: number | null;
+  endTimeMs: number | null;
+  exactZero: boolean;
   hadFallback: boolean;
 }
 
@@ -116,22 +123,58 @@ export function formatEta(seconds: number | null | undefined): string {
 }
 
 /**
- * Exponential smoothing so ETA does not jump wildly chunk to chunk.
- * Pass `reset = true` on GPU fallback so a slower CPU estimate replaces
- * the old GPU estimate immediately.
+ * Smooth the expected end time (epoch ms) instead of remaining seconds, so
+ * elapsed clock time counts down cleanly between chunk reports.
+ * - First report (or reset on new job / GPU fallback) adopts the report directly.
+ * - Small upward jitter (<= 15%) does not push the end time later.
+ * - Real slowdowns (> 15%) blend with alpha 0.65 so they show within two reports.
+ * - Faster reports (<= previous end time) blend with alpha 0.5, and an explicit
+ *   etaSeconds === 0 adopts nowMs immediately.
  */
-export function smoothEta(
-  prev: number | null,
-  next: number | null | undefined,
+export function smoothEtaEndMs(
+  prevEndMs: number | null,
+  etaSeconds: number | null | undefined,
+  nowMs: number,
   reset: boolean,
 ): number | null {
-  if (typeof next !== "number" || !Number.isFinite(next) || next < 0) {
-    return reset ? null : prev;
+  if (typeof etaSeconds !== "number" || !Number.isFinite(etaSeconds) || etaSeconds < 0) {
+    return reset ? null : prevEndMs;
   }
-  if (reset || prev === null || !Number.isFinite(prev) || prev < 0) {
-    return next;
+  const reportedEndMs = nowMs + etaSeconds * 1000;
+  if (reset || prevEndMs === null || !Number.isFinite(prevEndMs) || etaSeconds === 0) {
+    return reportedEndMs;
   }
-  return prev * 0.65 + next * 0.35;
+  if (reportedEndMs > prevEndMs) {
+    const prevRemainingMs = Math.max(0, prevEndMs - nowMs);
+    const reportedRemainingMs = reportedEndMs - nowMs;
+    if (
+      prevRemainingMs > 0 &&
+      reportedRemainingMs <= prevRemainingMs * (1 + UPWARD_JITTER_FRACTION)
+    ) {
+      return prevEndMs;
+    }
+    return prevEndMs * 0.35 + reportedEndMs * 0.65;
+  }
+  return prevEndMs * 0.5 + reportedEndMs * 0.5;
+}
+
+/** Remaining seconds from a smoothed expected end time, clamped to the smallest step while running. */
+export function remainingSecondsFromEnd(
+  endTimeMs: number | null | undefined,
+  nowMs: number,
+  exactZero = false,
+): number | null {
+  if (typeof endTimeMs !== "number" || !Number.isFinite(endTimeMs)) {
+    return null;
+  }
+  const remaining = (endTimeMs - nowMs) / 1000;
+  if (remaining <= 0) {
+    return exactZero ? 0 : MIN_ETA_STEP_SECONDS;
+  }
+  if (!exactZero && remaining < MIN_ETA_STEP_SECONDS) {
+    return MIN_ETA_STEP_SECONDS;
+  }
+  return remaining;
 }
 
 export function friendlyLocationError(err: CommandError): string {
@@ -192,15 +235,7 @@ export function formatBitrateCodec(
   codec: string | null | undefined,
   bitrateKbps: number | null | undefined,
 ): string | null {
-  const cleanCodec = codec?.trim() ? codec.trim().toUpperCase() : null;
-  const cleanBitrate =
-    typeof bitrateKbps === "number" && Number.isFinite(bitrateKbps) && bitrateKbps > 0
-      ? `${Math.round(bitrateKbps)} kb/s`
-      : null;
-  if (cleanCodec && cleanBitrate) {
-    return `${cleanCodec} ${cleanBitrate}`;
-  }
-  return cleanCodec ?? cleanBitrate;
+  return formatCodecBitrate(codec, bitrateKbps);
 }
 
 export function verdictDisplay(verdict: VerdictView): VerdictInfo {
@@ -320,7 +355,9 @@ export function deriveQueueItems(params: {
   outcomesByJob: Map<number, JobOutcomeView>;
   appDevice: DeviceView | null;
   stalledJobIds: Set<number>;
+  nowMs?: number;
 }): { items: QueueJobItem[]; counts: QueueCounts } {
+  const nowMs = params.nowMs ?? Date.now();
   const counts: QueueCounts = {
     active: 0,
     waiting: 0,
@@ -392,7 +429,9 @@ export function deriveQueueItems(params: {
     const etaRec = params.etaByJob.get(job.id);
     const etaSeconds =
       effectiveStage === "restoring"
-        ? (etaRec?.smoothedSeconds ?? progress?.etaSeconds ?? null)
+        ? (etaRec !== undefined && etaRec.endTimeMs !== null
+            ? remainingSecondsFromEnd(etaRec.endTimeMs, nowMs, etaRec.exactZero)
+            : (progress?.etaSeconds ?? null))
         : null;
 
     const rawError =

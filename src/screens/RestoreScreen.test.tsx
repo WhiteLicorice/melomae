@@ -280,6 +280,21 @@ function renderScreen(overrides: {
   };
 }
 
+function makeRestoreProps(items: TriageView[]) {
+  return {
+    appState: makeAppState(),
+    bridge: createBridgeState(),
+    triageItems: items,
+    onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+    onCancelScan: vi.fn().mockResolvedValue(null),
+    onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+    onSaveSettings: vi.fn(),
+    onValidateOutputFolder: vi.fn(),
+    onNavigateQueue: vi.fn(),
+    onRefreshTriage: vi.fn().mockResolvedValue(items),
+  };
+}
+
 describe("triageModel helpers", () => {
   it("matches SRS §4.5 default selection by verdict", () => {
     expect(defaultSelectedForVerdict("restore")).toBe(true);
@@ -1108,7 +1123,7 @@ describe("RestoreScreen", () => {
       expect(activeIdx).toBeGreaterThan(50);
     });
 
-    // 3. Filter leaving zero matching rows -> focus moves to the header checkbox.
+    // 3. Filter leaving zero matching rows -> focus moves to the heading (header checkbox is aria-disabled).
     const restoreSingle = [makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" })];
     rerender(
       <RestoreScreenView
@@ -1143,11 +1158,9 @@ describe("RestoreScreen", () => {
         onRefreshTriage={vi.fn().mockResolvedValue([])}
       />,
     );
-    const headerBox = screen.getByRole("checkbox", {
-      name: "Select visible files",
-    });
+    const heading = screen.getByRole("heading", { level: 1, name: "Restore" });
     await waitFor(() => {
-      expect(document.activeElement).toBe(headerBox);
+      expect(document.activeElement).toBe(heading);
     });
   });
 
@@ -1372,6 +1385,108 @@ describe("RestoreScreen", () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(addFolderBtn);
     });
+  });
+
+  it("does not steal focus to Add folder on rescan to zero rows while a dialog is open", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([only])} />);
+    const row0 = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(<RestoreScreenView {...makeRestoreProps([])} />);
+    const addFolderBtn = screen.getByRole("button", { name: "Add folder" });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter).not.toBe(addFolderBtn);
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the header checkbox on filter to zero rows while a dialog is open", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([only])} />);
+    const onlyRow = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      onlyRow.focus();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(
+      <RestoreScreenView
+        {...makeRestoreProps([
+          makeRow({ path: "D:\\Music\\other.flac", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const headerBox = screen.getByRole("checkbox", {
+      name: "Select visible files",
+    });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter).not.toBe(headerBox);
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the current row on rescan while a dialog is open", async () => {
+    const a = makeRow({ path: "D:\\Music\\a.mp3", verdict: "restore" });
+    const b = makeRow({ path: "D:\\Music\\b.mp3", verdict: "restore" });
+    const c = makeRow({ path: "D:\\Music\\c.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([a, b])} />);
+    const rowA = screen
+      .getByRole("checkbox", { name: "Select a.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      rowA.focus();
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(<RestoreScreenView {...makeRestoreProps([b, c])} />);
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter?.getAttribute("role")).not.toBe("row");
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the nearest row on scroll-out while a dialog is open", async () => {
+    const rows = Array.from({ length: 200 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(3, "0")}.mp3`,
+        verdict: idx === 1 ? "restore" : "lossless",
+      }),
+    );
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps(rows)} />);
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row1 = grid.querySelector("[data-row-index='1']") as HTMLElement;
+    act(() => {
+      row1.focus();
+    });
+    const withoutRow1 = rows.filter((r) => r.path !== rows[1].path);
+    rerender(<RestoreScreenView {...makeRestoreProps(withoutRow1)} />);
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.getAttribute("role")).toBe("row");
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    const viewport = grid.querySelector(
+      ".restore-grid-viewport",
+    ) as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 120 * 36 } });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter?.getAttribute("role")).not.toBe("row");
+    expect(activeAfter).toBe(document.body);
   });
 
   it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus (F3)", () => {
@@ -1933,6 +2048,9 @@ describe("RestoreScreen", () => {
     expect(
       screen.getByText("Melomae could not finish scanning. Try again."),
     ).toBeInTheDocument();
+    const alertsWrap = document.querySelector(".restore-alerts");
+    expect(alertsWrap).not.toBeNull();
+    expect(alertsWrap!.querySelectorAll('[role="alert"]')).toHaveLength(3);
   });
 
   it("does not mark the saved output folder invalid when the Browse dialog throws", async () => {
@@ -1951,7 +2069,86 @@ describe("RestoreScreen", () => {
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
 
-  it("keeps the format select focusable with aria-disabled while saving", async () => {
+  it("shows Cancelling after Cancel scan until the scan ends", async () => {
+    let resolveCancel!: (value: null) => void;
+    const onCancelScan = vi.fn(
+      () =>
+        new Promise<null>((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
+    const { rerender } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 20),
+      onCancelScan,
+    });
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveCancel(null);
+    });
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    const finished: Envelope = {
+      jobId: null,
+      runKind: "scan",
+      attemptId: 1,
+      seq: 3,
+      stage: "finished",
+      payload: {
+        kind: "scanFinished",
+        report: {
+          scanned: 2,
+          skipped: 0,
+          removed: 0,
+          unreadable: 0,
+          skips: [],
+          cancelled: true,
+        },
+      },
+    };
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={{
+          processStartId: 1,
+          streams: {
+            scan: {
+              key: "scan",
+              jobId: null,
+              attemptId: 1,
+              lastSeq: 3,
+              latest: finished,
+              latestByStage: { finished },
+              fallbackMessage: null,
+            },
+          },
+        }}
+        triageItems={FIVE_VERDICT_FIXTURES.slice(0, 2)}
+        triageError={null}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={onCancelScan}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+        initialRoots={["D:\\Music"]}
+      />,
+    );
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+    expect(screen.getByText("Scan cancelled")).toBeInTheDocument();
+  });
+
+  it("keeps the format select focusable without aria-disabled while saving", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(
       () =>
@@ -1968,7 +2165,7 @@ describe("RestoreScreen", () => {
     fireEvent.change(select, { target: { value: "wav" } });
 
     expect(select).not.toBeDisabled();
-    expect(select).toHaveAttribute("aria-disabled", "true");
+    expect(select).not.toHaveAttribute("aria-disabled");
     expect(document.activeElement).toBe(select);
 
     await act(async () => {
@@ -1976,5 +2173,179 @@ describe("RestoreScreen", () => {
     });
     expect(select).not.toHaveAttribute("aria-disabled");
     expect(document.activeElement).toBe(select);
+  });
+
+  it("queues a quick second format change, shows the newest choice, and saves it next (F4/F5)", async () => {
+    const deferred: Array<(value: SettingsView) => void> = [];
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          deferred.push(resolve);
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    select.focus();
+    fireEvent.change(select, { target: { value: "wav" } });
+    fireEvent.change(select, { target: { value: "opus" } });
+
+    expect(select).not.toBeDisabled();
+    expect(select).not.toHaveAttribute("aria-disabled");
+    expect(select).toHaveValue("opus");
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+    expect(onSaveSettings).toHaveBeenNthCalledWith(1, { outputFormat: "wav" });
+
+    await act(async () => {
+      deferred[0](makeSettings({ outputFormat: "wav" }));
+    });
+    expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    expect(onSaveSettings).toHaveBeenNthCalledWith(2, { outputFormat: "opus" });
+    expect(select).toHaveValue("opus");
+
+    await act(async () => {
+      deferred[1](makeSettings({ outputFormat: "opus" }));
+    });
+    expect(document.activeElement).toBe(select);
+  });
+
+  it("reverts the format select and shows an error when saving fails (F4)", async () => {
+    const onSaveSettings = vi.fn().mockRejectedValue({
+      code: "io_error",
+      message: "Disk full",
+      detail: "ENOSPC",
+    });
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "opus" } });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+    expect(select).toHaveValue("flac");
+  });
+
+  it("waits for a pending format save before starting the batch", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+    expect(select).toHaveValue("wav");
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    expect(startBtn).toBeEnabled();
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(startBtn).toBeDisabled();
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("does not start the batch when the pending format save fails and shows the error", async () => {
+    let rejectSave!: (err: unknown) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    fireEvent.click(startBtn);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectSave({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+    expect(select).toHaveValue("flac");
+    expect(startBtn).toBeEnabled();
+
+    fireEvent.click(startBtn);
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("starts after a queued newer format saves even when the first format save fails", async () => {
+    const deferred: Array<{
+      resolve: (value: SettingsView) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve, reject) => {
+          deferred.push({ resolve, reject });
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "wav" } });
+    fireEvent.change(select, { target: { value: "opus" } });
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      deferred[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    await act(async () => {
+      deferred[1].resolve(makeSettings({ outputFormat: "opus" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
 });

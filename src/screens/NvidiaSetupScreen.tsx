@@ -130,6 +130,7 @@ export function NvidiaSetupView({
 }: NvidiaSetupViewProps) {
   const noNvidiaGpu = device !== undefined && !device.nvidiaGpu;
   const [busy, setBusy] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const acceptBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -187,6 +188,7 @@ export function NvidiaSetupView({
       return;
     }
     setBusy(true);
+    setCancelling(false);
     setActionError(null);
     try {
       await onSetConsent(true);
@@ -218,10 +220,15 @@ export function NvidiaSetupView({
   };
 
   const handleCancel = async () => {
+    if (cancelling) {
+      return;
+    }
+    setCancelling(true);
     setActionError(null);
     try {
       await onCancelDownload();
     } catch (caught: unknown) {
+      setCancelling(false);
       setActionError(
         toSetupError(caught, "Melomae could not cancel the download. Try again."),
       );
@@ -373,14 +380,18 @@ export function NvidiaSetupView({
             </span>
           </div>
           <div className="nvidia-actions">
-            <button
-              ref={cancelBtnRef}
-              type="button"
-              className="btn"
-              onClick={() => void handleCancel()}
-            >
-              Cancel
-            </button>
+            {cancelling ? (
+              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+            ) : (
+              <button
+                ref={cancelBtnRef}
+                type="button"
+                className="btn"
+                onClick={() => void handleCancel()}
+              >
+                Cancel
+              </button>
+            )}
           </div>
         </section>
       ) : null}

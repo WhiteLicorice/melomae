@@ -13,6 +13,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "node tests/e2e/run.mjs && node tests/e2e/a11y.mjs",
+    "test:e2e:model": "node tests/e2e/restore-walk.mjs",
     "test:e2e:a11y": "node tests/e2e/a11y.mjs",
     "bindings:generate": "cargo run --quiet -p melomae --bin export-bindings -- src/bindings.ts",
     "bindings:check": "node tools/check-bindings.mjs",

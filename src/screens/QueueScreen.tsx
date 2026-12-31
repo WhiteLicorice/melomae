@@ -8,14 +8,14 @@ import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { ListErrorAlert } from "../components/ListErrorAlert";
-import { restoreFocus } from "../components/focus";
+import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
   STALL_TIMEOUT_MS,
   deriveQueueItems,
   friendlyLocationError,
-  smoothEta,
+  smoothEtaEndMs,
   type EtaRecord,
   type QueueBucket,
   type QueueCounts,
@@ -68,10 +68,14 @@ export function QueueScreen() {
   const [stalledJobIds, setStalledJobIds] = useState<Set<number>>(() => new Set());
   const [focusedJobId, setFocusedJobId] = useState<number | null>(null);
   const [busyJobIds, setBusyJobIds] = useState<Set<number>>(() => new Set());
+  const [cancellingJobIds, setCancellingJobIds] = useState<Set<number>>(
+    () => new Set(),
+  );
   const [cancellingAll, setCancellingAll] = useState(false);
   const [continuePending, setContinuePending] = useState(false);
   const [continueStarted, setContinueStarted] = useState(false);
   const [outcomesVersion, setOutcomesVersion] = useState(0);
+  const [clockMs, setClockMs] = useState(() => Date.now());
 
   const etaByJobRef = useRef<Map<number, EtaRecord>>(new Map());
   const maxPercentByJobRef = useRef<Map<number, number>>(new Map());
@@ -80,8 +84,10 @@ export function QueueScreen() {
   const lastFinishedKeyRef = useRef<string | null>(null);
   const lastEventAtRef = useRef<Map<number, number>>(new Map());
   const lastSeqSeenRef = useRef<Map<string, { attemptId: number; seq: number }>>(new Map());
+  const refreshedMissingJobsRef = useRef<Set<string>>(new Set());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
   const busyJobIdsRef = useRef<Set<number>>(new Set());
+  const cancellingJobIdsRef = useRef<Set<number>>(new Set());
   const cancellingAllRef = useRef(false);
   const continuePendingRef = useRef(false);
   const observedBatchRunningRef = useRef(false);
@@ -211,19 +217,58 @@ export function QueueScreen() {
           (!prevEta || !prevEta.hadFallback || prevEta.attemptId !== stream.attemptId);
         const resetEta =
           !prevEta || prevEta.attemptId !== stream.attemptId || justFellBack;
-        const nextSmoothed = smoothEta(
-          resetEta ? null : prevEta.smoothedSeconds,
+        const nextEndTimeMs = smoothEtaEndMs(
+          resetEta ? null : prevEta.endTimeMs,
           event.etaSeconds,
+          now,
           resetEta,
         );
+        const exactZero =
+          event.etaSeconds === 0
+            ? true
+            : typeof event.etaSeconds === "number" && event.etaSeconds > 0
+              ? false
+              : (resetEta ? false : prevEta.exactZero);
         etaByJobRef.current.set(jobId, {
           attemptId: stream.attemptId,
-          smoothedSeconds: nextSmoothed,
+          endTimeMs: nextEndTimeMs,
+          exactZero,
           hadFallback,
         });
       }
     }
   }, [bridge.streams]);
+
+  // Re-fetch jobs when live batch progress arrives for a job ID missing from
+  // the loaded snapshot (the worker inserts the row asynchronously after start).
+  useEffect(() => {
+    if (!jobsLoaded) {
+      return;
+    }
+    const knownIds = new Set(jobs.map((job) => job.id));
+    const missingKeys: string[] = [];
+    for (const [key, stream] of Object.entries(bridge.streams)) {
+      if (!key.startsWith("batch:") || stream.jobId === null) {
+        continue;
+      }
+      if (knownIds.has(stream.jobId)) {
+        continue;
+      }
+      const refreshKey = `${stream.attemptId}:${stream.jobId}`;
+      if (refreshedMissingJobsRef.current.has(refreshKey)) {
+        continue;
+      }
+      refreshedMissingJobsRef.current.add(refreshKey);
+      missingKeys.push(refreshKey);
+    }
+    if (missingKeys.length > 0) {
+      void refreshJobs().catch(() => {
+        for (const key of missingKeys) {
+          refreshedMissingJobsRef.current.delete(key);
+        }
+      });
+    }
+  }, [bridge.streams, jobs, jobsLoaded, refreshJobs]);
 
   const triageByPath = useMemo(() => {
     const map = new Map<string, TriageView>();
@@ -244,10 +289,11 @@ export function QueueScreen() {
         outcomesByJob: outcomesByJobRef.current,
         appDevice: appState?.device ?? null,
         stalledJobIds,
+        nowMs: clockMs,
       }),
     // outcomesVersion signals when outcomesByJobRef receives a new batch report.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [jobs, triageByPath, bridge.streams, outcomesVersion, appState?.device, stalledJobIds],
+    [jobs, triageByPath, bridge.streams, outcomesVersion, appState?.device, stalledJobIds, clockMs],
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
@@ -269,10 +315,7 @@ export function QueueScreen() {
   useEffect(() => {
     if (filter === null && pendingChipResetFocusRef.current) {
       pendingChipResetFocusRef.current = false;
-      const activeEl = document.activeElement;
-      if (!activeEl || activeEl === document.body || !activeEl.isConnected) {
-        restoreFocus(null, "#heading-queue");
-      }
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [filter]);
 
@@ -294,6 +337,16 @@ export function QueueScreen() {
     () => items.filter((item) => item.bucket === "active").map((item) => item.id),
     [items],
   );
+  useEffect(() => {
+    if (activeIds.length === 0) {
+      return;
+    }
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => {
+      setClockMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeIds.length]);
   useEffect(() => {
     if (activeIds.length === 0) {
       setStalledJobIds((prev) => (prev.size === 0 ? prev : new Set()));
@@ -349,18 +402,14 @@ export function QueueScreen() {
     const prevActiveIds = prevActiveIdsRef.current;
     prevListIdsRef.current = new Set(listItems.map((item) => item.id));
     prevActiveIdsRef.current = new Set(activeItems.map((item) => item.id));
-    if (
-      focusedJobId === null ||
-      document.activeElement !== document.body ||
-      pendingFocusJobRef.current !== null
-    ) {
+    if (focusedJobId === null || !isFocusLost() || pendingFocusJobRef.current !== null) {
       return;
     }
     if (prevListIds.has(focusedJobId) && activeItems.some((item) => item.id === focusedJobId)) {
       const card = document.querySelector<HTMLElement>(
         `article.queue-active-card[data-job-id='${focusedJobId}']`,
       );
-      restoreFocus(card, "#heading-queue");
+      restoreFocusIfLost(card, "#heading-queue");
     } else if (
       prevActiveIds.has(focusedJobId) &&
       listItems.some((item) => item.id === focusedJobId)
@@ -368,7 +417,7 @@ export function QueueScreen() {
       const row = document.querySelector<HTMLElement>(
         `article.queue-row[data-job-id='${focusedJobId}']`,
       );
-      restoreFocus(row, "#heading-queue");
+      restoreFocusIfLost(row, "#heading-queue");
     }
   }, [focusedJobId, listItems, activeItems]);
 
@@ -391,7 +440,7 @@ export function QueueScreen() {
     initialRect: { width: 800, height: 480 },
   });
 
-  // Restore focus after a cancel moves focus or when the empty state is not shown (F5).
+  // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
   useEffect(() => {
     const target = pendingFocusJobRef.current;
     if (target === null) {
@@ -400,36 +449,39 @@ export function QueueScreen() {
     const fallbackId = pendingFallbackJobRef.current;
     pendingFocusJobRef.current = null;
     pendingFallbackJobRef.current = null;
+    if (!isFocusLost()) {
+      return;
+    }
     if (target === "empty") {
       if (emptyActionRef.current) {
-        emptyActionRef.current.focus();
+        restoreFocusIfLost(emptyActionRef.current, "#heading-queue");
         return;
       }
       if (fallbackId !== null) {
         const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
         if (selfEl) {
           setFocusedJobId(fallbackId);
-          selfEl.focus();
+          restoreFocusIfLost(selfEl, "#heading-queue");
           return;
         }
       }
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
       return;
     }
     const el = document.querySelector<HTMLElement>(`[data-job-id='${target}']`);
     if (el) {
       setFocusedJobId(target);
-      el.focus();
+      restoreFocusIfLost(el, "#heading-queue");
     } else if (fallbackId !== null) {
       const selfEl = document.querySelector<HTMLElement>(`[data-job-id='${fallbackId}']`);
       if (selfEl) {
         setFocusedJobId(fallbackId);
-        selfEl.focus();
+        restoreFocusIfLost(selfEl, "#heading-queue");
       } else {
-        document.getElementById("heading-queue")?.focus();
+        restoreFocusIfLost(null, "#heading-queue");
       }
     } else {
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [jobs, visibleItems]);
 
@@ -507,12 +559,25 @@ export function QueueScreen() {
     setBusyJobIds(new Set(busyJobIdsRef.current));
   }, []);
 
+  const setJobCancelling = useCallback((jobId: number, cancelling: boolean) => {
+    if (cancelling) {
+      cancellingJobIdsRef.current.add(jobId);
+    } else {
+      cancellingJobIdsRef.current.delete(jobId);
+    }
+    setCancellingJobIds(new Set(cancellingJobIdsRef.current));
+  }, []);
+
   const handleCancelJob = useCallback(
     async (jobId: number) => {
-      if (busyJobIdsRef.current.has(jobId)) {
+      if (
+        busyJobIdsRef.current.has(jobId) ||
+        cancellingJobIdsRef.current.has(jobId)
+      ) {
         return;
       }
       setJobBusy(jobId, true);
+      setJobCancelling(jobId, true);
       setBannerError(null);
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
@@ -527,12 +592,13 @@ export function QueueScreen() {
       } catch (caught: unknown) {
         pendingFocusJobRef.current = null;
         pendingFallbackJobRef.current = null;
+        setJobCancelling(jobId, false);
         setBannerError(toCommandError(caught, "Could not cancel this job."));
       } finally {
         setJobBusy(jobId, false);
       }
     },
-    [visibleItems, refreshJobs, setJobBusy],
+    [visibleItems, refreshJobs, setJobBusy, setJobCancelling],
   );
 
   const handleCancelAll = useCallback(async () => {
@@ -543,16 +609,23 @@ export function QueueScreen() {
     cancellingAllRef.current = true;
     setCancellingAll(true);
     setBannerError(null);
+    const activeIds = activeItems.map((item) => item.id);
+    for (const id of activeIds) {
+      setJobCancelling(id, true);
+    }
     try {
       await commands.cancelBatch();
       await refreshJobs();
     } catch (caught: unknown) {
+      for (const id of activeIds) {
+        setJobCancelling(id, false);
+      }
       setBannerError(toCommandError(caught, "Could not cancel all jobs."));
     } finally {
       cancellingAllRef.current = false;
       setCancellingAll(false);
     }
-  }, [refreshJobs]);
+  }, [refreshJobs, activeItems, setJobCancelling]);
 
   const handleRetry = useCallback(
     async (jobId: number) => {
@@ -656,9 +729,23 @@ export function QueueScreen() {
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
 
   useEffect(() => {
+    if (cancellingJobIdsRef.current.size === 0) {
+      return;
+    }
+    const activeIds = new Set(activeItems.map((item) => item.id));
+    const next = new Set(
+      [...cancellingJobIdsRef.current].filter((id) => activeIds.has(id)),
+    );
+    if (next.size !== cancellingJobIdsRef.current.size) {
+      cancellingJobIdsRef.current = next;
+      setCancellingJobIds(next);
+    }
+  }, [activeItems]);
+
+  useEffect(() => {
     if (!canContinue && pendingContinueFocusRef.current) {
       pendingContinueFocusRef.current = false;
-      document.getElementById("heading-queue")?.focus();
+      restoreFocusIfLost(null, "#heading-queue");
     }
   }, [canContinue]);
   const visibleChips =
@@ -759,6 +846,7 @@ export function QueueScreen() {
                 item={item}
                 isConnecting={batchRunning && !hasStream}
                 isBusy={busyJobIds.has(item.id)}
+                isCancelling={cancellingJobIds.has(item.id)}
                 onCancel={(id) => void handleCancelJob(id)}
                 onReconnect={() => void handleReconnect()}
                 onOpenLocation={(id) => void handleOpenLocation(id)}
@@ -771,6 +859,9 @@ export function QueueScreen() {
             <div
               ref={setScrollEl}
               className="queue-list-viewport"
+              data-few-rows={
+                listItems.length < 3 ? String(listItems.length) : undefined
+              }
               role="region"
               aria-label="Jobs"
             >

@@ -39,14 +39,25 @@ export function formatViolations(violations: axe.Result[]): string {
 const INTERACTIVE_OR_CONTENT_SELECTOR =
   "button, a, input, select, textarea, img, svg, h1, h2, h3, [role]";
 
+export interface ScanScreenOptions {
+  /**
+   * Fail when the scanned container does not hold at least one main landmark.
+   * Keep true for full-page scans; pass false only for isolated fragments.
+   */
+  requireMainLandmark?: boolean;
+}
+
 /**
- * One-line accessibility scan for a screen test. Fails on an empty page, on
- * serious and critical findings, and on landmark structure findings. Prints
- * the rule, element, and reason for each failure.
+ * One-line accessibility scan for a screen test. Fails on an empty page, on a
+ * missing main landmark for full-page scans, on serious and critical findings,
+ * and on landmark structure findings. Prints the rule, element, and reason for
+ * each failure.
  */
 export async function scanScreen(
   container: Element = document.body,
+  options: ScanScreenOptions = {},
 ): Promise<void> {
+  const { requireMainLandmark = true } = options;
   const textLength = (container.textContent ?? "").trim().length;
   const elementCount = container.querySelectorAll(
     INTERACTIVE_OR_CONTENT_SELECTOR,
@@ -55,6 +66,14 @@ export async function scanScreen(
     throw new Error(
       "Accessibility scan failed: page is empty (no visible text or semantic elements).",
     );
+  }
+  if (requireMainLandmark) {
+    const mainCount = container.querySelectorAll('main, [role="main"]').length;
+    if (mainCount === 0) {
+      throw new Error(
+        "Accessibility scan failed:\nRule: landmark-one-main (moderate) - Document should have one main landmark\n  Element: document.body\n  Reason: Found 0 main landmarks in a full-page scan.",
+      );
+    }
   }
   const results = await axe.run(container, {
     rules: {

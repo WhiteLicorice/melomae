@@ -29,7 +29,9 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
+import { StatusChip } from "../components/StatusChip";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
 import {
@@ -320,7 +322,9 @@ export function RestoreScreenView({
   const [restoreTouched, setRestoreTouched] = useState(false);
   const [startingBatch, setStartingBatch] = useState(false);
   const [batchStartAccepted, setBatchStartAccepted] = useState(false);
-  const [savingFormat, setSavingFormat] = useState(false);
+  const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
+    null,
+  );
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -329,6 +333,9 @@ export function RestoreScreenView({
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
   const savingFormatRef = useRef<boolean>(false);
+  const pendingFormatRef = useRef<OutputFormatView | null>(null);
+  const formatSavePromiseRef = useRef<Promise<boolean> | null>(null);
+  const startingBatchRef = useRef<boolean>(false);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
 
@@ -396,6 +403,12 @@ export function RestoreScreenView({
 
   const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
   scanActiveRef.current = scanState.active;
+
+  useEffect(() => {
+    if (!scanState.active && cancellingScan) {
+      setCancellingScan(false);
+    }
+  }, [scanState.active, cancellingScan]);
   const batchState = useMemo(
     () => deriveBatchReport(bridge, appState),
     [bridge, appState],
@@ -967,23 +980,47 @@ export function RestoreScreenView({
   }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
 
   const handleFormatChange = useCallback(
-    async (format: OutputFormatView) => {
-      if (savingFormatRef.current) {
-        return;
+    (format: OutputFormatView): Promise<boolean> => {
+      pendingFormatRef.current = format;
+      setPendingFormat(format);
+      setActionError(null);
+      if (savingFormatRef.current && formatSavePromiseRef.current !== null) {
+        return formatSavePromiseRef.current;
       }
       savingFormatRef.current = true;
-      setSavingFormat(true);
-      setActionError(null);
-      try {
-        await onSaveSettings({ outputFormat: format });
-      } catch (caught: unknown) {
-        setActionError(
-          toCommandError(caught, "Melomae could not save the output format."),
-        );
-      } finally {
-        savingFormatRef.current = false;
-        setSavingFormat(false);
-      }
+      const savePromise = (async (): Promise<boolean> => {
+        let failed = false;
+        try {
+          while (pendingFormatRef.current !== null) {
+            const nextFormat = pendingFormatRef.current;
+            pendingFormatRef.current = null;
+            failed = false;
+            try {
+              await onSaveSettings({ outputFormat: nextFormat });
+              if (pendingFormatRef.current === null) {
+                setPendingFormat(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingFormatRef.current === null) {
+                failed = true;
+                setPendingFormat(null);
+                setActionError(
+                  toCommandError(
+                    caught,
+                    "Melomae could not save the output format.",
+                  ),
+                );
+              }
+            }
+          }
+          return !failed;
+        } finally {
+          savingFormatRef.current = false;
+          formatSavePromiseRef.current = null;
+        }
+      })();
+      formatSavePromiseRef.current = savePromise;
+      return savePromise;
     },
     [onSaveSettings],
   );
@@ -997,12 +1034,12 @@ export function RestoreScreenView({
     try {
       await onCancelScan();
     } catch (caught: unknown) {
+      setCancellingScan(false);
       setActionError(
         toCommandError(caught, "Melomae could not cancel the scan."),
       );
     } finally {
       cancellingScanRef.current = false;
-      setCancellingScan(false);
     }
   }, [onCancelScan]);
 
@@ -1046,12 +1083,20 @@ export function RestoreScreenView({
   ]);
 
   const handleStartBatch = useCallback(async () => {
-    if (disabledReason !== null) {
+    if (disabledReason !== null || startingBatchRef.current) {
       return;
     }
+    startingBatchRef.current = true;
     setStartingBatch(true);
     setActionError(null);
     try {
+      const savePromise = formatSavePromiseRef.current;
+      if (savePromise !== null) {
+        const saved = await savePromise;
+        if (!saved) {
+          return;
+        }
+      }
       const items = buildBatchItems(
         triageItems,
         selectedPaths,
@@ -1066,6 +1111,7 @@ export function RestoreScreenView({
         toCommandError(caught, "Melomae could not start the batch."),
       );
     } finally {
+      startingBatchRef.current = false;
       setStartingBatch(false);
     }
   }, [
@@ -1148,8 +1194,7 @@ export function RestoreScreenView({
     if (pendingFocusPath !== null || !gridRowFocusedRef.current) {
       return;
     }
-    const active = document.activeElement;
-    if (active && active !== document.body) {
+    if (!isFocusLost()) {
       return;
     }
     if (visibleRows.length === 0) {
@@ -1157,9 +1202,9 @@ export function RestoreScreenView({
       focusedPathRef.current = null;
       setFocusedPath(null);
       if (triageItems.length === 0) {
-        addFolderBtnRef.current?.focus();
+        restoreFocusIfLost(addFolderBtnRef.current);
       } else {
-        headerCheckboxRef.current?.focus();
+        restoreFocusIfLost(headerCheckboxRef.current);
       }
       return;
     }
@@ -1170,7 +1215,7 @@ export function RestoreScreenView({
     if (currentEl) {
       if (focusedPathRef.current !== visibleRows[currentIndex]?.path) {
         focusedPathRef.current = visibleRows[currentIndex]?.path ?? null;
-        currentEl.focus();
+        restoreFocusIfLost(currentEl);
       }
       return;
     }
@@ -1188,7 +1233,7 @@ export function RestoreScreenView({
       );
       if (nearestEl) {
         setFocusedRow(nearestIdx);
-        nearestEl.focus();
+        restoreFocusIfLost(nearestEl);
       }
     }
   }, [
@@ -1238,14 +1283,17 @@ export function RestoreScreenView({
                 }}
               />
             </div>
-            <button
-              type="button"
-              className="btn"
-              disabled={cancellingScan}
-              onClick={() => void handleCancelScan()}
-            >
-              Cancel
-            </button>
+            {cancellingScan ? (
+              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+            ) : (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleCancelScan()}
+              >
+                Cancel
+              </button>
+            )}
           </div>
         ) : null}
         {hasRows ? (
@@ -1270,16 +1318,29 @@ export function RestoreScreenView({
         ) : null}
       </header>
 
-      {actionError !== null ? <ErrorAlert error={actionError} /> : null}
-      {folderError !== null ? <ErrorAlert error={folderError} /> : null}
-      {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
-      {batchState.report?.storeFailure ? (
-        <ErrorAlert error={batchState.report.storeFailure} />
+      {actionError !== null ||
+      folderError !== null ||
+      scanState.error !== null ||
+      batchState.report?.storeFailure ||
+      triageError !== null ? (
+        <div
+          className="restore-alerts"
+          role="region"
+          aria-label="Alerts"
+          tabIndex={0}
+        >
+          {actionError !== null ? <ErrorAlert error={actionError} /> : null}
+          {folderError !== null ? <ErrorAlert error={folderError} /> : null}
+          {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
+          {batchState.report?.storeFailure ? (
+            <ErrorAlert error={batchState.report.storeFailure} />
+          ) : null}
+          <ListErrorAlert
+            error={triageError}
+            onRetry={() => void onRefreshTriage().catch(() => {})}
+          />
+        </div>
       ) : null}
-      <ListErrorAlert
-        error={triageError}
-        onRetry={() => void onRefreshTriage().catch(() => {})}
-      />
 
       {scanState.finishedReport?.cancelled ? (
         <div className="panel warn-banner" role="status">
@@ -1773,14 +1834,11 @@ export function RestoreScreenView({
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
-                  value={outputFormat}
-                  aria-disabled={savingFormat ? "true" : undefined}
+                  value={pendingFormat ?? outputFormat}
                   onChange={(event) => {
-                    if (!savingFormat) {
-                      void handleFormatChange(
-                        event.target.value as OutputFormatView,
-                      );
-                    }
+                    void handleFormatChange(
+                      event.target.value as OutputFormatView,
+                    );
                   }}
                 >
                   <option value="flac">FLAC</option>
