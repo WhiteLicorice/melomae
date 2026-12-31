@@ -855,4 +855,64 @@ describe("RestoreScreen", () => {
       expect(onStartScan).toHaveBeenCalledWith(["D:\\DropFolder"]);
     });
   });
+
+  it("ignores a second Start click while startBatch is pending", async () => {
+    let resolveStart!: (ack: BatchAck) => void;
+    const pending = new Promise<BatchAck>((resolve) => {
+      resolveStart = resolve;
+    });
+    const onStartBatch = vi.fn().mockReturnValue(pending);
+    const onNavigateQueue = vi.fn();
+
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES,
+      initialRoots: ["D:\\Music"],
+      onStartBatch,
+      onNavigateQueue,
+    });
+
+    const startBtn = screen.getByRole("button", { name: "Restore 3" });
+    fireEvent.click(startBtn);
+    expect(startBtn).toBeDisabled();
+    expect(screen.getByText("Batch running")).toBeInTheDocument();
+
+    fireEvent.click(startBtn);
+    expect(onStartBatch).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      resolveStart({ attemptId: 7 });
+      await pending;
+    });
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("disables Start for missing and wrong_hash models only when Restore switch is on", () => {
+    const cases: Array<{ state: "missing" | "wrong_hash"; reason: string }> = [
+      { state: "missing", reason: "Model missing" },
+      { state: "wrong_hash", reason: "Model hash mismatch" },
+    ];
+
+    for (const { state, reason } of cases) {
+      const rendered = renderScreen({
+        triageItems: FIVE_VERDICT_FIXTURES,
+        appState: makeAppState({
+          model: {
+            state,
+            path: "D:\\Melomae\\apollo.onnx",
+            expectedSha256: "abc",
+            actualSha256: state === "wrong_hash" ? "def" : null,
+          },
+        }),
+      });
+
+      expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
+      expect(screen.getByText(reason)).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("switch", { name: "Restore" }));
+      expect(screen.getByRole("button", { name: "Encode 3" })).toBeEnabled();
+      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+
+      rendered.unmount();
+    }
+  });
 });
