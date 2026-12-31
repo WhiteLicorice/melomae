@@ -60,7 +60,7 @@ export interface CompareScreenViewProps {
   onRetry: () => void;
   onPlay: () => void;
   onPause: () => void;
-  onSeekTo: (positionMs: number) => void;
+  onSeekTo: (positionMs: number) => Promise<number | null> | void;
   onSeekBy: (deltaMs: number) => void;
   onSelectVersion: (version: CompareVersion) => void;
   onSetVolumeMatching: (on: boolean) => void;
@@ -154,6 +154,19 @@ export function CompareScreenView({
   onSetVolumeMatching,
 }: CompareScreenViewProps) {
   const [dragMs, setDragMs] = useState<number | null>(null);
+  const [hold, setHold] = useState<{
+    ms: number;
+    seekId: number;
+    afterRevision: number | null;
+  } | null>(null);
+  if (
+    hold !== null &&
+    hold.afterRevision !== null &&
+    state !== null &&
+    state.revision > hold.afterRevision
+  ) {
+    setHold(null);
+  }
   const [liveStatus, setLiveStatus] = useState("");
   const [prevTrack, setPrevTrack] = useState<{
     status: CompareStatus;
@@ -176,20 +189,57 @@ export function CompareScreenView({
       }
     }
   }
-  const isDraggingRef = useRef(false);
-  const dragValueRef = useRef<number | null>(null);
-  const pendingSeekMsRef = useRef<number | null>(null);
+  const sliderRef = useRef<HTMLInputElement | null>(null);
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    preDragMs: number;
+    valueMs: number | null;
+    pendingMs: number | null;
+    lastSentMs: number | null;
+    lastSeekId: number;
+    sentDuringDrag: boolean;
+  }>({
+    active: false,
+    pointerId: null,
+    preDragMs: 0,
+    valueMs: null,
+    pendingMs: null,
+    lastSentMs: null,
+    lastSeekId: 0,
+    sentDuringDrag: false,
+  });
   const lastSeekSentAtRef = useRef(0);
   const seekTimerRef = useRef<number | null>(null);
+  const seekCounterRef = useRef(0);
+  const lastSeekResultRef = useRef<{
+    id: number;
+    status: "pending" | "ok" | "error";
+    revision: number | null;
+  }>({ id: 0, status: "ok", revision: null });
+  const windowListenersRef = useRef<{
+    up: ((e: PointerEvent) => void) | null;
+    cancel: ((e: PointerEvent) => void) | null;
+  }>({ up: null, cancel: null });
 
   const actionsRef = useRef({
     status,
     state,
     onPlay,
     onPause,
+    onSeekTo,
     onSeekBy,
     onSelectVersion,
   });
+  actionsRef.current = {
+    status,
+    state,
+    onPlay,
+    onPause,
+    onSeekTo,
+    onSeekBy,
+    onSelectVersion,
+  };
 
   useEffect(() => {
     actionsRef.current = {
@@ -197,10 +247,22 @@ export function CompareScreenView({
       state,
       onPlay,
       onPause,
+      onSeekTo,
       onSeekBy,
       onSelectVersion,
     };
-  }, [status, state, onPlay, onPause, onSeekBy, onSelectVersion]);
+  }, [status, state, onPlay, onPause, onSeekTo, onSeekBy, onSelectVersion]);
+
+  const removeWindowDragListeners = () => {
+    if (windowListenersRef.current.up) {
+      window.removeEventListener("pointerup", windowListenersRef.current.up);
+      windowListenersRef.current.up = null;
+    }
+    if (windowListenersRef.current.cancel) {
+      window.removeEventListener("pointercancel", windowListenersRef.current.cancel);
+      windowListenersRef.current.cancel = null;
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -208,6 +270,7 @@ export function CompareScreenView({
         window.clearTimeout(seekTimerRef.current);
         seekTimerRef.current = null;
       }
+      removeWindowDragListeners();
     };
   }, []);
 
@@ -279,9 +342,189 @@ export function CompareScreenView({
     }
   };
 
-  const handleSliderPointerDown = () => {
-    isDraggingRef.current = true;
-    dragValueRef.current = state?.positionMs ?? 0;
+  const releaseCaptureIfHeld = (pointerId: number | null) => {
+    const slider = sliderRef.current;
+    if (!slider || pointerId === null) {
+      return;
+    }
+    try {
+      if (
+        typeof slider.hasPointerCapture === "function" &&
+        slider.hasPointerCapture(pointerId) &&
+        typeof slider.releasePointerCapture === "function"
+      ) {
+        slider.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Capture may already be released.
+    }
+  };
+
+  const dispatchSeek = (ms: number): number => {
+    const seekId = ++seekCounterRef.current;
+    const startRev = actionsRef.current.state?.revision ?? 0;
+    lastSeekResultRef.current = { id: seekId, status: "pending", revision: null };
+    const result = actionsRef.current.onSeekTo(ms);
+    if (result && typeof (result as Promise<number | null>).then === "function") {
+      void (result as Promise<number | null>).then(
+        (answerRev) => {
+          if (typeof answerRev === "number" && Number.isFinite(answerRev)) {
+            if (lastSeekResultRef.current.id === seekId) {
+              lastSeekResultRef.current = {
+                id: seekId,
+                status: "ok",
+                revision: answerRev,
+              };
+            }
+            setHold((prev) => {
+              if (!prev || prev.seekId !== seekId) {
+                return prev;
+              }
+              const curRev = actionsRef.current.state?.revision ?? -1;
+              if (curRev > answerRev) {
+                return null;
+              }
+              return { ...prev, afterRevision: answerRev };
+            });
+          } else {
+            if (lastSeekResultRef.current.id === seekId) {
+              lastSeekResultRef.current = { id: seekId, status: "error", revision: null };
+            }
+            setHold((prev) => (prev && prev.seekId === seekId ? null : prev));
+          }
+        },
+        () => {
+          if (lastSeekResultRef.current.id === seekId) {
+            lastSeekResultRef.current = { id: seekId, status: "error", revision: null };
+          }
+          setHold((prev) => (prev && prev.seekId === seekId ? null : prev));
+        },
+      );
+    } else {
+      lastSeekResultRef.current = { id: seekId, status: "ok", revision: startRev };
+    }
+    return seekId;
+  };
+
+  const endDragRelease = (pointerId?: number) => {
+    const drag = dragRef.current;
+    if (!drag.active) {
+      return;
+    }
+    if (
+      pointerId !== undefined &&
+      drag.pointerId !== null &&
+      pointerId !== drag.pointerId
+    ) {
+      return;
+    }
+    const capturedId = drag.pointerId;
+    drag.active = false;
+    drag.pointerId = null;
+    clearSeekTimer();
+    removeWindowDragListeners();
+    releaseCaptureIfHeld(capturedId);
+
+    const finalMs = drag.pendingMs ?? drag.valueMs;
+    const prevLastSentMs = drag.lastSentMs;
+    let holdSeekId = drag.lastSeekId;
+    drag.pendingMs = null;
+    drag.valueMs = null;
+    setDragMs(null);
+
+    if (finalMs !== null && Number.isFinite(finalMs)) {
+      if (finalMs !== prevLastSentMs) {
+        lastSeekSentAtRef.current = Date.now();
+        drag.lastSentMs = finalMs;
+        drag.sentDuringDrag = true;
+        holdSeekId = dispatchSeek(finalMs);
+        drag.lastSeekId = holdSeekId;
+      }
+      if (holdSeekId > 0) {
+        const res = lastSeekResultRef.current;
+        if (res.id === holdSeekId && res.status === "error") {
+          setHold(null);
+        } else if (
+          res.id === holdSeekId &&
+          res.status === "ok" &&
+          res.revision !== null
+        ) {
+          const curRev = actionsRef.current.state?.revision ?? -1;
+          setHold(
+            curRev > res.revision
+              ? null
+              : { ms: finalMs, seekId: holdSeekId, afterRevision: res.revision },
+          );
+        } else {
+          setHold({ ms: finalMs, seekId: holdSeekId, afterRevision: null });
+        }
+      } else {
+        setHold(null);
+      }
+    } else {
+      setHold(null);
+    }
+  };
+
+  const endDragCancel = (pointerId?: number) => {
+    const drag = dragRef.current;
+    if (!drag.active) {
+      return;
+    }
+    if (
+      pointerId !== undefined &&
+      drag.pointerId !== null &&
+      pointerId !== drag.pointerId
+    ) {
+      return;
+    }
+    const capturedId = drag.pointerId;
+    const shouldRevert = drag.sentDuringDrag;
+    const preDragMs = drag.preDragMs;
+    drag.active = false;
+    drag.pointerId = null;
+    drag.pendingMs = null;
+    drag.valueMs = null;
+    drag.lastSentMs = null;
+    drag.sentDuringDrag = false;
+    clearSeekTimer();
+    removeWindowDragListeners();
+    releaseCaptureIfHeld(capturedId);
+    setDragMs(null);
+    setHold(null);
+
+    if (shouldRevert) {
+      lastSeekSentAtRef.current = Date.now();
+      dispatchSeek(preDragMs);
+    }
+  };
+
+  const handleSliderPointerDown = (event: React.PointerEvent<HTMLInputElement>) => {
+    const pointerId = event.pointerId;
+    dragRef.current = {
+      active: true,
+      pointerId,
+      preDragMs: state?.positionMs ?? 0,
+      valueMs: null,
+      pendingMs: null,
+      lastSentMs: null,
+      lastSeekId: 0,
+      sentDuringDrag: false,
+    };
+    setHold(null);
+    try {
+      if (typeof event.currentTarget.setPointerCapture === "function") {
+        event.currentTarget.setPointerCapture(pointerId);
+      }
+    } catch {
+      // Fall back to window pointer listeners when capture is unavailable.
+    }
+    removeWindowDragListeners();
+    const onWinUp = (e: PointerEvent) => endDragRelease(e.pointerId);
+    const onWinCancel = (e: PointerEvent) => endDragCancel(e.pointerId);
+    windowListenersRef.current = { up: onWinUp, cancel: onWinCancel };
+    window.addEventListener("pointerup", onWinUp);
+    window.addEventListener("pointercancel", onWinCancel);
   };
 
   const handleSliderChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -289,51 +532,45 @@ export function CompareScreenView({
     if (!Number.isFinite(nextMs)) {
       return;
     }
-    if (!isDraggingRef.current) {
-      onSeekTo(nextMs);
+    const drag = dragRef.current;
+    if (!drag.active) {
+      setHold(null);
+      dispatchSeek(nextMs);
       return;
     }
 
-    dragValueRef.current = nextMs;
+    drag.valueMs = nextMs;
     setDragMs(nextMs);
 
     const now = Date.now();
     const elapsed = now - lastSeekSentAtRef.current;
     if (elapsed >= SEEK_THROTTLE_MS && seekTimerRef.current === null) {
       lastSeekSentAtRef.current = now;
-      pendingSeekMsRef.current = null;
-      onSeekTo(nextMs);
+      drag.pendingMs = null;
+      drag.lastSentMs = nextMs;
+      drag.sentDuringDrag = true;
+      drag.lastSeekId = dispatchSeek(nextMs);
       return;
     }
 
-    pendingSeekMsRef.current = nextMs;
+    drag.pendingMs = nextMs;
     if (seekTimerRef.current === null) {
       const waitMs = Math.max(0, SEEK_THROTTLE_MS - elapsed);
       seekTimerRef.current = window.setTimeout(() => {
         seekTimerRef.current = null;
-        const pending = pendingSeekMsRef.current;
-        if (pending !== null) {
-          pendingSeekMsRef.current = null;
+        const activeDrag = dragRef.current;
+        if (!activeDrag.active) {
+          return;
+        }
+        const pending = activeDrag.pendingMs;
+        if (pending !== null && pending !== activeDrag.lastSentMs) {
+          activeDrag.pendingMs = null;
           lastSeekSentAtRef.current = Date.now();
-          onSeekTo(pending);
+          activeDrag.lastSentMs = pending;
+          activeDrag.sentDuringDrag = true;
+          activeDrag.lastSeekId = dispatchSeek(pending);
         }
       }, waitMs);
-    }
-  };
-
-  const finishDrag = () => {
-    if (!isDraggingRef.current) {
-      return;
-    }
-    isDraggingRef.current = false;
-    clearSeekTimer();
-    const finalMs = pendingSeekMsRef.current ?? dragValueRef.current;
-    pendingSeekMsRef.current = null;
-    dragValueRef.current = null;
-    setDragMs(null);
-    if (finalMs !== null && Number.isFinite(finalMs)) {
-      lastSeekSentAtRef.current = Date.now();
-      onSeekTo(finalMs);
     }
   };
 
@@ -347,6 +584,7 @@ export function CompareScreenView({
       if (event.repeat) {
         return;
       }
+      setHold(null);
       onSeekBy(-SEEK_STEP_MS);
     } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
       event.preventDefault();
@@ -354,6 +592,7 @@ export function CompareScreenView({
       if (event.repeat) {
         return;
       }
+      setHold(null);
       onSeekBy(SEEK_STEP_MS);
     } else if (event.key === "Home") {
       event.preventDefault();
@@ -361,6 +600,7 @@ export function CompareScreenView({
       if (event.repeat) {
         return;
       }
+      setHold(null);
       onSeekTo(0);
     } else if (event.key === "End") {
       event.preventDefault();
@@ -368,6 +608,7 @@ export function CompareScreenView({
       if (event.repeat) {
         return;
       }
+      setHold(null);
       onSeekTo(state.lengthMs);
     }
   };
@@ -381,7 +622,7 @@ export function CompareScreenView({
   const hasPaths = Boolean(meta?.inputPath || meta?.outputPath);
 
   const displayPositionMs =
-    state !== null ? (dragMs ?? Math.min(state.positionMs, state.lengthMs)) : 0;
+    state !== null ? (dragMs ?? hold?.ms ?? Math.min(state.positionMs, state.lengthMs)) : 0;
   const sliderMaxMs = state !== null ? Math.max(0, state.lengthMs) : 0;
   const progressPct =
     sliderMaxMs > 0
@@ -551,6 +792,7 @@ export function CompareScreenView({
                   {formatTimeMs(displayPositionMs)}
                 </span>
                 <input
+                  ref={sliderRef}
                   id="compare-position-slider"
                   type="range"
                   role="slider"
@@ -567,13 +809,10 @@ export function CompareScreenView({
                   aria-valuetext={formatSliderValueText(displayPositionMs, sliderMaxMs)}
                   disabled={sliderMaxMs <= 0}
                   onPointerDown={handleSliderPointerDown}
-                  onMouseDown={handleSliderPointerDown}
-                  onTouchStart={handleSliderPointerDown}
                   onChange={handleSliderChange}
-                  onPointerUp={finishDrag}
-                  onMouseUp={finishDrag}
-                  onTouchEnd={finishDrag}
-                  onPointerCancel={finishDrag}
+                  onPointerUp={(e) => endDragRelease(e.pointerId)}
+                  onPointerCancel={(e) => endDragCancel(e.pointerId)}
+                  onLostPointerCapture={(e) => endDragRelease(e.pointerId)}
                   onKeyDown={handleSliderKeyDown}
                 />
                 <span className="compare-time tabular" aria-hidden="true">
@@ -669,7 +908,7 @@ export function CompareScreen() {
       onRetry={() => void retryCompare()}
       onPlay={() => void comparePlay()}
       onPause={() => void comparePause()}
-      onSeekTo={(ms) => void compareSeekTo(ms)}
+      onSeekTo={(ms) => compareSeekTo(ms)}
       onSeekBy={(delta) => void compareSeekBy(delta)}
       onSelectVersion={(version) => void compareSelectVersion(version)}
       onSetVolumeMatching={(on) => void compareSetVolumeMatching(on)}
