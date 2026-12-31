@@ -285,6 +285,7 @@ pub(crate) struct PendingLoad {
     pub(crate) session_id: i64,
     pub(crate) sink: Arc<dyn CompareSink>,
     pub(crate) stage: Option<LoadStage>,
+    pub(crate) volume_matching: bool,
 }
 
 /// The compare state one bridge service owns. One session at a time.
@@ -1003,6 +1004,7 @@ impl BridgeService {
             session_id,
             sink: sink.clone(),
             stage: None,
+            volume_matching,
         });
         *self
             .compare
@@ -1066,10 +1068,16 @@ impl BridgeService {
         Ok(())
     }
 
-    /// Attach a new sink to the open session after a page reload. The
-    /// sink receives the current state at once. Returns the session
-    /// ID, or `None` when no session is open.
+    /// Attach a new sink after a page reload. An installed session
+    /// sends its state at once. A running load sends its current
+    /// stage at once, when the load has reported one, and every
+    /// later event follows the new channel. Returns the session
+    /// ID, or `None` when no compare runs.
     pub fn attach_compare(&self, sink: Arc<dyn CompareSink>) -> Result<Option<i64>, CommandError> {
+        enum Attached {
+            Installed(i64, CompareStateView),
+            Loading(i64, Option<LoadStage>),
+        }
         let attached = {
             let mut slot = self
                 .compare
@@ -1079,7 +1087,7 @@ impl BridgeService {
             match slot.as_mut() {
                 Some(slot) => {
                     slot.sink = sink.clone();
-                    Some((
+                    Some(Attached::Installed(
                         slot.session_id,
                         state_view(
                             slot.session_id,
@@ -1089,38 +1097,86 @@ impl BridgeService {
                         ),
                     ))
                 }
-                None => None,
+                None => {
+                    let mut pending = self
+                        .compare
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    pending.as_mut().map(|pending| {
+                        pending.sink = sink.clone();
+                        Attached::Loading(pending.session_id, pending.stage)
+                    })
+                }
             }
         };
-        let Some((session_id, view)) = attached else {
-            return Ok(None);
-        };
-        if sink.send(CompareEvent::State {
-            state: view.clone(),
-        }) {
-            *self
-                .compare
-                .last_sent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state_key(&view));
+        match attached {
+            Some(Attached::Installed(session_id, view)) => {
+                if sink.send(CompareEvent::State {
+                    state: view.clone(),
+                }) {
+                    *self
+                        .compare
+                        .last_sent
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state_key(&view));
+                }
+                Ok(Some(session_id))
+            }
+            Some(Attached::Loading(session_id, Some(stage))) => {
+                let _ = sink.send(CompareEvent::Loading {
+                    session_id,
+                    stage: stage.into(),
+                });
+                Ok(Some(session_id))
+            }
+            Some(Attached::Loading(session_id, None)) => Ok(Some(session_id)),
+            None => Ok(None),
         }
-        Ok(Some(session_id))
     }
 
-    /// The current compare state, or `None` when no session is open.
+    /// The current compare state. A running load reads as a
+    /// placeholder with length zero, so a poll tells a load apart
+    /// from no compare. `None` means no compare runs.
     pub fn get_compare_state(&self) -> Option<CompareStateView> {
-        let slot = self
+        {
+            let slot = self
+                .compare
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = slot.as_ref() {
+                return Some(state_view(
+                    slot.session_id,
+                    &slot.session,
+                    slot.device_state,
+                    slot.device_info.as_ref(),
+                ));
+            }
+        }
+        let pending = self
             .compare
-            .slot
+            .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.as_ref().map(|slot| {
-            state_view(
-                slot.session_id,
-                &slot.session,
-                slot.device_state,
-                slot.device_info.as_ref(),
-            )
+        pending.as_ref().map(|pending| CompareStateView {
+            session_id: pending.session_id,
+            playing: false,
+            ended: false,
+            position_ms: 0,
+            length_ms: 0,
+            version: CompareVersion::A,
+            volume_matching: pending.volume_matching,
+            gain_a_db: 0.0,
+            gain_b_db: 0.0,
+            loudness_a_db: None,
+            loudness_b_db: None,
+            device: CompareDeviceView {
+                state: CompareDeviceState::Unavailable,
+                sample_rate_hz: None,
+                channels: None,
+                sample_format: None,
+            },
         })
     }
 
@@ -2048,6 +2104,77 @@ mod tests {
         service.close_compare().expect("a second close passes");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(closed_count(&sink), 1, "events: {:?}", sink.events());
+    }
+
+    #[test]
+    fn compare_attach_during_the_load_moves_the_events_to_the_new_channel() {
+        let work = TestWorkspace::new("attach-during-load");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        assert!(service
+            .attach_compare(Arc::new(CollectCompareSink::default()))
+            .expect("attach with no compare")
+            .is_none());
+        let gate = LoadGate::new();
+        let seam_gate = gate.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                on_stage(LoadStage::DecodingInput);
+                seam_gate.wait();
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let old_sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, old_sink.clone())
+            .expect("the load starts");
+        wait_until("the load entered the seam", || {
+            gate.entered.load(Ordering::Relaxed)
+        });
+
+        // A running load reads apart from no compare.
+        let during = service
+            .get_compare_state()
+            .expect("a running load has a placeholder state");
+        assert_eq!(during.session_id, ack.session_id);
+        assert_eq!(during.length_ms, 0);
+        assert!(!during.playing);
+
+        let new_sink = Arc::new(CollectCompareSink::default());
+        let attached = service
+            .attach_compare(new_sink.clone())
+            .expect("attach during the load");
+        assert_eq!(attached, Some(ack.session_id));
+        assert_eq!(
+            new_sink.events(),
+            vec![CompareEvent::Loading {
+                session_id: ack.session_id,
+                stage: CompareLoadStage::DecodingInput,
+            }],
+            "the current stage arrives at once"
+        );
+        let old_count = old_sink.events().len();
+
+        gate.release();
+        wait_for_state(&new_sink, ack.session_id);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            old_sink.events().len(),
+            old_count,
+            "the old channel keeps nothing after the attach: {:?}",
+            old_sink.events()
+        );
+        assert!(
+            !old_sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, CompareEvent::State { .. })),
+            "the finished session must not arrive on the old channel"
+        );
+        service.close_compare().expect("close");
     }
 
     #[test]
