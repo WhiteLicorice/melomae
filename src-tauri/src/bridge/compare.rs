@@ -3211,6 +3211,218 @@ mod tests {
     }
 
     #[test]
+    fn blind_start_forces_volume_matching_in_the_core_with_the_setting_off() {
+        let work = TestWorkspace::new("blind-forced-loudness");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let patch = serde_json::json!({ "volume_matching": false });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("the setting saves off");
+        let dir = work.dir("pair");
+        let input = dir.join("loud.wav");
+        let output = dir.join("quiet.wav");
+        write_stereo_wav(&input, 2.0, 0.8);
+        write_stereo_wav(&output, 2.0, 0.2);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        let normal = wait_for_state(&sink, ack.session_id);
+        assert!(!normal.volume_matching, "the stored setting is off");
+        let core_matching = |service: &BridgeService| {
+            service
+                .compare
+                .lock_state()
+                .session
+                .as_ref()
+                .expect("ready holds a session")
+                .state()
+                .volume_matching
+        };
+        assert!(!core_matching(&service), "the core matching starts off");
+
+        let started = service.compare_blind_start().expect("blind starts");
+        assert!(started.volume_matching, "the blind view shows matching on");
+        assert_eq!(started.gain_a_db, None, "the gains stay masked");
+        assert!(
+            core_matching(&service),
+            "the core matching stands on in the blind session"
+        );
+        service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect("select slot A");
+        assert!(
+            core_matching(&service),
+            "the core matching still stands on after a select"
+        );
+
+        service.compare_blind_end().expect("the blind session ends");
+        let after = service.get_compare_state().expect("state after the end");
+        assert!(
+            !after.volume_matching,
+            "the view goes back to the stored setting"
+        );
+        assert!(
+            !core_matching(&service),
+            "the core matching goes back to the stored setting"
+        );
+        assert!(
+            !service.get_settings().expect("settings").volume_matching,
+            "the blind session wrote no setting"
+        );
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn blind_session_clears_on_close_and_on_a_new_open() {
+        let work = TestWorkspace::new("blind-clears");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair-one", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect("answer A");
+
+        service.close_compare().expect("close");
+        assert!(
+            service.compare.lock_state().blind.is_none(),
+            "the close clears the blind session itself"
+        );
+
+        // A new open during a blind session drops it at once. This
+        // path has no second clear: only the open clears here.
+        let (input2, output2) = pair_files(&work, "pair-two", 0.5);
+        let (job_id2, _history_id2) =
+            seed_finished_job(&service, &input2, &output2, true, Some(CPU_LINE));
+        let sink2 = Arc::new(CollectCompareSink::default());
+        let ack2 = service
+            .open_compare(CompareSource::Job { job_id: job_id2 }, sink2.clone())
+            .expect("second open");
+        wait_for_state(&sink2, ack2.session_id);
+        service.compare_blind_start().expect("blind starts again");
+        service
+            .compare_blind_answer(CompareBlindSlot::B)
+            .expect("answer B");
+
+        let (input3, output3) = pair_files(&work, "pair-three", 0.5);
+        let (job_id3, _history_id3) =
+            seed_finished_job(&service, &input3, &output3, true, Some(CPU_LINE));
+        let sink3 = Arc::new(CollectCompareSink::default());
+        let ack3 = service
+            .open_compare(CompareSource::Job { job_id: job_id3 }, sink3.clone())
+            .expect("third open during the blind session");
+        let current = wait_for_state(&sink3, ack3.session_id);
+        assert_eq!(
+            current.blind, None,
+            "the new open dropped the blind session"
+        );
+        assert!(
+            current.version.is_some(),
+            "the new session names its version"
+        );
+        assert!(current.gain_a_db.is_some(), "the gains stand again");
+        assert!(
+            service.compare.lock_state().blind.is_none(),
+            "the open clears the blind session itself"
+        );
+        let select_error = service
+            .compare_blind_select(CompareBlindSlot::A)
+            .expect_err("no blind session runs on the new compare");
+        assert_eq!(select_error.code, ErrorCode::CompareNotBlind);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn blind_session_survives_a_panic_in_play() {
+        let work = TestWorkspace::new("blind-panic-play");
+        let service = test_service(&work);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let seam_panicked = panicked.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect && !seam_panicked.swap(true, Ordering::Relaxed) {
+                    panic!("device open boom");
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        let answered = service
+            .compare_blind_answer(CompareBlindSlot::A)
+            .expect("answer A");
+        assert_eq!(
+            answered.blind,
+            Some(CompareBlindView {
+                trial: 2,
+                slot: CompareBlindSlot::X,
+            })
+        );
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends after the panic");
+        assert_eq!(
+            played.expect_err("the panic fails the play").code,
+            ErrorCode::WorkerFailed
+        );
+
+        let recovered = service
+            .get_compare_state()
+            .expect("the session stands after the panic");
+        assert_eq!(
+            recovered.blind,
+            Some(CompareBlindView {
+                trial: 2,
+                slot: CompareBlindSlot::X,
+            }),
+            "the panic loses no trial"
+        );
+        assert_eq!(recovered.version, None, "the view stays masked");
+        assert_eq!(recovered.device.state, CompareDeviceState::Error);
+
+        let result = service
+            .compare_blind_end()
+            .expect("the blind session still ends");
+        assert_eq!(result.trials, 1, "the answered trial still counts");
+        assert_eq!(result.outcomes.len(), 1);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
     fn compare_volume_matching_reports_gains_and_persists_the_switch() {
         let work = TestWorkspace::new("matching");
         let service = test_service(&work);
