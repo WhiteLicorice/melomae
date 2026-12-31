@@ -337,9 +337,23 @@ pub fn cuda_driver_version(cuda_folder: &Path) -> Option<i32> {
     Some(version)
 }
 
-/// The cuDNN version reported by the first loadable cuDNN library in `cuda_folder`.
+/// The cuDNN version reported by the first cuDNN library in `cuda_folder`.
 /// Any failure gives `None`. The resume key records the number (R50 F1).
+///
+/// The query runs the preload first, in the same order and with the same
+/// search path as the GPU open path, and then reads the symbol from the
+/// already loaded module. A direct load of a cuDNN library before that
+/// preload makes the CUDA provider die at open with an invalid handle
+/// (R53 Finding 1, measured on the pinned runtime folder). A folder with
+/// no cuDNN library, such as the CPU runtime folder, loads nothing.
 pub fn cudnn_version(cuda_folder: &Path) -> Option<usize> {
+    if !ort::ep::cuda::CUDNN_DYLIBS
+        .iter()
+        .any(|name| cuda_folder.join(name).exists())
+    {
+        return None;
+    }
+    preload_cuda_dylibs(cuda_folder).ok()?;
     for name in ort::ep::cuda::CUDNN_DYLIBS {
         let Ok(library) = (unsafe { libloading::Library::new(cuda_folder.join(name)) }) else {
             continue;
