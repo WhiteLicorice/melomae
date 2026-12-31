@@ -30,9 +30,11 @@ use crate::encode::{encode_with_temporary, EncodeResult, OutputFormat};
 use crate::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
+use crate::inference::resume::{current_threads, describe_choice, reusable_sizes, ResumeRequest};
 use crate::inference::{
-    chunk_settings, restore_on_device, BackendOpener, Device, Fallback, InferenceError,
-    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
+    chunk_choice, restore_on_device_with_resume, BackendOpener, Device, Fallback, InferenceError,
+    RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings, ResumeContext, ResumeParts,
+    CHUNK_PAD_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE,
 };
 use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
 use crate::store::{HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict};
@@ -352,6 +354,18 @@ impl RestoreBackend for CachedBackend {
     ) -> Result<RestoreOutcome, InferenceError> {
         self.0.restore(channels, settings, progress, cancel)
     }
+
+    fn restore_with_resume(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+        resume: Option<&ResumeContext>,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        self.0
+            .restore_with_resume(channels, settings, progress, cancel, resume)
+    }
 }
 
 impl<'a> CachedOpener<'a> {
@@ -407,6 +421,10 @@ impl BackendOpener for CachedOpener<'_> {
             Some(value) => value,
             None => self.inner.gpu_vram_bytes(),
         }
+    }
+
+    fn resume_parts(&self) -> ResumeParts {
+        self.inner.resume_parts()
     }
 
     fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
@@ -867,6 +885,22 @@ struct JobSpec {
     restore_enabled: bool,
 }
 
+/// The folder that holds the resume files of the jobs in `store`.
+fn resume_dir_for(store: &Store) -> PathBuf {
+    let parent = store
+        .path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("resume")
+}
+
+/// The resume file of one job (ticket 71). The name carries the job ID, so recovery
+/// finds the file, and a retry under a new ID starts from zero.
+fn resume_file_for(store: &Store, job_id: JobId) -> PathBuf {
+    resume_dir_for(store).join(format!("job-{job_id}.bin"))
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -995,8 +1029,27 @@ fn finish_skipped(
     })
 }
 
-/// Runs one job from its first check to its ending transaction.
+/// Runs one job and deletes its resume file at every terminal ending (ticket 71
+/// scope 7). A refused store write keeps the file, because the job stays active in
+/// its last recorded state and the next start resumes the same job row.
 fn run_one_job(
+    store: &Store,
+    config: &PipelineConfig,
+    spec: &JobSpec,
+    opener: &CachedOpener<'_>,
+    handle: &BatchHandle,
+    winners: &mut HashMap<Vec<String>, PathBuf>,
+    events: &mut dyn FnMut(PipelineEvent),
+) -> JobEnd {
+    let end = run_one_job_inner(store, config, spec, opener, handle, winners, events);
+    if end.is_ok() {
+        let _ = fs::remove_file(resume_file_for(store, spec.job_id));
+    }
+    end
+}
+
+/// Runs one job from its first check to its ending transaction.
+fn run_one_job_inner(
     store: &Store,
     config: &PipelineConfig,
     spec: &JobSpec,
@@ -1202,17 +1255,47 @@ fn run_restored(
         };
         let chosen_settings = std::cell::Cell::new(None::<RestoreSettings>);
         let chosen_line = std::cell::Cell::new(None::<String>);
+        // The resume request of this job (ticket 71). The file name carries the job
+        // ID, so a retry under a new ID starts from zero on its own.
+        let resume_request = Some(ResumeRequest {
+            file: resume_file_for(store, spec.job_id),
+            input_sha256: hash.clone(),
+            parts: opener.resume_parts(),
+            threads: current_threads(),
+            sample_rate: audio.sample_rate(),
+        });
         // The settings text lands in the job row when the choice is made. A
         // refusal is stashed and stops the batch after the restore call.
         let settings_write_error = std::cell::RefCell::new(None::<StoreError>);
         let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
-            let (settings, line) =
-                chunk_settings(config.chunk_seconds, shape, device, || match device {
-                    Device::Gpu => {
-                        choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+            let choice = chunk_choice(config.chunk_seconds, || match device {
+                Device::Gpu => {
+                    choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
+                }
+                _ => choose_chunk_for_machine(shape),
+            })?;
+            let mut settings = RestoreSettings {
+                chunk_seconds: Some(choice.seconds()),
+                overlap_seconds: OVERLAP_SECONDS,
+                chunk_pad_seconds: CHUNK_PAD_SECONDS,
+            };
+            let mut line: Option<String> = None;
+            // A recorded chunk stands when it still fits (ticket 71 scope 4). The
+            // reuse needs the free memory choice, so a fixed chunk skips this step
+            // and the header match alone decides at store open.
+            if config.chunk_seconds.is_none() {
+                if let Some(request) = &resume_request {
+                    let fresh = settings.chunk_sizes()?.expect("the choice chunks");
+                    if let Some(recorded) = reusable_sizes(request, device, fresh) {
+                        if recorded != fresh {
+                            settings.chunk_seconds =
+                                Some(recorded.chunk as f64 / f64::from(SAMPLE_RATE));
+                            line = Some(describe_choice(shape, device, choice, recorded));
+                        }
                     }
-                    _ => choose_chunk_for_machine(shape),
-                })?;
+                }
+            }
+            let line = line.unwrap_or_else(|| choice.describe(shape, device));
             if let Err(error) = store.set_job_settings(spec.job_id, Some(&line)) {
                 *settings_write_error.borrow_mut() = Some(error);
             }
@@ -1265,7 +1348,7 @@ fn run_restored(
                 )),
             });
         };
-        let report = restore_on_device(
+        let report = restore_on_device_with_resume(
             opener,
             config.device,
             audio.channels(),
@@ -1273,6 +1356,7 @@ fn run_restored(
             &mut progress,
             &mut on_fallback,
             &job_token,
+            resume_request.as_ref(),
         );
         settings_used = chosen_settings.take();
         budget_line = chosen_line.take();
@@ -1762,6 +1846,30 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
     }
     removed_temporaries.sort();
     left_temporaries.sort();
+
+    // Delete the resume file of every job whose row is gone (ticket 71 scope 7). A
+    // file whose ID still has a row stays, because the requeued job resumes from it.
+    // A store read failure here stops recovery like a refused repair write does.
+    let resume_dir = resume_dir_for(store);
+    if resume_dir.is_dir() {
+        let known: HashSet<JobId> = store.jobs()?.iter().map(|job| job.id).collect();
+        if let Ok(entries) = fs::read_dir(&resume_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(id_text) = name
+                    .strip_prefix("job-")
+                    .and_then(|rest| rest.strip_suffix(".bin"))
+                else {
+                    continue;
+                };
+                if let Ok(job_id) = id_text.parse::<JobId>() {
+                    if !known.contains(&job_id) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
 
     Ok(RecoveryReport {
         requeued,
