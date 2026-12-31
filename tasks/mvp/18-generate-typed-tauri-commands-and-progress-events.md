@@ -52,6 +52,19 @@ Run the tests. They fail because the bridge does not exist.
 - F1 (names that are not valid Unicode): lane X commit `edf6889` and lane J commit `05fca4d` fix the core. Neither is in `lane/commands` yet. The bridge decoy test follows their integration.
 - F10 (split commit held other changes): recorded. No action.
 
+## Notes from review R47
+
+- F9 (raw text for bad command arguments) and F10 (the branch page
+  attaches only while a run is live, and a restart loses the last
+  outcome): both close only in the merged page from the page lanes.
+  No Rust change belongs to this ticket for them. The bridge side of
+  F10 holds by probe: attach after the end replays the stages, the
+  fallback message, the latest progress, and one terminal event.
+- F11 (no run proof for the CSP and the capability): the E2E run after
+  the merge with `lane/first-run` proves it. The orchestrator runs
+  that proof. This ticket stays open until then. The `pnpm verify`
+  box above stays open for the same reason.
+
 ## Verify
 
 ```powershell
