@@ -548,7 +548,7 @@ export function RestoreScreenView({
         });
       } catch (caught: unknown) {
         setActionError(
-          toCommandError(caught, "Melomae could not start the scan."),
+          toCommandError(caught, "Melomae could not start the scan. Try again."),
         );
       } finally {
         scanStartingRef.current = false;
@@ -1006,7 +1006,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the folder picker."),
+        toCommandError(caught, "Melomae could not open the folder picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1028,7 +1028,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the file picker."),
+        toCommandError(caught, "Melomae could not open the file picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1059,7 +1059,7 @@ export function RestoreScreenView({
       } catch (caught: unknown) {
         const folderErr = toCommandError(
           caught,
-          "Melomae cannot write to this folder.",
+          "Melomae cannot write to this folder. Choose another folder.",
         );
         if (onReportOutputFolderError) {
           setFolderError(null);
@@ -1070,7 +1070,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the folder picker."),
+        toCommandError(caught, "Melomae could not open the folder picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1120,7 +1120,7 @@ export function RestoreScreenView({
               if (pendingBitrateChoiceRef.current === null) {
                 failed = toCommandError(
                   caught,
-                  "Melomae could not save the bitrate.",
+                  "Melomae could not save the bitrate. Try again.",
                 );
                 setPendingBitrate(null);
                 setBitrateSaveError(failed);
@@ -1150,7 +1150,7 @@ export function RestoreScreenView({
     } catch (caught: unknown) {
       setCancellingScan(false);
       setActionError(
-        toCommandError(caught, "Melomae could not cancel the scan."),
+        toCommandError(caught, "Melomae could not cancel the scan. Try again."),
       );
     } finally {
       cancellingScanRef.current = false;
@@ -1297,7 +1297,7 @@ export function RestoreScreenView({
     } catch (caught: unknown) {
       const startError = toCommandError(
         caught,
-        "Melomae could not start the batch.",
+        "Melomae could not start the batch. Try again.",
       );
       if (isOutputFolderError(startError)) {
         if (mountedRef.current || onReportStartError === undefined) {

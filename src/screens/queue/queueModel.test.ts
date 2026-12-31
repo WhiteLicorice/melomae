@@ -412,7 +412,9 @@ describe("queueModel", () => {
       message: "output file is gone: D:\\Out\\secret\\track.flac",
       detail: "missing D:\\Out\\secret\\track.flac",
     });
-    expect(gone).toBe("Could not open file location. The output file is missing.");
+    expect(gone).toBe(
+      "Could not open file location. The output file is missing. Restore the file or run the job again.",
+    );
     expect(gone).not.toContain("D:\\");
 
     const none = friendlyLocationError({
@@ -420,7 +422,9 @@ describe("queueModel", () => {
       message: "job 4 has no output path",
       detail: "null output_path",
     });
-    expect(none).toBe("Could not open file location. No output file exists.");
+    expect(none).toBe(
+      "Could not open file location. No output file exists. Run the job again.",
+    );
   });
 
   it("shares verdict labels with VERDICT_META and uses slashed-ring for cancelled stage", () => {

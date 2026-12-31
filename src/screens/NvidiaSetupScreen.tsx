@@ -253,7 +253,10 @@ export function NvidiaSetupView({
       await onOpenAgreement(index);
     } catch (caught: unknown) {
       setActionError(
-        toSetupError(caught, "This agreement link is not available yet."),
+        toSetupError(
+          caught,
+          "Melomae could not open that agreement. Check that a browser is installed, and try again.",
+        ),
       );
     }
   };
@@ -264,7 +267,10 @@ export function NvidiaSetupView({
       await onOpenLicenses();
     } catch (caught: unknown) {
       setActionError(
-        toSetupError(caught, "The licenses folder is not available yet."),
+        toSetupError(
+          caught,
+          "Melomae could not open the licenses folder. Install the GPU libraries again, or reinstall Melomae.",
+        ),
       );
     }
   };

@@ -301,7 +301,7 @@ function renderScreen(overrides: {
               if (pendingChoiceRef.current === null) {
                 failed = toCommandError(
                   caught,
-                  "Melomae could not save the output format.",
+                  "Melomae could not save the output format. Try again.",
                 );
                 setPendingFormat(null);
                 setFormatSaveError(failed);
@@ -2270,7 +2270,7 @@ describe("RestoreScreen", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
     expect(
-      await screen.findByText("Melomae could not open the folder picker."),
+      await screen.findByText("Melomae could not open the folder picker. Try again."),
     ).toBeInTheDocument();
     expect(
       screen.getByText("Melomae could not read the scanned files. Try again."),
@@ -2293,7 +2293,7 @@ describe("RestoreScreen", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Output: Output, D:\\Output" }));
     expect(
-      await screen.findByText("Melomae could not open the folder picker."),
+      await screen.findByText("Melomae could not open the folder picker. Try again."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Output folder invalid")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();

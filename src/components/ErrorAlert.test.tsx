@@ -194,7 +194,7 @@ describe("ErrorAlert", () => {
 
     await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith("vcRedist"));
     const openFailure = await screen.findByText(
-      "Melomae could not open the link.",
+      "Melomae could not open the link. Check that a browser is installed, and try again.",
     );
     expect(openFailure).toHaveAttribute("role", "alert");
     expect(document.activeElement).toBe(microsoft);

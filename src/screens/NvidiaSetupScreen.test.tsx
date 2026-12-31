@@ -287,6 +287,25 @@ describe("NvidiaSetupView", () => {
     expect(screen.getByText("GPU driver too old")).toBeInTheDocument();
   });
 
+  it("shows the next-step fallback sentences when a link or folder open fails with a plain rejection", async () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" },
+      onOpenAgreement: vi.fn().mockRejectedValue(new Error("no browser")),
+      onOpenLicenses: vi.fn().mockRejectedValue(new Error("no folder")),
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    fireEvent.click(screen.getAllByRole("button", { name: /view agreement/i })[0]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not open that agreement. Check that a browser is installed, and try again.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Open licenses folder" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not open the licenses folder. Install the GPU libraries again, or reinstall Melomae.",
+    );
+  });
+
   it("surfaces contract errors with plain text and Details disclosure", async () => {
     const err: SetupCommandError = {
       code: "link_unavailable",
