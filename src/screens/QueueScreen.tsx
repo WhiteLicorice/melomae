@@ -83,6 +83,7 @@ export function QueueScreen() {
   const cancellingAllRef = useRef(false);
   const continuePendingRef = useRef(false);
   const observedBatchRunningRef = useRef(false);
+  const continueAttemptIdRef = useRef<number | null>(null);
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const emptyActionRef = useRef<HTMLButtonElement | null>(null);
@@ -98,15 +99,26 @@ export function QueueScreen() {
   const batchRunning =
     appState?.running.some((entry) => entry.kind === "batch") ?? false;
 
-  // Clear continueStarted once a running batch finishes cleanly.
+  // Clear continueStarted once a running batch finishes cleanly, or when the
+  // batch ends before any app-state snapshot showed it running (F17).
   useEffect(() => {
     if (batchRunning) {
       observedBatchRunningRef.current = true;
-    } else if (observedBatchRunningRef.current) {
+      return;
+    }
+    const batchSummary = bridge.streams["batch:null"];
+    const summaryKind = batchSummary?.latest?.payload.kind;
+    const endedForAttempt =
+      continueStarted &&
+      continueAttemptIdRef.current !== null &&
+      batchSummary?.attemptId === continueAttemptIdRef.current &&
+      (summaryKind === "batchFinished" || summaryKind === "failed");
+    if (observedBatchRunningRef.current || endedForAttempt) {
       observedBatchRunningRef.current = false;
+      continueAttemptIdRef.current = null;
       setContinueStarted(false);
     }
-  }, [batchRunning]);
+  }, [batchRunning, continueStarted, bridge.streams]);
 
   // Capture smoothed ETAs, monotonic whole-file progress highs, accumulated
   // batch outcomes across attempts (F3), and event timestamps.
@@ -509,10 +521,12 @@ export function QueueScreen() {
     setContinuePending(true);
     setBannerError(null);
     try {
-      await resumeBatch();
+      const ack = await resumeBatch();
+      continueAttemptIdRef.current = ack.attemptId;
       setContinueStarted(true);
       await refresh();
     } catch (caught: unknown) {
+      continueAttemptIdRef.current = null;
       setContinueStarted(false);
       setBannerError(toCommandError(caught, "Could not continue the batch."));
     } finally {

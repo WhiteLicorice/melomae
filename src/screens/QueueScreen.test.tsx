@@ -904,6 +904,59 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("brings Continue back when a resumed batch finishes before any snapshot shows it running (F17)", async () => {
+    let jobs: JobView[] = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\fast.mp3", state: "queued" }),
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState({ running: [] }));
+      if (command === "list_jobs") return Promise.resolve(jobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "resume_batch") return Promise.resolve({ attemptId: 88 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(continueBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    });
+
+    jobs = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\fast.mp3", state: "done" }),
+      makeJob({ id: 2, inputPath: "D:\\Music\\next.mp3", state: "queued" }),
+    ];
+    const ch = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch.onmessage?.(
+        finishedEvent(88, 1, [
+          {
+            jobId: 1,
+            inputPath: "D:\\Music\\fast.mp3",
+            outputPath: "D:\\Out\\fast.flac",
+            result: "restored",
+            error: null,
+            skipReason: null,
+            unsupportedFields: [],
+            clamped: 0,
+            device: "cpu",
+            fallbackReason: null,
+            tagWarning: null,
+          },
+        ]),
+      );
+    });
+
+    expect(await screen.findByRole("button", { name: /Waiting\s*1/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Continue" })).toBeInTheDocument();
+  });
+
   it("maps job_output_gone to plain text and hides the path behind Details (F9)", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(makeAppState());
