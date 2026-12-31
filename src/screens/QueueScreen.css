@@ -1,10 +1,24 @@
 /* Queue screen styles (owned by ticket 21) */
 
+.app-main:has(.queue-screen) {
+  display: flex;
+  flex-direction: column;
+}
+
+.work-area:has(.queue-screen) {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+}
+
 .queue-screen {
+  flex: 1 1 0;
   min-width: 0;
+  min-height: 0;
 }
 
 .queue-header {
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
 }
@@ -78,6 +92,7 @@
 /* Empty state */
 
 .queue-empty {
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -87,6 +102,7 @@
 /* Active job card */
 
 .queue-active-card {
+  flex: 0 0 auto;
   gap: var(--space-sm);
   min-width: 0;
 }
@@ -179,7 +195,8 @@
 
 .queue-list-viewport {
   position: relative;
-  max-height: calc(100vh - 150px);
+  flex: 0 1 auto;
+  min-height: 156px;
   overflow-y: auto;
   overflow-x: hidden;
   border: 1px solid var(--color-border);
