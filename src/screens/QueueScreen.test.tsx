@@ -1487,4 +1487,51 @@ describe("QueueScreen", () => {
     const vp3 = await screen.findByRole("region", { name: "Jobs" });
     expect(vp3).not.toHaveAttribute("data-few-rows");
   });
+
+  it("counts down Time left between chunk reports with a fake clock", async () => {
+    vi.useFakeTimers({
+      toFake: ["Date", "setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    try {
+      vi.setSystemTime(new Date("2026-12-31T06:00:00Z"));
+      setupInvoke({
+        appState: makeAppState({
+          running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+        }),
+        jobs: [makeJob({ id: 7, inputPath: "D:\\Music\\walk.wav", state: "restoring" })],
+      });
+      render(
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>,
+      );
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      const ch = createdChannels[0];
+      act(() => {
+        ch.onmessage?.(
+          progressEvent(7, 1, 2, "restoring", {
+            chunk: 1,
+            chunks: 2,
+            channel: 0,
+            channels: 2,
+            etaSeconds: 65,
+          }),
+        );
+        vi.advanceTimersByTime(20);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("2 min");
+
+      act(() => {
+        vi.advanceTimersByTime(16_000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("50 s");
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(screen.getByLabelText("Time left")).toHaveTextContent("5 s");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

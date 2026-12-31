@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
+  MIN_ETA_STEP_SECONDS,
   STALL_TIMEOUT_MS,
   deriveQueueItems,
   formatBitrateCodec,
@@ -9,7 +10,8 @@ import {
   friendlyJobError,
   friendlyLocationError,
   parseProvenanceDevice,
-  smoothEta,
+  remainingSecondsFromEnd,
+  smoothEtaEndMs,
   stageMeta,
   verdictDisplay,
 } from "./queueModel";
@@ -33,16 +35,96 @@ describe("queueModel", () => {
     expect(formatEta(65 * 60)).toBe("1 hr 5 min");
   });
 
-  it("smooths ETA updates without jumping wildly and resets when requested", () => {
-    // First measurement adopts the reading directly.
-    expect(smoothEta(null, 720, false)).toBe(720);
-    // Single fast chunk does not drop a 12 min CPU estimate down to 2 min.
-    const damped = smoothEta(720, 120, false);
-    expect(damped).toBeGreaterThan(450);
-    expect(damped).toBeLessThan(720);
-    // Reset (e.g. GPU fallback to CPU) immediately adopts the new measurement.
-    expect(smoothEta(120, 720, true)).toBe(720);
-    expect(smoothEta(120, null, true)).toBeNull();
+  it("smooths expected end time, counts down with the clock, and ignores small upward jitter", () => {
+    expect(MIN_ETA_STEP_SECONDS).toBe(5);
+    const t0 = 1_000_000;
+
+    // No value before the first report.
+    expect(smoothEtaEndMs(null, null, t0, false)).toBeNull();
+    expect(remainingSecondsFromEnd(null, t0)).toBeNull();
+
+    // First report adopts expected end time directly.
+    const end1 = smoothEtaEndMs(null, 65, t0, false);
+    expect(end1).toBe(t0 + 65_000);
+    expect(formatEta(remainingSecondsFromEnd(end1, t0))).toBe("2 min");
+
+    // Counts down between reports and never falls below the smallest step while running.
+    expect(formatEta(remainingSecondsFromEnd(end1, t0 + 10_000))).toBe("55 s");
+    expect(formatEta(remainingSecondsFromEnd(end1, t0 + 25_000))).toBe("40 s");
+    expect(formatEta(remainingSecondsFromEnd(end1, t0 + 70_000))).toBe("5 s");
+
+    // Small upward jitter (<= 15%) does not push the end time later.
+    const endJitter = smoothEtaEndMs(end1, 60, t0 + 10_000, false); // prevRem=55s, new=60s (+9%)
+    expect(endJitter).toBe(end1);
+
+    // Real slowdown (> 15%) shows within two reports.
+    const endSlow1 = smoothEtaEndMs(end1, 130, t0 + 10_000, false); // prevRem=55s, new=130s
+    const endSlow2 = smoothEtaEndMs(endSlow1, 125, t0 + 15_000, false);
+    expect(remainingSecondsFromEnd(endSlow2, t0 + 15_000)!).toBeGreaterThan(100);
+
+    // New job / GPU fallback resets fresh.
+    expect(smoothEtaEndMs(endSlow2, 720, t0 + 20_000, true)).toBe(t0 + 20_000 + 720_000);
+    expect(smoothEtaEndMs(endSlow2, null, t0 + 20_000, true)).toBeNull();
+  });
+
+  it("tracks the 4-chunk CPU model-walk trace within one step at 75%", () => {
+    const base = 10_000;
+    // Chunk 1/4 (25%): no etaSeconds yet.
+    let endMs = smoothEtaEndMs(null, null, base + 30_000, true);
+    expect(formatEta(remainingSecondsFromEnd(endMs, base + 30_000))).toBe("—");
+
+    // Chunk 2/4 (50%): reported ~65 s remaining (displayed "2 min" in SC-fix1 walk).
+    endMs = smoothEtaEndMs(endMs, 65, base + 65_000, false);
+    expect(formatEta(remainingSecondsFromEnd(endMs, base + 65_000))).toBe("2 min");
+
+    // Between chunk 2 and 3, the clock ticks down cleanly.
+    expect(formatEta(remainingSecondsFromEnd(endMs, base + 80_000))).toBe("50 s");
+
+    // Chunk 3/4 (75%): true remaining is 30 s. Shown time must be within one 5 s step.
+    const trueRem75 = 30;
+    endMs = smoothEtaEndMs(endMs, trueRem75, base + 95_000, false);
+    const rem75 = remainingSecondsFromEnd(endMs, base + 95_000)!;
+    expect(Math.abs(rem75 - trueRem75)).toBeLessThanOrEqual(MIN_ETA_STEP_SECONDS);
+    expect(formatEta(rem75)).toBe("35 s");
+
+    // Late waiting at 95%: clamped to smallest step, never 0 s.
+    expect(formatEta(remainingSecondsFromEnd(endMs, base + 140_000))).toBe("5 s");
+
+    // Chunk 4/4 (100%): explicit 0 s settles to 0 s.
+    endMs = smoothEtaEndMs(endMs, 0, base + 125_000, false);
+    expect(formatEta(remainingSecondsFromEnd(endMs, base + 125_000, true))).toBe("0 s");
+  });
+
+  it("tracks a 40-chunk song with jitter and a real slowdown within two reports", () => {
+    const totalChunks = 40;
+    const baseChunkSec = 3;
+    let nowSec = 0;
+    let endMs: number | null = null;
+
+    // Steady pace for chunks 1..10.
+    for (let i = 1; i <= 10; i++) {
+      nowSec += baseChunkSec;
+      const reportedRem = (totalChunks - i) * baseChunkSec;
+      endMs = smoothEtaEndMs(endMs, reportedRem, nowSec * 1000, i === 1);
+    }
+    const remAt10 = remainingSecondsFromEnd(endMs, nowSec * 1000)!;
+    expect(formatEta(remAt10)).toBe("2 min"); // 90 s remaining -> 2 min
+
+    // Chunk 11 has small jitter (+10% rate bump): shown value must not jump up.
+    nowSec += baseChunkSec * 1.1;
+    const endBeforeJitter = endMs;
+    endMs = smoothEtaEndMs(endMs, (totalChunks - 11) * (baseChunkSec * 1.1), nowSec * 1000, false);
+    expect(endMs).toBe(endBeforeJitter);
+
+    // Chunks 12..13 experience a real 2x slowdown (6 s/chunk).
+    const beforeSlowRem = remainingSecondsFromEnd(endMs, nowSec * 1000)!;
+    nowSec += baseChunkSec * 2;
+    endMs = smoothEtaEndMs(endMs, (totalChunks - 12) * (baseChunkSec * 2), nowSec * 1000, false);
+    nowSec += baseChunkSec * 2;
+    endMs = smoothEtaEndMs(endMs, (totalChunks - 13) * (baseChunkSec * 2), nowSec * 1000, false);
+    const afterSlowRem = remainingSecondsFromEnd(endMs, nowSec * 1000)!;
+    expect(afterSlowRem).toBeGreaterThan(beforeSlowRem + 30);
+    expect(formatEta(afterSlowRem)).toBe("3 min");
   });
 
   it("maps raw Rust error strings to plain user messages with no raw leak", () => {
@@ -134,10 +216,11 @@ describe("queueModel", () => {
     const base = {
       jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
       triageByPath: new Map(),
-      etaByJob: new Map([[1, { attemptId: 1, smoothedSeconds: 420, hadFallback: false }]]),
+      etaByJob: new Map([[1, { attemptId: 1, endTimeMs: 500_000, exactZero: false, hadFallback: false }]]),
       outcomesByJob: new Map(),
       appDevice: null,
       stalledJobIds: new Set<number>(),
+      nowMs: 80_000,
     };
     const stream = {
       key: "batch:1",

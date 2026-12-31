@@ -15,7 +15,7 @@ import {
   STALL_TIMEOUT_MS,
   deriveQueueItems,
   friendlyLocationError,
-  smoothEta,
+  smoothEtaEndMs,
   type EtaRecord,
   type QueueBucket,
   type QueueCounts,
@@ -72,6 +72,7 @@ export function QueueScreen() {
   const [continuePending, setContinuePending] = useState(false);
   const [continueStarted, setContinueStarted] = useState(false);
   const [outcomesVersion, setOutcomesVersion] = useState(0);
+  const [clockMs, setClockMs] = useState(() => Date.now());
 
   const etaByJobRef = useRef<Map<number, EtaRecord>>(new Map());
   const maxPercentByJobRef = useRef<Map<number, number>>(new Map());
@@ -209,14 +210,22 @@ export function QueueScreen() {
           (!prevEta || !prevEta.hadFallback || prevEta.attemptId !== stream.attemptId);
         const resetEta =
           !prevEta || prevEta.attemptId !== stream.attemptId || justFellBack;
-        const nextSmoothed = smoothEta(
-          resetEta ? null : prevEta.smoothedSeconds,
+        const nextEndTimeMs = smoothEtaEndMs(
+          resetEta ? null : prevEta.endTimeMs,
           event.etaSeconds,
+          now,
           resetEta,
         );
+        const exactZero =
+          event.etaSeconds === 0
+            ? true
+            : typeof event.etaSeconds === "number" && event.etaSeconds > 0
+              ? false
+              : (resetEta ? false : prevEta.exactZero);
         etaByJobRef.current.set(jobId, {
           attemptId: stream.attemptId,
-          smoothedSeconds: nextSmoothed,
+          endTimeMs: nextEndTimeMs,
+          exactZero,
           hadFallback,
         });
       }
@@ -242,10 +251,11 @@ export function QueueScreen() {
         outcomesByJob: outcomesByJobRef.current,
         appDevice: appState?.device ?? null,
         stalledJobIds,
+        nowMs: clockMs,
       }),
     // outcomesVersion signals when outcomesByJobRef receives a new batch report.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [jobs, triageByPath, bridge.streams, outcomesVersion, appState?.device, stalledJobIds],
+    [jobs, triageByPath, bridge.streams, outcomesVersion, appState?.device, stalledJobIds, clockMs],
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
@@ -292,6 +302,16 @@ export function QueueScreen() {
     () => items.filter((item) => item.bucket === "active").map((item) => item.id),
     [items],
   );
+  useEffect(() => {
+    if (activeIds.length === 0) {
+      return;
+    }
+    setClockMs(Date.now());
+    const timer = window.setInterval(() => {
+      setClockMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeIds.length]);
   useEffect(() => {
     if (activeIds.length === 0) {
       setStalledJobIds((prev) => (prev.size === 0 ? prev : new Set()));
