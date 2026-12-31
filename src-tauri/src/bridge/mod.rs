@@ -104,6 +104,7 @@ fn map_reason(reason: melomae_core::output_folder::OutputFolderReason) -> Output
     }
 }
 
+#[cfg(test)]
 fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
     map_reason(melomae_core::output_folder::write_error_reason(error, path))
 }

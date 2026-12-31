@@ -88,7 +88,8 @@ fn drive_root_exists(path: &Path) -> bool {
     }
     match root_of(path) {
         Some(root) => {
-            let root = if root == PathBuf::from(std::path::MAIN_SEPARATOR.to_string()) {
+            let separator = std::path::MAIN_SEPARATOR.to_string();
+            let root = if root.as_os_str() == std::ffi::OsStr::new(&separator) {
                 PathBuf::from(format!(
                     "{}{}",
                     std::env::current_dir()

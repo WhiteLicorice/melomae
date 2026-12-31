@@ -514,8 +514,7 @@ impl BridgeService {
                 Ok((fresh, covered))
             });
             match checked {
-                Ok((fresh, true)) => {
-                    waiting = fresh;
+                Ok((_, true)) => {
                     break;
                 }
                 Ok((fresh, false)) => {
