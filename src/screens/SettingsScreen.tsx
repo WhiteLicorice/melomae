@@ -809,11 +809,7 @@ export function SettingsForm({
                   />
                   <span
                     id="setting-bitrate-unit"
-                    className={
-                      current.outputFormat === "ogg"
-                        ? "sr-only"
-                        : "muted-text mono setting-meta"
-                    }
+                    className="muted-text mono setting-meta setting-bitrate-unit"
                   >
                     kb/s
                   </span>

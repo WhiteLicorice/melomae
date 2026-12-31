@@ -756,14 +756,28 @@
   line-height: 30px;
 }
 
-/* Reserve the Saving chip slot so the select does not jump while the save is in flight. */
-.restore-field-status {
+/* The Saving chip sits over the right end of its own field. It takes no
+   layout space, so the controls never move while a save is in flight, and
+   it stays inside the field so it covers no neighbour. */
+.restore-field-saving {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex: 0 0 68px;
-  width: 68px;
-  min-height: 24px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.restore-field-saving:empty {
+  display: none;
+}
+
+.restore-field-saving .status-chip {
+  background-color: var(--color-surface);
+  gap: 2px;
+  padding: 2px var(--space-2xs);
 }
 
 .restore-bottom-bar .restore-output-btn {
@@ -926,6 +940,38 @@
   }
 }
 
+/* From 640 px the bar fits one row with the Format and Bitrate labels shown.
+   The labels hide again below 640 px, where the bar wraps. */
+@media (min-width: 640px) and (max-width: 960px) {
+  .restore-bottom-bar {
+    gap: 4px;
+    padding: var(--space-2xs);
+  }
+
+  .restore-bottom-group {
+    gap: 4px;
+  }
+
+  .restore-bar-field-format .label-text,
+  .restore-bar-field-bitrate .label-text {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    white-space: nowrap;
+  }
+
+  .restore-bar-select {
+    padding: 0 2px;
+  }
+
+  .restore-bottom-bar .restore-output-btn {
+    padding-left: var(--space-2xs);
+    padding-right: var(--space-2xs);
+  }
+}
+
 @media (forced-colors: active) {
   .restore-row-selected::before {
     forced-color-adjust: none;
@@ -1045,7 +1091,7 @@
   .restore-bottom-group {
     flex: 0 0 auto;
     flex-wrap: wrap;
-    justify-content: space-between;
+    justify-content: flex-start;
   }
 
   .restore-bottom-bar .restore-output-btn {

@@ -2102,7 +2102,7 @@ export function RestoreScreenView({
                   <option value="opus">{FORMAT_LABEL.opus}</option>
                   <option value="wav">{FORMAT_LABEL.wav}</option>
                 </select>
-                <span className="restore-field-status" aria-live="polite">
+                <span className="restore-field-saving" aria-live="polite">
                   {savingFormat ? (
                     <StatusChip tone="muted" shape="open-dot" label="Saving" />
                   ) : null}
@@ -2141,11 +2141,9 @@ export function RestoreScreenView({
                       </option>
                     ))}
                   </select>
-                  {displayOutputFormat !== "ogg" ? (
-                    <span className="muted-text mono setting-meta">kb/s</span>
-                  ) : null}
-                  <span className="restore-field-status" aria-live="polite">
-                    {savingBitrate ? (
+                  <span className="muted-text mono setting-meta">kb/s</span>
+                  <span className="restore-field-saving" aria-live="polite">
+                    {savingBitrate && !savingFormat ? (
                       <StatusChip tone="muted" shape="open-dot" label="Saving" />
                     ) : null}
                   </span>

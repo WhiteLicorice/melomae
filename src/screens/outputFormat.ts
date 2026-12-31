@@ -75,8 +75,7 @@ export function bitrateValueLabel(
 }
 
 export function bitrateChoiceLabel(format: LossyFormat, kbps: number): string {
-  const value = bitrateValueLabel(format, kbps) ?? String(kbps);
-  return format === "ogg" ? `${value} kb/s` : value;
+  return bitrateValueLabel(format, kbps) ?? String(kbps);
 }
 
 export function bitrateChoiceAriaLabel(
