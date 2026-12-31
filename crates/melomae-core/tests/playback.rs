@@ -26,6 +26,7 @@ thread_local! {
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_CURRENT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_PEAK: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_REALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn counting_on() -> bool {
     COUNTING_ENABLED
@@ -41,6 +42,7 @@ fn reset_counters() {
     ALLOC_COUNT.store(0, Ordering::Relaxed);
     ALLOC_CURRENT.store(0, Ordering::Relaxed);
     ALLOC_PEAK.store(0, Ordering::Relaxed);
+    ALLOC_REALLOC_COUNT.store(0, Ordering::Relaxed);
 }
 
 fn set_counting(on: bool) {
@@ -75,6 +77,7 @@ unsafe impl GlobalAlloc for CountingAllocator {
         if !counting_on() {
             return unsafe { System.realloc(ptr, layout, new_size) };
         }
+        ALLOC_REALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         let Ok(new_layout) = Layout::from_size_align(new_size, layout.align()) else {
             return std::ptr::null_mut();
         };
@@ -93,7 +96,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-use melomae_core::decode::{decode_file, decode_file_with_sha256, AudioBuffer, TARGET_SAMPLE_RATE};
+use melomae_core::decode::{
+    decode_file, decode_file_with_sha256, decode_file_with_sha256_and_cancel, AudioBuffer,
+    TARGET_SAMPLE_RATE,
+};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat};
 use melomae_core::playback::{
     integrated_loudness, loudness_match, BufferOptions, EngineCore, LoadError, LoadRequest,
@@ -1717,8 +1723,11 @@ fn a_lying_flac_total_stays_inside_the_unstated_peak_bound() {
     let session = loaded.expect("the pair loads");
     assert_eq!(session.lengths(), (4_410, 4_410));
     eprintln!("lying total pair peak: {peak} bytes retained or allocated");
+    // One growth step is one sixteenth of the 5,625,000-frame limit: 351,562 frames, or
+    // 1,406,248 bytes per channel. The peak holds one step per channel for the file under
+    // decode, plus the shrunk pair and decoder slack. It stays far inside the budget.
     assert!(
-        peak <= 2_000_000,
+        peak <= 4_500_000,
         "a pair holding 70,560 bytes peaked at {peak} retained or allocated bytes"
     );
 }
@@ -1775,4 +1784,56 @@ fn a_zero_count_mp3_refuses_in_decode_and_in_load() {
         matches!(error, LoadError::DecodeFailed { .. }),
         "the load error is {error:?}"
     );
+}
+
+#[test]
+fn capped_growth_copies_stay_in_steps_for_opus_and_headerless_mp3() {
+    let dir = TempDir::new("melomae-playback-growth-steps");
+    let buffer = sine_stereo(440.0, 0.4, 44_100 * 60);
+
+    let opus = dir.join("minute.opus");
+    let (result, _) =
+        encode(&buffer, &opus, OutputFormat::Opus, None, None).expect("encode the opus");
+    assert!(
+        matches!(result, EncodeResult::Complete(_)),
+        "encode must complete: {result:?}"
+    );
+
+    let wav = dir.join("minute.wav");
+    write_wav_f32(&wav, TARGET_SAMPLE_RATE, buffer.channels());
+    let mp3 = dir.join("minute.mp3");
+    let run = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&wav)
+        .args(["-codec:a", "libmp3lame", "-write_xing", "0"])
+        .arg(&mp3)
+        .output()
+        .expect("encode the mp3");
+    assert!(
+        run.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let cancel = AtomicBool::new(false);
+    for (path, limit, label) in [
+        (opus, 60 * 48_000 + 48_000, "opus"),
+        (mp3, 60 * 44_100 + 44_100, "headerless mp3"),
+    ] {
+        prime_counting();
+        reset_counters();
+        set_counting(true);
+        let decoded = decode_file_with_sha256_and_cancel(&path, &cancel, Some(limit));
+        let reallocs = ALLOC_REALLOC_COUNT.load(Ordering::Relaxed);
+        set_counting(false);
+        decoded.expect("the capped decode finishes");
+        eprintln!("{label} capped growth reallocations: {reallocs}");
+        // The planes themselves copy at most 16 times each. The rest of the count is growth
+        // inside the decoder and the resampler. The per-packet exact growth this bound
+        // replaces reallocates thousands of times on these fixtures.
+        assert!(
+            reallocs <= 512,
+            "{label} reallocated growing buffers {reallocs} times in one capped decode"
+        );
+    }
 }

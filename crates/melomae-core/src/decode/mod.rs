@@ -319,6 +319,26 @@ fn native_frame_limit(max_target_frames: Option<u64>, sample_rate: u32) -> Optio
     Some(usize::try_from(native).unwrap_or(usize::MAX))
 }
 
+/// Grow one capped plane toward the next packet in large steps.
+///
+/// One step is one sixteenth of the native frame limit, never less than the packet and
+/// never past the limit. A plane therefore copies at most 16 times in one capped decode,
+/// instead of once for every packet. The decode still shrinks the plane at the end, so
+/// retained capacity past the decoded length leaves with the shrink.
+fn reserve_capped_step(channel: &mut Vec<f32>, packet_len: usize, limit: usize) {
+    let needed = channel.len().saturating_add(packet_len);
+    if channel.capacity() >= needed {
+        return;
+    }
+    if limit == 0 {
+        channel.reserve_exact(packet_len);
+        return;
+    }
+    let step = (limit / 16).max(packet_len);
+    let target = channel.len().saturating_add(step).max(needed).min(limit);
+    channel.reserve_exact(target.saturating_sub(channel.len()));
+}
+
 /// The error for a decode that stopped at a frame limit.
 fn frame_limit_error(
     path: &Path,
@@ -909,15 +929,13 @@ fn decode_with_symphonia(
                         }
                     }
                 }
-                // Reserve exact room for the next packet whenever the capacity does not
-                // cover it. This holds when the container states no length, and also when
-                // it states too small a length: the stated reserve must never let growth
-                // copies raise the capped peak.
-                if max_target_frames.is_some() {
+                // Grow in steps of one sixteenth of the limit whenever the capacity cannot
+                // hold the next packet. This holds when the container states no length, and
+                // also when it states too small a length. Exact growth per packet would
+                // copy the plane for every packet. The end shrink releases the overshoot.
+                if let Some(limit) = native_frame_limit(max_target_frames, rate) {
                     for (channel, plane) in channels.iter_mut().zip(&planes) {
-                        if channel.capacity() < channel.len() + plane.len() {
-                            channel.reserve_exact(plane.len());
-                        }
+                        reserve_capped_step(channel, plane.len(), limit);
                     }
                 }
                 for (channel, plane) in channels.iter_mut().zip(&planes) {
@@ -1122,8 +1140,8 @@ fn decode_opus(
             trailing_padding += packet.trim_end.get() as usize;
         }
         for (channel, plane) in channels.iter_mut().enumerate() {
-            if max_target_frames.is_some() {
-                plane.reserve_exact(decoded);
+            if let Some(limit) = native_frame_limit(max_target_frames, OPUS_SAMPLE_RATE) {
+                reserve_capped_step(plane, decoded, limit);
             } else {
                 plane.reserve(decoded);
             }
