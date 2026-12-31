@@ -754,6 +754,20 @@ fn a_load_honours_the_cancel_flag() {
 }
 
 #[test]
+fn start_stream_leaves_the_playing_bit_for_mark_playing() {
+    let session = Session::from_buffers(
+        dc_stereo(0.5, 0.5, 4_410),
+        dc_stereo(0.5, 0.5, 4_410),
+        BufferOptions::default(),
+    )
+    .expect("build the session");
+    session.start_stream().expect("start with no device");
+    assert!(!session.state().playing, "the start alone sounds nothing");
+    session.mark_playing();
+    assert!(session.state().playing);
+}
+
+#[test]
 fn a_cancel_at_the_first_stage_check_stops_the_load_before_any_decode() {
     let dir = TempDir::new("melomae-playback-cancel-first-stage");
     let (input, output) = wav_pair(&dir);

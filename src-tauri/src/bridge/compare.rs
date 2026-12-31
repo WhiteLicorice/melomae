@@ -13,8 +13,8 @@
 //! nothing changes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use melomae_core::decode::TARGET_SAMPLE_RATE;
@@ -254,6 +254,52 @@ impl CompareSink for CollectCompareSink {
     }
 }
 
+/// A sink for the forced-interleaving probes. While armed, a state
+/// send blocks until the test releases it and then reports the
+/// channel closed. Other events pass through and collect.
+#[cfg(test)]
+pub(crate) struct BlockingCompareSink {
+    events: Mutex<Vec<CompareEvent>>,
+    armed: std::sync::atomic::AtomicBool,
+    entered: std::sync::atomic::AtomicBool,
+    release: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl BlockingCompareSink {
+    pub(crate) fn new(armed: bool) -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            armed: std::sync::atomic::AtomicBool::new(armed),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            release: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[cfg(test)]
+impl CompareSink for BlockingCompareSink {
+    fn send(&self, event: CompareEvent) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.armed.load(Ordering::Relaxed) && matches!(event, CompareEvent::State { .. }) {
+            self.entered.store(true, Ordering::Relaxed);
+            while !self.release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+            return false;
+        }
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event);
+        true
+    }
+}
+
 /// Opens or reopens the output device of one session. The boolean
 /// asks for a reconnect on the current default device. Production
 /// calls the session methods. Tests install a fake or a null sink.
@@ -268,35 +314,158 @@ pub(crate) type CompareLoadSeam = Arc<
         + Sync,
 >;
 
-/// The open compare session and its event sink.
-pub(crate) struct CompareSlot {
-    pub(crate) session_id: i64,
-    pub(crate) session: Session,
-    pub(crate) sink: Arc<dyn CompareSink>,
-    pub(crate) device_state: CompareDeviceState,
-    pub(crate) device_info: Option<DeviceInfo>,
+/// Runs one stream start. Production calls the session start.
+pub(crate) type CompareStartSeam =
+    Arc<dyn Fn(&mut Session) -> Result<(), DeviceError> + Send + Sync>;
+
+/// One sink behind its send gate, in the hub pattern. Every event
+/// takes a number in the state lock hold that decides it. The gate
+/// holds its lock across the send, drops an event whose number is
+/// not higher than the last delivered one, and reports a dropped
+/// event as delivered. Nothing arrives after `closed` on a channel,
+/// and numbers rise on each channel.
+pub(crate) struct SinkGate {
+    inner: Arc<dyn CompareSink>,
+    delivered: Mutex<u64>,
 }
 
-/// One load that has not installed its session yet. The pending
-/// entry names the channel the load events go to. An attach during
-/// the load swaps this sink, so the load thread never keeps the
-/// channel of the page that opened it.
-pub(crate) struct PendingLoad {
-    pub(crate) session_id: i64,
-    pub(crate) sink: Arc<dyn CompareSink>,
-    pub(crate) stage: Option<LoadStage>,
-    pub(crate) volume_matching: bool,
+impl SinkGate {
+    fn new(inner: Arc<dyn CompareSink>) -> Self {
+        Self {
+            inner,
+            delivered: Mutex::new(0),
+        }
+    }
+
+    fn send(&self, seq: u64, event: CompareEvent) -> bool {
+        let mut delivered = self
+            .delivered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seq <= *delivered {
+            return true;
+        }
+        let open = self.inner.send(event);
+        if open {
+            *delivered = seq;
+        }
+        open
+    }
+}
+
+/// The phase of the one compare state. The session field of the
+/// state holds a session only in `Ready`. During `Opening` and
+/// `Starting` the play thread owns the taken-out session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComparePhase {
+    Empty,
+    Loading,
+    Ready,
+    Opening,
+    Starting,
+}
+
+/// The one compare state. Every transition checks the generation in
+/// the same lock hold. No device call, file call, or sink send runs
+/// under this lock.
+struct CompareState {
+    generation: i64,
+    phase: ComparePhase,
+    stage: Option<LoadStage>,
+    cancel: Arc<AtomicBool>,
+    volume_matching: bool,
+    sink: Option<Arc<SinkGate>>,
+    session: Option<Session>,
+    device_state: CompareDeviceState,
+    device_info: Option<DeviceInfo>,
+    last_view: Option<CompareStateView>,
+    last_sent_key: Option<StateKey>,
+    next_seq: u64,
+}
+
+impl CompareState {
+    fn fresh() -> Self {
+        Self {
+            generation: 0,
+            phase: ComparePhase::Empty,
+            stage: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            volume_matching: false,
+            sink: None,
+            session: None,
+            device_state: CompareDeviceState::Unavailable,
+            device_info: None,
+            last_view: None,
+            last_sent_key: None,
+            next_seq: 0,
+        }
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// The view of this state. `Ready` builds a live view and
+    /// records it as the last view. `Opening` and `Starting` return
+    /// the last real view. `Loading` returns the placeholder.
+    fn view(&mut self) -> Option<CompareStateView> {
+        match self.phase {
+            ComparePhase::Empty => None,
+            ComparePhase::Loading => Some(CompareStateView {
+                session_id: self.generation,
+                playing: false,
+                ended: false,
+                position_ms: 0,
+                length_ms: 0,
+                version: CompareVersion::A,
+                volume_matching: self.volume_matching,
+                gain_a_db: 0.0,
+                gain_b_db: 0.0,
+                loudness_a_db: None,
+                loudness_b_db: None,
+                device: CompareDeviceView {
+                    state: CompareDeviceState::Unavailable,
+                    sample_rate_hz: None,
+                    channels: None,
+                    sample_format: None,
+                },
+            }),
+            ComparePhase::Ready => {
+                let session = self.session.as_ref().expect("ready holds a session");
+                let view = state_view(
+                    self.generation,
+                    session,
+                    self.device_state,
+                    self.device_info.as_ref(),
+                );
+                self.last_view = Some(view.clone());
+                Some(view)
+            }
+            ComparePhase::Opening | ComparePhase::Starting => self.last_view.clone(),
+        }
+    }
+
+    /// Stand empty and hand out the sink with a fresh number for the
+    /// closing or failed event. The caller sends after the lock.
+    fn take_closing(&mut self) -> Option<(Arc<SinkGate>, u64)> {
+        let gate = self.sink.take()?;
+        self.phase = ComparePhase::Empty;
+        self.stage = None;
+        self.last_view = None;
+        self.last_sent_key = None;
+        let seq = self.take_seq();
+        Some((gate, seq))
+    }
 }
 
 /// The compare state one bridge service owns. One session at a time.
 pub struct CompareShared {
-    pub(crate) slot: Mutex<Option<CompareSlot>>,
-    pub(crate) pending: Mutex<Option<PendingLoad>>,
-    pub(crate) generation: AtomicI64,
-    pub(crate) load_cancel: Mutex<Arc<AtomicBool>>,
-    pub(crate) last_sent: Mutex<Option<StateKey>>,
+    state: Mutex<CompareState>,
+    changed: Condvar,
     attach_seam: Mutex<Option<CompareAttachSeam>>,
     load_seam: Mutex<Option<CompareLoadSeam>>,
+    start_seam: Mutex<Option<CompareStartSeam>>,
 }
 
 /// The parts of one state view the event dedup compares. The ticker
@@ -318,86 +487,185 @@ impl CompareShared {
     /// A shared compare state with no session.
     pub fn new() -> Self {
         Self {
-            slot: Mutex::new(None),
-            pending: Mutex::new(None),
-            generation: AtomicI64::new(0),
-            load_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-            last_sent: Mutex::new(None),
+            state: Mutex::new(CompareState::fresh()),
+            changed: Condvar::new(),
             attach_seam: Mutex::new(None),
             load_seam: Mutex::new(None),
+            start_seam: Mutex::new(None),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CompareState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(crate) fn is_current(&self, session_id: i64) -> bool {
-        self.generation.load(Ordering::SeqCst) == session_id
+        self.lock_state().generation == session_id
     }
 
-    /// The current sink of one generation, from the slot or from
-    /// the pending load. Senders resolve the sink at send time, so
-    /// an attach retargets every later event, stages included.
-    pub(crate) fn resolve_sink(&self, session_id: i64) -> Option<Arc<dyn CompareSink>> {
-        {
-            let slot = self
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(slot) = slot.as_ref().filter(|slot| slot.session_id == session_id) {
-                return Some(slot.sink.clone());
-            }
-        }
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending
-            .as_ref()
-            .filter(|pending| pending.session_id == session_id)
-            .map(|pending| pending.sink.clone())
-    }
-
-    /// Record the current load stage and return the sink it goes to.
+    /// Record the current load stage. Returns the event number and
+    /// the sink gate the stage goes to, when the load still runs.
     pub(crate) fn record_stage(
         &self,
         session_id: i64,
         stage: LoadStage,
-    ) -> Option<Arc<dyn CompareSink>> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match pending
-            .as_mut()
-            .filter(|pending| pending.session_id == session_id)
-        {
-            Some(pending) => {
-                pending.stage = Some(stage);
-                Some(pending.sink.clone())
+    ) -> Option<(u64, Arc<SinkGate>)> {
+        let mut state = self.lock_state();
+        if state.generation != session_id || state.phase != ComparePhase::Loading {
+            return None;
+        }
+        state.stage = Some(stage);
+        let seq = state.take_seq();
+        state.sink.clone().map(|gate| (seq, gate))
+    }
+
+    /// End the session after a failed send, only when the state
+    /// still holds that same sink. Returns the taken-out session.
+    /// The caller drops it after this call, with no lock held.
+    pub(crate) fn end_if_same_sink(
+        &self,
+        session_id: i64,
+        gate: &Arc<SinkGate>,
+    ) -> Option<Session> {
+        let taken = {
+            let mut state = self.lock_state();
+            if state.generation != session_id
+                || !state
+                    .sink
+                    .as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(held, gate))
+            {
+                return None;
             }
-            None => None,
+            state.cancel.store(true, Ordering::Relaxed);
+            let taken = state.session.take();
+            state.sink = None;
+            state.phase = ComparePhase::Empty;
+            state.stage = None;
+            state.last_view = None;
+            state.last_sent_key = None;
+            taken
+        };
+        self.changed.notify_all();
+        taken
+    }
+
+    /// Send one state event for one generation. A forced send always
+    /// goes out and records its key. An unforced send goes out only
+    /// when the key changed. The sink resolves from the state in the
+    /// lock hold that takes the event number. A failed send ends the
+    /// session only when that same sink still stands.
+    pub(crate) fn emit_state(&self, session_id: i64, view: &CompareStateView, force: bool) -> bool {
+        let key = state_key(view);
+        let planned = {
+            let mut state = self.lock_state();
+            if state.generation != session_id {
+                return false;
+            }
+            if !force && state.last_sent_key.as_ref() == Some(&key) {
+                return true;
+            }
+            state.last_sent_key = Some(key);
+            let seq = state.take_seq();
+            state.sink.clone().map(|gate| (seq, gate))
+        };
+        let Some((seq, gate)) = planned else {
+            return false;
+        };
+        if gate.send(
+            seq,
+            CompareEvent::State {
+                state: view.clone(),
+            },
+        ) {
+            return true;
+        }
+        let taken = self.end_if_same_sink(session_id, &gate);
+        drop(taken);
+        false
+    }
+
+    /// Send the one failed event of a current load or a panicked
+    /// load thread. The state stands empty before the send, so a
+    /// state read after the event finds no compare.
+    pub(crate) fn fail_current(&self, session_id: i64, error: CommandError) {
+        let (closing, taken) = {
+            let mut state = self.lock_state();
+            if state.generation != session_id || state.phase == ComparePhase::Empty {
+                (None, None)
+            } else {
+                state.cancel.store(true, Ordering::Relaxed);
+                let taken = state.session.take();
+                let closing = state.take_closing();
+                (closing, taken)
+            }
+        };
+        drop(taken);
+        self.changed.notify_all();
+        if let Some((gate, seq)) = closing {
+            let _ = gate.send(seq, CompareEvent::Failed { session_id, error });
         }
     }
 
-    /// Drop the pending load of one generation, when it is current.
-    pub(crate) fn clear_pending(&self, session_id: i64) {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if pending
+    /// Wait until a session stands ready. Commands wait here while
+    /// a device open or a stream start runs. Every transition wakes
+    /// the waiters. A close or a new open wakes them with no session.
+    pub(crate) fn wait_ready(&self) -> Result<i64, CommandError> {
+        let mut state = self.lock_state();
+        loop {
+            match state.phase {
+                ComparePhase::Ready => return Ok(state.generation),
+                ComparePhase::Opening | ComparePhase::Starting => {
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                ComparePhase::Empty | ComparePhase::Loading => return Err(no_session()),
+            }
+        }
+    }
+
+    /// The view of one generation for the ticker, when it stands.
+    pub(crate) fn ticker_view(&self, session_id: i64) -> Option<CompareStateView> {
+        let mut state = self.lock_state();
+        if state.generation != session_id {
+            return None;
+        }
+        state.view()
+    }
+
+    /// Install a device state for tests that stand in for a core
+    /// device failure.
+    #[cfg(test)]
+    pub(crate) fn set_device_state_for_test(&self, device_state: CompareDeviceState) {
+        let mut state = self.lock_state();
+        if state.session.is_some() {
+            state.device_state = device_state;
+        }
+    }
+
+    /// Seek the open session for tests that drive the ticker with
+    /// no device rendering.
+    #[cfg(test)]
+    pub(crate) fn seek_for_test(&self, frames: u64) {
+        let mut state = self.lock_state();
+        if let Some(session) = state.session.as_mut() {
+            session.seek_to(frames);
+        }
+    }
+
+    /// The device callback count of the open session, for tests.
+    #[cfg(test)]
+    pub(crate) fn callback_count_for_test(&self) -> u64 {
+        let state = self.lock_state();
+        state
+            .session
             .as_ref()
-            .is_some_and(|pending| pending.session_id == session_id)
-        {
-            *pending = None;
-        }
-    }
-
-    /// Take the pending load, when one waits. The caller sends its
-    /// last event on the sink it held.
-    pub(crate) fn take_pending(&self) -> Option<PendingLoad> {
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .expect("session open")
+            .callback_count()
     }
 
     pub(crate) fn attach(
@@ -431,6 +699,20 @@ impl CompareShared {
         match seam {
             Some(seam) => seam(request, cancel, on_stage),
             None => Session::load(request, cancel, on_stage),
+        }
+    }
+
+    /// Start the stream of one taken-out session. The playing bit
+    /// stays clear, so the start sounds nothing.
+    pub(crate) fn start_stream(&self, session: &mut Session) -> Result<(), DeviceError> {
+        let seam = self
+            .start_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match seam {
+            Some(seam) => seam(session),
+            None => session.start_stream(),
         }
     }
 }
@@ -759,81 +1041,17 @@ fn resolve_compare_source(
     }
 }
 
-/// Send one state event. A forced send always goes out and records
-/// its key. An unforced send goes out only when the key changed.
-/// Returns `true` while the sink stays open.
-fn send_state(shared: &CompareShared, view: &CompareStateView, force: bool) -> bool {
-    let key = state_key(view);
-    {
-        let mut last = shared.last_sent.lock().unwrap_or_else(|p| p.into_inner());
-        if !force && last.as_ref() == Some(&key) {
-            return true;
-        }
-        *last = Some(key);
-    }
-    let sink = {
-        let slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-        slot.as_ref()
-            .filter(|slot| slot.session_id == view.session_id)
-            .map(|slot| slot.sink.clone())
-    };
-    match sink {
-        Some(sink) => sink.send(CompareEvent::State {
-            state: view.clone(),
-        }),
-        None => false,
-    }
-}
-
-/// Drop the session of one generation, when it is still installed.
-fn clear_slot(shared: &CompareShared, session_id: i64) {
-    let mut slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    if slot
-        .as_ref()
-        .is_some_and(|slot| slot.session_id == session_id)
-    {
-        *slot = None;
-    }
-}
-
-/// The current view of one generation, when it is installed.
-fn snapshot_view(shared: &CompareShared, session_id: i64) -> Option<CompareStateView> {
-    let slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    let slot = slot.as_ref()?;
-    if slot.session_id != session_id {
-        return None;
-    }
-    Some(state_view(
-        slot.session_id,
-        &slot.session,
-        slot.device_state,
-        slot.device_info.as_ref(),
-    ))
-}
-
 /// Send the position about ten times per second while it changes.
-/// The thread ends when the generation moves on, when the slot
-/// empties, or when the sink closes. A closed sink frees the
-/// session, so a page that went away holds no buffers.
+/// The thread ends when the generation moves on or the state stands
+/// empty. A failed send ends the session only when the same sink
+/// still stands, inside `emit_state`.
 fn spawn_ticker(shared: Arc<CompareShared>, session_id: i64) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(100));
-        if !shared.is_current(session_id) {
-            break;
-        }
-        let Some(view) = snapshot_view(&shared, session_id) else {
-            // The slot stands empty while a reconnect open runs with
-            // the session taken out. The generation still matches,
-            // so the ticker waits for the reinstall instead of dying.
-            if shared.is_current(session_id) {
-                continue;
-            }
+        let Some(view) = shared.ticker_view(session_id) else {
             break;
         };
-        if !send_state(&shared, &view, false) {
-            clear_slot(&shared, session_id);
-            break;
-        }
+        let _ = shared.emit_state(session_id, &view, false);
     });
 }
 
@@ -856,14 +1074,7 @@ fn run_load(
         error.message =
             "Melomae stopped unexpectedly while loading the compare. Open the compare again."
                 .to_string();
-        let sink = shared.resolve_sink(session_id);
-        shared.clear_pending(session_id);
-        clear_slot(&shared, session_id);
-        if shared.is_current(session_id) {
-            if let Some(sink) = sink {
-                let _ = sink.send(CompareEvent::Failed { session_id, error });
-            }
-        }
+        shared.fail_current(session_id, error);
     }
 }
 
@@ -875,19 +1086,23 @@ fn run_load_inner(
 ) {
     let stage_shared = shared.clone();
     let on_stage = move |stage: LoadStage| {
-        if stage_shared.is_current(session_id) {
-            if let Some(sink) = stage_shared.record_stage(session_id, stage) {
-                let _ = sink.send(CompareEvent::Loading {
+        if let Some((seq, gate)) = stage_shared.record_stage(session_id, stage) {
+            if !gate.send(
+                seq,
+                CompareEvent::Loading {
                     session_id,
                     stage: stage.into(),
-                });
+                },
+            ) {
+                let taken = stage_shared.end_if_same_sink(session_id, &gate);
+                drop(taken);
             }
         }
     };
     let mut session = match shared.load(&request, &cancel, &on_stage) {
         Ok(session) => session,
         Err(error) => {
-            send_load_failure(&shared, session_id, load_error_to_command(error));
+            shared.fail_current(session_id, load_error_to_command(error));
             return;
         }
     };
@@ -897,59 +1112,25 @@ fn run_load_inner(
     let info = match shared.attach(&mut session, false) {
         Ok(info) => info,
         Err(error) => {
-            send_load_failure(&shared, session_id, device_error_to_command(error));
+            shared.fail_current(session_id, device_error_to_command(error));
             return;
         }
     };
-    if !shared.is_current(session_id) {
-        return;
-    }
-    let view = state_view(session_id, &session, CompareDeviceState::Ready, Some(&info));
-    let sink = {
-        let mut slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-        let mut pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
-        if !shared.is_current(session_id) {
+    let view = {
+        let mut state = shared.lock_state();
+        if state.generation != session_id || state.phase != ComparePhase::Loading {
             return;
         }
-        let Some(pending_load) = pending
-            .as_ref()
-            .filter(|pending| pending.session_id == session_id)
-        else {
-            return;
-        };
-        let sink = pending_load.sink.clone();
-        *pending = None;
-        *slot = Some(CompareSlot {
-            session_id,
-            session,
-            sink: sink.clone(),
-            device_state: CompareDeviceState::Ready,
-            device_info: Some(info),
-        });
-        sink
+        state.session = Some(session);
+        state.device_state = CompareDeviceState::Ready;
+        state.device_info = Some(info);
+        state.phase = ComparePhase::Ready;
+        state.stage = None;
+        state.view().expect("ready builds a view")
     };
-    {
-        let mut last = shared.last_sent.lock().unwrap_or_else(|p| p.into_inner());
-        *last = Some(state_key(&view));
-    }
-    if !sink.send(CompareEvent::State { state: view }) {
-        clear_slot(&shared, session_id);
-        return;
-    }
+    shared.changed.notify_all();
+    shared.emit_state(session_id, &view, true);
     spawn_ticker(shared, session_id);
-}
-
-/// Send the one failed event of a current load. The pending entry
-/// goes first, so a state read after the event finds no compare.
-fn send_load_failure(shared: &CompareShared, session_id: i64, error: CommandError) {
-    let sink = shared.resolve_sink(session_id);
-    shared.clear_pending(session_id);
-    if !shared.is_current(session_id) {
-        return;
-    }
-    if let Some(sink) = sink {
-        let _ = sink.send(CompareEvent::Failed { session_id, error });
-    }
 }
 
 impl BridgeService {
@@ -985,65 +1166,48 @@ impl BridgeService {
             label_b: None,
             x_version: None,
         };
-        // The generation take and the cancel install share one lock.
-        // Two opens at once then serialize here: the later lock wins
-        // the higher generation and sets the earlier flag, so no open
-        // can cancel the newest load.
-        let (session_id, cancel) = {
-            let mut flag = self
-                .compare
-                .load_cancel
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let session_id = self.compare.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            flag.store(true, Ordering::Relaxed);
+        // One lock hold takes the generation, sets the old cancel
+        // flag, and installs the loading state with its sink. Two
+        // opens at once serialize here. The later hold wins the
+        // higher generation, so no open can strand a newer one.
+        let (session_id, cancel, closing, old_session) = {
+            let mut state = self.compare.lock_state();
+            let old_generation = state.generation;
+            state.generation += 1;
+            let session_id = state.generation;
+            state.cancel.store(true, Ordering::Relaxed);
             let fresh = Arc::new(AtomicBool::new(false));
-            *flag = fresh.clone();
-            (session_id, fresh)
-        };
-        let old = {
-            let mut slot = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.take()
-        };
-        if let Some(old) = old {
-            let old_id = old.session_id;
-            let old_sink = old.sink.clone();
-            drop(old);
-            let _ = old_sink.send(CompareEvent::Closed {
-                session_id: old_id,
-                reason: CompareClosedReason::Replaced,
+            let closing = state
+                .sink
+                .as_ref()
+                .map(|gate| (gate.clone(), old_generation));
+            let closing = closing.map(|(gate, old_id)| {
+                let seq = state.take_seq();
+                (gate, seq, old_id)
             });
+            let old_session = state.session.take();
+            state.phase = ComparePhase::Loading;
+            state.stage = None;
+            state.cancel = fresh.clone();
+            state.volume_matching = volume_matching;
+            state.sink = Some(Arc::new(SinkGate::new(sink.clone())));
+            state.device_state = CompareDeviceState::Unavailable;
+            state.device_info = None;
+            state.last_view = None;
+            state.last_sent_key = None;
+            (session_id, fresh, closing, old_session)
+        };
+        self.compare.changed.notify_all();
+        drop(old_session);
+        if let Some((gate, seq, old_id)) = closing {
+            let _ = gate.send(
+                seq,
+                CompareEvent::Closed {
+                    session_id: old_id,
+                    reason: CompareClosedReason::Replaced,
+                },
+            );
         }
-        // A load that has not installed yet gets its last event on
-        // the channel it opened with, unless an attach moved it.
-        if let Some(old_pending) = self.compare.take_pending() {
-            let old_id = old_pending.session_id;
-            let old_sink = old_pending.sink.clone();
-            drop(old_pending);
-            let _ = old_sink.send(CompareEvent::Closed {
-                session_id: old_id,
-                reason: CompareClosedReason::Replaced,
-            });
-        }
-        *self
-            .compare
-            .pending
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(PendingLoad {
-            session_id,
-            sink: sink.clone(),
-            stage: None,
-            volume_matching,
-        });
-        *self
-            .compare
-            .last_sent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let shared = self.compare.clone();
         std::thread::spawn(move || {
             run_load(shared, session_id, request, cancel);
@@ -1055,48 +1219,27 @@ impl BridgeService {
     /// frees the buffers and the audio device, and sends a closed
     /// event on the session channel. A close with no session passes.
     pub fn close_compare(&self) -> Result<(), CommandError> {
-        {
-            let flag = self
-                .compare
-                .load_cancel
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.compare.generation.fetch_add(1, Ordering::SeqCst);
-            flag.store(true, Ordering::Relaxed);
-        }
-        let old = {
-            let mut slot = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.take()
+        let (closing, old_session) = {
+            let mut state = self.compare.lock_state();
+            let old_id = state.generation;
+            state.generation += 1;
+            state.cancel.store(true, Ordering::Relaxed);
+            let closing = state.take_closing().map(|(gate, seq)| (gate, seq, old_id));
+            let old_session = state.session.take();
+            state.device_state = CompareDeviceState::Unavailable;
+            state.device_info = None;
+            (closing, old_session)
         };
-        *self
-            .compare
-            .last_sent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        if let Some(old) = old {
-            let old_id = old.session_id;
-            let old_sink = old.sink.clone();
-            drop(old);
-            let _ = old_sink.send(CompareEvent::Closed {
-                session_id: old_id,
-                reason: CompareClosedReason::Closed,
-            });
-        }
-        // A load that has not installed yet gets its one closed
-        // event here. The take makes a second close silent, and the
-        // generation bump stops the load thread from sending more.
-        if let Some(old_pending) = self.compare.take_pending() {
-            let old_id = old_pending.session_id;
-            let old_sink = old_pending.sink.clone();
-            drop(old_pending);
-            let _ = old_sink.send(CompareEvent::Closed {
-                session_id: old_id,
-                reason: CompareClosedReason::Closed,
-            });
+        self.compare.changed.notify_all();
+        drop(old_session);
+        if let Some((gate, seq, old_id)) = closing {
+            let _ = gate.send(
+                seq,
+                CompareEvent::Closed {
+                    session_id: old_id,
+                    reason: CompareClosedReason::Closed,
+                },
+            );
         }
         Ok(())
     }
@@ -1104,140 +1247,101 @@ impl BridgeService {
     /// Attach a new sink after a page reload. An installed session
     /// sends its state at once. A running load sends its current
     /// stage at once, when the load has reported one, and every
-    /// later event follows the new channel. Returns the session
-    /// ID, or `None` when no compare runs.
+    /// later event follows the new channel. During a device open or
+    /// a stream start the last real view goes out at once. Returns
+    /// the session ID, or `None` when no compare runs.
     pub fn attach_compare(&self, sink: Arc<dyn CompareSink>) -> Result<Option<i64>, CommandError> {
         enum Attached {
-            Installed(i64, CompareStateView),
-            Loading(i64, Option<LoadStage>),
+            State(i64, u64, Arc<SinkGate>, CompareStateView),
+            Loading(i64, u64, Arc<SinkGate>, Option<LoadStage>),
         }
         let attached = {
-            let mut slot = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match slot.as_mut() {
-                Some(slot) => {
-                    slot.sink = sink.clone();
-                    Some(Attached::Installed(
-                        slot.session_id,
-                        state_view(
-                            slot.session_id,
-                            &slot.session,
-                            slot.device_state,
-                            slot.device_info.as_ref(),
-                        ),
-                    ))
-                }
-                None => {
-                    let mut pending = self
-                        .compare
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    pending.as_mut().map(|pending| {
-                        pending.sink = sink.clone();
-                        Attached::Loading(pending.session_id, pending.stage)
-                    })
+            let mut state = self.compare.lock_state();
+            if state.phase == ComparePhase::Empty {
+                None
+            } else {
+                let gate = Arc::new(SinkGate::new(sink));
+                state.sink = Some(gate.clone());
+                let session_id = state.generation;
+                let seq = state.take_seq();
+                match state.phase {
+                    ComparePhase::Loading => {
+                        Some(Attached::Loading(session_id, seq, gate, state.stage))
+                    }
+                    _ => {
+                        let view = state.view().expect("a live phase has a view");
+                        state.last_sent_key = Some(state_key(&view));
+                        Some(Attached::State(session_id, seq, gate, view))
+                    }
                 }
             }
         };
         match attached {
-            Some(Attached::Installed(session_id, view)) => {
-                if sink.send(CompareEvent::State {
-                    state: view.clone(),
-                }) {
-                    *self
-                        .compare
-                        .last_sent
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state_key(&view));
+            Some(Attached::State(session_id, seq, gate, view)) => {
+                if !gate.send(seq, CompareEvent::State { state: view }) {
+                    let taken = self.compare.end_if_same_sink(session_id, &gate);
+                    drop(taken);
                 }
                 Ok(Some(session_id))
             }
-            Some(Attached::Loading(session_id, Some(stage))) => {
-                let _ = sink.send(CompareEvent::Loading {
-                    session_id,
-                    stage: stage.into(),
-                });
+            Some(Attached::Loading(session_id, seq, gate, Some(stage))) => {
+                if !gate.send(
+                    seq,
+                    CompareEvent::Loading {
+                        session_id,
+                        stage: stage.into(),
+                    },
+                ) {
+                    let taken = self.compare.end_if_same_sink(session_id, &gate);
+                    drop(taken);
+                }
                 Ok(Some(session_id))
             }
-            Some(Attached::Loading(session_id, None)) => Ok(Some(session_id)),
+            Some(Attached::Loading(session_id, _, _, None)) => Ok(Some(session_id)),
             None => Ok(None),
         }
     }
 
     /// The current compare state. A running load reads as a
     /// placeholder with length zero, so a poll tells a load apart
-    /// from no compare. `None` means no compare runs.
+    /// from no compare. During a device open or a stream start the
+    /// last real view stands. `None` means no compare runs.
     pub fn get_compare_state(&self) -> Option<CompareStateView> {
-        {
-            let slot = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(slot) = slot.as_ref() {
-                return Some(state_view(
-                    slot.session_id,
-                    &slot.session,
-                    slot.device_state,
-                    slot.device_info.as_ref(),
-                ));
-            }
-        }
-        let pending = self
-            .compare
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pending.as_ref().map(|pending| CompareStateView {
-            session_id: pending.session_id,
-            playing: false,
-            ended: false,
-            position_ms: 0,
-            length_ms: 0,
-            version: CompareVersion::A,
-            volume_matching: pending.volume_matching,
-            gain_a_db: 0.0,
-            gain_b_db: 0.0,
-            loudness_a_db: None,
-            loudness_b_db: None,
-            device: CompareDeviceView {
-                state: CompareDeviceState::Unavailable,
-                sample_rate_hz: None,
-                channels: None,
-                sample_format: None,
-            },
-        })
+        self.compare.lock_state().view()
     }
 
     /// Apply one command to the open session, send its state once,
     /// and return that state. A failed apply still sends the state,
     /// so a device failure reaches the page as a typed state before
-    /// the typed error returns.
+    /// the typed error returns. The apply runs pure session work
+    /// with the lock held. A command that arrives during a device
+    /// open or a stream start waits for the ready state.
     fn run_session_command(
         &self,
-        apply: impl FnOnce(&mut CompareSlot, &CompareShared) -> Result<(), CommandError>,
+        apply: impl FnOnce(
+            &mut Session,
+            &mut CompareDeviceState,
+            &mut Option<DeviceInfo>,
+        ) -> Result<(), CommandError>,
     ) -> Result<CompareStateView, CommandError> {
+        let generation = self.compare.wait_ready()?;
         let (outcome, view) = {
-            let mut guard = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = guard.as_mut().ok_or_else(no_session)?;
-            let outcome = apply(slot, &self.compare);
-            let view = state_view(
-                slot.session_id,
-                &slot.session,
-                slot.device_state,
-                slot.device_info.as_ref(),
-            );
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let CompareState {
+                session: session_field,
+                device_state,
+                device_info,
+                ..
+            } = &mut *state;
+            let session = session_field.as_mut().expect("ready holds a session");
+            let outcome = apply(session, device_state, device_info);
+            let view = state.view().expect("ready builds a view");
             (outcome, view)
         };
-        send_state(&self.compare, &view, true);
+        self.compare.emit_state(generation, &view, true);
         match outcome {
             Ok(()) => Ok(view),
             Err(error) => Err(error),
@@ -1247,121 +1351,94 @@ impl BridgeService {
     /// Play the open compare. A device in the error state retries
     /// the current default device first.
     pub fn compare_play(&self) -> Result<CompareStateView, CommandError> {
-        // The slot lock decides in place. A reconnect takes the slot
-        // out and opens the device with no lock held, so a hanging
-        // open stalls neither a close nor a state read. The pending
-        // entry carries the sink while the slot is out. A close or
-        // a new open takes that entry and sends the closed event.
-        enum Plan {
-            InPlace,
-            Reconnect(CompareSlot),
-        }
-        let plan = {
-            let mut guard = self
-                .compare
-                .slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let slot = guard.as_mut().ok_or_else(no_session)?;
-            if slot.device_state == CompareDeviceState::Ready && !slot.session.state().device_error
-            {
-                Plan::InPlace
+        // Play always takes the session out. The device open and
+        // the stream start run on the taken-out session with no
+        // lock held, so neither stalls a close or a state read.
+        // The playing bit clears at take-out and sets in the lock
+        // hold of the reinstall, after the generation check passes.
+        // A close during the open or the start drops the silent
+        // session without a sound.
+        let generation = self.compare.wait_ready()?;
+        let (mut taken, needs_reconnect, taken_device_state, taken_device_info) = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation || state.phase != ComparePhase::Ready {
+                return Err(no_session());
+            }
+            let session = state.session.as_ref().expect("ready holds a session");
+            let needs_reconnect =
+                state.device_state != CompareDeviceState::Ready || session.state().device_error;
+            state.phase = if needs_reconnect {
+                ComparePhase::Opening
             } else {
-                let taken = guard.take().expect("the slot holds a session");
-                let session_id = taken.session_id;
-                let volume_matching = taken.session.state().volume_matching;
-                let mut pending = self
-                    .compare
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *pending = Some(PendingLoad {
-                    session_id,
-                    sink: taken.sink.clone(),
-                    stage: None,
-                    volume_matching,
-                });
-                Plan::Reconnect(taken)
+                ComparePhase::Starting
+            };
+            let taken = state.session.take().expect("ready holds a session");
+            let device_state = state.device_state;
+            let device_info = state.device_info.take();
+            (taken, needs_reconnect, device_state, device_info)
+        };
+        self.compare.changed.notify_all();
+        let _ = taken.pause();
+        let mut failure: Option<CommandError> = None;
+        let mut device_state = taken_device_state;
+        let mut device_info = taken_device_info;
+        if needs_reconnect {
+            match self.compare.attach(&mut taken, true) {
+                Ok(info) => {
+                    device_state = CompareDeviceState::Ready;
+                    device_info = Some(info);
+                }
+                Err(error) => {
+                    device_state = CompareDeviceState::Error;
+                    device_info = None;
+                    failure = Some(device_error_to_command(error));
+                }
+            }
+        }
+        if failure.is_none() {
+            if let Err(error) = self.compare.start_stream(&mut taken) {
+                device_state = CompareDeviceState::Error;
+                device_info = None;
+                failure = Some(device_error_to_command(error));
+            }
+        }
+        let view = {
+            let mut state = self.compare.lock_state();
+            if state.generation != generation
+                || (state.phase != ComparePhase::Opening && state.phase != ComparePhase::Starting)
+                || state.session.is_some()
+            {
+                None
+            } else {
+                state.session = Some(taken);
+                state.device_state = device_state;
+                state.device_info = device_info;
+                if failure.is_none() {
+                    state
+                        .session
+                        .as_ref()
+                        .expect("the reinstall holds the session")
+                        .mark_playing();
+                }
+                state.phase = ComparePhase::Ready;
+                state.view()
             }
         };
-        match plan {
-            Plan::InPlace => self.run_session_command(|slot, _shared| match slot.session.play() {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    slot.device_state = CompareDeviceState::Error;
-                    slot.device_info = None;
-                    Err(device_error_to_command(error))
-                }
-            }),
-            Plan::Reconnect(mut taken) => {
-                let mut failure: Option<CommandError> = None;
-                match self.compare.attach(&mut taken.session, true) {
-                    Ok(info) => {
-                        taken.device_state = CompareDeviceState::Ready;
-                        taken.device_info = Some(info);
-                        if let Err(error) = taken.session.play() {
-                            taken.device_state = CompareDeviceState::Error;
-                            taken.device_info = None;
-                            failure = Some(device_error_to_command(error));
-                        }
-                    }
-                    Err(error) => {
-                        taken.device_state = CompareDeviceState::Error;
-                        taken.device_info = None;
-                        failure = Some(device_error_to_command(error));
-                    }
-                }
-                let session_id = taken.session_id;
-                let view = {
-                    let mut slot = self
-                        .compare
-                        .slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let mut pending = self
-                        .compare
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !self.compare.is_current(session_id) || slot.is_some() {
-                        if pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.session_id == session_id)
-                        {
-                            *pending = None;
-                        }
-                        drop(taken);
-                        return Err(no_session());
-                    }
-                    if let Some(opening) = pending
-                        .as_ref()
-                        .filter(|pending| pending.session_id == session_id)
-                    {
-                        taken.sink = opening.sink.clone();
-                    }
-                    *pending = None;
-                    let view = state_view(
-                        taken.session_id,
-                        &taken.session,
-                        taken.device_state,
-                        taken.device_info.as_ref(),
-                    );
-                    *slot = Some(taken);
-                    view
-                };
-                send_state(&self.compare, &view, true);
-                match failure {
-                    Some(error) => Err(error),
-                    None => Ok(view),
-                }
-            }
+        self.compare.changed.notify_all();
+        let Some(view) = view else {
+            return Err(no_session());
+        };
+        self.compare.emit_state(generation, &view, true);
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(view),
         }
     }
 
     /// Pause the open compare.
     pub fn compare_pause(&self) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|slot, _shared| {
-            slot.session
+        self.run_session_command(|session, _state, _info| {
+            session
                 .pause()
                 .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))
         })
@@ -1370,8 +1447,8 @@ impl BridgeService {
     /// Seek to a position in milliseconds. The position clamps to
     /// the session length.
     pub fn compare_seek_to(&self, position_ms: i64) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|slot, _shared| {
-            slot.session.seek_to(ms_to_frames(position_ms));
+        self.run_session_command(|session, _state, _info| {
+            session.seek_to(ms_to_frames(position_ms));
             Ok(())
         })
     }
@@ -1379,8 +1456,8 @@ impl BridgeService {
     /// Seek by a signed step in milliseconds. The position clamps to
     /// the session length.
     pub fn compare_seek_by(&self, delta_ms: i64) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|slot, _shared| {
-            slot.session.seek_by(ms_delta_to_frames(delta_ms));
+        self.run_session_command(|session, _state, _info| {
+            session.seek_by(ms_delta_to_frames(delta_ms));
             Ok(())
         })
     }
@@ -1390,8 +1467,8 @@ impl BridgeService {
         &self,
         version: CompareVersion,
     ) -> Result<CompareStateView, CommandError> {
-        self.run_session_command(|slot, _shared| {
-            slot.session.switch_to(version.into());
+        self.run_session_command(|session, _state, _info| {
+            session.switch_to(version.into());
             Ok(())
         })
     }
@@ -1411,8 +1488,8 @@ impl BridgeService {
             extra: serde_json::Map::new(),
         };
         self.set_settings_patch(&patch)?;
-        self.run_session_command(|slot, _shared| {
-            slot.session.set_volume_matching(on);
+        self.run_session_command(|session, _state, _info| {
+            session.set_volume_matching(on);
             Ok(())
         })
     }
@@ -1433,6 +1510,16 @@ impl BridgeService {
         *self
             .compare
             .load_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
+
+    /// Install a stream start seam for tests.
+    #[cfg(test)]
+    pub fn set_compare_start_seam(&self, seam: Option<CompareStartSeam>) {
+        *self
+            .compare
+            .start_seam
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
     }
@@ -2212,6 +2299,412 @@ mod tests {
     }
 
     #[test]
+    fn compare_attach_during_the_install_send_keeps_the_session() {
+        let work = TestWorkspace::new("install-window");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let blocking = Arc::new(BlockingCompareSink::new(true));
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, blocking.clone())
+            .expect("open");
+        wait_until("the install send entered the blocking sink", || {
+            blocking.entered.load(Ordering::Relaxed)
+        });
+        let attached_sink = Arc::new(CollectCompareSink::default());
+        let attached = service
+            .attach_compare(attached_sink.clone())
+            .expect("attach during the install send");
+        assert_eq!(attached, Some(ack.session_id));
+        wait_for_state(&attached_sink, ack.session_id);
+        blocking.release.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        let state = service
+            .get_compare_state()
+            .expect("the session survives the failed install send to the old channel");
+        assert_eq!(state.session_id, ack.session_id);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_attach_during_a_ticker_send_keeps_the_session() {
+        let work = TestWorkspace::new("ticker-window");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        let blocking = Arc::new(BlockingCompareSink::new(false));
+        service
+            .attach_compare(blocking.clone())
+            .expect("attach the blocking sink");
+        let playing = service.compare_play().expect("play");
+        assert!(playing.playing);
+        blocking
+            .armed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        {
+            // Move the position with no command send, so the ticker
+            // owns the next state send on its own.
+            service.compare.seek_for_test(22_050);
+        }
+        wait_until("a ticker send entered the blocking sink", || {
+            blocking.entered.load(Ordering::Relaxed)
+        });
+        let attached_sink = Arc::new(CollectCompareSink::default());
+        service
+            .attach_compare(attached_sink.clone())
+            .expect("attach during the blocked ticker send");
+        wait_for_state(&attached_sink, ack.session_id);
+        blocking
+            .release
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        let state = service
+            .get_compare_state()
+            .expect("the session survives the failed ticker send to the old channel");
+        assert_eq!(state.session_id, ack.session_id);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_attach_during_a_reconnect_open_sends_the_last_view() {
+        let work = TestWorkspace::new("attach-reconnect");
+        let service = test_service(&work);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect {
+                    seam_entered.store(true, Ordering::Relaxed);
+                    while !seam_release.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        let installed = wait_for_state(&sink, ack.session_id);
+        assert!(installed.length_ms > 0);
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        wait_until("the reconnect open entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+        let during = service
+            .get_compare_state()
+            .expect("a state during the reconnect open");
+        assert_eq!(
+            during.length_ms, installed.length_ms,
+            "the last real view stands during the open"
+        );
+        let attached_sink = Arc::new(CollectCompareSink::default());
+        let attached = service
+            .attach_compare(attached_sink.clone())
+            .expect("attach during the reconnect open");
+        assert_eq!(attached, Some(ack.session_id));
+        let resent = wait_for_state(&attached_sink, ack.session_id);
+        assert_eq!(resent.length_ms, installed.length_ms);
+        release.store(true, Ordering::Relaxed);
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends");
+        assert!(played.expect("play completes").playing);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn sink_gate_drops_lower_numbers_and_reports_them_delivered() {
+        let inner = Arc::new(CollectCompareSink::default());
+        let gate = SinkGate::new(inner.clone());
+        assert!(gate.send(
+            2,
+            CompareEvent::Loading {
+                session_id: 1,
+                stage: CompareLoadStage::DecodingInput,
+            }
+        ));
+        assert!(
+            gate.send(
+                1,
+                CompareEvent::Loading {
+                    session_id: 1,
+                    stage: CompareLoadStage::CheckingFiles,
+                }
+            ),
+            "a dropped event reports delivered, not a dead channel"
+        );
+        assert!(gate.send(
+            3,
+            CompareEvent::Closed {
+                session_id: 1,
+                reason: CompareClosedReason::Closed,
+            }
+        ));
+        assert!(gate.send(
+            2,
+            CompareEvent::Loading {
+                session_id: 1,
+                stage: CompareLoadStage::CheckingFiles,
+            }
+        ));
+        assert_eq!(
+            inner.events(),
+            vec![
+                CompareEvent::Loading {
+                    session_id: 1,
+                    stage: CompareLoadStage::DecodingInput,
+                },
+                CompareEvent::Closed {
+                    session_id: 1,
+                    reason: CompareClosedReason::Closed,
+                },
+            ],
+            "numbers rise and nothing lands after closed"
+        );
+    }
+
+    #[test]
+    fn compare_close_and_state_do_not_wait_for_a_hanging_stream_start() {
+        let work = TestWorkspace::new("hanging-start");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_compare_start_seam(Some(Arc::new(move |_session: &mut Session| {
+            seam_entered.store(true, Ordering::Relaxed);
+            while !seam_release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        })));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        let (play_tx, play_rx) = std::sync::mpsc::channel();
+        let play_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = play_tx.send(play_service.compare_play());
+        });
+        wait_until("the stream start entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+
+        let (state_tx, state_rx) = std::sync::mpsc::channel();
+        let state_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = state_tx.send(state_service.get_compare_state());
+        });
+        let during = state_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the state read must not wait for the start")
+            .expect("the last view stands during the start");
+        assert!(!during.playing);
+        assert!(during.length_ms > 0);
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let close_service = service.clone();
+        std::thread::spawn(move || {
+            let _ = close_tx.send(close_service.close_compare());
+        });
+        close_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the close must not wait for the start")
+            .expect("close passes");
+
+        release.store(true, Ordering::Relaxed);
+        let played = play_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("play ends");
+        let error = played.expect_err("the close superseded the play");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        std::thread::sleep(Duration::from_millis(200));
+        let events = sink.events();
+        let closed_at = events
+            .iter()
+            .position(|event| matches!(event, CompareEvent::Closed { .. }))
+            .expect("one closed event");
+        assert!(
+            !events[closed_at + 1..]
+                .iter()
+                .any(|event| matches!(event, CompareEvent::State { state } if state.playing)),
+            "no playing state after the close: {events:?}"
+        );
+        assert!(service.get_compare_state().is_none());
+    }
+
+    #[test]
+    fn compare_random_action_orders_keep_one_last_event_per_channel() {
+        let work = TestWorkspace::new("random-actions");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input_a, output_a) = pair_files(&work, "pairA", 0.5);
+        let (job_a, _history_a) =
+            seed_finished_job(&service, &input_a, &output_a, true, Some(CPU_LINE));
+        let (input_b, output_b) = pair_files(&work, "pairB", 0.5);
+        let (job_b, _history_b) =
+            seed_finished_job(&service, &input_b, &output_b, true, Some(CPU_LINE));
+
+        let mut sinks: Vec<Arc<CollectCompareSink>> = Vec::new();
+        let mut seed: u64 = 0x5eed_1234_9876_5432;
+        let mut next_op = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) % 8) as usize
+        };
+        let mut opens = 0usize;
+        let mut run_ops = |service: &BridgeService,
+                           sinks: &mut Vec<Arc<CollectCompareSink>>,
+                           opens: &mut usize,
+                           count: usize| {
+            for _ in 0..count {
+                match next_op() {
+                    0 | 1 => {
+                        let sink = Arc::new(CollectCompareSink::default());
+                        sinks.push(sink.clone());
+                        let job_id = if next_op() % 2 == 0 { job_a } else { job_b };
+                        if service
+                            .open_compare(CompareSource::Job { job_id }, sink)
+                            .is_ok()
+                        {
+                            *opens += 1;
+                        }
+                    }
+                    2 => {
+                        let _ = service.close_compare();
+                    }
+                    3 => {
+                        let sink = Arc::new(CollectCompareSink::default());
+                        sinks.push(sink.clone());
+                        let _ = service.attach_compare(sink);
+                    }
+                    4 => {
+                        let _ = service.compare_play();
+                    }
+                    5 => {
+                        let _ = service.compare_pause();
+                    }
+                    6 => {
+                        let _ = service.compare_seek_to(500);
+                    }
+                    _ => {
+                        let _ = service.get_compare_state();
+                    }
+                }
+            }
+        };
+
+        let started = Instant::now();
+        // Phase one: loads wait at a gate that the cancel flag also
+        // opens, so superseded loads leave at once.
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_release = release.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                while !seam_release.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(LoadError::Cancelled {
+                            stage: LoadStage::DecodingInput,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        run_ops(&service, &mut sinks, &mut opens, 120);
+        release.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+
+        // Phase two: plain loads run to completion or cancellation.
+        service.set_compare_load_seam(None);
+        run_ops(&service, &mut sinks, &mut opens, 120);
+
+        service.close_compare().expect("final close");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            service.get_compare_state().is_none(),
+            "no session stands after the close"
+        );
+        assert!(opens > 0, "the run opened at least one compare");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the random run took {:?}",
+            started.elapsed()
+        );
+
+        for (index, sink) in sinks.iter().enumerate() {
+            let events = sink.events();
+            let mut terminal: Vec<(i64, usize)> = Vec::new();
+            let mut closed_at: Option<usize> = None;
+            for (position, event) in events.iter().enumerate() {
+                let terminal_id = match event {
+                    CompareEvent::Closed { session_id, .. } => Some(*session_id),
+                    CompareEvent::Failed { session_id, .. } => Some(*session_id),
+                    _ => None,
+                };
+                if let Some(id) = terminal_id {
+                    if closed_at.is_none() {
+                        closed_at = Some(position);
+                    }
+                    match terminal.iter_mut().find(|(seen, _)| *seen == id) {
+                        Some((_, count)) => *count += 1,
+                        None => terminal.push((id, 1)),
+                    }
+                }
+            }
+            for (id, count) in &terminal {
+                assert_eq!(
+                    *count, 1,
+                    "sink {index} holds {count} last events for session {id}: {events:?}"
+                );
+            }
+            if let Some(at) = closed_at {
+                assert_eq!(
+                    at + 1,
+                    events.len(),
+                    "sink {index} shows an event after its last event: {events:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn compare_close_sets_the_load_cancel_flag_before_the_gate_releases() {
         let work = TestWorkspace::new("close-sets-flag");
         let service = test_service(&work);
@@ -2604,11 +3097,9 @@ mod tests {
         sink.clear();
 
         // Mark the device gone, as the core flags it after a stream error.
-        {
-            let mut slot = service.compare.slot.lock().expect("slot lock");
-            let slot = slot.as_mut().expect("session open");
-            slot.device_state = CompareDeviceState::Error;
-        }
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
         fail_reconnect.store(true, Ordering::Relaxed);
         let error = service.compare_play().expect_err("play with a gone device");
         assert_eq!(error.code, ErrorCode::CompareNoDevice);
@@ -2661,10 +3152,9 @@ mod tests {
         let playing = service.compare_play().expect("play");
         assert!(playing.playing);
 
-        {
-            let mut slot = service.compare.slot.lock().expect("slot lock");
-            slot.as_mut().expect("session open").device_state = CompareDeviceState::Error;
-        }
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
         let gone = service.get_compare_state().expect("state");
         assert!(
             !gone.playing,
@@ -2719,10 +3209,9 @@ mod tests {
             .open_compare(CompareSource::Job { job_id }, sink.clone())
             .expect("open");
         wait_for_state(&sink, ack.session_id);
-        {
-            let mut slot = service.compare.slot.lock().expect("slot lock");
-            slot.as_mut().expect("session open").device_state = CompareDeviceState::Error;
-        }
+        service
+            .compare
+            .set_device_state_for_test(CompareDeviceState::Error);
 
         let (play_tx, play_rx) = std::sync::mpsc::channel();
         let play_service = service.clone();
@@ -3115,13 +3604,7 @@ mod tests {
                 assert_eq!(state.device.state, CompareDeviceState::Ready);
                 service.compare_play().expect("play on the real device");
                 std::thread::sleep(Duration::from_millis(400));
-                let callbacks = {
-                    let slot = service.compare.slot.lock().expect("slot lock");
-                    slot.as_ref()
-                        .expect("session open")
-                        .session
-                        .callback_count()
-                };
+                let callbacks = service.compare.callback_count_for_test();
                 assert!(callbacks > 0, "the device callback must have run");
                 service.compare_pause().expect("pause");
                 service.close_compare().expect("close");
