@@ -2349,6 +2349,7 @@ dependencies = [
 name = "melomae"
 version = "0.1.0"
 dependencies = [
+ "fastrand",
  "melomae-core",
  "serde",
  "serde_json",
