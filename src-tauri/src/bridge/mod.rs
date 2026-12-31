@@ -1128,6 +1128,29 @@ mod tests {
     }
 
     #[test]
+    fn job_view_carries_the_outcome_fields_after_a_restart() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("job-view-fields");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+
+        // A fresh service on the same database stands in for a restart.
+        let restarted = service_in(&work);
+        let jobs = restarted.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, JobStateView::Done);
+        assert_eq!(jobs[0].skip_reason, None);
+        assert_eq!(jobs[0].clamped, 0);
+        assert!(jobs[0].unsupported_fields.is_empty());
+    }
+
+    #[test]
     fn every_error_message_is_fixed_text() {
         let codes = [
             ErrorCode::BatchAlreadyRunning,
