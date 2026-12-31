@@ -44,6 +44,19 @@ const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
   { bucket: "cancelled", label: "Cancelled", shape: "⊘", countKey: "cancelled" },
 ];
 
+const QUEUE_TWO_LINE_QUERY = "(max-width: 1249px)";
+const QUEUE_ROW_HEIGHT_ONE_LINE = 52;
+const QUEUE_FAILED_HEIGHT_ONE_LINE = 96;
+const QUEUE_ROW_HEIGHT_TWO_LINE = 75;
+const QUEUE_FAILED_HEIGHT_TWO_LINE = 101;
+
+function isTwoLineQueueLayout(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(QUEUE_TWO_LINE_QUERY).matches;
+}
+
 export function QueueScreen() {
   const {
     appState,
@@ -87,6 +100,7 @@ export function QueueScreen() {
   const [clockMs, setClockMs] = useState(() => Date.now());
   const [tickEpoch, setTickEpoch] = useState(0);
   const [etaVersion, setEtaVersion] = useState(0);
+  const [twoLineRows, setTwoLineRows] = useState(isTwoLineQueueLayout);
   const refreshedMissingJobsRef = useRef<Set<string>>(new Set());
   const lastStageAnnouncedRef = useRef<Map<number, string>>(new Map());
   const busyJobIdsRef = useRef<Set<number>>(new Set());
@@ -111,6 +125,23 @@ export function QueueScreen() {
     void refreshJobs().catch(() => {});
     void refreshTriage().catch(() => {});
   }, [refreshJobs, refreshTriage]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const query = window.matchMedia(QUEUE_TWO_LINE_QUERY);
+    const onChange = () => {
+      setTwoLineRows(query.matches);
+    };
+    onChange();
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", onChange);
+      return () => query.removeEventListener("change", onChange);
+    }
+    query.addListener(onChange);
+    return () => query.removeListener(onChange);
+  }, []);
 
   // Drop location errors for job rows that are no longer in the queue.
   useEffect(() => {
@@ -530,10 +561,24 @@ export function QueueScreen() {
     count: listItems.length,
     getScrollElement: () => scrollEl,
     getItemKey: (index) => listItems[index]?.id ?? index,
-    estimateSize: (index) => (listItems[index]?.bucket === "failed" ? 96 : 52),
+    estimateSize: (index) => {
+      const failed = listItems[index]?.bucket === "failed";
+      if (twoLineRows) {
+        return failed
+          ? QUEUE_FAILED_HEIGHT_TWO_LINE
+          : QUEUE_ROW_HEIGHT_TWO_LINE;
+      }
+      return failed ? QUEUE_FAILED_HEIGHT_ONE_LINE : QUEUE_ROW_HEIGHT_ONE_LINE;
+    },
     overscan: 6,
     initialRect: { width: 800, height: 480 },
   });
+
+  useEffect(() => {
+    // Cached row measurements belong to the previous row layout.
+    virtualizer.measure();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [twoLineRows]);
 
   // Restore focus after a cancel or retry removes its control only when focus is lost (F5, F3).
   useEffect(() => {

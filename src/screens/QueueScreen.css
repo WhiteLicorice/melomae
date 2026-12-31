@@ -388,7 +388,9 @@
     order: 3;
     flex: 1 0 100%;
   }
+}
 
+@media (max-width: 1249px) {
   .queue-row {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
@@ -396,6 +398,7 @@
       "meta meta";
     grid-template-rows: auto auto;
     min-height: 0;
+    height: 75px;
   }
 
   .queue-row-multiline {
@@ -405,6 +408,7 @@
       "message message"
       "details details";
     grid-template-rows: auto auto auto auto;
+    height: auto;
   }
 
   .queue-row-meta-group {
