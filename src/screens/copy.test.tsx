@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { CudaView } from "../bindings";
 import { AboutView } from "./AboutScreen";
+import { CompareScreenView } from "./CompareScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 
@@ -128,5 +129,49 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
       />,
     );
     checkText("About", about.container.textContent ?? "");
+  });
+
+  it("keeps CompareScreen free of banned claims, tool names, and punctuation", () => {
+    const compare = render(
+      <CompareScreenView
+        origin="queue"
+        meta={{
+          fileName: "Midnight Song.mp3",
+          outputFormat: "FLAC",
+          device: "GPU",
+          recordedAt: 1767052800,
+          inputPath: "D:\\Music\\Midnight Song.mp3",
+          outputPath: "D:\\Out\\Midnight Song.flac",
+        }}
+        status="ready"
+        stage={null}
+        state={{
+          sessionId: 1,
+          playing: false,
+          ended: false,
+          positionMs: 83_000,
+          lengthMs: 225_000,
+          version: "b",
+          volumeMatching: true,
+          gainADb: 0,
+          gainBDb: -3.2,
+          loudnessADb: -14.0,
+          loudnessBDb: -10.8,
+          device: { state: "ready", sampleRateHz: 44100, channels: 2, sampleFormat: "f32" },
+        }}
+        error={null}
+        commandError={null}
+        canRetry={true}
+        onBack={vi.fn()}
+        onRetry={vi.fn()}
+        onPlay={vi.fn()}
+        onPause={vi.fn()}
+        onSeekTo={vi.fn()}
+        onSeekBy={vi.fn()}
+        onSelectVersion={vi.fn()}
+        onSetVolumeMatching={vi.fn()}
+      />,
+    );
+    checkText("Compare", compare.container.textContent ?? "");
   });
 });

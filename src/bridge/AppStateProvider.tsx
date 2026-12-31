@@ -15,6 +15,11 @@ import type {
   BatchAck,
   BatchItemInput,
   CommandError,
+  CompareEvent,
+  CompareLoadStage,
+  CompareSource,
+  CompareStateView,
+  CompareVersion,
   CudaAck,
   CudaView,
   Envelope,
@@ -27,8 +32,25 @@ import type {
   SettingsView,
   TriageView,
 } from "../bindings";
-import { commands, loadAppState, makeEventChannel } from "./client";
+import {
+  commands,
+  loadAppState,
+  makeCompareChannel,
+  makeEventChannel,
+} from "./client";
 import { toCommandError } from "./errors";
+import {
+  clearCompareSession,
+  compareMetaFromHistory,
+  compareMetaFromJob,
+  compareSourceKey,
+  loadCompareSession,
+  saveCompareSession,
+  type CompareMeta,
+  type CompareOrigin,
+  type CompareStatus,
+} from "../screens/compare/compareModel";
+import { restoreFocus } from "../components/focus";
 import {
   applyEnvelope,
   applySnapshot,
@@ -53,6 +75,7 @@ const ROUTE_LABELS: Record<RouteId, string> = {
   settings: "Settings",
   "nvidia-setup": "NVIDIA GPU setup",
   about: "About",
+  compare: "Compare",
 };
 
 function isTerminalPayload(event: Envelope): boolean {
@@ -73,11 +96,55 @@ function parseRoute(hash: string): RouteId | null {
     raw === "history" ||
     raw === "settings" ||
     raw === "nvidia-setup" ||
-    raw === "about"
+    raw === "about" ||
+    raw === "compare"
   ) {
     return raw;
   }
   return null;
+}
+
+export interface CompareSessionState {
+  origin: CompareOrigin;
+  source: CompareSource | null;
+  meta: CompareMeta | null;
+  status: CompareStatus;
+  stage: CompareLoadStage | null;
+  state: CompareStateView | null;
+  error: CommandError | null;
+  commandError: CommandError | null;
+}
+
+export interface CompareOpener {
+  origin: CompareOrigin;
+  source: CompareSource;
+  selector: string;
+}
+
+function createInitialCompareSession(initialRoute: RouteId): CompareSessionState {
+  if (initialRoute === "compare") {
+    const stored = loadCompareSession();
+    return {
+      origin: stored?.origin ?? "queue",
+      source: stored?.source ?? null,
+      meta: stored?.meta ?? null,
+      status: "loading",
+      stage: null,
+      state: null,
+      error: null,
+      commandError: null,
+    };
+  }
+  return {
+    origin: "queue",
+    source: null,
+    meta: null,
+    status: "idle",
+    stage: null,
+    state: null,
+    error: null,
+    commandError: null,
+  };
 }
 
 interface ActiveRun {
@@ -126,6 +193,18 @@ export interface AppContextValue {
   openLink: (link: LinkId) => Promise<void>;
   openCudaAgreement: (index: number) => Promise<void>;
   openCudaLicenses: () => Promise<void>;
+  openCompare: (source: CompareSource, origin: "queue" | "history") => void;
+  compare: CompareSessionState;
+  pendingCompareOpener: CompareOpener | null;
+  consumeCompareOpener: () => void;
+  closeCompareAndBack: () => void;
+  retryCompare: () => Promise<void>;
+  comparePlay: () => Promise<void>;
+  comparePause: () => Promise<void>;
+  compareSeekTo: (positionMs: number) => Promise<void>;
+  compareSeekBy: (deltaMs: number) => Promise<void>;
+  compareSelectVersion: (version: CompareVersion) => Promise<void>;
+  compareSetVolumeMatching: (on: boolean) => Promise<void>;
 }
 
 const AppStateContext = createContext<AppContextValue | null>(null);
@@ -140,6 +219,11 @@ export function AppStateProvider({
   const [route, setRoute] = useState<RouteId>(
     () => parseRoute(window.location.hash) ?? "restore",
   );
+  const [compare, setCompare] = useState<CompareSessionState>(() =>
+    createInitialCompareSession(parseRoute(window.location.hash) ?? "restore"),
+  );
+  const [pendingCompareOpener, setPendingCompareOpener] =
+    useState<CompareOpener | null>(null);
   const [appState, setAppState] = useState<AppStateView | null>(null);
   const [setup, setSetup] = useState<SetupView | null>(null);
   const [setupLoaded, setSetupLoaded] = useState(false);
@@ -174,6 +258,26 @@ export function AppStateProvider({
   const triageSeqRef = useRef(0);
   const appStateSeqRef = useRef(0);
   const hasAutoRoutedQueueRef = useRef(false);
+  const routeRef = useRef<RouteId>(route);
+  const jobsRef = useRef<JobView[]>(jobs);
+  const compareRef = useRef<CompareSessionState>(compare);
+  const compareTokenRef = useRef<symbol | null>(null);
+  const compareChannelRef = useRef<Channel<CompareEvent> | null>(null);
+  const compareVisitActiveRef = useRef(false);
+  const compareAttachStartedRef = useRef(false);
+  const compareOpenerRef = useRef<CompareOpener | null>(null);
+
+  useEffect(() => {
+    routeRef.current = route;
+  }, [route]);
+
+  useEffect(() => {
+    jobsRef.current = jobs;
+  }, [jobs]);
+
+  useEffect(() => {
+    compareRef.current = compare;
+  }, [compare]);
 
   const cancelScheduledFlush = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -221,17 +325,295 @@ export function AppStateProvider({
     };
   }, [cancelScheduledFlush]);
 
+  const handleCompareEvent = useCallback((token: symbol, event: CompareEvent) => {
+    if (!aliveRef.current || compareTokenRef.current !== token) {
+      return;
+    }
+    if (event.kind === "loading") {
+      setCompare((prev) => ({
+        ...prev,
+        status: "loading",
+        stage: event.stage,
+        error: null,
+      }));
+      return;
+    }
+    if (event.kind === "state") {
+      setCompare((prev) => ({
+        ...prev,
+        status: "ready",
+        stage: null,
+        state: event.state,
+        error: null,
+        commandError:
+          event.state.device.state === "ready" ? null : prev.commandError,
+      }));
+      return;
+    }
+    if (event.kind === "failed") {
+      setCompare((prev) => ({
+        ...prev,
+        status: "failed",
+        stage: null,
+        state: null,
+        error: event.error,
+      }));
+      return;
+    }
+    if (event.kind === "closed" && event.reason === "replaced") {
+      setCompare((prev) => ({
+        ...prev,
+        status: "replaced",
+        stage: null,
+        state: null,
+      }));
+    }
+  }, []);
+
+  const detachCompareChannel = useCallback(() => {
+    if (compareChannelRef.current) {
+      compareChannelRef.current.onmessage = () => {};
+      compareChannelRef.current = null;
+    }
+    compareTokenRef.current = null;
+  }, []);
+
+  const leaveCompare = useCallback(() => {
+    const hadVisit = compareVisitActiveRef.current;
+    compareVisitActiveRef.current = false;
+    compareAttachStartedRef.current = false;
+    detachCompareChannel();
+    clearCompareSession();
+    setCompare((prev) => ({
+      origin: prev.origin,
+      source: null,
+      meta: null,
+      status: "idle",
+      stage: null,
+      state: null,
+      error: null,
+      commandError: null,
+    }));
+    if (hadVisit) {
+      void commands.closeCompare().catch(() => {});
+    }
+  }, [detachCompareChannel]);
+
+  const startCompareOpen = useCallback(
+    (source: CompareSource, origin: CompareOrigin, initialMeta: CompareMeta | null) => {
+      detachCompareChannel();
+      const token = Symbol("compare");
+      compareTokenRef.current = token;
+      compareVisitActiveRef.current = true;
+      compareAttachStartedRef.current = true;
+
+      const channel = makeCompareChannel((event) => {
+        handleCompareEvent(token, event);
+      });
+      compareChannelRef.current = channel;
+
+      setCompare({
+        origin,
+        source,
+        meta: initialMeta,
+        status: "loading",
+        stage: "checking_files",
+        state: null,
+        error: null,
+        commandError: null,
+      });
+      saveCompareSession({ origin, source, meta: initialMeta });
+
+      if (source.kind === "history" && initialMeta === null) {
+        void commands
+          .getHistoryDetail(source.history_id)
+          .then((row) => {
+            if (!aliveRef.current || compareTokenRef.current !== token) {
+              return;
+            }
+            const fetchedMeta = compareMetaFromHistory(row);
+            setCompare((prev) => {
+              const next = { ...prev, meta: fetchedMeta };
+              saveCompareSession({ origin, source, meta: fetchedMeta });
+              return next;
+            });
+          })
+          .catch(() => {
+            // Keep compare flow running even if header detail lookup fails.
+          });
+      }
+
+      void commands.openCompare(source, channel).catch((caught: unknown) => {
+        if (!aliveRef.current || compareTokenRef.current !== token) {
+          return;
+        }
+        compareVisitActiveRef.current = false;
+        setCompare((prev) => ({
+          ...prev,
+          status: "failed",
+          stage: null,
+          state: null,
+          error: toCommandError(
+            caught,
+            "Melomae could not open this compare. Try again.",
+          ),
+        }));
+      });
+    },
+    [detachCompareChannel, handleCompareEvent],
+  );
+
+  const openCompare = useCallback(
+    (source: CompareSource, origin: CompareOrigin) => {
+      const activeEl =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      const defaultAttr = compareSourceKey(source);
+      const selector = activeEl?.getAttribute("data-compare-source")
+        ? `[data-compare-source="${activeEl.getAttribute("data-compare-source")}"]`
+        : activeEl?.id
+          ? `#${typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(activeEl.id) : activeEl.id}`
+          : `[data-compare-source="${defaultAttr}"]`;
+
+      compareOpenerRef.current = { origin, source, selector };
+      setPendingCompareOpener(null);
+
+      let initialMeta: CompareMeta | null = null;
+      if (source.kind === "job") {
+        const job = jobsRef.current.find((entry) => entry.id === source.job_id);
+        if (job) {
+          initialMeta = compareMetaFromJob(job);
+        }
+      }
+
+      startCompareOpen(source, origin, initialMeta);
+      shouldFocusHeading.current = true;
+      routeRef.current = "compare";
+      setRoute("compare");
+      window.location.hash = "#/compare";
+    },
+    [startCompareOpen],
+  );
+
+  const consumeCompareOpener = useCallback(() => {
+    setPendingCompareOpener(null);
+  }, []);
+
+  const navigate = useCallback(
+    (next: RouteId) => {
+      if (routeRef.current === "compare" && next !== "compare") {
+        leaveCompare();
+        compareOpenerRef.current = null;
+        setPendingCompareOpener(null);
+      }
+      shouldFocusHeading.current = true;
+      routeRef.current = next;
+      setRoute(next);
+      window.location.hash = `#/${next}`;
+    },
+    [leaveCompare],
+  );
+
+  const closeCompareAndBack = useCallback(() => {
+    const origin = compareRef.current.origin;
+    const opener = compareOpenerRef.current;
+    compareOpenerRef.current = null;
+    leaveCompare();
+
+    if (opener && opener.origin === origin) {
+      shouldFocusHeading.current = false;
+      setPendingCompareOpener(opener);
+    } else {
+      shouldFocusHeading.current = true;
+      setPendingCompareOpener(null);
+    }
+
+    routeRef.current = origin;
+    setRoute(origin);
+    window.location.hash = `#/${origin}`;
+  }, [leaveCompare]);
+
+  // Restore focus to opener on non-virtualized origins (History) when returning from compare.
+  useEffect(() => {
+    if (
+      !pendingCompareOpener ||
+      route !== pendingCompareOpener.origin ||
+      pendingCompareOpener.origin === "queue"
+    ) {
+      return;
+    }
+    const target = document.querySelector<HTMLElement>(pendingCompareOpener.selector);
+    restoreFocus(target, `#heading-${pendingCompareOpener.origin}`);
+    setPendingCompareOpener(null);
+  }, [pendingCompareOpener, route]);
+
+  // Attach to an open or loading compare after a page reload on #/compare.
+  // Guarded with a ref so React StrictMode double-mount attaches once and never closes.
+  useEffect(() => {
+    if (routeRef.current !== "compare" || compareAttachStartedRef.current) {
+      return;
+    }
+    compareAttachStartedRef.current = true;
+    const token = Symbol("compare-attach");
+    compareTokenRef.current = token;
+    const channel = makeCompareChannel((event) => {
+      handleCompareEvent(token, event);
+    });
+    compareChannelRef.current = channel;
+
+    void commands
+      .attachCompare(channel)
+      .then((sessionId) => {
+        if (!aliveRef.current || compareTokenRef.current !== token) {
+          return;
+        }
+        if (sessionId === null) {
+          compareVisitActiveRef.current = false;
+          detachCompareChannel();
+          setCompare((prev) => ({
+            ...prev,
+            status: "empty",
+            stage: null,
+            state: null,
+          }));
+        } else {
+          compareVisitActiveRef.current = true;
+        }
+      })
+      .catch((caught: unknown) => {
+        if (!aliveRef.current || compareTokenRef.current !== token) {
+          return;
+        }
+        compareVisitActiveRef.current = false;
+        setCompare((prev) => ({
+          ...prev,
+          status: "failed",
+          stage: null,
+          state: null,
+          error: toCommandError(
+            caught,
+            "Melomae could not reconnect to the compare player. Try again.",
+          ),
+        }));
+      });
+  }, [detachCompareChannel, handleCompareEvent]);
+
   useEffect(() => {
     const onHashChange = () => {
       const parsed = parseRoute(window.location.hash);
       if (parsed !== null) {
+        if (routeRef.current === "compare" && parsed !== "compare") {
+          leaveCompare();
+        }
         shouldFocusHeading.current = true;
+        routeRef.current = parsed;
         setRoute(parsed);
       }
     };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
+  }, [leaveCompare]);
 
   useEffect(() => {
     document.title = `${ROUTE_LABELS[route]} - Melomae`;
@@ -241,11 +623,109 @@ export function AppStateProvider({
     }
   }, [route]);
 
-  const navigate = useCallback((next: RouteId) => {
-    shouldFocusHeading.current = true;
-    setRoute(next);
-    window.location.hash = `#/${next}`;
-  }, []);
+  const retryCompare = useCallback(async () => {
+    const current = compareRef.current;
+    if (!current.source) {
+      return;
+    }
+    startCompareOpen(current.source, current.origin, current.meta);
+  }, [startCompareOpen]);
+
+  const runCompareCommand = useCallback(
+    async (
+      work: () => Promise<CompareStateView>,
+      fallbackMsg: string,
+      clearCommandErrorOnSuccess: boolean,
+    ) => {
+      const token = compareTokenRef.current;
+      try {
+        const nextState = await work();
+        if (!aliveRef.current || compareTokenRef.current !== token) {
+          return;
+        }
+        setCompare((prev) => ({
+          ...prev,
+          status: "ready",
+          stage: null,
+          state: nextState,
+          error: null,
+          commandError:
+            clearCommandErrorOnSuccess || nextState.device.state === "ready"
+              ? null
+              : prev.commandError,
+        }));
+      } catch (caught: unknown) {
+        if (!aliveRef.current || compareTokenRef.current !== token) {
+          return;
+        }
+        setCompare((prev) => ({
+          ...prev,
+          commandError: toCommandError(caught, fallbackMsg),
+        }));
+      }
+    },
+    [],
+  );
+
+  const comparePlay = useCallback(
+    () =>
+      runCompareCommand(
+        () => commands.comparePlay(),
+        "Could not start playback. Check your sound device and try again.",
+        true,
+      ),
+    [runCompareCommand],
+  );
+
+  const comparePause = useCallback(
+    () =>
+      runCompareCommand(
+        () => commands.comparePause(),
+        "Could not pause playback.",
+        false,
+      ),
+    [runCompareCommand],
+  );
+
+  const compareSeekTo = useCallback(
+    (positionMs: number) =>
+      runCompareCommand(
+        () => commands.compareSeekTo(positionMs),
+        "Could not seek playback.",
+        false,
+      ),
+    [runCompareCommand],
+  );
+
+  const compareSeekBy = useCallback(
+    (deltaMs: number) =>
+      runCompareCommand(
+        () => commands.compareSeekBy(deltaMs),
+        "Could not seek playback.",
+        false,
+      ),
+    [runCompareCommand],
+  );
+
+  const compareSelectVersion = useCallback(
+    (version: CompareVersion) =>
+      runCompareCommand(
+        () => commands.compareSelectVersion(version),
+        "Could not switch version.",
+        false,
+      ),
+    [runCompareCommand],
+  );
+
+  const compareSetVolumeMatching = useCallback(
+    (on: boolean) =>
+      runCompareCommand(
+        () => commands.compareSetVolumeMatching(on),
+        "Could not update volume matching.",
+        true,
+      ),
+    [runCompareCommand],
+  );
 
   const refreshJobs = useCallback(async (): Promise<JobView[]> => {
     const seq = ++jobsSeqRef.current;
@@ -742,6 +1222,18 @@ export function AppStateProvider({
       openLink,
       openCudaAgreement,
       openCudaLicenses,
+      openCompare,
+      compare,
+      pendingCompareOpener,
+      consumeCompareOpener,
+      closeCompareAndBack,
+      retryCompare,
+      comparePlay,
+      comparePause,
+      compareSeekTo,
+      compareSeekBy,
+      compareSelectVersion,
+      compareSetVolumeMatching,
     }),
     [
       route,
@@ -782,6 +1274,18 @@ export function AppStateProvider({
       openLink,
       openCudaAgreement,
       openCudaLicenses,
+      openCompare,
+      compare,
+      pendingCompareOpener,
+      consumeCompareOpener,
+      closeCompareAndBack,
+      retryCompare,
+      comparePlay,
+      comparePause,
+      compareSeekTo,
+      compareSeekBy,
+      compareSelectVersion,
+      compareSetVolumeMatching,
     ],
   );
 
