@@ -5,7 +5,7 @@
 //! `vcruntime140_1.dll`. Melomae ships no copy of them. On Windows the check
 //! finds the file that the Windows loader would load, reads its version
 //! resource without loading the library, and compares it with the floor of
-//! 14.38.0.0.
+//! 14.40.0.0. A present file with an unreadable version counts as present.
 //!
 //! Off Windows the check always answers present, so Linux behavior does not
 //! change. The pure [`check_system_runtime_with`] function takes the search
@@ -56,7 +56,12 @@ impl std::fmt::Display for RuntimeVersion {
 }
 
 /// The oldest Microsoft Visual C++ runtime version ONNX Runtime 1.31.1 accepts.
-pub const VC_RUNTIME_MIN_VERSION: RuntimeVersion = RuntimeVersion::new(14, 38, 0, 0);
+///
+/// ONNX Runtime 1.21.0 release notes, "Runtime Requirements": "All the
+/// prebuilt Windows packages now require VC++ Runtime version >= 14.40
+/// (instead of 14.38)." The 1.31.0 and 1.31.1 notes announce no lower floor.
+/// https://github.com/microsoft/onnxruntime/releases/tag/v1.21.0
+pub const VC_RUNTIME_MIN_VERSION: RuntimeVersion = RuntimeVersion::new(14, 40, 0, 0);
 
 /// What the probe found for one candidate file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +81,7 @@ pub enum SystemRuntimeState {
     Present,
     /// At least one required file is not in the search folders.
     Missing,
-    /// All four files exist, but at least one is older than the floor or has no version.
+    /// All four files exist, but at least one is surely older than the floor.
     TooOld,
 }
 
@@ -139,9 +144,10 @@ pub fn check_system_runtime_with(
         }
         match chosen {
             None => missing.push(name.to_string()),
-            Some((_, RuntimeFileState::WithoutVersion)) => {
-                old.push(format!("{name} has no version information"));
-            }
+            // A file that exists with an unreadable version (long path, held by
+            // another program, or no version resource) counts as present. ONNX
+            // Runtime then decides, and its own error shows.
+            Some((_, RuntimeFileState::WithoutVersion)) => {}
             Some((path, RuntimeFileState::Version(version))) => {
                 if version < VC_RUNTIME_MIN_VERSION {
                     old.push(format!(
@@ -161,7 +167,7 @@ pub fn check_system_runtime_with(
             missing.join(", ")
         );
         if !old.is_empty() {
-            detail.push_str(&format!(" Older or unreadable files: {}.", old.join("; ")));
+            detail.push_str(&format!(" Older files: {}.", old.join("; ")));
         }
         detail.push_str(&format!(" Searched folders: {searched}."));
         return SystemRuntimeCheck {
@@ -271,6 +277,7 @@ fn windows_directory() -> Option<PathBuf> {
 /// The fixed prefix of `VS_FIXEDFILEINFO` that carries the file version.
 #[cfg(windows)]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct FixedFileVersion {
     signature: u32,
     struct_version: u32,
@@ -324,7 +331,7 @@ fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
     if value.is_null() || (length as usize) < std::mem::size_of::<FixedFileVersion>() {
         return None;
     }
-    let info = unsafe { &*(value as *const FixedFileVersion) };
+    let info = unsafe { std::ptr::read_unaligned(value as *const FixedFileVersion) };
     if info.signature != FIXED_FILE_INFO_SIGNATURE {
         return None;
     }
@@ -339,13 +346,50 @@ fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
 }
 
 #[cfg(windows)]
-fn probe_runtime_file(path: &Path) -> RuntimeFileState {
-    if !path.is_file() {
-        return RuntimeFileState::Missing;
+fn classify_probe_result(
+    path: &Path,
+    result: std::io::Result<std::fs::Metadata>,
+) -> RuntimeFileState {
+    match result {
+        Ok(meta) if meta.is_file() => match read_file_version(path) {
+            Some(version) => RuntimeFileState::Version(version),
+            None => RuntimeFileState::WithoutVersion,
+        },
+        Ok(_) => RuntimeFileState::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            RuntimeFileState::Missing
+        }
+        // An access error on the file or its folder does not prove the file
+        // absent. Count it as present and let ONNX Runtime report its own error.
+        Err(_) => RuntimeFileState::WithoutVersion,
     }
-    match read_file_version(path) {
-        Some(version) => RuntimeFileState::Version(version),
-        None => RuntimeFileState::WithoutVersion,
+}
+
+#[cfg(windows)]
+fn probe_runtime_file(path: &Path) -> RuntimeFileState {
+    classify_probe_result(path, std::fs::metadata(path))
+}
+
+#[cfg(all(test, windows))]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_file_error_is_surely_absent() {
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(
+            classify_probe_result(Path::new("missing.dll"), Err(error)),
+            RuntimeFileState::Missing
+        );
+    }
+
+    #[test]
+    fn a_folder_access_error_counts_as_present() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            classify_probe_result(Path::new("locked\\vcruntime140.dll"), Err(error)),
+            RuntimeFileState::WithoutVersion
+        );
     }
 }
 
@@ -372,7 +416,7 @@ fn debug_override() -> Option<SystemRuntimeCheck> {
         "too_old" => Some(SystemRuntimeCheck {
             state: SystemRuntimeState::TooOld,
             detail: format!(
-                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime is older than {VC_RUNTIME_MIN_VERSION} or has no version."
+                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime is older than {VC_RUNTIME_MIN_VERSION}."
             ),
         }),
         "present" => Some(SystemRuntimeCheck::present()),

@@ -25,7 +25,7 @@ fn newer() -> RuntimeVersion {
 }
 
 fn too_old() -> RuntimeVersion {
-    version(14, 37, 9999, 0)
+    version(14, 39, 9999, 0)
 }
 
 /// A probe from a closure over the file name and folder name.
@@ -56,8 +56,8 @@ fn every_version(value: RuntimeVersion) -> SystemRuntimeCheck {
 fn the_floor_matches_the_installer_lane_floor() {
     assert_eq!(
         VC_RUNTIME_MIN_VERSION,
-        version(14, 38, 0, 0),
-        "ONNX Runtime 1.31.1 needs the Visual C++ runtime 14.38.0.0 or later"
+        version(14, 40, 0, 0),
+        "ONNX Runtime 1.21.0 and later need the Visual C++ runtime 14.40.0.0 or later"
     );
     assert_eq!(
         VC_RUNTIME_FILES,
@@ -67,6 +67,16 @@ fn the_floor_matches_the_installer_lane_floor() {
             "vcruntime140.dll",
             "vcruntime140_1.dll"
         ]
+    );
+}
+
+#[test]
+fn the_old_1438_floor_is_too_old() {
+    let check = every_version(version(14, 38, 0, 0));
+    assert_eq!(
+        check.state,
+        SystemRuntimeState::TooOld,
+        "14.38.0.0 is below the 14.40.0.0 floor"
     );
 }
 
@@ -121,12 +131,12 @@ fn an_older_file_is_too_old() {
     assert_eq!(check.state, SystemRuntimeState::TooOld);
     assert!(!check.is_present());
     assert!(
-        check.detail.contains("14.37.9999.0"),
+        check.detail.contains("14.39.9999.0"),
         "the detail names the version found: {}",
         check.detail
     );
     assert!(
-        check.detail.contains("14.38.0.0"),
+        check.detail.contains("14.40.0.0"),
         "the detail names the floor: {}",
         check.detail
     );
@@ -134,7 +144,7 @@ fn an_older_file_is_too_old() {
 
 #[test]
 fn the_exact_floor_is_present() {
-    let check = every_version(version(14, 38, 0, 0));
+    let check = every_version(version(14, 40, 0, 0));
     assert_eq!(check.state, SystemRuntimeState::Present);
     assert!(check.is_present());
     assert!(check.detail.is_empty());
@@ -176,7 +186,7 @@ fn a_file_beside_the_app_counts_before_the_system_folder() {
 }
 
 #[test]
-fn a_file_without_a_version_is_too_old() {
+fn a_file_without_a_version_counts_as_present() {
     let folders = vec![app_folder(), system_folder()];
     let check = probe(&folders, |_, file| {
         if file == "vcruntime140_1.dll" {
@@ -185,12 +195,23 @@ fn a_file_without_a_version_is_too_old() {
             RuntimeFileState::Version(newer())
         }
     });
-    assert_eq!(check.state, SystemRuntimeState::TooOld);
-    assert!(
-        check.detail.contains("vcruntime140_1.dll") && check.detail.contains("no version"),
-        "the detail names the file without a version: {}",
-        check.detail
+    assert_eq!(
+        check.state,
+        SystemRuntimeState::Present,
+        "an unreadable version on an existing file counts as present"
     );
+    assert!(check.is_present());
+}
+
+#[test]
+fn an_unreadable_file_on_a_long_path_counts_as_present() {
+    let folders = vec![
+        PathBuf::from("C:\\a-very-long-folder-name\\".repeat(12).trim_end_matches('\\')),
+        system_folder(),
+    ];
+    let check = probe(&folders, |_, _| RuntimeFileState::WithoutVersion);
+    assert_eq!(check.state, SystemRuntimeState::Present);
+    assert!(check.is_present());
 }
 
 #[test]
@@ -200,7 +221,7 @@ fn files_resolve_per_name_across_the_folders_in_order() {
         ("app", "msvcp140.dll") | ("app", "msvcp140_1.dll") => RuntimeFileState::Version(newer()),
         ("app", _) => RuntimeFileState::Missing,
         ("system", "vcruntime140.dll") | ("system", "vcruntime140_1.dll") => {
-            RuntimeFileState::Version(RuntimeVersion::new(14, 38, 0, 0))
+            RuntimeFileState::Version(RuntimeVersion::new(14, 40, 0, 0))
         }
         _ => RuntimeFileState::Missing,
     });
@@ -223,7 +244,7 @@ fn a_missing_file_wins_over_an_old_file_and_the_detail_names_both() {
         check.detail
     );
     assert!(
-        check.detail.contains("msvcp140.dll") && check.detail.contains("14.37.9999.0"),
+        check.detail.contains("msvcp140.dll") && check.detail.contains("14.39.9999.0"),
         "the detail also names the old file: {}",
         check.detail
     );
