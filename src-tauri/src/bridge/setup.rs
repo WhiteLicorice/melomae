@@ -54,6 +54,8 @@ pub const MELOMAE_SOURCE_URL: &str = "https://github.com/WhiteLicorice/melomae";
 pub const MELOMAE_WEBSITE_URL: &str = "https://whitelicorice.github.io/melomae/";
 /// The GNU GPL version 3 license text URL.
 pub const GPL3_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
+/// The Microsoft x64 Visual C++ Redistributable download URL.
+pub const VC_REDIST_URL: &str = melomae_core::inference::VC_REDIST_URL;
 
 /// Expected minutes for a 4-minute track from one measured chunk time.
 ///
@@ -418,6 +420,7 @@ impl super::BridgeService {
                 format!("runtime library does not exist: {}", runtime.display()),
             ));
         }
+        self.ensure_system_runtime()?;
         Ok(())
     }
 
@@ -730,6 +733,7 @@ impl super::BridgeService {
             LinkId::MelomaeSource => Some(MELOMAE_SOURCE_URL),
             LinkId::MelomaeWebsite => Some(MELOMAE_WEBSITE_URL),
             LinkId::Gpl3 => Some(GPL3_URL),
+            LinkId::VcRedist => Some(VC_REDIST_URL),
             LinkId::ThirdPartyNotices | LinkId::ModelNotice | LinkId::LicenseExceptions => None,
         };
         if let Some(url) = url {
@@ -800,7 +804,7 @@ mod tests {
     use crate::bridge::{BridgeService, CollectSink, EXPECTED_MODEL_SHA256};
     use melomae_core::inference::{
         BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
-        RestoreSettings,
+        RestoreSettings, SystemRuntimeCheck, SystemRuntimeState,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1830,6 +1834,62 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RuntimeMissing);
     }
 
+    #[test]
+    fn a_missing_or_old_system_runtime_stops_the_benchmark_before_work() {
+        let work = TempDir::new("bench-system-runtime");
+        let service = service_in(&work);
+        let exe = work.root.join("exe");
+        fs::create_dir_all(&exe).expect("exe dir");
+        fs::write(exe.join("onnxruntime.dll"), b"runtime placeholder").expect("runtime writes");
+        *service.model_cache.lock().expect("model cache") = Some((
+            None,
+            ModelView {
+                state: ModelState::Ready,
+                path: Some("apollo.onnx".to_string()),
+                expected_sha256: EXPECTED_MODEL_SHA256.to_string(),
+                actual_sha256: Some(EXPECTED_MODEL_SHA256.to_string()),
+            },
+        ));
+        for state in [SystemRuntimeState::Missing, SystemRuntimeState::TooOld] {
+            let detail = format!("debug system runtime state: {state:?}");
+            service.set_system_runtime_for_test(SystemRuntimeCheck {
+                state,
+                detail: detail.clone(),
+            });
+            let (_, sink) = stage_sink();
+            let error = service
+                .run_benchmark(sink)
+                .expect_err("missing or old system runtime must stop the benchmark");
+            assert_eq!(error.code, ErrorCode::SystemRuntimeMissing);
+            assert_eq!(
+                error.message,
+                "The Microsoft Visual C++ runtime is missing or too old."
+            );
+            assert!(error.detail.contains(&detail), "detail: {}", error.detail);
+            assert!(!error.message.to_lowercase().contains(".dll"));
+            assert!(
+                !service.benchmark_running(),
+                "the benchmark slot must stay free"
+            );
+            assert!(
+                service
+                    .get_setup()
+                    .expect("setup reads")
+                    .completed_steps
+                    .is_empty(),
+                "a refused benchmark completes no setup step"
+            );
+            assert!(
+                service
+                    .get_setup()
+                    .expect("setup reads")
+                    .benchmark
+                    .is_none(),
+                "no benchmark result is stored"
+            );
+        }
+    }
+
     struct FakeLinkOpener {
         urls: Mutex<Vec<String>>,
         paths: Mutex<Vec<PathBuf>>,
@@ -1875,6 +1935,7 @@ mod tests {
             MELOMAE_WEBSITE_URL,
             "https://whitelicorice.github.io/melomae/"
         );
+        assert_eq!(VC_REDIST_URL, "https://aka.ms/vc14/vc_redist.x64.exe");
         let cases = [
             (LinkId::ApolloSource, APOLLO_SOURCE_URL),
             (LinkId::ApolloModel, APOLLO_MODEL_URL),
@@ -1882,6 +1943,7 @@ mod tests {
             (LinkId::MelomaeSource, MELOMAE_SOURCE_URL),
             (LinkId::MelomaeWebsite, MELOMAE_WEBSITE_URL),
             (LinkId::Gpl3, GPL3_URL),
+            (LinkId::VcRedist, VC_REDIST_URL),
         ];
         for (id, expected) in cases {
             service.open_link(id).expect("url link opens");

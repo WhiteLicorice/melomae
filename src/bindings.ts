@@ -719,6 +719,8 @@ export type ErrorCode =
 "model_missing" | 
 /**  The ONNX Runtime library is missing. */
 "runtime_missing" | 
+/**  The Microsoft Visual C++ runtime that ONNX Runtime needs is missing or too old. */
+"system_runtime_missing" | 
 /**  A worker thread panicked. The next start recovers first. */
 "worker_failed" | 
 /**  The user cancelled this operation. Events carry this code only. */
@@ -1008,6 +1010,8 @@ export type LinkId =
 "melomaeWebsite" | 
 /**  The GNU GPL version 3 license text. */
 "gpl3" | 
+/**  The Microsoft Visual C++ Redistributable x64 download. */
+"vcRedist" | 
 /**  The third-party notices file. */
 "thirdPartyNotices" | 
 /**  The Apollo model notice file. */
