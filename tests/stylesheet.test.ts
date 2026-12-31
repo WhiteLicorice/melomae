@@ -369,5 +369,11 @@ describe("stylesheet contract", () => {
     expect(queueCss).toMatch(/\.queue-screen\s*\{[^}]*min-height\s*:\s*0\s*;/);
     expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*flex\s*:\s*0\s+1\s+auto\s*;/);
     expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*min-height\s*:\s*156px\s*;/);
+    expect(queueCss).toMatch(
+      /\.queue-list-viewport\[data-few-rows="1"\]\s*\{[^}]*min-height\s*:\s*52px\s*;/,
+    );
+    expect(queueCss).toMatch(
+      /\.queue-list-viewport\[data-few-rows="2"\]\s*\{[^}]*min-height\s*:\s*104px\s*;/,
+    );
   });
 });

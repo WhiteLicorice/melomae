@@ -740,6 +740,9 @@ export function QueueScreen() {
             <div
               ref={setScrollEl}
               className="queue-list-viewport"
+              data-few-rows={
+                listItems.length < 3 ? String(listItems.length) : undefined
+              }
               role="region"
               aria-label="Jobs"
             >

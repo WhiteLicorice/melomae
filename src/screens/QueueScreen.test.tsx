@@ -1443,4 +1443,48 @@ describe("QueueScreen", () => {
       `[PROFILE-500] mount=${mountMs.toFixed(1)}ms renderedRows=${renderedRows.length}/499 burst500=${streamMs.toFixed(1)}ms`,
     );
   });
+
+  it("shrinks the list viewport min-height for fewer than three rows", async () => {
+    setupInvoke({
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "done" })],
+    });
+    const r1 = render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const vp1 = await screen.findByRole("region", { name: "Jobs" });
+    expect(vp1).toHaveAttribute("data-few-rows", "1");
+    r1.unmount();
+
+    setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\a.mp3", state: "done" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\b.mp3", state: "done" }),
+      ],
+    });
+    const r2 = render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const vp2 = await screen.findByRole("region", { name: "Jobs" });
+    expect(vp2).toHaveAttribute("data-few-rows", "2");
+    r2.unmount();
+
+    setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\a.mp3", state: "done" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\b.mp3", state: "done" }),
+        makeJob({ id: 3, inputPath: "D:\\Music\\c.mp3", state: "done" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const vp3 = await screen.findByRole("region", { name: "Jobs" });
+    expect(vp3).not.toHaveAttribute("data-few-rows");
+  });
 });

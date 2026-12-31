@@ -204,6 +204,14 @@
   background-color: var(--color-surface);
 }
 
+.queue-list-viewport[data-few-rows="1"] {
+  min-height: 52px;
+}
+
+.queue-list-viewport[data-few-rows="2"] {
+  min-height: 104px;
+}
+
 .queue-list-inner {
   position: relative;
   width: 100%;
