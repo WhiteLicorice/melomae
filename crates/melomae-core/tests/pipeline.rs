@@ -33,7 +33,7 @@ use melomae_core::pipeline::{
 use melomae_core::provenance::{
     parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
 };
-use melomae_core::store::{HistoryResult, JobId, JobState, Store, Verdict};
+use melomae_core::store::{HistoryDevice, HistoryResult, JobId, JobState, Store, Verdict};
 use melomae_core::tag_copy::read_tags;
 
 use common::{sine, write_wav_f32};
@@ -427,6 +427,12 @@ fn pipeline_runs_real_small_files_end_to_end_with_a_fake_restore() {
     );
     assert_eq!(history[0].verdict, Some(Verdict::Restore));
     assert!(history[0].provenance.is_some(), "the row holds the value");
+    assert_eq!(history[0].restore_ran, Some(true), "the job ran a restore");
+    assert_eq!(
+        history[0].device,
+        Some(HistoryDevice::Cpu),
+        "the CPU produced the output"
+    );
 
     // The report counts agree with the history rows.
     let restored_rows = history
@@ -490,6 +496,14 @@ fn pipeline_restore_off_needs_no_backend_and_writes_model_none() {
     assert_eq!(pair(&pairs, "sha256"), "none");
     assert_eq!(pair(&pairs, "device"), "none");
     assert_eq!(pair(&pairs, "chunk"), "none");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].restore_ran,
+        Some(false),
+        "the job only encoded the file"
+    );
+    assert_eq!(history[0].device, None, "no device produced a restore");
 
     let native = melomae_core::decode::decode_file_native(&output)
         .expect("decode the output at its native rate");
@@ -1457,6 +1471,12 @@ fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
     assert_eq!(
         history[0].input_sha256.as_deref(),
         Some(expected_hash.as_str())
+    );
+    assert_eq!(history[0].restore_ran, Some(true), "the job ran a restore");
+    assert_eq!(
+        history[0].device,
+        Some(HistoryDevice::Cpu),
+        "the settings line names the CPU"
     );
 }
 
@@ -2496,6 +2516,8 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
         provenance: None,
         result: HistoryResult::Restored,
         recorded_at: 1,
+        restore_ran: Some(true),
+        device: Some(melomae_core::store::HistoryDevice::Cpu),
     };
     let error = store
         .finish_job(job_id, Some(&bad), JobState::Done, None, None)

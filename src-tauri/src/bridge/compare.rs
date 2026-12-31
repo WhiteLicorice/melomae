@@ -1460,7 +1460,7 @@ pub(crate) mod test_support {
     use std::time::{Duration, Instant};
 
     use melomae_core::playback::{DeviceInfo, Session};
-    use melomae_core::store::{HistoryResult, HistoryRow, JobState, Verdict};
+    use melomae_core::store::{HistoryDevice, HistoryResult, HistoryRow, JobState, Verdict};
 
     use super::{CollectCompareSink, CompareAttachSeam, CompareEvent, CompareStateView};
     use crate::bridge::BridgeService;
@@ -1575,6 +1575,18 @@ pub(crate) mod test_support {
                     provenance: Some("melomae=1".to_string()),
                     result: HistoryResult::Restored,
                     recorded_at: 1_700_000_000,
+                    restore_ran: Some(restore_enabled),
+                    device: if restore_enabled {
+                        match settings_owned.as_deref() {
+                            Some(text) if text.contains("video memory") => Some(HistoryDevice::Gpu),
+                            Some(text) if text.contains("predicted inference peak") => {
+                                Some(HistoryDevice::Cpu)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    },
                 };
                 store.finish_job(id, Some(&row), JobState::Done, None, None)?;
                 Ok(id)
@@ -1870,6 +1882,8 @@ mod tests {
             provenance: None,
             result: HistoryResult::Skipped,
             recorded_at: 1_700_000_000,
+            restore_ran: Some(true),
+            device: None,
         };
         let skipped_id = seed_history_row(&service, &skipped);
         let error = service

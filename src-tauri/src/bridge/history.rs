@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use melomae_core::store::{HistoryEntry, HistoryResult, HistoryRow};
+use melomae_core::store::{HistoryDevice, HistoryEntry, HistoryResult, HistoryRow};
 use serde::{Deserialize, Serialize};
 
 use super::compare::{compare_block, AvailabilityBlock};
@@ -64,9 +64,9 @@ pub struct HistoryRowView {
     /// The output format from the output path extension, when the
     /// extension names one.
     pub output_format: Option<OutputFormatView>,
-    /// The device that ran the restore, read from the settings text:
-    /// a video memory line ran on the GPU. `None` when the settings
-    /// text names no device.
+    /// The device that produced the output, recorded on the row at
+    /// the ending. `None` on a failed or skipped row, and on an
+    /// older restored row whose settings name no device.
     pub device: Option<DeviceSetting>,
     /// One of restored, skipped, or failed.
     pub result: HistoryResultView,
@@ -103,11 +103,12 @@ pub struct HistoryListView {
 }
 
 /// Whether a history row came from a job that only encoded. The
-/// pipeline writes the chunk settings line only on the restore
-/// path, so a restored row without a settings text only encoded.
-/// A skipped or failed row is not an encode-only row.
+/// pipeline records the restore fact on the row at the ending, so
+/// the read trusts that column. A missing fact on an older row
+/// means a compare stays possible. A skipped or failed row is not
+/// an encode-only row.
 pub(crate) fn history_encode_only(row: &HistoryRow) -> bool {
-    row.result == HistoryResult::Restored && row.settings.is_none()
+    row.result == HistoryResult::Restored && row.restore_ran == Some(false)
 }
 
 /// The output format of one output path extension.
@@ -121,16 +122,12 @@ fn output_format_of(output_path: Option<&str>) -> Option<OutputFormatView> {
     }
 }
 
-/// The restore device of one settings text. GPU runs name a video
-/// memory peak. CPU runs name a predicted inference peak.
-fn device_of(settings: Option<&str>) -> Option<DeviceSetting> {
-    let settings = settings?;
-    if settings.contains("video memory") {
-        Some(DeviceSetting::Gpu)
-    } else if settings.contains("predicted inference peak") {
-        Some(DeviceSetting::Cpu)
-    } else {
-        None
+/// The view word of one recorded history device.
+fn device_of(device: Option<HistoryDevice>) -> Option<DeviceSetting> {
+    match device {
+        Some(HistoryDevice::Cpu) => Some(DeviceSetting::Cpu),
+        Some(HistoryDevice::Gpu) => Some(DeviceSetting::Gpu),
+        None => None,
     }
 }
 
@@ -156,7 +153,7 @@ fn history_row_view(entry: &HistoryEntry) -> HistoryRowView {
             .unwrap_or_else(|| row.input_path.clone()),
         verdict: row.verdict.map(super::verdict_view),
         output_format: output_format_of(row.output_path.as_deref()),
-        device: device_of(row.settings.as_deref()),
+        device: device_of(row.device),
         result: super::history_result_view(row.result),
         input_path: row.input_path.clone(),
         output_path: row.output_path.clone(),
@@ -222,6 +219,18 @@ mod tests {
         settings: Option<&str>,
         result: HistoryResult,
     ) -> HistoryRow {
+        // The helper mirrors the pipeline facts: a settings line
+        // means the restore ran on the device the line names. A
+        // non-restored row carries no device.
+        let device = match (result, settings) {
+            (HistoryResult::Restored, Some(text)) if text.contains("video memory") => {
+                Some(HistoryDevice::Gpu)
+            }
+            (HistoryResult::Restored, Some(text)) if text.contains("predicted inference peak") => {
+                Some(HistoryDevice::Cpu)
+            }
+            _ => None,
+        };
         HistoryRow {
             input_path: input_path.to_string(),
             input_sha256: Some("abc123".to_string()),
@@ -231,6 +240,8 @@ mod tests {
             provenance: Some("melomae=1".to_string()),
             result,
             recorded_at: 1_700_000_000,
+            restore_ran: settings.is_some().then_some(true),
+            device,
         }
     }
 
@@ -361,15 +372,14 @@ mod tests {
             Some(CompareUnavailableReason::NotRestored)
         );
 
-        let encode_only_id = seed_history_row(
-            &service,
-            &row(
-                &input_text,
-                Some(&output_text),
-                None,
-                HistoryResult::Restored,
-            ),
+        let mut encode_only_row = row(
+            &input_text,
+            Some(&output_text),
+            None,
+            HistoryResult::Restored,
         );
+        encode_only_row.restore_ran = Some(false);
+        let encode_only_id = seed_history_row(&service, &encode_only_row);
         let encode_only = service.get_history_detail(encode_only_id).expect("detail");
         assert_eq!(
             encode_only.compare_reason,
@@ -381,6 +391,57 @@ mod tests {
             .get_history_detail(999_999)
             .expect_err("an unknown row");
         assert_eq!(missing.code, ErrorCode::HistoryNotFound);
+    }
+
+    #[test]
+    fn history_restored_row_without_settings_stays_compare_possible() {
+        let work = TestWorkspace::new("history-fixture-row");
+        let service = test_service(&work);
+        let dir = work.dir("pair");
+        let input = dir.join("song.wav");
+        let output = dir.join("song_restored.flac");
+        write_stereo_wav(&input, 1.0, 0.5);
+        write_stereo_wav(&output, 1.0, 0.5);
+        let input_text = input.to_string_lossy().into_owned();
+        let output_text = output.to_string_lossy().into_owned();
+
+        // The pre-fix recovery shape: restored, no settings text.
+        // The row must not read as encode-only.
+        let fixture_id = seed_history_row(
+            &service,
+            &row(
+                &input_text,
+                Some(&output_text),
+                None,
+                HistoryResult::Restored,
+            ),
+        );
+        let fixture = service.get_history_detail(fixture_id).expect("detail");
+        assert!(
+            fixture.compare_possible,
+            "reason: {:?}",
+            fixture.compare_reason
+        );
+        assert_eq!(fixture.compare_reason, None);
+        assert_eq!(fixture.device, None);
+
+        // A failed row names no device, even when its settings text
+        // holds a device line from the attempt that failed.
+        let failed_id = seed_history_row(
+            &service,
+            &row(
+                &input_text,
+                Some(&output_text),
+                Some(GPU_LINE),
+                HistoryResult::Failed,
+            ),
+        );
+        let failed = service.get_history_detail(failed_id).expect("detail");
+        assert_eq!(failed.device, None);
+        assert_eq!(
+            failed.compare_reason,
+            Some(CompareUnavailableReason::NotRestored)
+        );
     }
 
     #[test]

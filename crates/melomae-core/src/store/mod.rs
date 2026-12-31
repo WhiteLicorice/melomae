@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -131,6 +131,41 @@ ALTER TABLE jobs ADD COLUMN settings TEXT;
 ALTER TABLE jobs ADD COLUMN provenance TEXT;
 ALTER TABLE jobs ADD COLUMN temp_path TEXT;
 ALTER TABLE jobs ADD COLUMN input_sha256 TEXT;
+"#;
+
+/// Migration 6: `history` gains `restore_ran` and `device`.
+///
+/// The pipeline records both facts at every ending from now on:
+/// whether the job ran a restore, and the device that produced the
+/// output. A failed, cancelled, or skipped row has no device. The
+/// columns stay nullable. An older row backfills as follows. The
+/// restore choice comes from the linked job row when one exists: the
+/// newest job with the same input and output paths. Else a row with
+/// a settings text counts as a restore. Else the value stays NULL,
+/// and NULL means a compare stays possible. The device of a restored
+/// old row comes from its settings text: a video memory line ran on
+/// the GPU, a predicted inference peak line ran on the CPU.
+const MIGRATION_6: &str = r#"
+ALTER TABLE history ADD COLUMN restore_ran INTEGER;
+ALTER TABLE history ADD COLUMN device TEXT;
+
+UPDATE history
+SET restore_ran = COALESCE(
+        (SELECT CASE WHEN j.restore_enabled THEN 1 ELSE 0 END
+         FROM jobs AS j
+         WHERE j.input_path = history.input_path
+           AND j.output_path IS history.output_path
+         ORDER BY j.id DESC
+         LIMIT 1),
+        CASE WHEN settings IS NOT NULL THEN 1 END
+    );
+
+UPDATE history
+SET device = CASE
+        WHEN settings LIKE '%video memory%' THEN 'gpu'
+        WHEN settings LIKE '%predicted inference peak%' THEN 'cpu'
+    END
+WHERE result = 'restored';
 "#;
 
 /// The row identifier of a job.
@@ -342,12 +377,53 @@ pub struct TriageItem {
     pub scanned_at: i64,
 }
 
+/// The device that ran a restore and produced the output (migration 6).
+/// [Auto](crate::inference::Device::Auto) never completes a restore, so
+/// it has no value here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HistoryDevice {
+    /// The CPU ran the restore.
+    Cpu,
+    /// The GPU ran the restore.
+    Gpu,
+}
+
+impl HistoryDevice {
+    /// The value stored in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HistoryDevice::Cpu => "cpu",
+            HistoryDevice::Gpu => "gpu",
+        }
+    }
+}
+
+impl FromStr for HistoryDevice {
+    type Err = StoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "cpu" => Ok(HistoryDevice::Cpu),
+            "gpu" => Ok(HistoryDevice::Gpu),
+            other => Err(StoreError::UnknownValue {
+                column: "device",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
 /// One restore recorded in the history (SRS §8.8).
 ///
 /// `input_sha256` is `None` only for a `failed` row whose file had no
 /// readable hash. `insert_history` refuses an empty string in place of a
 /// hash. The schema CHECK does not refuse one. Migration 3 keeps a version
 /// 2 row that holds one. No shipped code wrote such a row.
+///
+/// `restore_ran` records whether the job ran a restore. `None` on an
+/// older row means the fact is unknown, and a compare stays possible.
+/// `device` is the device that produced the output. A failed,
+/// cancelled, or skipped row has no device.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryRow {
     pub input_path: String,
@@ -358,6 +434,8 @@ pub struct HistoryRow {
     pub provenance: Option<String>,
     pub result: HistoryResult,
     pub recorded_at: i64,
+    pub restore_ran: Option<bool>,
+    pub device: Option<HistoryDevice>,
 }
 
 /// One history row with its row id. The id of the last row of a page is
@@ -927,7 +1005,7 @@ impl Store {
     pub fn history(&self) -> Result<Vec<HistoryRow>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at
+                    provenance, result, recorded_at, restore_ran, device
              FROM history ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -958,7 +1036,7 @@ impl Store {
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare(
             "SELECT id, input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at
+                    provenance, result, recorded_at, restore_ran, device
              FROM history
              WHERE (?1 IS NULL OR id < ?1)
                AND (?2 IS NULL OR instr(ml_lower(input_path), ml_lower(?2)) > 0)
@@ -995,7 +1073,7 @@ impl Store {
     pub fn history_entry(&self, id: i64) -> Result<Option<HistoryEntry>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT id, input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at
+                    provenance, result, recorded_at, restore_ran, device
              FROM history WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -1051,8 +1129,8 @@ fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), S
     connection.execute(
         "INSERT INTO history (
              input_path, input_sha256, output_path, verdict, settings,
-             provenance, result, recorded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             provenance, result, recorded_at, restore_ran, device)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             row.input_path,
             row.input_sha256.as_deref(),
@@ -1062,6 +1140,8 @@ fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), S
             row.provenance,
             row.result.as_str(),
             row.recorded_at,
+            row.restore_ran.map(|ran| ran as i64),
+            row.device.map(HistoryDevice::as_str),
         ],
     )?;
     Ok(())
@@ -1093,6 +1173,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     }
     if from < 5 {
         transaction.execute_batch(MIGRATION_5)?;
+    }
+    if from < 6 {
+        transaction.execute_batch(MIGRATION_6)?;
     }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
@@ -1157,6 +1240,11 @@ fn history_from_row(row: &Row<'_>) -> Result<HistoryRow, StoreError> {
         provenance: row.get(5)?,
         result: row.get::<_, String>(6)?.parse()?,
         recorded_at: row.get(7)?,
+        restore_ran: row.get::<_, Option<i64>>(8)?.map(|ran| ran != 0),
+        device: row
+            .get::<_, Option<String>>(9)?
+            .map(|value| value.parse())
+            .transpose()?,
     })
 }
 
@@ -1178,6 +1266,11 @@ fn history_entry_from_row(row: &Row<'_>) -> Result<HistoryEntry, StoreError> {
             provenance: row.get(6)?,
             result: row.get::<_, String>(7)?.parse()?,
             recorded_at: row.get(8)?,
+            restore_ran: row.get::<_, Option<i64>>(9)?.map(|ran| ran != 0),
+            device: row
+                .get::<_, Option<String>>(10)?
+                .map(|value| value.parse())
+                .transpose()?,
         },
     })
 }
@@ -1312,7 +1405,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1347,6 +1440,8 @@ mod tests {
             "provenance",
             "result",
             "recorded_at",
+            "restore_ran",
+            "device",
         ] {
             assert!(
                 history.iter().any(|name| name == column),
@@ -1389,7 +1484,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1464,7 +1559,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1475,6 +1570,8 @@ mod tests {
                 provenance: Some("model=apollo".to_string()),
                 result: HistoryResult::Restored,
                 recorded_at: 1_700_000_000,
+                restore_ran: Some(true),
+                device: None,
             },
             HistoryRow {
                 input_path: "/music/b.mp3".to_string(),
@@ -1485,6 +1582,8 @@ mod tests {
                 provenance: None,
                 result: HistoryResult::Skipped,
                 recorded_at: 1_700_000_100,
+                restore_ran: None,
+                device: None,
             },
             HistoryRow {
                 input_path: "/music/c.mp3".to_string(),
@@ -1495,6 +1594,8 @@ mod tests {
                 provenance: None,
                 result: HistoryResult::Failed,
                 recorded_at: 1_700_000_200,
+                restore_ran: Some(true),
+                device: None,
             },
         ];
         assert_eq!(store.history().unwrap(), expected);
@@ -1576,8 +1677,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                5,
-                "a version {version} store opens at version 5"
+                6,
+                "a version {version} store opens at version 6"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -1624,8 +1725,8 @@ mod tests {
             let store = Store::open(db.path()).unwrap();
             assert_eq!(
                 store.schema_version().unwrap(),
-                5,
-                "a version {version} store opens at version 5"
+                6,
+                "a version {version} store opens at version 6"
             );
             let job = store.job(1).unwrap();
             assert_eq!(
@@ -1657,7 +1758,7 @@ mod tests {
 
         let fresh = TempDb::new("migrate5-fresh");
         let store = Store::open(fresh.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
         let mut names = Vec::new();
         let mut rows = statement.query([]).unwrap();
@@ -1676,6 +1777,99 @@ mod tests {
                 "jobs gains {column}"
             );
         }
+    }
+
+    /// Builds a version 5 database with the migration 6 backfill cases.
+    ///
+    /// One linked restored job, one restored row with only a settings
+    /// text, the pre-fix recovery shape (restored, no settings, no
+    /// verdict), one true encode-only row with its linked job, and one
+    /// failed row with a GPU settings line.
+    fn version5_db_with_history(tag: &str) -> TempDb {
+        let db = TempDb::new(tag);
+        let connection = Connection::open(db.path()).unwrap();
+        connection.execute_batch(MIGRATION_1).unwrap();
+        connection.execute_batch(MIGRATION_2).unwrap();
+        connection.execute_batch(MIGRATION_3).unwrap();
+        connection.execute_batch(MIGRATION_4).unwrap();
+        connection.execute_batch(MIGRATION_5).unwrap();
+        connection
+            .execute_batch("PRAGMA user_version = 5;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (input_path, output_path, restore_enabled, state, created_at)
+                 VALUES ('/music/linked.mp3', '/music/out/linked.flac', 1, 'done', 1700000000),
+                        ('/music/encode.mp3', '/music/out/encode.flac', 0, 'done', 1700000000)",
+                [],
+            )
+            .unwrap();
+        for row in [
+            "INSERT INTO history
+                 (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at)
+             VALUES ('/music/linked.mp3', 'hash1', '/music/out/linked.flac', 'restore',
+                     'chunk 8s predicted video memory peak 2 bytes', 'melomae=1', 'restored', 1700000000)",
+            "INSERT INTO history
+                 (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at)
+             VALUES ('/music/settings.mp3', 'hash2', '/music/out/settings.flac', 'restore',
+                     'chunk 8s predicted inference peak 2 bytes', 'melomae=1', 'restored', 1700000000)",
+            "INSERT INTO history
+                 (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at)
+             VALUES ('/music/recovered.mp3', 'hash3', '/music/out/recovered.flac', NULL,
+                     NULL, 'melomae=1', 'restored', 1700000000)",
+            "INSERT INTO history
+                 (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at)
+             VALUES ('/music/encode.mp3', 'hash4', '/music/out/encode.flac', 'restore',
+                     NULL, 'melomae=1', 'restored', 1700000000)",
+            "INSERT INTO history
+                 (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at)
+             VALUES ('/music/failed.mp3', 'hash5', '/music/out/failed.flac', 'restore',
+                     'chunk 8s predicted video memory peak 2 bytes', NULL, 'failed', 1700000000)",
+        ] {
+            connection.execute(row, []).unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn migration_6_backfills_restore_and_device_facts() {
+        let db = version5_db_with_history("migrate6");
+        let store = Store::open(db.path()).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), 6);
+        let rows = store.history().unwrap();
+        let by_name = |name: &str| {
+            rows.iter()
+                .find(|row| row.input_path == name)
+                .expect("the seeded row")
+                .clone()
+        };
+        let linked = by_name("/music/linked.mp3");
+        assert_eq!(
+            linked.restore_ran,
+            Some(true),
+            "the linked job ran a restore"
+        );
+        assert_eq!(linked.device, Some(HistoryDevice::Gpu));
+
+        let settings_only = by_name("/music/settings.mp3");
+        assert_eq!(settings_only.restore_ran, Some(true));
+        assert_eq!(settings_only.device, Some(HistoryDevice::Cpu));
+
+        let recovered = by_name("/music/recovered.mp3");
+        assert_eq!(recovered.restore_ran, None, "no fact survives for this row");
+        assert_eq!(recovered.device, None);
+
+        let encode_only = by_name("/music/encode.mp3");
+        assert_eq!(
+            encode_only.restore_ran,
+            Some(false),
+            "the linked job only encoded"
+        );
+        assert_eq!(encode_only.device, None);
+
+        let failed = by_name("/music/failed.mp3");
+        assert_eq!(failed.device, None, "a failed row has no device");
     }
 
     #[test]
@@ -1789,6 +1983,8 @@ mod tests {
             provenance: None,
             result: HistoryResult::Failed,
             recorded_at: 1_700_000_300,
+            restore_ran: None,
+            device: None,
         };
         store.insert_history(&row).unwrap();
 
@@ -1818,6 +2014,8 @@ mod tests {
                 provenance: None,
                 result,
                 recorded_at: 1_700_000_400,
+                restore_ran: None,
+                device: None,
             };
             let error = store.insert_history(&row).unwrap_err();
             match error {
@@ -1837,6 +2035,8 @@ mod tests {
             provenance: None,
             result: HistoryResult::Failed,
             recorded_at: 1_700_000_500,
+            restore_ran: None,
+            device: None,
         };
         let error = store.insert_history(&row).unwrap_err();
         assert!(
@@ -1859,6 +2059,8 @@ mod tests {
             provenance: None,
             result,
             recorded_at: 1_700_000_600,
+            restore_ran: None,
+            device: None,
         };
         let new_job = |store: &Store| store.insert_job("/music/a.mp3", true).unwrap();
 
@@ -2180,6 +2382,8 @@ mod tests {
             provenance: Some("prov=1".to_string()),
             result: HistoryResult::Restored,
             recorded_at,
+            restore_ran: Some(true),
+            device: None,
         }
     }
 

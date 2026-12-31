@@ -1787,6 +1787,8 @@ mod tests {
                         provenance: None,
                         result: HistoryResult::Restored,
                         recorded_at: 100 + index,
+                        restore_ran: None,
+                        device: None,
                     })
                     .expect("history row inserts");
             }

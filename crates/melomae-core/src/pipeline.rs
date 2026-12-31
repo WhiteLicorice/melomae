@@ -37,7 +37,9 @@ use crate::inference::{
     CHUNK_PAD_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE,
 };
 use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
-use crate::store::{HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict};
+use crate::store::{
+    HistoryDevice, HistoryResult, HistoryRow, JobId, JobState, Store, StoreError, Verdict,
+};
 use crate::tag_copy::{read_tags, TagErrorKind, TagSet};
 
 /// The batch settings that do not belong to an item.
@@ -1008,6 +1010,8 @@ fn history_row(
     settings: Option<String>,
     provenance: Option<String>,
     result: HistoryResult,
+    restore_ran: Option<bool>,
+    device: Option<HistoryDevice>,
 ) -> HistoryRow {
     HistoryRow {
         input_path: spec.input_path.to_string_lossy().into_owned(),
@@ -1021,6 +1025,33 @@ fn history_row(
         provenance,
         result,
         recorded_at: now_unix(),
+        restore_ran,
+        device,
+    }
+}
+
+/// The history device of one completing device. Auto completes no
+/// restore, so it records no device.
+fn history_device_of(device: Device) -> Option<HistoryDevice> {
+    match device {
+        Device::Cpu => Some(HistoryDevice::Cpu),
+        Device::Gpu => Some(HistoryDevice::Gpu),
+        Device::Auto => None,
+    }
+}
+
+/// The history device of one recorded settings text. Recovery reads
+/// the job settings the completing attempt wrote: a video memory
+/// line ran on the GPU, a predicted inference peak line ran on the
+/// CPU.
+fn history_device_of_settings(settings: Option<&str>) -> Option<HistoryDevice> {
+    let settings = settings?;
+    if settings.contains("video memory") {
+        Some(HistoryDevice::Gpu)
+    } else if settings.contains("predicted inference peak") {
+        Some(HistoryDevice::Cpu)
+    } else {
+        None
     }
 }
 
@@ -1060,7 +1091,15 @@ fn finish_failed(
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
+    let row = history_row(
+        spec,
+        hash,
+        settings,
+        None,
+        HistoryResult::Failed,
+        Some(spec.restore_enabled),
+        None,
+    );
     finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(
             spec.job_id,
@@ -1132,7 +1171,15 @@ fn finish_skipped(
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
+    let row = history_row(
+        spec,
+        Some(hash),
+        None,
+        None,
+        HistoryResult::Skipped,
+        Some(spec.restore_enabled),
+        None,
+    );
     finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
     })
@@ -1651,6 +1698,8 @@ fn run_restored(
                 budget_line,
                 Some(value),
                 HistoryResult::Restored,
+                Some(spec.restore_enabled),
+                device_used.and_then(history_device_of),
             );
             match finish_and_sweep_temp(store, spec.job_id, |keep| {
                 store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
@@ -2051,6 +2100,11 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             provenance: Some(recorded.to_string()),
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
+            restore_ran: Some(job.restore_enabled),
+            device: job
+                .restore_enabled
+                .then(|| history_device_of_settings(job.settings.as_deref()))
+                .flatten(),
         };
         // Sweep first, then settle in the finish transaction (R51 F1). A
         // later refusal must not strand this repaired temporary (R46 F4).

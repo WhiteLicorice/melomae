@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use melomae_core::store::{HistoryResult, HistoryRow, JobState, Store, Verdict};
+use melomae_core::store::{HistoryDevice, HistoryResult, HistoryRow, JobState, Store, Verdict};
 
 struct TempDb {
     path: PathBuf,
@@ -61,6 +61,8 @@ fn e2e_store_persists_a_job_settings_and_history_across_a_reopen() {
         provenance: Some("model=apollo device=cpu".to_string()),
         result: HistoryResult::Restored,
         recorded_at: 1_700_000_000,
+        restore_ran: Some(true),
+        device: Some(HistoryDevice::Cpu),
     };
 
     let job_id;

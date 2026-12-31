@@ -21,7 +21,7 @@ use melomae_core::decode::{decode_file_with_sha256, AudioBuffer, DecodeErrorKind
 use melomae_core::encode::{encode, OutputFormat};
 use melomae_core::inference::{Device, RestoreSettings};
 use melomae_core::provenance::{self, Provenance, Restore, CHECKPOINT_SHA256, FIELD, KEYS};
-use melomae_core::store::{HistoryResult, HistoryRow, Store, Verdict};
+use melomae_core::store::{HistoryDevice, HistoryResult, HistoryRow, Store, Verdict};
 use melomae_core::tag_copy::{read_tags, CustomField, TagSet};
 
 use crate::common::sine;
@@ -296,6 +296,8 @@ fn provenance_history_row_holds_the_input_sha256() {
             provenance: Some(value.clone()),
             result: HistoryResult::Restored,
             recorded_at: 1_797_000_000,
+            restore_ran: Some(true),
+            device: Some(HistoryDevice::Gpu),
         })
         .expect("insert the history row");
     let rows = store.history().expect("read the history");
