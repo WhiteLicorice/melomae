@@ -183,7 +183,7 @@ fn blind_p_value(correct: i64, trials: i64) -> f64 {
     }
     let n = usize::try_from(trials).unwrap_or(usize::MAX);
     let k = usize::try_from(correct.clamp(0, trials)).unwrap_or(0);
-    let mode = (n + 1) / 2;
+    let mode = n.div_ceil(2);
     let mut terms = vec![0.0; n + 1];
     terms[mode] = 1.0;
     for i in (0..mode).rev() {
@@ -688,11 +688,10 @@ impl CompareShared {
     /// The draw source for one blind session. A test seed makes the
     /// whole session reproducible. Production draws a fresh source.
     pub(crate) fn blind_rng(&self) -> fastrand::Rng {
-        let seeded = self
+        let seeded = *self
             .blind_seed
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match seeded {
             // Tests only. Production holds no seed.
             Some(seed) => fastrand::Rng::with_seed(seed),
