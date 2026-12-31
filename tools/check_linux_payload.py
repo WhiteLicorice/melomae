@@ -248,13 +248,12 @@ def _string_at(data: bytes, offset: int) -> str:
     return data[offset:end].decode("utf-8", errors="strict")
 
 
-def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
-    """The needed libraries and glibc versions of one ELF64 file.
+def _elf_sections(data: bytes) -> list[dict]:
+    """The section headers of one little endian ELF64 file.
 
-    The needed libraries come from the dynamic section. The glibc
-    versions come from the version needs section. The function
-    raises a ValueError for a file that is not a little endian
-    ELF64 file.
+    The function raises a ValueError for a file that is not a
+    little endian ELF64 file. A file without sections gives an
+    empty list.
     """
     if len(data) < 64 or data[:4] != b"\x7fELF":
         raise ValueError("not an ELF file")
@@ -264,7 +263,7 @@ def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
     shentsize = struct.unpack_from("<H", data, 0x3A)[0]
     shnum = struct.unpack_from("<H", data, 0x3C)[0]
     if shoff == 0 or shnum == 0 or shentsize < 64:
-        return [], set()
+        return []
     sections = []
     for index in range(shnum):
         start = shoff + index * shentsize
@@ -278,6 +277,20 @@ def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
                 "entsize": fields[9],
             }
         )
+    return sections
+
+
+def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
+    """The needed libraries and glibc versions of one ELF64 file.
+
+    The needed libraries come from the dynamic section. The glibc
+    versions come from the version needs section. The function
+    raises a ValueError for a file that is not a little endian
+    ELF64 file.
+    """
+    sections = _elf_sections(data)
+    if not sections:
+        return [], set()
 
     def linked_strings(section) -> bytes:
         linked = sections[section["link"]]
@@ -331,28 +344,7 @@ def elf_exports(data: bytes) -> list[str]:
     raises a ValueError for a file that is not a little endian
     ELF64 file.
     """
-    if len(data) < 64 or data[:4] != b"\x7fELF":
-        raise ValueError("not an ELF file")
-    if data[4] != 2 or data[5] != 1:
-        raise ValueError("not a little endian ELF64 file")
-    shoff = struct.unpack_from("<Q", data, 0x28)[0]
-    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
-    shnum = struct.unpack_from("<H", data, 0x3C)[0]
-    if shoff == 0 or shnum == 0 or shentsize < 64:
-        return []
-    sections = []
-    for index in range(shnum):
-        start = shoff + index * shentsize
-        fields = struct.unpack_from("<IIQQQQIIQQ", data, start)
-        sections.append(
-            {
-                "type": fields[1],
-                "offset": fields[4],
-                "size": fields[5],
-                "link": fields[6],
-                "entsize": fields[9],
-            }
-        )
+    sections = _elf_sections(data)
     names: list[str] = []
     for section in sections:
         if section["type"] != 11:
@@ -367,6 +359,30 @@ def elf_exports(data: bytes) -> list[str]:
             if name_off:
                 names.append(_string_at(strings, name_off))
     return names
+
+
+def elf_soname(data: bytes) -> str | None:
+    """The SONAME of one ELF64 file, or None when it has none.
+
+    The function raises a ValueError for a file that is not a
+    little endian ELF64 file.
+    """
+    sections = _elf_sections(data)
+    for section in sections:
+        if section["type"] != 6:
+            continue
+        linked = sections[section["link"]]
+        strings = data[linked["offset"] : linked["offset"] + linked["size"]]
+        size = section["entsize"] or 16
+        for pos in range(
+            section["offset"], section["offset"] + section["size"], size
+        ):
+            tag, value = struct.unpack_from("<qQ", data, pos)
+            if tag == 0:
+                break
+            if tag == 14:
+                return _string_at(strings, value)
+    return None
 
 
 def deb_depends(control_text: str) -> list[str]:
@@ -426,15 +442,24 @@ def _allowlist_findings(relative: str, data: bytes) -> list[str]:
     library fragment in its name fails.
     """
     findings: list[str] = []
-    if _no_nvidia.COMPANY_UTF16 in data:
-        findings.append(
-            f"{relative}: NVIDIA company name in a version block"
-        )
-    if VERSION_BLOCK_PATTERN.search(data):
-        findings.append(
-            f"{relative}: NVIDIA version block in an allowlisted system file"
-        )
-    if data[:4] == b"\x7fELF":
+    is_elf = (
+        len(data) >= 64
+        and data[:4] == b"\x7fELF"
+        and data[4] == 2
+        and data[5] == 1
+    )
+    if not is_elf:
+        findings.append(f"{relative}: allowlisted path holds no ELF library")
+    else:
+        try:
+            soname = elf_soname(data)
+        except (ValueError, struct.error):
+            soname = None
+        if soname != "libwebkit2gtk-4.1.so.0":
+            findings.append(
+                f"{relative}: allowlisted path is not the WebKitGTK"
+                f" library (SONAME {soname!r})"
+            )
         try:
             exports = elf_exports(data)
         except (ValueError, struct.error):
@@ -449,6 +474,14 @@ def _allowlist_findings(relative: str, data: bytes) -> list[str]:
                     " allowlisted system file"
                 )
                 break
+    if _no_nvidia.COMPANY_UTF16 in data or _no_nvidia.COMPANY_KEY_UTF16 in data:
+        findings.append(
+            f"{relative}: NVIDIA company name in a version block"
+        )
+    if VERSION_BLOCK_PATTERN.search(data):
+        findings.append(
+            f"{relative}: NVIDIA version block in an allowlisted system file"
+        )
     return findings
 
 
@@ -513,7 +546,10 @@ def payload_findings(
         # the read hold those two rules.
         allowlisted = relative in COMPANY_ALLOWLIST_PATHS
         for finding in _no_nvidia.payload_file_findings(path, relative):
-            if allowlisted and finding.endswith("NVIDIA company name"):
+            # The list excuses one exact finding only. A member
+            # finding from a nested archive keeps its own label
+            # and never matches this line.
+            if allowlisted and finding == f"{relative}: NVIDIA company name":
                 continue
             findings.append(finding)
         try:

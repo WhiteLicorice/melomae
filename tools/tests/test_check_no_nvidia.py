@@ -94,12 +94,16 @@ def closed_bytes(kind: str) -> bytes:
         return bytes.fromhex("fd377a585a00") + b"\x00" * 64
     if kind == "zst":
         return bytes.fromhex("28b52ffd") + b"\x00" * 64
+    if kind == "bz2":
+        return b"BZh9" + b"\x00" * 64
+    if kind == "cpio":
+        return b"070701" + b"\x00" * 64
     raise AssertionError(kind)
 
 
 def test_closed_formats_fail_closed(tmp_path: Path):
     module = load_module()
-    for kind in ["7z", "cab", "msi", "nsis", "deb", "appimage", "squashfs", "tar", "gz", "xz", "zst"]:
+    for kind in ["7z", "cab", "msi", "nsis", "deb", "appimage", "squashfs", "tar", "gz", "xz", "zst", "bz2", "cpio"]:
         planted = tmp_path / f"neutral-{kind}.bin"
         planted.write_bytes(closed_bytes(kind))
         findings = module.find_nvidia_files(tmp_path)
@@ -130,6 +134,38 @@ def test_clean_static_archive_passes(tmp_path: Path):
     )
     findings = module.find_nvidia_files(tmp_path)
     assert findings == [], findings
+
+
+def test_thin_archive_fails_closed(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "thin.a"
+    planted.write_bytes(
+        b"!<thin>\n" + ar_member(b"libcudart.so.12/", b"\x00" * 8)
+    )
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in item for item in findings), findings
+
+
+def test_odd_archive_without_pad_byte_fails_closed(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "odd.a"
+    body = b"x" * 7
+    planted.write_bytes(b"!<arch>\n" + ar_member(b"clean.o/", body)[:-1])
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in item for item in findings), findings
+
+
+def test_gnu_long_member_path_name_fails(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "long.a"
+    table = b"very/long/path/libcudart.so.12/\n"
+    planted.write_bytes(
+        b"!<arch>\n"
+        + ar_member(b"//", table)
+        + ar_member(b"/0", b"\x00" * 8)
+    )
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("NVIDIA file name" in item for item in findings), findings
 
 
 def test_static_archive_with_company_member_fails(tmp_path: Path):

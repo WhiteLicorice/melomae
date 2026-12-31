@@ -38,6 +38,7 @@ def make_elf(
     needed: list[str],
     glibc: list[tuple[int, int]],
     exports: list[str] | None = None,
+    soname: str | None = None,
 ) -> bytes:
     """One minimal ELF64 file with needed libraries and version needs."""
     strings: dict[str, int] = {}
@@ -56,13 +57,18 @@ def make_elf(
     export_names = list(exports or [])
     for name in export_names:
         intern(name)
+    if soname:
+        intern(soname)
     dynstr = b"\x00" + b"".join(
         name.encode() + b"\x00" for name in strings
     )
 
     dynamic = b"".join(
         struct.pack("<qQ", 1, strings[name]) for name in needed
-    ) + struct.pack("<qQ", 0, 0)
+    )
+    if soname:
+        dynamic += struct.pack("<qQ", 14, strings[soname])
+    dynamic += struct.pack("<qQ", 0, 0)
 
     verneed = struct.pack(
         "<HHIII", 1, len(version_names), strings["libc.so.6"], 16, 0
@@ -441,6 +447,72 @@ def test_wrong_icon_hash_fails(tmp_path: Path):
     icon.write_bytes(b"stale icon\n")
     findings = checker.payload_findings(payload, source_root=source, control=control)
     assert any("128x128/apps/melomae.png" in item and "icon" in item for item in findings)
+
+
+def test_allowlisted_webkit_library_with_soname_passes(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(
+        make_elf(
+            ["libc.so.6"],
+            [(2, 28)],
+            soname="libwebkit2gtk-4.1.so.0",
+        )
+        + b"NVIDIA Corporation\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert not any("NVIDIA" in item for item in findings), findings
+
+
+def test_allowlisted_wrong_soname_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(
+        make_elf(["libc.so.6"], [(2, 28)], soname="libneutral.so.1")
+        + b"NVIDIA Corporation\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libwebkit2gtk-4.1.so.0" in item and "SONAME" in item for item in findings
+    )
+
+
+def test_allowlisted_non_elf_company_key_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    body = (
+        b"MZ fake pe "
+        + "CompanyName".encode("utf-16le")
+        + b"\x00\x00"
+        + "NVIDIA CUDA Runtime".encode("utf-16le")
+    )
+    planted.write_bytes(body)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libwebkit2gtk-4.1.so.0" in item and "version block" in item
+        for item in findings
+    ), findings
+
+
+def test_zip_at_allowlisted_path_fails(tmp_path: Path):
+    import io
+    import zipfile
+
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    member = (
+        make_elf(["libc.so.6"], [(2, 28)]) + b"NVIDIA Corporation\n"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("libneutral.so", member)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(buffer.getvalue())
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libwebkit2gtk-4.1.so.0" in item for item in findings), findings
 
 
 def test_bundled_system_library_company_string_passes(tmp_path: Path):

@@ -167,6 +167,8 @@ CLOSED_SIGNATURES = (
     ("gz", b"\x1f\x8b"),
     ("xz", bytes.fromhex("fd377a585a00")),
     ("zst", bytes.fromhex("28b52ffd")),
+    ("bz2", b"BZh"),
+    ("cpio", b"07070"),
 )
 
 NSIS_MARKERS = (b"Nullsoft Install System", b"NullsoftInst")
@@ -227,6 +229,11 @@ def nsis_is_container(data: bytes) -> bool:
 
 def closed_kind(data: bytes) -> str | None:
     """The container kind from the first bytes, or None for a plain file."""
+    if data[:8] == b"!<thin>\n":
+        # A thin archive names external files. The bytes of the
+        # members stand outside the archive. No check can see
+        # them here. The archive fails closed.
+        return "thin ar"
     if data[:8] == b"!<arch>\n":
         # A .deb and a static library archive share the ar form.
         # The first member name separates them. A .deb starts
@@ -289,6 +296,10 @@ def ar_member_findings(label: str, data: bytes, depth: int) -> list[str]:
         body = data[body_start : body_start + size]
         if len(body) < size:
             return fail
+        if size % 2 and body_start + size >= len(data):
+            # An odd member at the end needs its pad byte. A cut
+            # file that lacks it fails closed.
+            return fail
         raw_members.append((raw_name.strip(), body))
         offset = body_start + size + (size % 2)
     long_names = b""
@@ -301,7 +312,13 @@ def ar_member_findings(label: str, data: bytes, depth: int) -> list[str]:
         display = name.rstrip("/")
         if name.startswith("/") and name[1:].isdigit():
             start = int(name[1:])
-            end = long_names.find(b"/", start)
+            end = long_names.find(b"/\n", start)
+            if end < 0:
+                end = long_names.find(b"\n", start)
+            if end < 0:
+                end = long_names.find(b"/", start)
+            if end < 0:
+                end = len(long_names)
             display = long_names[start:end].decode("ascii", errors="ignore")
         elif name.startswith("#1/"):
             try:
