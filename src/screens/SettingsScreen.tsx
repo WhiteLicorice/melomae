@@ -733,8 +733,11 @@ export function SettingsForm({
                 <button
                   type="submit"
                   className="btn"
-                  disabled={!folderDirty}
-                  aria-disabled={isFieldSaving("outputFolder") ? "true" : undefined}
+                  aria-disabled={
+                    !folderDirty || isFieldSaving("outputFolder")
+                      ? "true"
+                      : undefined
+                  }
                 >
                   Save folder
                 </button>

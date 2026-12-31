@@ -764,7 +764,7 @@ export function QueueScreen() {
         pendingFallbackJobRef.current = null;
         setJobCancelling(jobId, false);
         setBannerRetry(null);
-        setBannerError(toCommandError(caught, "Could not cancel this job."));
+        setBannerError(toCommandError(caught, "Could not cancel this job. Try again."));
       } finally {
         setJobBusy(jobId, false);
       }
@@ -793,7 +793,7 @@ export function QueueScreen() {
         setJobCancelling(id, false);
       }
       setBannerRetry(null);
-      setBannerError(toCommandError(caught, "Could not cancel all jobs."));
+      setBannerError(toCommandError(caught, "Could not cancel all jobs. Try again."));
     } finally {
       cancellingAllRef.current = false;
       setCancellingAll(false);
@@ -829,7 +829,7 @@ export function QueueScreen() {
       } catch (caught: unknown) {
         pendingFocusJobRef.current = null;
         pendingFallbackJobRef.current = null;
-        setBannerError(toCommandError(caught, "Could not retry this job."));
+        setBannerError(toCommandError(caught, "Could not retry this job. Try again."));
         setBannerRetry({ kind: "retry", jobId });
       } finally {
         setJobBusy(jobId, false);
@@ -856,7 +856,7 @@ export function QueueScreen() {
       continueAttemptIdRef.current = null;
       pendingContinueFocusRef.current = false;
       setContinueStarted(false);
-      setBannerError(toCommandError(caught, "Could not continue the batch."));
+      setBannerError(toCommandError(caught, "Could not continue the batch. Try again."));
       setBannerRetry({ kind: "resume" });
     } finally {
       continuePendingRef.current = false;
@@ -897,7 +897,7 @@ export function QueueScreen() {
       setStalledJobIds(new Set());
     } catch (caught: unknown) {
       setBannerRetry(null);
-      setBannerError(toCommandError(caught, "Could not reconnect to the batch."));
+      setBannerError(toCommandError(caught, "Could not reconnect to the batch. Try again."));
     }
   }, [activeIds, queueTracking, reattachBatch]);
 
@@ -918,7 +918,10 @@ export function QueueScreen() {
       try {
         await commands.revealJobOutput(jobId);
       } catch (caught: unknown) {
-        const err = toCommandError(caught, "Could not open file location.");
+        const err = toCommandError(
+          caught,
+          "Could not open file location. Check that the output file still exists.",
+        );
         setLocationErrors((prev) => ({
           ...prev,
           [jobId]: {
@@ -1046,7 +1049,7 @@ export function QueueScreen() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={continuePending}
+              aria-disabled={continuePending ? "true" : undefined}
               onClick={() => void handleContinue()}
             >
               Continue
@@ -1055,8 +1058,13 @@ export function QueueScreen() {
           <button
             type="button"
             className="btn btn-danger queue-cancel-all"
-            disabled={!hasCancellable || cancellingAll}
-            onClick={() => setConfirmCancelAll(true)}
+            disabled={!hasCancellable}
+            aria-disabled={cancellingAll ? "true" : undefined}
+            onClick={() => {
+              if (!cancellingAll) {
+                setConfirmCancelAll(true);
+              }
+            }}
           >
             Cancel all
           </button>

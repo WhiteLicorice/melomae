@@ -37,7 +37,10 @@ export function ErrorAlert({
       .then(() => open("vcRedist"))
       .catch((caught: unknown) => {
         setOpenError(
-          toCommandError(caught, "Melomae could not open the link.").message,
+          toCommandError(
+            caught,
+            "Melomae could not open the link. Check that a browser is installed, and try again.",
+          ).message,
         );
       });
   };

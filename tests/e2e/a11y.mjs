@@ -930,8 +930,23 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Escape did not restore folder input: ${folderRestored} vs ${folderBefore}`);
   }
 
-  // Tab past Browse (Save folder is disabled now) to Output format.
+  // Tab past Browse -> Save folder (aria-disabled, still focusable) -> Output format.
   await pressKey(browser, "Tab"); // Browse
+  await pressKey(browser, "Tab"); // Save folder
+  const disabledSaveStop = await recordStop(browser, keyboard, "settings-save-folder-not-dirty");
+  if (disabledSaveStop.text !== "Save folder") {
+    throw new Error(`Expected Save folder after Browse, got ${JSON.stringify(disabledSaveStop)}`);
+  }
+  const disabledSaveAttrs = await browser.execute(() => {
+    const el = document.activeElement;
+    return {
+      ariaDisabled: el ? el.getAttribute("aria-disabled") : null,
+      disabled: el instanceof HTMLButtonElement ? el.disabled : null,
+    };
+  });
+  if (disabledSaveAttrs.ariaDisabled !== "true" || disabledSaveAttrs.disabled !== false) {
+    throw new Error(`Save folder should be aria-disabled and focusable: ${JSON.stringify(disabledSaveAttrs)}`);
+  }
   await pressKey(browser, "Tab"); // Output format
   const formatStop = await recordStop(browser, keyboard, "settings-format");
   if (formatStop.role !== "radio") {

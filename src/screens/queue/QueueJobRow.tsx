@@ -169,7 +169,16 @@ export function QueueJobRow({
           </button>
         ) : null}
         {isWaiting ? (
-          <button type="button" className="btn" disabled={isBusy} onClick={() => onCancel(item.id)}>
+          <button
+            type="button"
+            className="btn"
+            aria-disabled={isBusy ? "true" : undefined}
+            onClick={() => {
+              if (!isBusy) {
+                onCancel(item.id);
+              }
+            }}
+          >
             Cancel
           </button>
         ) : null}
@@ -178,8 +187,12 @@ export function QueueJobRow({
             type="button"
             className="btn"
             data-compare-source={`job:${item.id}`}
-            disabled={isBusy}
-            onClick={() => onCompare(item.id)}
+            aria-disabled={isBusy ? "true" : undefined}
+            onClick={() => {
+              if (!isBusy) {
+                onCompare(item.id);
+              }
+            }}
           >
             Compare
           </button>
@@ -188,8 +201,12 @@ export function QueueJobRow({
           <button
             type="button"
             className="btn"
-            disabled={isBusy}
-            onClick={() => onOpenLocation(item.id)}
+            aria-disabled={isBusy ? "true" : undefined}
+            onClick={() => {
+              if (!isBusy) {
+                onOpenLocation(item.id);
+              }
+            }}
           >
             Open location
           </button>

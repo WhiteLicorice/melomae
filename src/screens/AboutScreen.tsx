@@ -35,7 +35,12 @@ export function AboutView({
     try {
       await work();
     } catch (caught: unknown) {
-      setError(toSetupError(caught, "This link is not available yet."));
+      setError(
+        toSetupError(
+          caught,
+          "Melomae could not open that link. Check that a browser is installed, and try again.",
+        ),
+      );
     }
   };
 

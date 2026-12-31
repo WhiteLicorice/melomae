@@ -118,11 +118,24 @@ describe("AboutView", () => {
     expect(props.onOpenCudaLicenses).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the next-step fallback sentence when a link fails with a plain rejection", async () => {
+    const props = makeProps({
+      onOpenLink: vi.fn().mockRejectedValue(new Error("no browser")),
+    });
+    render(<AboutView {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Third-party notices" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not open that link. Check that a browser is installed, and try again.",
+    );
+    expect(screen.getByText("Details")).toBeInTheDocument();
+  });
+
   it("shows a plain error banner when a link fails with link_unavailable", async () => {
     const props = makeProps({
       onOpenLink: vi.fn().mockRejectedValue({
         code: "link_unavailable",
-        message: "This link is not available yet.",
+        message: "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
         detail: "notice missing",
       }),
     });
@@ -130,7 +143,7 @@ describe("AboutView", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Third-party notices" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This link is not available yet.",
+      "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file.",
     );
     expect(screen.getByText("notice missing")).toBeInTheDocument();
   });

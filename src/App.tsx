@@ -8,6 +8,7 @@ import {
 } from "./bridge/setupClient";
 import { AppShell, type RouteId } from "./components/AppShell";
 import { ErrorAlert } from "./components/ErrorAlert";
+import { restoreFocusIfLost } from "./components/focus";
 import { ListErrorAlert } from "./components/ListErrorAlert";
 import { AboutScreen } from "./screens/AboutScreen";
 import { CompareScreen } from "./screens/CompareScreen";
@@ -75,6 +76,21 @@ function AppContent() {
   const inFirstRun = appState !== null && setupLoaded && !isSetupComplete(setup);
   const setupFinished = appState !== null && setupLoaded && isSetupComplete(setup);
   const wasInFirstRunRef = useRef(false);
+
+  // An alert's Try again button unmounts when the retry clears the error.
+  // Restore focus only when the browser dropped it to the page body.
+  const hadAppAlertRef = useRef(false);
+  const hasAppAlert =
+    refreshError !== null ||
+    setupError !== null ||
+    jobsError !== null ||
+    (route !== "restore" && (scanError !== null || restoreStartError !== null || formatSaveError !== null));
+  useEffect(() => {
+    if (hadAppAlertRef.current && !hasAppAlert) {
+      restoreFocusIfLost(null, `#heading-${route}`);
+    }
+    hadAppAlertRef.current = hasAppAlert;
+  }, [hasAppAlert, route]);
 
   useEffect(() => {
     if (inFirstRun) {

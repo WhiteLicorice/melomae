@@ -212,6 +212,9 @@ export function HistoryScreenView({
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const pendingAlertFocusRef = useRef<"head" | "initial" | "more" | "detail" | null>(
+    null,
+  );
 
   filterTextRef.current = filterText;
   rowsRef.current = rows;
@@ -1267,6 +1270,33 @@ export function HistoryScreenView({
     [rows, safeFocusedIndex, rowHeight, isOverlayViewport, cancelEndJump, closeDetails, focusRowByIndex, jumpToOldestRow, openDetailsForRow],
   );
 
+  // A retry button in an alert unmounts when its retry succeeds. Restore the
+  // focus only when the browser dropped it to the page body.
+  useEffect(() => {
+    const pending = pendingAlertFocusRef.current;
+    if (pending === null) {
+      return;
+    }
+    const alertStillShown =
+      pending === "head"
+        ? headRefreshError !== null
+        : pending === "initial"
+          ? initialError !== null
+          : pending === "more"
+            ? loadMoreError !== null
+            : detailError !== null;
+    if (alertStillShown) {
+      return;
+    }
+    pendingAlertFocusRef.current = null;
+    restoreFocusIfLost(
+      pending === "detail"
+        ? detailHeadingRef.current
+        : filterInputRef.current,
+      "#heading-history",
+    );
+  }, [headRefreshError, initialError, loadMoreError, detailError]);
+
   const hasFilter = filterText.length > 0;
   const activeDetailRow =
     openDetailId !== null
@@ -1327,14 +1357,20 @@ export function HistoryScreenView({
       {headRefreshError !== null ? (
         <ErrorAlert
           error={headRefreshError}
-          onRetry={() => void refreshHead()}
+          onRetry={() => {
+            pendingAlertFocusRef.current = "head";
+            void refreshHead();
+          }}
         />
       ) : null}
 
       {initialError !== null && rows.length === 0 ? (
         <ErrorAlert
           error={initialError}
-          onRetry={() => void fetchFirstPage(activeFilter)}
+          onRetry={() => {
+            pendingAlertFocusRef.current = "initial";
+            void fetchFirstPage(activeFilter);
+          }}
         />
       ) : !loaded && showInitialLoading ? (
         <div className="history-loading" role="status" aria-live="polite">
@@ -1591,7 +1627,10 @@ export function HistoryScreenView({
               <div className="history-footer-error">
                 <ErrorAlert
                   error={loadMoreError}
-                  onRetry={() => void loadNextPage()}
+                  onRetry={() => {
+                    pendingAlertFocusRef.current = "more";
+                    void loadNextPage();
+                  }}
                 />
               </div>
             ) : null}
@@ -1602,7 +1641,10 @@ export function HistoryScreenView({
               row={activeDetailRow}
               headingRef={detailHeadingRef}
               detailError={detailError}
-              onRetryDetail={() => openDetailsForRow(activeDetailRow, false)}
+              onRetryDetail={() => {
+                pendingAlertFocusRef.current = "detail";
+                openDetailsForRow(activeDetailRow, false);
+              }}
               onClose={closeDetails}
             />
           ) : null}

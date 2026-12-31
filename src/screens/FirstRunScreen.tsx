@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -266,6 +267,8 @@ export function FirstRunScreen({
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBenchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancellingChipRef = useRef<HTMLDivElement | null>(null);
+  const wasBenchCancellingRef = useRef(false);
   const retryBenchBtnRef = useRef<HTMLButtonElement | null>(null);
   const benchAlertRef = useRef<HTMLDivElement | null>(null);
   const benchResultHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -455,6 +458,15 @@ export function FirstRunScreen({
     }
     wasBenchResultOpenRef.current = isBenchResultOpen;
   }, [isBenchResultOpen]);
+
+  useLayoutEffect(() => {
+    if (benchCancelling) {
+      restoreFocusIfLost(cancellingChipRef.current);
+    } else if (wasBenchCancellingRef.current) {
+      restoreFocusIfLost(retryBenchBtnRef.current);
+    }
+    wasBenchCancellingRef.current = benchCancelling;
+  }, [benchCancelling]);
 
   useEffect(() => {
     const activeRef = activeBenchRunIdRef;
@@ -654,7 +666,7 @@ export function FirstRunScreen({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={submitting}
+                    aria-disabled={submitting ? "true" : undefined}
                     onClick={() => void handleCaveatContinue()}
                   >
                     Continue
@@ -762,7 +774,7 @@ export function FirstRunScreen({
                   <button
                     type="submit"
                     className="btn btn-primary"
-                    disabled={submitting}
+                    aria-disabled={submitting ? "true" : undefined}
                   >
                     Continue
                   </button>
@@ -796,7 +808,7 @@ export function FirstRunScreen({
               ) : null}
 
               {benchCancelling ? (
-                <div>
+                <div ref={cancellingChipRef} tabIndex={-1}>
                   <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
                 </div>
               ) : null}
@@ -900,7 +912,8 @@ export function FirstRunScreen({
                   <button
                     type="button"
                     className="btn btn-primary"
-                    disabled={benchRunning || benchCancelling || submitting}
+                    disabled={benchRunning || benchCancelling}
+                    aria-disabled={submitting ? "true" : undefined}
                     onClick={() => void handleBenchmarkContinue()}
                   >
                     Continue

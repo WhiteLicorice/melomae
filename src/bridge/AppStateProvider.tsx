@@ -1225,7 +1225,7 @@ export function AppStateProvider({
     async () => {
       await runCompareCommand(
         () => commands.comparePause(),
-        "Could not pause playback.",
+        "Could not pause playback. Try again.",
         false,
       );
     },
@@ -1236,7 +1236,7 @@ export function AppStateProvider({
     (positionMs: number) =>
       runCompareCommand(
         () => commands.compareSeekTo(positionMs),
-        "Could not seek playback.",
+        "Could not seek playback. Try again.",
         false,
       ),
     [runCompareCommand],
@@ -1246,7 +1246,7 @@ export function AppStateProvider({
     async (deltaMs: number) => {
       await runCompareCommand(
         () => commands.compareSeekBy(deltaMs),
-        "Could not seek playback.",
+        "Could not seek playback. Try again.",
         false,
       );
     },
@@ -1257,7 +1257,7 @@ export function AppStateProvider({
     async (version: CompareVersion) => {
       await runCompareCommand(
         () => commands.compareSelectVersion(version),
-        "Could not switch version.",
+        "Could not switch version. Try again.",
         false,
       );
     },
@@ -1268,7 +1268,7 @@ export function AppStateProvider({
     async (on: boolean) => {
       await runCompareCommand(
         () => commands.compareSetVolumeMatching(on),
-        "Could not update volume matching.",
+        "Could not update volume matching. Try again.",
         true,
       );
     },
@@ -1306,7 +1306,7 @@ export function AppStateProvider({
       setCompare((prev) => ({
         ...prev,
         blindPending: false,
-        commandError: toCommandError(caught, "Could not start the blind test."),
+        commandError: toCommandError(caught, "Could not start the blind test. Try again."),
       }));
     }
   }, [acceptCompareRevision]);
@@ -1315,7 +1315,7 @@ export function AppStateProvider({
     async (slot: CompareBlindSlot) => {
       await runCompareCommand(
         () => commands.compareBlindSelect(slot),
-        "Could not switch slot.",
+        "Could not switch slot. Try again.",
         false,
       );
     },
@@ -1370,7 +1370,7 @@ export function AppStateProvider({
         setCompare((prev) => ({
           ...prev,
           blindPending: false,
-          commandError: toCommandError(caught, "Could not record the answer."),
+          commandError: toCommandError(caught, "Could not record the answer. Try again."),
         }));
       }
     },
@@ -1428,7 +1428,7 @@ export function AppStateProvider({
         ...prev,
         state: deferredState ?? prev.state,
         blindPending: false,
-        commandError: toCommandError(caught, "Could not end the blind test."),
+        commandError: toCommandError(caught, "Could not end the blind test. Try again."),
       }));
     }
   }, []);
@@ -2156,7 +2156,7 @@ export function AppStateProvider({
               if (pendingFormatChoiceRef.current === null) {
                 failedError = toCommandError(
                   caught,
-                  "Melomae could not save the output format.",
+                  "Melomae could not save the output format. Try again.",
                 );
                 setPendingOutputFormat(null);
                 if (pendingStartRef.current === null) {
