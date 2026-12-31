@@ -1988,6 +1988,16 @@ mod tests {
         };
         // 1000 - 400 kept + 300 extracted.
         assert_eq!(needed_space(&plan, &dir), 900);
+        // The space check with given numbers. One byte under the
+        // need refuses and names both values. The exact need
+        // passes. No disk read stands in this test.
+        match check_disk_space(Some(899), needed_space(&plan, &dir)) {
+            Err(CudaDownloadError::OutOfDiskSpace { needed, free }) => {
+                assert_eq!((needed, free), (900, 899));
+            }
+            other => panic!("expected OutOfDiskSpace, got {other:?}"),
+        }
+        assert!(check_disk_space(Some(900), needed_space(&plan, &dir)).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
