@@ -641,12 +641,17 @@ mod tests {
             fail_start: AtomicBool::new(true),
         };
         let mut session = quiet_session();
-        session.play().expect("play with no device sets the render state");
+        session
+            .play()
+            .expect("play with no device sets the render state");
         let error = session
             .attach_with_backend(&backend)
             .expect_err("the start failure must surface");
         assert!(matches!(error, DeviceError::StartFailed(_)), "{error}");
-        assert!(session.state().device_error, "the flag must show the failure");
+        assert!(
+            session.state().device_error,
+            "the flag must show the failure"
+        );
 
         backend.fail_start.store(false, Ordering::Relaxed);
         let info = session

@@ -28,7 +28,9 @@ static ALLOC_CURRENT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_PEAK: AtomicUsize = AtomicUsize::new(0);
 
 fn counting_on() -> bool {
-    COUNTING_ENABLED.try_with(|cell| cell.get()).unwrap_or(false)
+    COUNTING_ENABLED
+        .try_with(|cell| cell.get())
+        .unwrap_or(false)
 }
 
 fn prime_counting() {
@@ -908,7 +910,11 @@ fn a_play_press_at_the_end_moment_wins_over_the_block_end() {
         (first[first.len() - 1] - 0.9).abs() < 1e-4,
         "playback must restart at frame zero with the first segment"
     );
-    assert!(state.position_frames < 4_000, "restarted near zero: {}", state.position_frames);
+    assert!(
+        state.position_frames < 4_000,
+        "restarted near zero: {}",
+        state.position_frames
+    );
 }
 
 #[test]
@@ -944,7 +950,11 @@ fn new_engines_created_while_switching_settle_on_the_state_version() {
     let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
     session.play().expect("play");
     let settled = render_frames(&mut engine, &sink, 2_000, 2);
-    let wanted = if state.active_version == VersionId::A { 0.8 } else { -0.8 };
+    let wanted = if state.active_version == VersionId::A {
+        0.8
+    } else {
+        -0.8
+    };
     assert!(
         (settled[settled.len() - 1] - wanted).abs() < 1e-4,
         "a new engine settled off the state version {:?} with {}",
