@@ -30,7 +30,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use melomae_core::decode::hash_file;
 use melomae_core::inference::{BackendOpener, OnnxOpener};
@@ -85,12 +85,6 @@ pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
     Ok(path)
 }
 
-/// Counter for probe file names. One check in one process gets one
-/// name. Two checks at the same time never meet one probe file.
-static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// The path form the probe uses. A Windows path longer than the old
-/// limit needs the verbatim form. Short paths stay unchanged.
 fn map_reason(reason: melomae_core::output_folder::OutputFolderReason) -> OutputFolderReason {
     match reason {
         melomae_core::output_folder::OutputFolderReason::Missing => OutputFolderReason::Missing,
@@ -1966,6 +1960,93 @@ mod tests {
             service.list_jobs().expect("jobs list").len(),
             0,
             "no job may be created"
+        );
+    }
+
+    #[test]
+    fn folder_check_holds_no_run_claim_and_a_second_press_gets_the_right_answer() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("folder-check-claim");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let entered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        service.set_folder_check_seam(Some(Arc::new(move || {
+            seam_entered.fetch_add(1, Ordering::SeqCst);
+            while !seam_release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })));
+        let claim_is_none = |service: &Arc<BridgeService>| {
+            service
+                .run_claim
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        };
+        let spawn_resume = |service: &Arc<BridgeService>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = service.clone();
+            std::thread::spawn(move || {
+                let result = worker.resume_batch_with_opener(
+                    Arc::new(SlowOpener {
+                        delay: Duration::ZERO,
+                    }),
+                    Arc::new(CollectSink::default()),
+                );
+                let _ = tx.send(result.map(|ack| ack.attempt_id).map_err(|e| e.code));
+            });
+            rx
+        };
+        let wait_entered = |count: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while entered.load(Ordering::SeqCst) < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "the folder check seam reached {count} entries"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let first = spawn_resume(&service);
+        wait_entered(1);
+        assert!(
+            claim_is_none(&service),
+            "no run claim stands while the folder check runs"
+        );
+        let second = spawn_resume(&service);
+        wait_entered(2);
+        assert!(
+            claim_is_none(&service),
+            "still no run claim while both checks run"
+        );
+
+        release.store(true, Ordering::Relaxed);
+        let first_result = first
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first press answers");
+        let second_result = second
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second press answers");
+        let results = [first_result, second_result];
+        let started = results.iter().filter(|result| result.is_ok()).count();
+        let refused = results
+            .iter()
+            .filter(|result| **result == Err(ErrorCode::BatchAlreadyRunning))
+            .count();
+        assert_eq!(started, 1, "one batch runs: {results:?}");
+        assert_eq!(
+            refused, 1,
+            "the other press gets the running answer: {results:?}"
         );
     }
 

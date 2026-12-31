@@ -236,7 +236,7 @@ impl BridgeService {
     /// its nearest existing ancestor. The check probes that
     /// ancestor. A drive with no existing ancestor fails as a
     /// missing drive at the recorded folder.
-    fn check_waiting_output_roots(&self, jobs: &[Job]) -> Result<(), CommandError> {
+    fn waiting_roots(&self, jobs: &[Job]) -> Result<Vec<PathBuf>, CommandError> {
         let stored = self
             .get_settings()?
             .output_folder
@@ -256,7 +256,11 @@ impl BridgeService {
                 roots.push(root);
             }
         }
-        for root in &roots {
+        Ok(roots)
+    }
+
+    fn check_roots(&self, roots: &[PathBuf]) -> Result<(), CommandError> {
+        for root in roots {
             let (view, system_text) = self.folder_check(root, true);
             if !view.ok {
                 let reason = view.reason.expect("a failed check carries its reason");
@@ -268,6 +272,27 @@ impl BridgeService {
             }
         }
         Ok(())
+    }
+
+    fn check_waiting_output_roots(&self, jobs: &[Job]) -> Result<(), CommandError> {
+        let roots = self.waiting_roots(jobs)?;
+        self.check_roots(&roots)
+    }
+
+    /// The waiting jobs of a resume or the one job of a retry, read
+    /// fresh from the store.
+    fn waiting_snapshot(&self, resume: bool, retry: Option<i64>) -> Result<Vec<Job>, CommandError> {
+        if resume {
+            Ok(self
+                .store_read_retry(|store| store.jobs())?
+                .into_iter()
+                .filter(|job| job.state == JobState::Queued)
+                .collect())
+        } else {
+            Ok(vec![self.store_read_retry(|store| {
+                store.job(retry.expect("retry checked above"))
+            })?])
+        }
     }
 
     fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
@@ -450,7 +475,60 @@ impl BridgeService {
             require_batch_items(&items)?;
         }
         let attempt_id = self.mint_attempt();
-        self.claim_run(attempt_id, ClaimKind::Batch)?;
+        // Every folder check runs before the claim. A slow drive
+        // then holds no run claim, so a scan, a benchmark, and a
+        // GPU setup can still start while the check runs. Two
+        // presses in the same moment both check. One claims after
+        // its check. The other gets the running answer from the
+        // claim, which names the run that holds it. A batch that
+        // starts and finishes during one press's check changes
+        // the waiting set. The claim loop below re-reads the set
+        // under the claim (store reads only, no probe) and checks
+        // again outside the claim when the roots changed.
+        let require_output = !resume && retry.is_none();
+        let config = self.pipeline_config(require_output)?;
+        let mut waiting: Vec<Job> = Vec::new();
+        if resume || retry.is_some() {
+            waiting = self.waiting_snapshot(resume, retry)?;
+            self.check_waiting_output_roots(&waiting)?;
+        }
+        let kind = if resume {
+            BatchKind::Resume
+        } else if let Some(old_id) = retry {
+            BatchKind::Retry(old_id)
+        } else {
+            match self.prepare_batch_items(&items) {
+                Ok((prepared, _missing)) => BatchKind::Start(prepared),
+                Err(error) => return Err(error),
+            }
+        };
+        loop {
+            self.claim_run(attempt_id, ClaimKind::Batch)?;
+            if !(resume || retry.is_some()) {
+                break;
+            }
+            let checked = self.waiting_snapshot(resume, retry).and_then(|fresh| {
+                let fresh_roots = self.waiting_roots(&fresh)?;
+                let known_roots = self.waiting_roots(&waiting)?;
+                let covered = fresh_roots.iter().all(|root| known_roots.contains(root));
+                Ok((fresh, covered))
+            });
+            match checked {
+                Ok((fresh, true)) => {
+                    waiting = fresh;
+                    break;
+                }
+                Ok((fresh, false)) => {
+                    waiting = fresh;
+                    self.release_run(attempt_id);
+                    self.check_waiting_output_roots(&waiting)?;
+                }
+                Err(error) => {
+                    self.release_run(attempt_id);
+                    return Err(error);
+                }
+            }
+        }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
@@ -463,41 +541,6 @@ impl BridgeService {
                 ));
             }
         }
-        let require_output = !resume && retry.is_none();
-        let config = match self.pipeline_config(require_output) {
-            Ok(config) => config,
-            Err(error) => {
-                self.release_run(attempt_id);
-                return Err(error);
-            }
-        };
-        if resume || retry.is_some() {
-            let waiting = if resume {
-                self.store_read_retry(|store| store.jobs())?
-                    .into_iter()
-                    .filter(|job| job.state == JobState::Queued)
-                    .collect::<Vec<Job>>()
-            } else {
-                vec![self.store_read_retry(|store| store.job(retry.expect("retry checked above")))?]
-            };
-            if let Err(error) = self.check_waiting_output_roots(&waiting) {
-                self.release_run(attempt_id);
-                return Err(error);
-            }
-        }
-        let kind = if resume {
-            BatchKind::Resume
-        } else if let Some(old_id) = retry {
-            BatchKind::Retry(old_id)
-        } else {
-            match self.prepare_batch_items(&items) {
-                Ok((prepared, _missing)) => BatchKind::Start(prepared),
-                Err(error) => {
-                    self.release_run(attempt_id);
-                    return Err(error);
-                }
-            }
-        };
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
