@@ -397,8 +397,6 @@ export function RestoreScreenView({
   const cancellingScanRef = useRef<boolean>(false);
   const cancellingScanChipRef = useRef<HTMLSpanElement | null>(null);
   const wasCancellingScanRef = useRef<boolean>(false);
-  const mountedRef = useRef(true);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -2078,6 +2076,9 @@ export function RestoreScreenView({
           </div>
 
           <footer className="restore-bottom-bar" aria-label="Batch controls">
+            <span className="sr-only" role="status" aria-live="polite">
+              {savingFormat || savingBitrate ? "Saving" : ""}
+            </span>
             <div className="restore-bottom-group">
               <span className="restore-selection-count" aria-live="polite">
                 {formatCount(selectedTotalCount)} of{" "}
@@ -2102,11 +2103,6 @@ export function RestoreScreenView({
                   <option value="opus">{FORMAT_LABEL.opus}</option>
                   <option value="wav">{FORMAT_LABEL.wav}</option>
                 </select>
-                <span className="restore-field-saving" aria-live="polite">
-                  {savingFormat ? (
-                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                  ) : null}
-                </span>
               </label>
 
               {isLossyFormat(displayOutputFormat) && activeBitrate !== null ? (
@@ -2142,11 +2138,6 @@ export function RestoreScreenView({
                     ))}
                   </select>
                   <span className="muted-text mono setting-meta">kb/s</span>
-                  <span className="restore-field-saving" aria-live="polite">
-                    {savingBitrate && !savingFormat ? (
-                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                    ) : null}
-                  </span>
                 </label>
               ) : null}
 
@@ -2197,7 +2188,14 @@ export function RestoreScreenView({
                     {disabledReason}
                   </button>
                 ) : (
-                  <span className="restore-disabled-reason" role="status">
+                  <span
+                    className={
+                      disabledReason === "No files selected"
+                        ? "restore-disabled-reason restore-reason-none-selected"
+                        : "restore-disabled-reason"
+                    }
+                    role="status"
+                  >
                     {disabledReason}
                   </span>
                 )

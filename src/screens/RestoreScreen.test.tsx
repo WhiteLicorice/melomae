@@ -2528,7 +2528,7 @@ describe("RestoreScreen", () => {
     fireEvent.change(bitrate, { target: { value: "500" } });
     expect(onSaveSettings).toHaveBeenCalledWith({ oggBitrate: 500 });
     expect(bitrate).toHaveValue("500");
-    expect(screen.getByText("Saving")).toBeInTheDocument();
+    expect(screen.getByText("Saving")).toHaveClass("sr-only");
     await act(async () => {
       rejectSave({ code: "io_error", message: "Could not save", detail: "disk" });
     });
@@ -2832,7 +2832,7 @@ describe("RestoreScreen", () => {
     expect(onNavigateQueue).not.toHaveBeenCalled();
   });
 
-  it("shows a Saving chip beside Format while the format save runs and removes it after", async () => {
+  it("announces Saving in the bar's sr-only live text while the format save runs", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(
       () =>
@@ -2849,9 +2849,10 @@ describe("RestoreScreen", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
       target: { value: "wav" },
     });
-    expect(
-      screen.getByText("Saving", { selector: ".status-chip" }),
-    ).toBeInTheDocument();
+    const live = screen.getByText("Saving");
+    expect(live).toHaveClass("sr-only");
+    expect(live).toHaveAttribute("aria-live", "polite");
+    expect(document.querySelector(".restore-bottom-bar .status-chip")).toBeNull();
 
     await act(async () => {
       resolveSave(makeSettings({ outputFormat: "wav" }));
@@ -2890,9 +2891,7 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByText("Starting")).toBeInTheDocument();
     expect(screen.queryByText("Batch running")).not.toBeInTheDocument();
-    expect(
-      screen.getByText("Saving", { selector: ".status-chip" }),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Saving")).toHaveClass("sr-only");
 
     await act(async () => {
       resolveSave(makeSettings({ outputFormat: "wav" }));

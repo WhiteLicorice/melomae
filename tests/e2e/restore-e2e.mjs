@@ -437,6 +437,15 @@ async function checkLayout(browser, label, options = {}) {
         return r.width > 1 && r.height > 1;
       })
       .map((el) => (el.textContent ?? "").trim());
+    const barLive = bar
+      ? bar.querySelector(":scope > .sr-only[aria-live='polite']") !== null
+      : false;
+    const barVisibleChips = bar
+      ? [...bar.querySelectorAll(".restore-bar-field .status-chip")].filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        }).length
+      : 0;
 
     const textIssues = [];
     const isVisible = (el) => {
@@ -642,6 +651,8 @@ async function checkLayout(browser, label, options = {}) {
       barRows,
       barItemDebug,
       barLabelsVisible,
+      barLive,
+      barVisibleChips,
       markerCount: markers.length,
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
@@ -665,10 +676,13 @@ async function checkLayout(browser, label, options = {}) {
       `Document scrolls on ${label}: scrollHeight=${info.documentScrollHeight} > clientHeight=${info.documentClientHeight}`,
     );
   }
+  const compactRange = info.innerWidth >= 640 && info.innerWidth <= 960;
   for (const gap of info.fieldGaps) {
-    if (gap.gap < 7.5 || gap.gap > 12.5) {
+    const min = compactRange ? 3.5 : 7.5;
+    const max = compactRange ? 4.5 : 12.5;
+    if (gap.gap < min || gap.gap > max) {
       throw new Error(
-        `Restore bar label "${gap.label}" is ${gap.gap}px from its control on ${label} (expected 8 to 12 px)`,
+        `Restore bar label "${gap.label}" is ${gap.gap}px from its control on ${label} (expected ${min} to ${max} px)`,
       );
     }
   }
@@ -683,18 +697,36 @@ async function checkLayout(browser, label, options = {}) {
       `Restore bar neighbour gap above 24 px on ${label}: ${JSON.stringify(wideBarGaps)}`,
     );
   }
-  if (label.includes("format-sweep-mp3-800x600")) {
-    if (info.barRows.length !== 1) {
+  if (info.barRect && !info.barLive) {
+    throw new Error(`Restore bar has no sr-only aria-live text on ${label}`);
+  }
+  if (info.barRect && info.barVisibleChips > 0) {
+    throw new Error(
+      `Restore bar shows a visible Saving chip on ${label}: count=${info.barVisibleChips}`,
+    );
+  }
+  if (compactRange && info.barItemDebug.length > 0) {
+    if (info.innerWidth >= 780 && info.barRows.length !== 1) {
       throw new Error(
-        `Restore bar is not one row for MP3 at 800x600 on ${label}: rows=${info.barRows.length} items=${JSON.stringify(info.barItemDebug)}`,
+        `Restore bar is not one row at ${info.innerWidth}px on ${label}: rows=${info.barRows.length} items=${JSON.stringify(info.barItemDebug)}`,
       );
     }
+    const badGroupGaps = info.barNeighbourGaps.filter(
+      (g) => g.sameRow && g.gap !== null && Math.abs(g.gap - 8) > 0.5,
+    );
+    if (badGroupGaps.length > 0) {
+      throw new Error(
+        `Restore bar group gap is not 8 px at ${info.innerWidth}px on ${label}: ${JSON.stringify(badGroupGaps)}`,
+      );
+    }
+  }
+  if (label.includes("format-sweep-mp3-800x600")) {
     if (
-      !info.barLabelsVisible.includes("Format") ||
-      !info.barLabelsVisible.includes("Bitrate")
+      info.barLabelsVisible.includes("Format") ||
+      info.barLabelsVisible.includes("Bitrate")
     ) {
       throw new Error(
-        `Restore bar hides Format or Bitrate labels for MP3 at 800x600 on ${label}: visible=${JSON.stringify(info.barLabelsVisible)}`,
+        `Restore bar shows the Format or Bitrate label for MP3 at 800x600 on ${label}: visible=${JSON.stringify(info.barLabelsVisible)}`,
       );
     }
   }
@@ -719,7 +751,7 @@ async function checkLayout(browser, label, options = {}) {
   if (info.outputBtnText !== null && !info.outputBtnText.startsWith("Output")) {
     throw new Error(`Unexpected output button text on ${label}: ${info.outputBtnText}`);
   }
-  if (info.innerWidth >= 640 && info.outputBtnWidth !== null && info.outputBtnWidth < 40) {
+  if (info.innerWidth >= 640 && info.outputBtnWidth !== null && info.outputBtnWidth < 60) {
     throw new Error(`Output button collapsed on ${label}: width=${info.outputBtnWidth}`);
   }
   if (info.innerWidth >= 640 && !info.bottomBarInView) {
@@ -1172,7 +1204,8 @@ async function run() {
     }
     measurements.restoreFormatScroll = restoreFormatScroll;
 
-    // A Saving chip in the reserved slot must not move either select.
+    // The Restore bar announces Saving in one sr-only live text and shows no
+    // visible chip, so the menus never move and no value is covered.
     await browser.setWindowSize(1100, 720);
     await sleep(150);
     await browser.execute(() => {
@@ -1189,59 +1222,35 @@ async function run() {
       { timeout: 5000 },
     );
     await sleep(250);
-    const selectRects = () =>
-      browser.execute(() => {
-        const out = {};
-        for (const field of document.querySelectorAll(".restore-bar-field")) {
-          const select = field.querySelector("select");
-          if (!select) continue;
-          const r = select.getBoundingClientRect();
-          out[select.getAttribute("aria-label")] = {
-            left: Number(r.left.toFixed(2)),
-            top: Number(r.top.toFixed(2)),
-            width: Number(r.width.toFixed(2)),
-          };
-        }
-        return out;
-      });
-    const beforeChip = await selectRects();
-    await browser.execute(() => {
-      for (const slot of document.querySelectorAll(".restore-field-saving")) {
-        const chip = document.createElement("span");
-        chip.className = "status-chip status-chip-muted";
-        chip.innerHTML = '<span aria-hidden="true">◌</span> Saving';
-        slot.appendChild(chip);
-      }
+    const liveState = await browser.execute(() => {
+      const bar = document.querySelector(".restore-bottom-bar");
+      const live = bar?.querySelector(":scope > .sr-only[aria-live='polite']");
+      const visibleChips = bar
+        ? [...bar.querySelectorAll(".status-chip")].filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 1 && r.height > 1;
+          }).length
+        : 0;
+      const overlays = bar ? bar.querySelectorAll(".restore-field-saving").length : 0;
+      return {
+        liveExists: live !== null,
+        liveText: (live?.textContent ?? "").trim(),
+        visibleChips,
+        overlays,
+      };
     });
-    await sleep(120);
-    const duringChip = await selectRects();
-    await browser.execute(() => {
-      for (const slot of document.querySelectorAll(".restore-field-saving")) {
-        slot.querySelector(".status-chip")?.remove();
-      }
-    });
-    await sleep(120);
-    const afterChip = await selectRects();
-    measurements.restoreChipStability = { beforeChip, duringChip, afterChip };
-    for (const key of Object.keys(beforeChip)) {
-      if (
-        beforeChip[key].left !== duringChip[key].left ||
-        beforeChip[key].top !== duringChip[key].top ||
-        beforeChip[key].left !== afterChip[key].left
-      ) {
-        throw new Error(
-          `Restore select "${key}" moved when the Saving chip showed: ${JSON.stringify({ beforeChip, duringChip, afterChip })}`,
-        );
-      }
+    measurements.restoreSavingLive = liveState;
+    if (!liveState.liveExists) {
+      throw new Error("Restore bar has no sr-only aria-live text");
     }
-    const chipLayout = await browser.execute(() => {
-      const slot = document.querySelector(".restore-field-saving");
-      if (!slot) return null;
-      return { position: getComputedStyle(slot).position };
-    });
-    if (!chipLayout || chipLayout.position !== "absolute") {
+    if (liveState.visibleChips !== 0) {
       throw new Error(
-        `Restore Saving slot must be out of flow: ${JSON.stringify(chipLayout)}`,
+        `Restore bar shows a visible Saving chip: ${JSON.stringify(liveState)}`,
+      );
+    }
+    if (liveState.overlays !== 0) {
+      throw new Error(
+        `Restore bar still has the overlay Saving slots: ${JSON.stringify(liveState)}`,
       );
     }
 
