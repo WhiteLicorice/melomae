@@ -184,4 +184,39 @@ describe("ConfirmDialog", () => {
 
     expect(document.activeElement).toBe(document.getElementById("heading-queue"));
   });
+
+  it("keeps focus and avoids closing on rerender with a new onCancel identity (F20)", () => {
+    const firstCancel = vi.fn();
+    const secondCancel = vi.fn();
+    const { rerender } = render(
+      <ConfirmDialog
+        open
+        title="Cancel batch?"
+        description="Running work stops."
+        confirmLabel="Stop batch"
+        onConfirm={vi.fn()}
+        onCancel={firstCancel}
+      />,
+    );
+
+    const confirmBtn = screen.getByRole("button", { name: "Stop batch" });
+    confirmBtn.focus();
+    expect(document.activeElement).toBe(confirmBtn);
+
+    rerender(
+      <ConfirmDialog
+        open
+        title="Cancel batch?"
+        description="Running work stops."
+        confirmLabel="Stop batch"
+        onConfirm={vi.fn()}
+        onCancel={secondCancel}
+      />,
+    );
+
+    expect(document.activeElement).toBe(confirmBtn);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(firstCancel).not.toHaveBeenCalled();
+    expect(secondCancel).toHaveBeenCalledTimes(1);
+  });
 });
