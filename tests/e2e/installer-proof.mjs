@@ -102,7 +102,6 @@ async function run() {
     throw new Error(`PAYLOAD_EXE missing or not a file: ${APP_BINARY}`);
   }
   measurements.binaryBytes = statSync(APP_BINARY).size;
-  measurements.binaryHasE2eMarker = existsSync(APP_BINARY);
 
   const minimalPath = "C:\\Windows\\System32";
   const driver = spawn(

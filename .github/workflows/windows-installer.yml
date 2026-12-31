@@ -260,10 +260,19 @@ jobs:
         run: |
           $appId = 'io.github.whitelicorice.melomae'
           $gpuDir = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib"
+          $downloadsDir = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12"
           $resumeDir = Join-Path $env:APPDATA "$appId\resume"
-          New-Item -ItemType Directory -Force $gpuDir, $resumeDir | Out-Null
+          New-Item -ItemType Directory -Force $gpuDir, $downloadsDir, $resumeDir | Out-Null
           Set-Content (Join-Path $gpuDir 'marker.txt') 'gpu marker'
+          Set-Content (Join-Path $downloadsDir 'marker.txt') 'downloads marker'
           Set-Content (Join-Path $resumeDir 'marker.txt') 'resume marker'
+          $outsideGpu = Join-Path $env:TEMP 'proof-outside-gpu'
+          $outsideResume = Join-Path $env:TEMP 'proof-outside-resume'
+          New-Item -ItemType Directory -Force $outsideGpu, $outsideResume | Out-Null
+          Set-Content (Join-Path $outsideGpu 'marker.txt') 'outside gpu marker'
+          Set-Content (Join-Path $outsideResume 'marker.txt') 'outside resume marker'
+          New-Item -ItemType Junction -Path (Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\junction-inside") -Target $outsideGpu | Out-Null
+          New-Item -ItemType Junction -Path (Join-Path $resumeDir 'junction-inside') -Target $outsideResume | Out-Null
           Set-Content (Join-Path $env:APPDATA 'proof-song.txt') 'song file'
           New-Item -ItemType Directory -Force (Join-Path $env:APPDATA 'proof-output') | Out-Null
           Set-Content (Join-Path $env:APPDATA 'proof-output\keep.txt') 'output file'
@@ -277,16 +286,20 @@ jobs:
         run: |
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
-          $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S', "_?=$installDir" -Wait -PassThru
+          $flippedInstallDir = $installDir.ToUpper()
+          $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S', "_?=$flippedInstallDir" -Wait -PassThru
           Write-Host "update uninstall exit: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "update uninstall exit code $($p.ExitCode)" }
+          if (Test-Path (Join-Path $installDir 'melomae.exe')) { throw 'update uninstall left the exe in place' }
           $exe = (Get-ChildItem installer/*.exe | Select-Object -First 1).FullName
           $q = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
           Write-Host "reinstall exit: $($q.ExitCode)"
           if ($q.ExitCode -ne 0) { throw "reinstall exit code $($q.ExitCode)" }
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
+          $downloadsMarker = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
           $db = Join-Path $env:APPDATA "$appId\melomae.db"
-          foreach ($keep in @($gpuMarker, $resumeMarker, $db)) {
+          foreach ($keep in @($gpuMarker, $downloadsMarker, $resumeMarker, $db)) {
             if (-not (Test-Path $keep)) { throw "lost by the update: $keep" }
             Write-Host "kept by the update: $keep"
           }
@@ -301,9 +314,10 @@ jobs:
           Write-Host "self install exit: $($q.ExitCode)"
           if ($q.ExitCode -ne 0) { throw "self install exit code $($q.ExitCode)" }
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
+          $downloadsMarker = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
           $db = Join-Path $env:APPDATA "$appId\melomae.db"
-          foreach ($keep in @($gpuMarker, $resumeMarker, $db)) {
+          foreach ($keep in @($gpuMarker, $downloadsMarker, $resumeMarker, $db)) {
             if (-not (Test-Path $keep)) { throw "lost by the self install: $keep" }
             Write-Host "kept by the self install: $keep"
           }
@@ -315,13 +329,16 @@ jobs:
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
+          $downloadsMarker = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
+          $outsideGpuMarker = Join-Path $env:TEMP 'proof-outside-gpu\marker.txt'
+          $outsideResumeMarker = Join-Path $env:TEMP 'proof-outside-resume\marker.txt'
           $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
           Write-Host "uninstall parent exit: $($p.ExitCode)"
           # The parent exits after it starts its temp copy. Poll
           # for the temp copy to finish its work.
           $deadline = (Get-Date).AddSeconds(60)
-          while ((Test-Path $gpuMarker) -or (Test-Path $resumeMarker)) {
+          while ((Test-Path $gpuMarker) -or (Test-Path $downloadsMarker) -or (Test-Path $resumeMarker)) {
             if ((Get-Date) -gt $deadline) { break }
             Start-Sleep -Seconds 2
           }
@@ -329,7 +346,11 @@ jobs:
           if (Test-Path $installDir) { throw 'install folder still there after the uninstall' }
           $db = Join-Path $env:APPDATA "$appId\melomae.db"
           if (Test-Path $gpuMarker) { throw 'gpu marker still there after the normal uninstall' }
+          if (Test-Path $downloadsMarker) { throw 'downloads marker still there after the normal uninstall' }
           if (Test-Path $resumeMarker) { throw 'resume marker still there after the normal uninstall' }
+          if (-not (Test-Path $outsideGpuMarker)) { throw 'outside gpu marker lost through the junction' }
+          if (-not (Test-Path $outsideResumeMarker)) { throw 'outside resume marker lost through the junction' }
+          Write-Host 'outside markers stand behind both junctions'
           if (-not (Test-Path $db)) { throw 'database gone after the normal uninstall' }
           $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -Recurse -ErrorAction SilentlyContinue |
             Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq 'Melomae' } |
