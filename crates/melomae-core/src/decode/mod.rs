@@ -753,6 +753,7 @@ fn decode_with_symphonia(
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut planes: Vec<Vec<f32>> = Vec::new();
     let mut rate = sample_rate;
+    let mut reserved_stated = false;
 
     // An unknown-size Matroska Segment runs to the end of the file, which the demuxer reports as
     // an unexpected EOF. A structural scan proves that end is valid. Every other format, and a
@@ -795,6 +796,25 @@ fn decode_with_symphonia(
                 buffer.copy_to_vecs_planar::<f32>(&mut planes);
                 if channels.is_empty() {
                     channels = vec![Vec::new(); planes.len()];
+                    // Reserve the stated length once, capped by the frame limit. Exact
+                    // capacity from the start keeps growth copies and retained overshoot
+                    // out of the capped pair peak. A stated length never reserves alone:
+                    // without a limit the reserve stays at the old growth behavior.
+                    if let (Some(valid), Some(limit)) = (
+                        length.valid_frames,
+                        native_frame_limit(max_target_frames, rate),
+                    ) {
+                        let want = valid.min(limit);
+                        for channel in &mut channels {
+                            channel.reserve_exact(want);
+                        }
+                        reserved_stated = true;
+                    }
+                }
+                if max_target_frames.is_some() && !reserved_stated {
+                    for (channel, plane) in channels.iter_mut().zip(&planes) {
+                        channel.reserve_exact(plane.len());
+                    }
                 }
                 for (channel, plane) in channels.iter_mut().zip(&planes) {
                     channel.extend_from_slice(plane);
@@ -872,6 +892,13 @@ fn decode_with_symphonia(
     for channel in &mut channels {
         channel.truncate(end);
         channel.drain(..start_trim);
+    }
+    if max_target_frames.is_some() {
+        // Release any growth overshoot before the caller holds this buffer through the
+        // next file decode.
+        for channel in &mut channels {
+            channel.shrink_to_fit();
+        }
     }
     Ok(AudioBuffer::new(rate, channels))
 }
@@ -969,7 +996,11 @@ fn decode_opus(
             trailing_padding += packet.trim_end.get() as usize;
         }
         for (channel, plane) in channels.iter_mut().enumerate() {
-            plane.reserve(decoded);
+            if max_target_frames.is_some() {
+                plane.reserve_exact(decoded);
+            } else {
+                plane.reserve(decoded);
+            }
             for frame in 0..decoded {
                 plane.push(block[frame * channel_count + channel]);
             }
@@ -1042,6 +1073,11 @@ fn decode_opus(
             for sample in plane.iter_mut() {
                 *sample *= scale;
             }
+        }
+    }
+    if max_target_frames.is_some() {
+        for plane in &mut channels {
+            plane.shrink_to_fit();
         }
     }
     Ok(AudioBuffer::new(OPUS_SAMPLE_RATE, channels))
