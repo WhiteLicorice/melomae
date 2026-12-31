@@ -1597,7 +1597,10 @@ fn pipeline_recovery_stops_at_a_refused_repair() {
     let job = store.job(job_id).expect("read the job");
     assert_eq!(job.state, JobState::Encoding, "the job stays where it was");
     assert_eq!(job.provenance.as_deref(), Some(value.as_str()));
-    assert!(temp_path.is_file(), "the refused repair deletes no file");
+    assert!(
+        !temp_path.exists(),
+        "the sweep before the refused finish took the temporary. The output stays for the retry"
+    );
     assert!(store.history().expect("read the history").is_empty());
 }
 
@@ -1667,7 +1670,10 @@ fn pipeline_recovery_sweeps_a_repaired_temp_before_a_later_refusal() {
         JobState::Encoding,
         "the refused job stays encoding"
     );
-    assert!(second_temp.is_file(), "the refused job keeps its temporary");
+    assert!(
+        !second_temp.exists(),
+        "the sweep before the refused finish took the second temporary. Its output stays"
+    );
     assert_eq!(store.history().expect("read the history").len(), 1);
 }
 
@@ -2411,7 +2417,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
         recorded_at: 1,
     };
     let error = store
-        .finish_job(job_id, Some(&bad), JobState::Done, None)
+        .finish_job(job_id, Some(&bad), JobState::Done, None, None)
         .expect_err("a restored row needs a hash");
     assert!(matches!(
         error,
@@ -2430,7 +2436,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
     };
     assert!(
         store
-            .finish_job(job_id, Some(&good), JobState::Encoding, None)
+            .finish_job(job_id, Some(&good), JobState::Encoding, None, None)
             .is_err(),
         "the final state must be terminal"
     );
@@ -2441,7 +2447,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
 
     // The walk from queued to done lands with its row in one step.
     store
-        .finish_job(job_id, Some(&good), JobState::Done, None)
+        .finish_job(job_id, Some(&good), JobState::Done, None, None)
         .expect("finish the job");
     let job = store.job(job_id).expect("read the job");
     assert_eq!(job.state, JobState::Done);

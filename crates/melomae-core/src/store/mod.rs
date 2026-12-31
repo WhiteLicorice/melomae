@@ -742,11 +742,9 @@ impl Store {
 
     /// Sets or clears the recorded encode temporary path of a job.
     ///
-    /// `finish_job` clears the column in its transaction. Recovery and the pipeline
-    /// endings call this to clear a stale path after a successful sweep, or to record
-    /// the path again when the temporary file could not be removed, so the next start
-    /// still knows that file (R46 F5). An unknown job id returns
-    /// [`StoreError::JobNotFound`].
+    /// `finish_job` settles the column in its transaction. Recovery calls this to
+    /// clear a stale path after a successful sweep of a row that is not ending
+    /// (R46 F5). An unknown job id returns [`StoreError::JobNotFound`].
     pub fn set_job_temp_path(&self, id: JobId, temp_path: Option<&str>) -> Result<(), StoreError> {
         let changed = self.connection.execute(
             "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
@@ -784,10 +782,11 @@ impl Store {
     /// [`Store::insert_history`]. When the rule fails, nothing is written. The job row error
     /// becomes `error` in the same commit, so a failed job always carries its reason beside
     /// its state. A crash cannot split the row from the state, and no rerun writes a second
-    /// row for the same ending. The transaction also clears `temp_path` (R46 F5): a finished
-    /// row never makes a later start touch its old temporary path again. A caller whose
-    /// temporary removal failed re-records the path with [`Store::set_job_temp_path`], so
-    /// the next start still knows that one file.
+    /// row for the same ending. The transaction also settles `temp_path` from
+    /// `keep_temp_path` (R46 F5, R51 F1): `None` clears the column, so a finished row
+    /// never makes a later start touch its old temporary path again. `Some(path)`
+    /// keeps that path, for a temporary the caller could not remove. The settle
+    /// commits with the ending, so no second write can split the two.
     ///
     /// The history row must agree with the final state. `Done` carries a
     /// `Restored` or `Skipped` row. `Failed` carries a `Failed` row.
@@ -799,6 +798,7 @@ impl Store {
         history: Option<&HistoryRow>,
         final_state: JobState,
         error: Option<&str>,
+        keep_temp_path: Option<&str>,
     ) -> Result<(), StoreError> {
         let result = history.map(|row| row.result);
         let coherent = match final_state {
@@ -864,8 +864,8 @@ impl Store {
             params![error, id],
         )?;
         transaction.execute(
-            "UPDATE jobs SET temp_path = NULL WHERE id = ?1",
-            params![id],
+            "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
+            params![keep_temp_path, id],
         )?;
         if let Some(row) = history {
             insert_history_row(&transaction, row)?;
@@ -1711,7 +1711,7 @@ mod tests {
             let id = new_job(&store);
             let given = result.map(&row);
             let error = store
-                .finish_job(id, given.as_ref(), state, None)
+                .finish_job(id, given.as_ref(), state, None, None)
                 .unwrap_err();
             assert!(
                 matches!(error, StoreError::IncoherentFinish { .. }),
@@ -1736,6 +1736,7 @@ mod tests {
                 Some(&row(HistoryResult::Restored)),
                 JobState::Done,
                 None,
+                None,
             )
             .unwrap();
         let failed_id = new_job(&store);
@@ -1745,11 +1746,12 @@ mod tests {
                 Some(&row(HistoryResult::Failed)),
                 JobState::Failed,
                 Some("boom"),
+                None,
             )
             .unwrap();
         let cancelled_id = new_job(&store);
         store
-            .finish_job(cancelled_id, None, JobState::Cancelled, None)
+            .finish_job(cancelled_id, None, JobState::Cancelled, None, None)
             .unwrap();
         assert_eq!(store.history().unwrap().len(), 2);
 
@@ -1760,11 +1762,63 @@ mod tests {
             Some(&row(HistoryResult::Failed)),
             JobState::Failed,
             Some("again"),
+            None,
         );
         assert!(again.is_err(), "a second ending is refused, got {again:?}");
         assert_eq!(store.job(failed_id).unwrap().state, JobState::Failed);
         assert_eq!(store.job(failed_id).unwrap().error.as_deref(), Some("boom"));
         assert_eq!(store.history().unwrap().len(), 2);
+    }
+
+    /// R51 F1: a finish with a kept temp path commits the terminal state
+    /// and the kept path in one transaction. No second write can split
+    /// the ending from the record.
+    #[test]
+    fn a_finish_with_a_kept_temp_path_commits_one_state() {
+        let db = TempDb::new("finish-kept-temp");
+        let store = Store::open(db.path()).unwrap();
+        let kept_id = store.insert_job("/music/kept.mp3", true).unwrap();
+        store
+            .set_job_provenance_temp(kept_id, "value", "/music/.kept.tmp", "hash")
+            .unwrap();
+        store.transition_job(kept_id, JobState::Restoring).unwrap();
+        store.transition_job(kept_id, JobState::Encoding).unwrap();
+        store
+            .finish_job(
+                kept_id,
+                None,
+                JobState::Cancelled,
+                None,
+                Some("/music/.kept.tmp"),
+            )
+            .unwrap();
+        let kept = store.job(kept_id).unwrap();
+        assert_eq!(kept.state, JobState::Cancelled);
+        assert_eq!(
+            kept.temp_path.as_deref(),
+            Some("/music/.kept.tmp"),
+            "the kept path commits with the ending"
+        );
+
+        let cleared_id = store.insert_job("/music/cleared.mp3", true).unwrap();
+        store
+            .set_job_provenance_temp(cleared_id, "value", "/music/.cleared.tmp", "hash")
+            .unwrap();
+        store
+            .transition_job(cleared_id, JobState::Restoring)
+            .unwrap();
+        store
+            .transition_job(cleared_id, JobState::Encoding)
+            .unwrap();
+        store
+            .finish_job(cleared_id, None, JobState::Cancelled, None, None)
+            .unwrap();
+        let cleared = store.job(cleared_id).unwrap();
+        assert_eq!(cleared.state, JobState::Cancelled);
+        assert_eq!(
+            cleared.temp_path, None,
+            "None clears the path in the same commit"
+        );
     }
 
     #[test]
