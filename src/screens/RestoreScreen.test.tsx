@@ -598,7 +598,7 @@ describe("RestoreScreen", () => {
     );
 
     const outputBtn = screen.getByRole("button", {
-      name: "Output folder: D:\\Creative\\My Output",
+      name: "Output: My Output, D:\\Creative\\My Output",
     });
     expect(outputBtn).toHaveTextContent("Output: My Output");
     expect(outputBtn).toHaveAttribute("title", "D:\\Creative\\My Output");
@@ -1182,7 +1182,7 @@ describe("RestoreScreen", () => {
     mockOpenDialog.mockImplementationOnce(
       () => new Promise<string[] | null>((resolve) => { resolveOut = resolve; }),
     );
-    const outBtn = screen.getByRole("button", { name: /Output folder/ });
+    const outBtn = screen.getByRole("button", { name: /^Output:/ });
     fireEvent.click(outBtn);
     fireEvent.click(outBtn);
     expect(mockOpenDialog).toHaveBeenCalledTimes(3);
@@ -1943,7 +1943,7 @@ describe("RestoreScreen", () => {
         settings: makeSettings({ outputFolder: "D:\\Output" }),
       }),
     });
-    fireEvent.click(screen.getByRole("button", { name: "Output folder: D:\\Output" }));
+    fireEvent.click(screen.getByRole("button", { name: "Output: Output, D:\\Output" }));
     expect(
       await screen.findByText("Melomae could not open the folder picker."),
     ).toBeInTheDocument();

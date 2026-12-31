@@ -1803,7 +1803,7 @@ export function RestoreScreenView({
                 title={outputFolder ?? undefined}
                 aria-label={
                   outputFolder
-                    ? `Output folder: ${outputFolder}`
+                    ? `${outputFolderLabel}, ${outputFolder}`
                     : "Output folder"
                 }
                 onClick={() => void handlePickOutputFolder()}

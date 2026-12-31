@@ -74,6 +74,7 @@ const readyCuda: CudaView = {
     {
       name: "ONNX Runtime",
       version: "1.22.0",
+      publisher: "Microsoft",
       license: "MIT",
     },
   ],
@@ -676,7 +677,7 @@ describe("accessibility scans of all screens and states", () => {
             payload: {
               kind: "failed",
               error: {
-                code: "download_failed",
+                code: "cuda_failed",
                 message: "Download failed. Try again.",
                 detail: "HTTP 503",
               },

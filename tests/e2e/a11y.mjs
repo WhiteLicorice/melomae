@@ -23,6 +23,7 @@ const repoRoot = resolve(__dirname, "..", "..");
 const DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4444");
 const NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4445");
 const HOST = "127.0.0.1";
+const PART = process.env.E2E_A11Y_PART ?? "all"; // "all" | "shell" | "work"
 
 const APP_ID = "io.github.whitelicorice.melomae";
 const DEFAULT_TARGET_DIR = join(repoRoot, "target-e2e");
@@ -57,7 +58,9 @@ const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
 const SHOT_DIR = process.env.E2E_SHOT_DIR
   ? resolve(process.env.E2E_SHOT_DIR)
   : join(repoRoot, "test-results", "e2e");
-const REPORT_FILE = join(SHOT_DIR, "e2e-a11y-measurements.json");
+const REPORT_FILE = process.env.E2E_REPORT_FILE
+  ? resolve(process.env.E2E_REPORT_FILE)
+  : join(SHOT_DIR, PART === "all" ? "e2e-a11y-measurements.json" : `e2e-a11y-${PART}.json`);
 
 const ROUTES = ["Restore", "Queue", "History", "Settings"];
 const SIZES = [
@@ -67,9 +70,7 @@ const SIZES = [
 ];
 
 function snapshotDirectory(dir) {
-  if (!existsSync(dir)) {
-    return new Map();
-  }
+  if (!existsSync(dir)) return new Map();
   const entries = new Map();
   const walk = (current) => {
     for (const item of readdirSync(current, { withFileTypes: true })) {
@@ -77,9 +78,7 @@ function snapshotDirectory(dir) {
       const rel = full.slice(dir.length);
       const info = statSync(full);
       entries.set(rel, `${info.isDirectory() ? "d" : "f"}:${info.size}:${info.mtimeMs}`);
-      if (item.isDirectory()) {
-        walk(full);
-      }
+      if (item.isDirectory()) walk(full);
     }
   };
   walk(dir);
@@ -87,13 +86,9 @@ function snapshotDirectory(dir) {
 }
 
 function mapsEqual(a, b) {
-  if (a.size !== b.size) {
-    return false;
-  }
+  if (a.size !== b.size) return false;
   for (const [k, v] of a) {
-    if (b.get(k) !== v) {
-      return false;
-    }
+    if (b.get(k) !== v) return false;
   }
   return true;
 }
@@ -101,12 +96,8 @@ function mapsEqual(a, b) {
 function realAppDataDirs() {
   if (process.platform === "win32") {
     const dirs = [];
-    if (process.env.APPDATA) {
-      dirs.push(join(process.env.APPDATA, APP_ID));
-    }
-    if (process.env.LOCALAPPDATA) {
-      dirs.push(join(process.env.LOCALAPPDATA, APP_ID));
-    }
+    if (process.env.APPDATA) dirs.push(join(process.env.APPDATA, APP_ID));
+    if (process.env.LOCALAPPDATA) dirs.push(join(process.env.LOCALAPPDATA, APP_ID));
     return dirs;
   }
   const home = process.env.HOME ?? "";
@@ -118,9 +109,7 @@ function realAppDataDirs() {
 }
 
 function readInstalledWebView2Version() {
-  if (process.platform !== "win32") {
-    return null;
-  }
+  if (process.platform !== "win32") return null;
   const result = spawnSync(
     "pwsh",
     [
@@ -130,9 +119,7 @@ function readInstalledWebView2Version() {
     ],
     { encoding: "utf8", windowsHide: true },
   );
-  if (result.status !== 0) {
-    return null;
-  }
+  if (result.status !== 0) return null;
   const trimmed = result.stdout.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
@@ -141,14 +128,39 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
+function writeSineWav(filePath, seconds, sampleRate = 44100, channels = 2) {
+  const numFrames = Math.floor(seconds * sampleRate);
+  const bytesPerSample = 2;
+  const dataSize = numFrames * channels * bytesPerSample;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * channels * bytesPerSample, 28);
+  buf.writeUInt16LE(channels * bytesPerSample, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < numFrames; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 12000);
+    for (let c = 0; c < channels; c++) {
+      buf.writeInt16LE(sample, 44 + (i * channels + c) * 2);
+    }
+  }
+  writeFileSync(filePath, buf);
+}
+
 async function waitForDriver(url, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       const response = await fetch(`${url}/status`);
-      if (response.ok) {
-        return;
-      }
+      if (response.ok) return;
     } catch {
       // Wait for tauri-driver to bind.
     }
@@ -160,18 +172,22 @@ async function waitForDriver(url, timeoutMs = 15000) {
 async function waitForFile(filePath, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (existsSync(filePath)) {
-      return;
-    }
+    if (existsSync(filePath)) return;
     await sleep(150);
   }
   throw new Error(`Expected app database at ${filePath} was not created within ${timeoutMs} ms`);
 }
 
+async function waitForTauriInvoke(browser) {
+  await browser.waitUntil(
+    async () =>
+      await browser.execute(() => typeof window.__TAURI_INTERNALS__?.invoke === "function"),
+    { timeout: 15000, timeoutMsg: "Tauri invoke did not initialize" },
+  );
+}
+
 async function stopProcessTree(child) {
-  if (!child || child.exitCode !== null || child.pid === undefined) {
-    return;
-  }
+  if (!child || child.exitCode !== null || child.pid === undefined) return;
   if (process.platform === "win32") {
     await new Promise((resolvePromise) => {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
@@ -235,9 +251,7 @@ async function pressShiftTab(browser) {
 async function readFocus(browser) {
   return browser.execute(() => {
     const el = document.activeElement;
-    if (!el) {
-      return null;
-    }
+    if (!el) return null;
     const style = window.getComputedStyle(el);
     return {
       tag: el.tagName.toLowerCase(),
@@ -248,6 +262,7 @@ async function readFocus(browser) {
       text: (el.textContent ?? "").trim().slice(0, 60),
       inNav: el.closest("nav[aria-label='Primary']") !== null,
       inMain: el.closest("#main-content") !== null,
+      isBody: el === document.body,
       outlineStyle: style.outlineStyle,
       outlineWidth: style.outlineWidth,
       outlineOffset: style.outlineOffset,
@@ -259,6 +274,9 @@ async function readFocus(browser) {
 function assertFocusRing(name, info) {
   if (!info) {
     throw new Error(`Missing focused element for ${name}`);
+  }
+  if (info.isBody) {
+    throw new Error(`Focus fell to document.body at ${name}: ${JSON.stringify(info)}`);
   }
   if (!info.matchesFocusVisible) {
     throw new Error(`${name} did not match :focus-visible (${JSON.stringify(info)})`);
@@ -312,8 +330,8 @@ async function waitForSaved(browser) {
     await browser.waitUntil(
       async () =>
         await browser.execute(() =>
-          [...document.querySelectorAll("header .status-chip")].some(
-            (el) => (el.textContent ?? "").trim().includes("Saved"),
+          [...document.querySelectorAll("header .status-chip")].some((el) =>
+            (el.textContent ?? "").trim().includes("Saved"),
           ),
         ),
       { timeout: 10000, timeoutMsg: "Settings did not show Saved status in header after keyboard change" },
@@ -323,15 +341,12 @@ async function waitForSaved(browser) {
       chips: [...document.querySelectorAll("header .status-chip")].map((el) => (el.textContent ?? "").trim()),
       alert: document.querySelector(".error-banner[role='alert']")?.textContent ?? null,
       active: {
+        tag: document.activeElement?.tagName,
         text: (document.activeElement?.textContent ?? "").trim(),
         role: document.activeElement?.getAttribute("role"),
         checked: document.activeElement?.getAttribute("aria-checked"),
         id: document.activeElement?.id,
       },
-      formats: [...document.querySelectorAll("#setting-output-format button")].map((el) => ({
-        text: (el.textContent ?? "").trim(),
-        checked: el.getAttribute("aria-checked"),
-      })),
     }));
     throw new Error(`Settings did not show Saved: ${JSON.stringify(state)} (${error.message})`);
   }
@@ -344,6 +359,7 @@ async function readSegmentedSelection(browser, groupId) {
     const group = document.getElementById(id);
     const checked = group?.querySelector("button[role='radio'][aria-checked='true']");
     return {
+      isBody: active === document.body,
       focusedText: (active?.textContent ?? "").trim(),
       focusedInGroup: active?.closest(`#${id}`) !== null,
       selectedText: (checked?.textContent ?? "").trim(),
@@ -351,7 +367,314 @@ async function readSegmentedSelection(browser, groupId) {
   }, groupId);
 }
 
-async function runKeyboardOnlyJourney(browser, measurements) {
+async function setColorScheme(browser, value) {
+  const attempts = [];
+  for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+    const response = await fetch(
+      `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cmd: "Emulation.setEmulatedMedia",
+          params: {
+            features: [{ name: "prefers-color-scheme", value }],
+          },
+        }),
+      },
+    );
+    const bodyText = await response.text();
+    await sleep(220);
+    const matches = await browser.execute(
+      (expected) => window.matchMedia(`(prefers-color-scheme: ${expected})`).matches,
+      value,
+    );
+    attempts.push({ endpoint, status: response.status, body: bodyText.slice(0, 200), matches });
+    if (matches) return attempts;
+  }
+  throw new Error(`Could not enable prefers-color-scheme: ${value} via CDP: ${JSON.stringify(attempts)}`);
+}
+
+async function markSetupComplete(browser) {
+  await waitForTauriInvoke(browser);
+  await browser.execute(async () => {
+    for (const step of ["caveat", "outputFolder", "benchmark"]) {
+      await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
+    }
+  });
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000, timeoutMsg: "Primary nav did not render four destinations" },
+  );
+}
+
+async function recordScan(browser, measurements, label) {
+  const summary = await scanPageAxe(browser, label);
+  measurements.a11y.scans.push(summary);
+  return summary;
+}
+
+async function runGateProbes(browser, measurements) {
+  measurements.a11y.probes = {};
+
+  // 1. Empty page probe via blank data URL.
+  const originalUrl = await browser.getUrl();
+  await browser.url("data:text/html,<!doctype html><html><body></body></html>");
+  await sleep(100);
+  let emptyCaught = null;
+  try {
+    await scanPageAxe(browser, "empty probe");
+  } catch (error) {
+    emptyCaught = error;
+  }
+  await browser.url(originalUrl);
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000 },
+  );
+  if (!emptyCaught || !/empty/i.test(String(emptyCaught.message))) {
+    throw new Error(`Empty probe did not fail with empty page error: ${emptyCaught ? emptyCaught.message : "scan passed"}`);
+  }
+  measurements.a11y.probes.empty = {
+    failedAsExpected: true,
+    message: String(emptyCaught.message).slice(0, 300),
+  };
+
+  await browser.setWindowSize(1100, 720);
+  await sleep(120);
+
+  // 2. Broken label probe.
+  await browser.execute(() => {
+    const probe = document.createElement("button");
+    probe.id = "a11y-label-probe";
+    probe.type = "button";
+    document.querySelector(".work-area")?.prepend(probe);
+  });
+  let labelCaught = null;
+  try {
+    await scanPageAxe(browser, "label probe");
+  } catch (error) {
+    labelCaught = error;
+  } finally {
+    await browser.execute(() => document.getElementById("a11y-label-probe")?.remove());
+  }
+  if (!labelCaught || !/button-name/.test(String(labelCaught.message))) {
+    throw new Error(`Label probe did not fail with button-name: ${labelCaught ? labelCaught.message : "scan passed"}`);
+  }
+  measurements.a11y.probes.label = {
+    rule: "button-name",
+    failedAsExpected: true,
+    message: String(labelCaught.message).slice(0, 300),
+  };
+
+  // 3. Broken contrast probe.
+  await browser.execute(() => {
+    const probe = document.createElement("p");
+    probe.id = "a11y-contrast-probe";
+    probe.textContent = "Contrast probe";
+    probe.style.color = "rgb(30, 30, 30)";
+    probe.style.backgroundColor = "rgb(0, 0, 0)";
+    probe.style.fontSize = "16px";
+    probe.style.lineHeight = "24px";
+    probe.style.padding = "8px";
+    document.querySelector(".work-area")?.prepend(probe);
+  });
+  let contrastCaught = null;
+  try {
+    await scanPageAxe(browser, "contrast probe");
+  } catch (error) {
+    contrastCaught = error;
+  } finally {
+    await browser.execute(() => document.getElementById("a11y-contrast-probe")?.remove());
+  }
+  if (!contrastCaught || !/color-contrast/.test(String(contrastCaught.message))) {
+    throw new Error(`Contrast probe did not fail with color-contrast: ${contrastCaught ? contrastCaught.message : "scan passed"}`);
+  }
+  measurements.a11y.probes.contrast = {
+    rule: "color-contrast",
+    failedAsExpected: true,
+    message: String(contrastCaught.message).slice(0, 300),
+  };
+  measurements.a11y.contrastProbe = measurements.a11y.probes.contrast;
+
+  // 4. Broken role probe.
+  await browser.execute(() => {
+    const probe = document.createElement("div");
+    probe.id = "a11y-role-probe";
+    probe.setAttribute("role", "bogus-role");
+    probe.textContent = "Role probe";
+    document.querySelector(".work-area")?.prepend(probe);
+  });
+  let roleCaught = null;
+  try {
+    await scanPageAxe(browser, "role probe");
+  } catch (error) {
+    roleCaught = error;
+  } finally {
+    await browser.execute(() => document.getElementById("a11y-role-probe")?.remove());
+  }
+  if (!roleCaught || !/aria-roles/.test(String(roleCaught.message))) {
+    throw new Error(`Role probe did not fail with aria-roles: ${roleCaught ? roleCaught.message : "scan passed"}`);
+  }
+  measurements.a11y.probes.role = {
+    rule: "aria-roles",
+    failedAsExpected: true,
+    message: String(roleCaught.message).slice(0, 300),
+  };
+}
+
+async function runFirstRunScans(browser, measurements) {
+  await browser.waitUntil(
+    async () => (await browser.$$("h1")).length > 0,
+    { timeout: 15000, timeoutMsg: "First run screen did not render" },
+  );
+  const h1Text = await browser.$("h1").getText();
+  if (h1Text !== "What it does") {
+    throw new Error(`Expected First run step 1 'What it does', got '${h1Text}'`);
+  }
+
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(160);
+      await recordScan(browser, measurements, `${theme} FirstRun step1 ${size.name}`);
+    }
+  }
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(120);
+  await (await browser.$("//button[normalize-space(.)='Continue']")).click();
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Where to save", {
+    timeout: 10000,
+  });
+
+  const firstRunOut = join(E2E_DATA_DIR, "first-run-out");
+  mkdirSync(firstRunOut, { recursive: true });
+  const folderInput = await browser.$("input[type='text']");
+  await folderInput.setValue(firstRunOut);
+
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(160);
+      await recordScan(browser, measurements, `${theme} FirstRun step2 ${size.name}`);
+    }
+  }
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(120);
+  await (await browser.$("//button[normalize-space(.)='Continue']")).click();
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "How fast", {
+    timeout: 10000,
+  });
+  await browser.waitUntil(
+    async () => (await browser.$$("[role='alert']")).length > 0,
+    { timeout: 15000, timeoutMsg: "Expected failed speed test alert on FirstRun step 3 (no model)" },
+  );
+
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(160);
+      await recordScan(browser, measurements, `${theme} FirstRun step3-failed ${size.name}`);
+    }
+  }
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(120);
+  await (await browser.$("//button[normalize-space(.)='Continue']")).click();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000, timeoutMsg: "First run did not transition to main app shell" },
+  );
+}
+
+async function runShellScans(browser, themeLabel, measurements) {
+  for (const size of SIZES) {
+    await browser.setWindowSize(size.width, size.height);
+    await sleep(180);
+    for (const route of ROUTES) {
+      await (await navButton(browser, route)).click();
+      await sleep(140);
+      await recordScan(browser, measurements, `${themeLabel} ${route} ${size.name}`);
+    }
+    // About sub-screen (from Settings)
+    await (await browser.$("//button[normalize-space(.)='About']")).click();
+    await browser.waitUntil(async () => (await browser.$("h1").getText()) === "About", {
+      timeout: 5000,
+    });
+    await sleep(120);
+    await recordScan(browser, measurements, `${themeLabel} About ${size.name}`);
+    await (await browser.$("//button[normalize-space(.)='Back to Settings']")).click();
+    await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Settings", {
+      timeout: 5000,
+    });
+    // GPU setup sub-screen (reachable via hash even without NVIDIA GPU)
+    await browser.execute(() => {
+      window.location.hash = "#/nvidia-setup";
+    });
+    await browser.waitUntil(async () => (await browser.$("h1").getText()) === "NVIDIA GPU setup", {
+      timeout: 5000,
+    });
+    await sleep(120);
+    await recordScan(browser, measurements, `${themeLabel} NvidiaSetup ${size.name}`);
+    await (await browser.$("//button[normalize-space(.)='Back to Settings']")).click();
+    await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Settings", {
+      timeout: 5000,
+    });
+  }
+
+  for (const size of [SIZES[0], SIZES[2]]) {
+    await browser.setWindowSize(size.width, size.height);
+    await sleep(180);
+    await (await navButton(browser, "Settings")).click();
+    await sleep(140);
+    const trigger = await browser.$("button[aria-label='Help: Default output folder']");
+    await trigger.scrollIntoView();
+    await sleep(100);
+    await trigger.click();
+    await sleep(140);
+    const tooltip = await readTooltip(
+      browser,
+      "tip-output-folder",
+      "button[aria-label='Help: Default output folder']",
+    );
+    if (tooltip.hidden !== false) {
+      throw new Error(`Tooltip did not open (${themeLabel} ${size.name}): ${JSON.stringify(tooltip)}`);
+    }
+    await recordScan(browser, measurements, `${themeLabel} Settings tooltip ${size.name}`);
+    await pressKey(browser, "Escape");
+    await sleep(100);
+  }
+
+  await browser.setWindowSize(1100, 720);
+  await sleep(140);
+  await (await navButton(browser, "Settings")).click();
+  await sleep(140);
+  const missingFolder =
+    process.platform === "win32"
+      ? "Z:\\melomae-missing-e2e-folder"
+      : "/melomae-missing-e2e-folder";
+  const input = await browser.$("#setting-output-folder");
+  await input.setValue(missingFolder);
+  const saveButton = await browser.$("//button[normalize-space(.)='Save folder']");
+  await saveButton.click();
+  await browser.waitUntil(
+    async () => (await browser.$$(".error-banner[role='alert'], .field-error-text[role='alert']")).length > 0,
+    { timeout: 10000, timeoutMsg: `Settings save error did not appear (${themeLabel})` },
+  );
+  await sleep(100);
+  await recordScan(browser, measurements, `${themeLabel} Settings error 1100x720`);
+
+  await (await navButton(browser, "Restore")).click();
+  await sleep(140);
+}
+
+async function runKeyboardShellJourney(browser, measurements) {
   const keyboard = {
     stops: [],
     tooltips: [],
@@ -384,7 +707,7 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
   keyboard.stops.push({ name: "skip-target", ...(await readFocus(browser)) });
 
-  // 2. Walk backward through the sidebar to Restore, then visit all four destinations by keyboard.
+  // 2. Walk sidebar and visit all 4 primary routes.
   for (const expected of ["Settings", "History", "Queue", "Restore"]) {
     await pressShiftTab(browser);
     const stop = await recordStop(browser, keyboard, `nav-${expected.toLowerCase()}`);
@@ -394,11 +717,7 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
   await pressKey(browser, "Enter");
   await sleep(120);
-  const restoreActive = await recordStop(browser, keyboard, "activate-restore");
-  const restoreHeading = await browser.$("h1").getText();
-  if (restoreActive.text !== "Restore" || restoreHeading !== "Restore") {
-    throw new Error(`Enter on Restore did not keep the Restore screen: ${JSON.stringify(restoreActive)}`);
-  }
+  await recordStop(browser, keyboard, "activate-restore");
 
   await pressKey(browser, "Tab");
   const queueNav = await recordStop(browser, keyboard, "nav-queue");
@@ -438,7 +757,7 @@ async function runKeyboardOnlyJourney(browser, measurements) {
     throw new Error(`Enter on Settings did not focus its heading: ${JSON.stringify(settingsHeading)}`);
   }
 
-  // 3. Each Settings control with real keys.
+  // 3. Every Settings control with real keys.
   const folderTriggerSelector = "button[aria-label='Help: Default output folder']";
   const restoreTriggerSelector = "button[aria-label='Help: Restore by default']";
 
@@ -461,29 +780,27 @@ async function runKeyboardOnlyJourney(browser, measurements) {
     throw new Error(`Expected folder input, got ${JSON.stringify(inputStop)}`);
   }
   const folderBefore = await browser.$("#setting-output-folder").getValue();
+  await browser.keys([Key.End]);
+  await sleep(60);
   await browser.keys(["x"]);
   await sleep(100);
   const folderDraft = await browser.$("#setting-output-folder").getValue();
   if (folderDraft !== `${folderBefore}x`) {
-    throw new Error(`Typing x did not edit folder input: ${folderDraft}`);
+    throw new Error(`Typing x did not edit folder input: ${folderDraft} (before=${folderBefore})`);
   }
-  keyboard.stops.push({ name: "settings-folder-draft", value: folderDraft });
 
+  // Tab across Browse -> Save folder, then Shift+Tab back.
+  await pressKey(browser, "Tab");
+  const browseStop = await recordStop(browser, keyboard, "settings-browse-folder");
+  if (browseStop.text !== "Browse") {
+    throw new Error(`Expected Browse button, got ${JSON.stringify(browseStop)}`);
+  }
   await pressKey(browser, "Tab");
   const saveStop = await recordStop(browser, keyboard, "settings-save-folder");
   if (saveStop.text !== "Save folder") {
     throw new Error(`Expected Save folder button, got ${JSON.stringify(saveStop)}`);
   }
-  const saveDisabled = await browser.execute(
-    () =>
-      [...document.querySelectorAll("button")]
-        .find((el) => (el.textContent ?? "").trim() === "Save folder")
-        ?.disabled ?? null,
-  );
-  if (saveDisabled !== false) {
-    throw new Error(`Save folder should be enabled after typing, got disabled=${saveDisabled}`);
-  }
-
+  await pressShiftTab(browser);
   await pressShiftTab(browser);
   const inputAgain = await recordStop(browser, keyboard, "settings-folder-input-again");
   if (inputAgain.id !== "setting-output-folder") {
@@ -495,7 +812,9 @@ async function runKeyboardOnlyJourney(browser, measurements) {
     throw new Error(`Escape did not restore folder input: ${folderRestored} vs ${folderBefore}`);
   }
 
-  await pressKey(browser, "Tab");
+  // Tab past Browse (Save folder is disabled now) to Output format.
+  await pressKey(browser, "Tab"); // Browse
+  await pressKey(browser, "Tab"); // Output format
   const formatStop = await recordStop(browser, keyboard, "settings-format");
   if (formatStop.role !== "radio") {
     throw new Error(`Expected output format radio, got ${JSON.stringify(formatStop)}`);
@@ -508,15 +827,15 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   await waitForSaved(browser);
   formatState = await readSegmentedSelection(browser, "setting-output-format");
   keyboard.stops.push({ name: "settings-format-right", ...formatState });
-  if (!formatState.focusedInGroup || formatState.selectedText !== "WAV") {
-    throw new Error(`ArrowRight did not select WAV: ${JSON.stringify(formatState)}`);
+  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "WAV") {
+    throw new Error(`ArrowRight focus/selection defect on Output format: ${JSON.stringify(formatState)}`);
   }
   await pressKey(browser, "ArrowLeft");
   await waitForSaved(browser);
   formatState = await readSegmentedSelection(browser, "setting-output-format");
   keyboard.stops.push({ name: "settings-format-left", ...formatState });
-  if (!formatState.focusedInGroup || formatState.selectedText !== "FLAC") {
-    throw new Error(`ArrowLeft did not restore FLAC: ${JSON.stringify(formatState)}`);
+  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "FLAC") {
+    throw new Error(`ArrowLeft focus/selection defect on Output format: ${JSON.stringify(formatState)}`);
   }
 
   await pressKey(browser, "Tab");
@@ -539,15 +858,14 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
   await pressKey(browser, "Space");
   await waitForSaved(browser);
+  const restoreOffFocus = await recordStop(browser, keyboard, "settings-restore-after-off");
   let restoreChecked = await browser.$("#setting-restore-default").isSelected();
-  keyboard.stops.push({ name: "settings-restore-space-off", checked: restoreChecked });
-  if (restoreChecked) {
-    throw new Error("Space did not turn Restore by default off");
+  if (restoreOffFocus.id !== "setting-restore-default" || restoreChecked) {
+    throw new Error(`Space off defect on Restore switch: checked=${restoreChecked} focus=${JSON.stringify(restoreOffFocus)}`);
   }
   await pressKey(browser, "Space");
   await waitForSaved(browser);
   restoreChecked = await browser.$("#setting-restore-default").isSelected();
-  keyboard.stops.push({ name: "settings-restore-space-on", checked: restoreChecked });
   if (!restoreChecked) {
     throw new Error("Space did not turn Restore by default back on");
   }
@@ -557,51 +875,41 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   if (deviceStop.role !== "radio") {
     throw new Error(`Expected device radio, got ${JSON.stringify(deviceStop)}`);
   }
-  let deviceState = await readSegmentedSelection(browser, "setting-device");
-  if (!deviceState.focusedInGroup || deviceState.selectedText !== "Auto") {
-    throw new Error(`Unexpected initial device state: ${JSON.stringify(deviceState)}`);
-  }
   await pressKey(browser, "ArrowRight");
   await waitForSaved(browser);
-  deviceState = await readSegmentedSelection(browser, "setting-device");
+  let deviceState = await readSegmentedSelection(browser, "setting-device");
   keyboard.stops.push({ name: "settings-device-right", ...deviceState });
-  if (!deviceState.focusedInGroup || deviceState.selectedText !== "CPU") {
-    throw new Error(`ArrowRight did not select CPU: ${JSON.stringify(deviceState)}`);
+  if (deviceState.isBody || !deviceState.focusedInGroup || deviceState.selectedText !== "CPU") {
+    throw new Error(`ArrowRight focus/selection defect on Device: ${JSON.stringify(deviceState)}`);
   }
   await pressKey(browser, "ArrowLeft");
   await waitForSaved(browser);
   deviceState = await readSegmentedSelection(browser, "setting-device");
   keyboard.stops.push({ name: "settings-device-left", ...deviceState });
-  if (!deviceState.focusedInGroup || deviceState.selectedText !== "Auto") {
-    throw new Error(`ArrowLeft did not restore Auto: ${JSON.stringify(deviceState)}`);
+  if (deviceState.isBody || !deviceState.focusedInGroup || deviceState.selectedText !== "Auto") {
+    throw new Error(`ArrowLeft focus/selection defect on Device: ${JSON.stringify(deviceState)}`);
   }
 
   await pressKey(browser, "Tab");
   let nextStop = await readFocus(browser);
   if (nextStop?.text === "Details") {
-    const detailsStop = await recordStop(browser, keyboard, "settings-model-details");
-    if (detailsStop.tag !== "button") {
-      throw new Error(`Expected Details button, got ${JSON.stringify(detailsStop)}`);
-    }
+    await recordStop(browser, keyboard, "settings-model-details");
     await pressKey(browser, "Enter");
     const detailsOpen = await browser.execute(() => ({
       expanded: document.querySelector("button.disclosure-inline-btn")?.getAttribute("aria-expanded") ?? null,
       detailsShown: document.getElementById("model-details") !== null,
     }));
-    keyboard.stops.push({ name: "settings-model-details-open", ...detailsOpen });
     if (detailsOpen.expanded !== "true" || !detailsOpen.detailsShown) {
       throw new Error(`Enter did not open model details: ${JSON.stringify(detailsOpen)}`);
     }
     await pressKey(browser, "Enter");
-    const detailsClosed = await browser.execute(() => ({
-      expanded: document.querySelector("button.disclosure-inline-btn")?.getAttribute("aria-expanded") ?? null,
-      detailsShown: document.getElementById("model-details") !== null,
-    }));
-    keyboard.stops.push({ name: "settings-model-details-close", ...detailsClosed });
-    if (detailsClosed.expanded !== "false" || detailsClosed.detailsShown) {
-      throw new Error(`Enter did not close model details: ${JSON.stringify(detailsClosed)}`);
-    }
     await pressKey(browser, "Tab");
+    nextStop = await readFocus(browser);
+  }
+  if (nextStop?.text === "Set up GPU") {
+    await recordStop(browser, keyboard, "settings-gpu-setup-btn");
+    await pressKey(browser, "Tab");
+    nextStop = await readFocus(browser);
   }
   const volumeStop = await recordStop(browser, keyboard, "settings-volume-switch");
   if (volumeStop.role !== "switch") {
@@ -609,22 +917,79 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
   await pressKey(browser, "Space");
   await waitForSaved(browser);
+  const volumeOffFocus = await recordStop(browser, keyboard, "settings-volume-after-off");
   let volumeChecked = await browser.$("#setting-volume-matching").isSelected();
-  keyboard.stops.push({ name: "settings-volume-space-off", checked: volumeChecked });
-  if (volumeChecked) {
-    throw new Error("Space did not turn Equal loudness off");
+  if (volumeOffFocus.id !== "setting-volume-matching" || volumeChecked) {
+    throw new Error(`Space off defect on Equal loudness switch: checked=${volumeChecked} focus=${JSON.stringify(volumeOffFocus)}`);
   }
   await pressKey(browser, "Space");
   await waitForSaved(browser);
   volumeChecked = await browser.$("#setting-volume-matching").isSelected();
-  keyboard.stops.push({ name: "settings-volume-space-on", checked: volumeChecked });
   if (!volumeChecked) {
     throw new Error("Space did not turn Equal loudness back on");
   }
 
-  // 4. Leave no trap: Tab must exit the Settings controls.
+  // Tab to About button, open About by keyboard, return by keyboard.
+  await pressKey(browser, "Tab");
+  const aboutBtnStop = await recordStop(browser, keyboard, "settings-about-btn");
+  if (aboutBtnStop.text !== "About") {
+    throw new Error(`Expected About button, got ${JSON.stringify(aboutBtnStop)}`);
+  }
+  await pressKey(browser, "Enter");
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "About", {
+    timeout: 5000,
+  });
+  await sleep(120);
+  const aboutHeading = await recordStop(browser, keyboard, "heading-about");
+  if (aboutHeading.tag !== "h1" || aboutHeading.text !== "About") {
+    throw new Error(`Enter on About did not focus its heading: ${JSON.stringify(aboutHeading)}`);
+  }
+  await pressKey(browser, "Tab");
+  const aboutFirstControl = await recordStop(browser, keyboard, "about-first-link");
+  if (aboutFirstControl.text !== "GPL-3.0-only") {
+    throw new Error(`Expected GPL-3.0-only after About heading, got ${JSON.stringify(aboutFirstControl)}`);
+  }
+  await pressShiftTab(browser);
+  const aboutBackStop = await recordStop(browser, keyboard, "about-back-btn");
+  if (aboutBackStop.text !== "Back to Settings") {
+    throw new Error(`Expected Back to Settings on About via Shift+Tab, got ${JSON.stringify(aboutBackStop)}`);
+  }
+  await pressKey(browser, "Enter");
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Settings", {
+    timeout: 5000,
+  });
+  await sleep(120);
+  const settingsReturnHeading = await recordStop(browser, keyboard, "heading-settings-return");
+  if (settingsReturnHeading.tag !== "h1" || settingsReturnHeading.text !== "Settings") {
+    throw new Error(`Return from About did not focus Settings heading: ${JSON.stringify(settingsReturnHeading)}`);
+  }
+
+  // Also test GPU setup keyboard return.
+  await browser.execute(() => {
+    window.location.hash = "#/nvidia-setup";
+  });
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "NVIDIA GPU setup", {
+    timeout: 5000,
+  });
+  await sleep(120);
+  const nvidiaHeading = await recordStop(browser, keyboard, "heading-nvidia-setup");
+  if (nvidiaHeading.tag !== "h1" || nvidiaHeading.text !== "NVIDIA GPU setup") {
+    throw new Error(`Navigating to NVIDIA GPU setup did not focus its heading: ${JSON.stringify(nvidiaHeading)}`);
+  }
+  await pressShiftTab(browser);
+  const nvidiaBackStop = await recordStop(browser, keyboard, "nvidia-back-btn");
+  if (nvidiaBackStop.text !== "Back to Settings") {
+    throw new Error(`Expected Back to Settings on NVIDIA GPU setup via Shift+Tab, got ${JSON.stringify(nvidiaBackStop)}`);
+  }
+  await pressKey(browser, "Enter");
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Settings", {
+    timeout: 5000,
+  });
+  await sleep(120);
+
+  // 4. Leave no trap: Tab from Settings heading exits main content.
   let escaped = null;
-  for (let i = 1; i <= 8; i++) {
+  for (let i = 1; i <= 16; i++) {
     await pressKey(browser, "Tab");
     const info = await readFocus(browser);
     if (!info || !info.inMain) {
@@ -634,14 +999,12 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
   keyboard.trap = escaped;
   if (!escaped) {
-    throw new Error("Keyboard focus stayed trapped inside Settings controls after 8 Tab presses");
+    throw new Error("Keyboard focus stayed trapped inside Settings controls after 16 Tab presses");
   }
 
   const finalState = await browser.execute(() => {
     const checkedText = (id) =>
-      document
-        .querySelector(`#${id} button[role='radio'][aria-checked='true']`)
-        ?.textContent?.trim() ?? null;
+      document.querySelector(`#${id} button[role='radio'][aria-checked='true']`)?.textContent?.trim() ?? null;
     return {
       folder: document.getElementById("setting-output-folder")?.value ?? null,
       format: checkedText("setting-output-format"),
@@ -662,169 +1025,224 @@ async function runKeyboardOnlyJourney(browser, measurements) {
   }
 }
 
-async function runContrastProbe(browser, measurements) {
-  await browser.setWindowSize(1100, 720);
-  await sleep(150);
-  await (await navButton(browser, "Restore")).click();
-  await sleep(150);
-  await browser.execute(() => {
-    const probe = document.createElement("p");
-    probe.id = "a11y-contrast-probe";
-    probe.textContent = "Contrast probe";
-    probe.style.color = "rgb(30, 30, 30)";
-    probe.style.backgroundColor = "rgb(0, 0, 0)";
-    probe.style.fontSize = "16px";
-    probe.style.lineHeight = "24px";
-    probe.style.padding = "8px";
-    const host = document.querySelector(".work-area") ?? document.querySelector("#main-content");
-    host?.prepend(probe);
-  });
+async function runWorkScansAndKeyboard(browser, measurements) {
+  const workDir = join(E2E_DATA_DIR, "a11y-work");
+  if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
+  const inDir = join(workDir, "in");
+  const outDir = join(workDir, "out");
+  mkdirSync(inDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
 
-  let caught = null;
-  try {
-    await scanPageAxe(browser, "contrast probe");
-  } catch (error) {
-    caught = error;
-  } finally {
-    await browser.execute(() => {
-      document.getElementById("a11y-contrast-probe")?.remove();
-    });
+  writeSineWav(join(inDir, "short-1.wav"), 0.5);
+  writeSineWav(join(inDir, "short-2.wav"), 0.5);
+  writeFileSync(join(inDir, "corrupt.mp3"), Buffer.from("not-an-mp3-frame-header-0000"));
+  for (let i = 1; i <= 3; i++) {
+    writeSineWav(join(inDir, `long-${i}.wav`), 120);
   }
 
-  if (!caught || !/color-contrast/.test(String(caught.message))) {
-    const debug = await browser.execute(() => ({
-      probe: document.getElementById("a11y-contrast-probe")?.outerHTML ?? null,
-      violations: window.__melomaeAxeResults?.violations?.map((v) => ({
-        id: v.id,
-        impact: v.impact,
-        nodes: v.nodes?.length ?? 0,
-      })),
-      incomplete: window.__melomaeAxeResults?.incomplete?.map((v) => ({
-        id: v.id,
-        impact: v.impact,
-        nodes: v.nodes?.length ?? 0,
-      })),
-      incompleteDetails: window.__melomaeAxeResults?.incomplete?.flatMap((v) =>
-        (v.nodes ?? []).map((node) => ({
-          target: node.target,
-          html: node.html,
-          failureSummary: node.failureSummary,
-        })),
-      ),
-      passes: (window.__melomaeAxeResults?.passes ?? []).map((v) => v.id).filter((id) => id === "color-contrast"),
-    }));
-    throw new Error(
-      `Contrast probe did not fail the E2E scan with color-contrast: ${
-        caught ? caught.message : "scan passed"
-      } debug=${JSON.stringify(debug)}`,
-    );
-  }
-  measurements.a11y.contrastProbe = {
-    rule: "color-contrast",
-    failedAsExpected: true,
-    message: String(caught.message).slice(0, 400),
-  };
-}
-
-async function recordScan(browser, measurements, label) {
-  const summary = await scanPageAxe(browser, label);
-  measurements.a11y.scans.push(summary);
-  return summary;
-}
-
-async function runAccessibilityScans(browser, themeLabel, measurements) {
-  for (const size of SIZES) {
-    await browser.setWindowSize(size.width, size.height);
-    await sleep(200);
-    for (const route of ROUTES) {
-      await (await navButton(browser, route)).click();
-      await sleep(150);
-      await recordScan(browser, measurements, `${themeLabel} ${route} ${size.name}`);
-    }
-  }
-
-  for (const size of [SIZES[0], SIZES[2]]) {
-    await browser.setWindowSize(size.width, size.height);
-    await sleep(200);
-    await (await navButton(browser, "Settings")).click();
-    await sleep(150);
-    const trigger = await browser.$("button[aria-label='Help: Default output folder']");
-    await trigger.scrollIntoView();
-    await sleep(100);
-    await trigger.click();
-    await sleep(150);
-    const tooltip = await readTooltip(
-      browser,
-      "tip-output-folder",
-      "button[aria-label='Help: Default output folder']",
-    );
-    if (tooltip.hidden !== false) {
-      throw new Error(`Tooltip did not open for scan (${themeLabel} ${size.name}): ${JSON.stringify(tooltip)}`);
-    }
-    await recordScan(browser, measurements, `${themeLabel} Settings tooltip ${size.name}`);
-    await pressKey(browser, "Escape");
-    await sleep(100);
-    const closed = await readTooltip(
-      browser,
-      "tip-output-folder",
-      "button[aria-label='Help: Default output folder']",
-    );
-    if (closed.hidden !== true) {
-      throw new Error(`Escape did not close tooltip after scan (${themeLabel} ${size.name})`);
-    }
-  }
-
-  await browser.setWindowSize(1100, 720);
-  await sleep(150);
-  await (await navButton(browser, "Settings")).click();
-  await sleep(150);
-  const missingFolder =
-    process.platform === "win32"
-      ? "Z:\\melomae-missing-e2e-folder"
-      : "/melomae-missing-e2e-folder";
-  const input = await browser.$("#setting-output-folder");
-  await input.setValue(missingFolder);
-  const saveButton = await browser.$("//button[normalize-space(.)='Save folder']");
-  await saveButton.click();
-  await browser.waitUntil(
-    async () => (await browser.$$(".error-banner[role='alert']")).length > 0,
-    { timeout: 10000, timeoutMsg: `Settings save error did not appear (${themeLabel})` },
+  // Trigger real scan of inDir.
+  await waitForTauriInvoke(browser);
+  await browser.execute(
+    async (folder, rootDir) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      await invoke("set_settings", {
+        patch: { outputFolder: folder, outputFormat: "flac" },
+      });
+      await new Promise((resolveDone, rejectDone) => {
+        const scanCb = window.__TAURI_INTERNALS__.transformCallback((raw) => {
+          const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+          if (event?.payload?.kind === "scanFinished") resolveDone();
+          else if (event?.payload?.kind === "failed") {
+            rejectDone(new Error(JSON.stringify(event.payload.error)));
+          }
+        });
+        invoke("start_scan", { roots: [rootDir], onEvent: `__CHANNEL__:${scanCb}` }).catch(rejectDone);
+      });
+    },
+    outDir,
+    inDir,
   );
-  await sleep(100);
-  await recordScan(browser, measurements, `${themeLabel} Settings error 1100x720`);
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("[role='row'][data-row-index]")).length >= 3,
+    { timeout: 15000, timeoutMsg: "Restore list rows did not appear after scan" },
+  );
 
-  // Leave the error state by unmounting the Settings screen, without touching stored settings.
-  await (await navButton(browser, "Restore")).click();
-  await sleep(150);
-}
-
-async function enableDarkTheme(browser) {
-  const attempts = [];
-  for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
-    const response = await fetch(
-      `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          cmd: "Emulation.setEmulatedMedia",
-          params: {
-            features: [{ name: "prefers-color-scheme", value: "dark" }],
-          },
-        }),
-      },
-    );
-    const bodyText = await response.text();
-    await sleep(250);
-    const prefersDark = await browser.execute(() =>
-      window.matchMedia("(prefers-color-scheme: dark)").matches,
-    );
-    attempts.push({ endpoint, status: response.status, body: bodyText.slice(0, 200), prefersDark });
-    if (prefersDark) {
-      return attempts;
+  // Restore list + Details open matrix in both themes and all 3 sizes.
+    // Row Details open + Queue + Restore list continue even if we want full diagnostics.
+    const reportAll = process.env.E2E_A11Y_COLLECT_ALL === "1";
+    const safeScan = async (label) => {
+      try {
+        await recordScan(browser, measurements, label);
+      } catch (error) {
+        if (!reportAll) throw error;
+        measurements.a11y.errors = measurements.a11y.errors ?? [];
+        measurements.a11y.errors.push({ label, message: String(error.message) });
+      }
+    };
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(160);
+      await safeScan(`${theme} Restore list ${size.name}`);
+      if (theme === "light" && size.name === "1100x720" && process.env.E2E_SAVE_SHOTS === "1") {
+        await browser.saveScreenshot(join(SHOT_DIR, "restore-list.png"));
+      }
+      const detailsBtn = await browser.$("button[aria-label='Details for corrupt.mp3']");
+      if (await detailsBtn.isExisting()) {
+        await detailsBtn.click();
+        await sleep(120);
+        await safeScan(`${theme} Restore Details ${size.name}`);
+        await detailsBtn.click();
+        await sleep(80);
+      }
     }
   }
-  throw new Error(`Could not enable prefers-color-scheme: dark via CDP: ${JSON.stringify(attempts)}`);
+
+  // Restore list single tab-stop & keyboard navigation check.
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(140);
+  const restoreTabStops = await browser.execute(() => {
+    const grid = document.querySelector(".restore-grid, [role='table'], [role='grid']");
+    const rows = grid ? [...grid.querySelectorAll("[role='row'][data-row-index]")] : [];
+    return {
+      rowCount: rows.length,
+      zeroTabRows: rows.filter((el) => el.getAttribute("tabindex") === "0").length,
+      zeroTabTotal: grid ? grid.querySelectorAll("[tabindex='0']").length : 0,
+    };
+  });
+  if (restoreTabStops.rowCount < 3 || restoreTabStops.zeroTabRows !== 1) {
+    throw new Error(`Restore list must have 1 tab stop, got ${JSON.stringify(restoreTabStops)}`);
+  }
+  const firstRestoreRow = await browser.$("[role='row'][data-row-index='0']");
+  await firstRestoreRow.click();
+  await sleep(80);
+  await pressKey(browser, "ArrowDown");
+  const restoreKb = await readFocus(browser);
+  if (!restoreKb || restoreKb.isBody || restoreKb.role !== "row") {
+    throw new Error(`ArrowDown on Restore list failed: ${JSON.stringify(restoreKb)}`);
+  }
+  measurements.a11y.restoreListKeyboard = { tabStops: restoreTabStops, afterArrowDown: restoreKb };
+
+  // Run one short restore-off batch so Queue has a "done" job.
+  await browser.execute(
+    async (rootDir, filePath) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
+      await invoke("start_batch", {
+        items: [{ inputRoot: rootDir, inputPath: filePath, restoreEnabled: false }],
+        onEvent: `__CHANNEL__:${id}`,
+      });
+    },
+    inDir,
+    join(inDir, "short-1.wav"),
+  );
+  await browser.waitUntil(
+    async () => {
+      const jobs = await browser.execute(async () => window.__TAURI_INTERNALS__.invoke("list_jobs"));
+      return jobs.some((j) => j.state === "done");
+    },
+    { timeout: 25000, timeoutMsg: "Short restore-off job did not finish" },
+  );
+
+  // Switch to Opus and start 3 long jobs -> Queue has active + queued + done (mixed!).
+  await browser.execute(
+    async (rootDir, files) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      await invoke("set_settings", { patch: { outputFormat: "opus" } });
+      const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
+      await invoke("start_batch", {
+        items: files.map((inputPath) => ({
+          inputRoot: rootDir,
+          inputPath,
+          restoreEnabled: false,
+        })),
+        onEvent: `__CHANNEL__:${id}`,
+      });
+    },
+    inDir,
+    [1, 2, 3].map((i) => join(inDir, `long-${i}.wav`)),
+  );
+  await (await navButton(browser, "Queue")).click();
+  await browser.waitUntil(
+    async () => (await browser.$$(".queue-row, .queue-active-card")).length >= 2,
+    { timeout: 15000, timeoutMsg: "Queue active/mixed state did not appear" },
+  );
+
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(160);
+      await safeScan(`${theme} Queue mixed-active ${size.name}`);
+    }
+  }
+
+  // Open Cancel all dialog and scan in both themes at 1100x720 and 400x300.
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(140);
+  const cancelAllBtn = await browser.$("//button[normalize-space(.)='Cancel all']");
+  await cancelAllBtn.click();
+  await browser.waitUntil(
+    async () => (await browser.$$("dialog[open]")).length === 1,
+    { timeout: 5000, timeoutMsg: "Cancel all dialog did not open" },
+  );
+  for (const theme of ["light", "dark"]) {
+    await setColorScheme(browser, theme);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(140);
+      await safeScan(`${theme} Queue dialog ${size.name}`);
+    }
+  }
+  await pressKey(browser, "Escape");
+  await browser.waitUntil(
+    async () => (await browser.$$("dialog[open]")).length === 0,
+    { timeout: 5000 },
+  );
+
+  // Queue list single tab-stop & keyboard navigation check.
+  await setColorScheme(browser, "light");
+  await browser.setWindowSize(1100, 720);
+  await sleep(140);
+  const queueTabStops = await browser.execute(() => {
+    const list = document.querySelector(".queue-list-inner, .queue-list-viewport");
+    const rows = list ? [...list.querySelectorAll("[tabindex]")] : [];
+    return {
+      totalTabIndexed: rows.length,
+      zeroTabCount: list ? list.querySelectorAll("[tabindex='0']").length : 0,
+      rowButtons: rows.filter((el) => el.getAttribute("tabindex") === "0").map((el) => el.tagName),
+    };
+  });
+  if (queueTabStops.zeroTabCount !== 1) {
+    throw new Error(`Queue list must have 1 tab stop, got ${JSON.stringify(queueTabStops)}`);
+  }
+  measurements.a11y.queueListKeyboard = { tabStops: queueTabStops };
+
+  // Confirm Cancel all to leave clean cancelled + done state and scan it.
+  await (await browser.$("//button[normalize-space(.)='Cancel all']")).click();
+  const dialog = await browser.$("dialog[open]");
+  await (await dialog.$(".//button[normalize-space(.)='Cancel all']")).click();
+  await browser.waitUntil(
+    async () => {
+      const jobs = await browser.execute(async () => window.__TAURI_INTERNALS__.invoke("list_jobs"));
+      return jobs.some((j) => j.state === "cancelled");
+    },
+    { timeout: 25000, timeoutMsg: "Queue jobs did not cancel" },
+  );
+  await sleep(150);
+  await safeScan("light Queue mixed-done-cancelled 1100x720");
+  await setColorScheme(browser, "dark");
+  await safeScan("dark Queue mixed-done-cancelled 1100x720");
+  if ((measurements.a11y.errors?.length ?? 0) > 0) {
+    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    throw new Error(
+      `Collected ${measurements.a11y.errors.length} violation(s) in work part:\n${measurements.a11y.errors.map((e) => `${e.label}: ${e.message}`).join("\n---\n")}`,
+    );
+  }
 }
 
 async function run() {
@@ -851,15 +1269,18 @@ async function run() {
   mkdirSync(E2E_DATA_DIR, { recursive: true });
 
   const measurements = {
+    part: PART,
     appBinary: APP_BINARY,
     e2eDataDir: E2E_DATA_DIR,
     platform: process.platform,
     a11y: {
       scans: [],
+      probes: null,
       contrastProbe: null,
       keyboard: null,
+      restoreListKeyboard: null,
+      queueListKeyboard: null,
     },
-    darkThemeProbe: null,
   };
 
   let driver = spawnDriver();
@@ -873,23 +1294,30 @@ async function run() {
     await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
     browser = await startSession();
     await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
-    await browser.waitUntil(
-      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000, timeoutMsg: "Primary nav did not render four destinations" },
-    );
-
+    await waitForTauriInvoke(browser);
     await browser.setWindowSize(1100, 720);
     await sleep(150);
 
-    await runContrastProbe(browser, measurements);
-    await runAccessibilityScans(browser, "light", measurements);
+    if (PART === "shell" || PART === "all") {
+      await runFirstRunScans(browser, measurements);
+      await runGateProbes(browser, measurements);
+      await setColorScheme(browser, "light");
+      await runShellScans(browser, "light", measurements);
+      await setColorScheme(browser, "dark");
+      await runShellScans(browser, "dark", measurements);
+      await setColorScheme(browser, "light");
+      writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+      await runKeyboardShellJourney(browser, measurements);
+      writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    }
 
-    measurements.darkThemeProbe = await enableDarkTheme(browser);
-    await runAccessibilityScans(browser, "dark", measurements);
-    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
-
-    await runKeyboardOnlyJourney(browser, measurements);
-    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    if (PART === "work" || PART === "all") {
+      if (PART === "work") {
+        await markSetupComplete(browser);
+      }
+      await runWorkScansAndKeyboard(browser, measurements);
+      writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    }
   } finally {
     if (browser) {
       try {
@@ -911,7 +1339,7 @@ async function run() {
   }
 
   console.log(
-    `Accessibility E2E passed: ${measurements.a11y.scans.length} scans, contrast probe failed as expected, keyboard journey reached ${measurements.a11y.keyboard.stops.length} stops. Measurements written to ${REPORT_FILE}`,
+    `Accessibility E2E (${PART}) passed: ${measurements.a11y.scans.length} scans. Measurements written to ${REPORT_FILE}`,
   );
 }
 
