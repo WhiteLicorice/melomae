@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
-import type { CommandError, JobOutcomeView, PipelineEventView, TriageView } from "../bindings";
+import type { CommandError, JobOutcomeView, TriageView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
@@ -19,8 +19,6 @@ import {
   type QueueCounts,
 } from "./queue/queueModel";
 import "./QueueScreen.css";
-
-type ProgressWithChannels = PipelineEventView & { channels?: number | null };
 
 interface FilterChipSpec {
   bucket: QueueBucket;
@@ -153,7 +151,7 @@ export function QueueScreen() {
       if (payload?.kind === "batchProgress" && stream.jobId !== null) {
         const jobId = stream.jobId;
         lastEventAtRef.current.set(jobId, now);
-        const event = payload.event as ProgressWithChannels;
+        const event = payload.event;
 
         // Track whole-file monotonic progress high per attempt.
         const prevAttempt = maxPercentAttemptRef.current.get(jobId);

@@ -79,6 +79,8 @@ function makeJob(overrides: Partial<JobView>): JobView {
     verdict: "restore",
     settings: null,
     provenance: null,
+    unsupportedFields: [],
+    clamped: 0,
     ...overrides,
   };
 }

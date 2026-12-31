@@ -103,7 +103,7 @@ describe("queueModel", () => {
       fallbackMessage: null,
     });
     const base = {
-      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1 }],
+      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
       triageByPath: new Map(),
       etaByJob: new Map(),
       outcomesByJob: new Map(),
@@ -130,7 +130,7 @@ describe("queueModel", () => {
 
   it("shows no stale restoring ETA during Writing or Tagging (F8)", () => {
     const base = {
-      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1 }],
+      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
       triageByPath: new Map(),
       etaByJob: new Map([[1, { attemptId: 1, smoothedSeconds: 420, hadFallback: false }]]),
       outcomesByJob: new Map(),

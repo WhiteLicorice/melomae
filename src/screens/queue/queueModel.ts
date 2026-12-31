@@ -10,8 +10,6 @@ import type {
   TriageView,
   VerdictView,
 } from "../../bindings";
-
-type ProgressWithChannels = PipelineEventView & { channels?: number | null };
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
 
@@ -358,16 +356,15 @@ export function deriveQueueItems(params: {
     const meta = stageMeta(effectiveStage);
     counts[meta.bucket] += 1;
 
-    const typedProgress = progress as ProgressWithChannels | null;
     const isRestoringProgress =
       effectiveStage === "restoring" &&
-      typedProgress !== null &&
-      typeof typedProgress.chunks === "number" &&
-      typedProgress.chunks > 0 &&
-      typeof typedProgress.chunk === "number" &&
-      typedProgress.chunk >= 0 &&
-      typeof typedProgress.channels === "number" &&
-      typedProgress.channels > 0;
+      progress !== null &&
+      typeof progress.chunks === "number" &&
+      progress.chunks > 0 &&
+      typeof progress.chunk === "number" &&
+      progress.chunk >= 0 &&
+      typeof progress.channels === "number" &&
+      progress.channels > 0;
 
     let chunk: number | null = null;
     let chunks: number | null = null;
@@ -375,12 +372,12 @@ export function deriveQueueItems(params: {
     let percent: number | null = null;
     let chunkLabel: string | null = null;
 
-    if (isRestoringProgress && typedProgress) {
-      const chCount = typedProgress.channels!;
-      const perCh = typedProgress.chunks!;
-      const chIdx = Math.max(0, Math.min(chCount - 1, typedProgress.channel ?? 0));
+    if (isRestoringProgress && progress) {
+      const chCount = progress.channels!;
+      const perCh = progress.chunks!;
+      const chIdx = Math.max(0, Math.min(chCount - 1, progress.channel ?? 0));
       const total = chCount * perCh;
-      const completed = Math.min(total, chIdx * perCh + typedProgress.chunk! + 1);
+      const completed = Math.min(total, chIdx * perCh + progress.chunk! + 1);
       const rawPercent = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
       const prevMax = params.maxPercentByJob?.get(job.id) ?? 0;
       percent = Math.max(prevMax, rawPercent);
