@@ -109,12 +109,36 @@ def test_closed_formats_fail_closed(tmp_path: Path):
         planted.unlink()
 
 
-def test_static_archive_is_not_a_deb_container(tmp_path: Path):
+def ar_member(name: bytes, body: bytes) -> bytes:
+    header = name.ljust(16, b" ")[:16]
+    header += b"0           "[:12].ljust(12, b" ")
+    header += b"0     "[:6].ljust(6, b" ")
+    header += b"0     "[:6].ljust(6, b" ")
+    header += b"100644  "[:8].ljust(8, b" ")
+    header += str(len(body)).encode().ljust(10, b" ")
+    header += b"`\n"
+    assert len(header) == 60
+    padded = body + (b"\n" if len(body) % 2 else b"")
+    return header + padded
+
+
+def test_clean_static_archive_passes(tmp_path: Path):
     module = load_module()
     planted = tmp_path / "io-wmf.a"
-    planted.write_bytes(b"!<arch>\n" + b"/SYM64/         " + b"\x00" * 64)
+    planted.write_bytes(
+        b"!<arch>\n" + ar_member(b"io-wmf.o/", b"\x7fELF clean object\n")
+    )
     findings = module.find_nvidia_files(tmp_path)
-    assert not any("Extract it first" in item for item in findings), findings
+    assert findings == [], findings
+
+
+def test_static_archive_with_company_member_fails(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "libneutral.a"
+    body = b"\x7fELF fake NVIDIA Corporation string\n"
+    planted.write_bytes(b"!<arch>\n" + ar_member(b"libneutral.o/", body))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("NVIDIA" in item for item in findings), findings
 
 
 def test_a_zip_with_a_planted_member_fails(tmp_path: Path):

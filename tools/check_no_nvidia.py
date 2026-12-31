@@ -231,9 +231,11 @@ def closed_kind(data: bytes) -> str | None:
         # A .deb and a static library archive share the ar form.
         # The first member name separates them. A .deb starts
         # with the debian-binary member. A static archive starts
-        # with a symbol table or an object member.
+        # with a symbol table or an object member. The check
+        # opens static archives member by member. It never
+        # treats one as a plain file.
         first = data[8:24].decode("ascii", errors="ignore").strip().rstrip("/")
-        return "deb" if first == "debian-binary" else None
+        return "deb" if first == "debian-binary" else "ar"
     for kind, signature in CLOSED_SIGNATURES:
         if kind == "deb":
             continue
@@ -264,6 +266,57 @@ def is_zip_data(data: bytes) -> bool:
 MAX_ZIP_DEPTH = 4
 
 
+def ar_member_findings(label: str, data: bytes, depth: int) -> list[str]:
+    """The findings for the members of a static ar archive.
+
+    A malformed member table fails closed. Each member gets file
+    treatment, as with zip members.
+    """
+    fail = [f"{label}: cannot look inside this ar archive. Extract it first"]
+    if depth >= MAX_ZIP_DEPTH:
+        return fail
+    raw_members: list[tuple[str, bytes]] = []
+    offset = 8
+    while offset < len(data):
+        if offset + 60 > len(data) or data[offset + 58 : offset + 60] != b"`\n":
+            return fail
+        raw_name = data[offset : offset + 16].decode("ascii", errors="ignore")
+        try:
+            size = int(data[offset + 48 : offset + 58].decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError):
+            return fail
+        body_start = offset + 60
+        body = data[body_start : body_start + size]
+        if len(body) < size:
+            return fail
+        raw_members.append((raw_name.strip(), body))
+        offset = body_start + size + (size % 2)
+    long_names = b""
+    for name, body in raw_members:
+        if name == "//":
+            long_names = body
+            break
+    findings = []
+    for name, body in raw_members:
+        display = name.rstrip("/")
+        if name.startswith("/") and name[1:].isdigit():
+            start = int(name[1:])
+            end = long_names.find(b"/", start)
+            display = long_names[start:end].decode("ascii", errors="ignore")
+        elif name.startswith("#1/"):
+            try:
+                name_len = int(name[3:])
+            except ValueError:
+                return fail
+            display = body[:name_len].decode("ascii", errors="ignore")
+            body = body[name_len:]
+        member_label = f"{label}!{display}"
+        if name_hit(Path(display)):
+            findings.append(f"{member_label}: NVIDIA file name")
+        findings.extend(check_bytes(member_label, body, depth + 1))
+    return findings
+
+
 def check_bytes(label: str, data: bytes, depth: int) -> list[str]:
     """The content findings for one byte string under a label."""
     if is_zip_data(data):
@@ -271,6 +324,8 @@ def check_bytes(label: str, data: bytes, depth: int) -> list[str]:
             return [f"{label}: zip archive nested too deep. Extract it first"]
         return zip_member_findings(label, data, depth)
     kind = closed_kind(data)
+    if kind == "ar":
+        return ar_member_findings(label, data, depth)
     if kind is not None:
         return [f"{label}: cannot look inside this {kind} archive or installer. Extract it first"]
     if company_hit_data(data):

@@ -34,7 +34,11 @@ def load_checker():
     return module
 
 
-def make_elf(needed: list[str], glibc: list[tuple[int, int]]) -> bytes:
+def make_elf(
+    needed: list[str],
+    glibc: list[tuple[int, int]],
+    exports: list[str] | None = None,
+) -> bytes:
     """One minimal ELF64 file with needed libraries and version needs."""
     strings: dict[str, int] = {}
 
@@ -48,6 +52,9 @@ def make_elf(needed: list[str], glibc: list[tuple[int, int]]) -> bytes:
     intern("libc.so.6")
     version_names = [f"GLIBC_{major}.{minor}" for major, minor in glibc]
     for name in version_names:
+        intern(name)
+    export_names = list(exports or [])
+    for name in export_names:
         intern(name)
     dynstr = b"\x00" + b"".join(
         name.encode() + b"\x00" for name in strings
@@ -64,12 +71,18 @@ def make_elf(needed: list[str], glibc: list[tuple[int, int]]) -> bytes:
         following = 16 if index + 1 < len(version_names) else 0
         verneed += struct.pack("<IHHII", 0, 0, 1, strings[name], following)
 
-    shstrtab = b"\x00.dynstr\x00.dynamic\x00.gnu.version_r\x00.shstrtab\x00"
+    dynsym = bytes(24) + b"".join(
+        struct.pack("<IBBHQQ", strings[name], 0x12, 0, 0, 0, 0)
+        for name in export_names
+    )
+
+    shstrtab = b"\x00.dynstr\x00.dynamic\x00.gnu.version_r\x00.dynsym\x00.shstrtab\x00"
     header_size = 64
     dynstr_off = header_size
     dynamic_off = dynstr_off + len(dynstr)
     verneed_off = dynamic_off + len(dynamic)
-    shstrtab_off = verneed_off + len(verneed)
+    dynsym_off = verneed_off + len(verneed)
+    shstrtab_off = dynsym_off + len(dynsym)
     shoff = shstrtab_off + len(shstrtab)
     if shoff % 8:
         shstrtab_off += 8 - (shoff % 8)
@@ -83,22 +96,31 @@ def make_elf(needed: list[str], glibc: list[tuple[int, int]]) -> bytes:
     name_dynstr = shstrtab.index(b".dynstr")
     name_dynamic = shstrtab.index(b".dynamic")
     name_verneed = shstrtab.index(b".gnu.version_r")
+    name_dynsym = shstrtab.index(b".dynsym")
     name_shstrtab = shstrtab.index(b".shstrtab")
-    sections = b"".join(
-        [
-            bytes(64),
-            section(name_dynstr, 3, dynstr_off, len(dynstr), 0, 0),
-            section(name_dynamic, 6, dynamic_off, len(dynamic), 1, 16),
-            section(name_verneed, 0x6FFFFFFE, verneed_off, len(verneed), 1, 16),
-            section(name_shstrtab, 3, shstrtab_off, len(shstrtab), 0, 0),
-        ]
+    section_list = [
+        bytes(64),
+        section(name_dynstr, 3, dynstr_off, len(dynstr), 0, 0),
+        section(name_dynamic, 6, dynamic_off, len(dynamic), 1, 16),
+        section(name_verneed, 0x6FFFFFFE, verneed_off, len(verneed), 1, 16),
+    ]
+    if export_names:
+        section_list.append(
+            section(name_dynsym, 11, dynsym_off, len(dynsym), 1, 24)
+        )
+    section_list.append(
+        section(name_shstrtab, 3, shstrtab_off, len(shstrtab), 0, 0)
     )
+    sections = b"".join(section_list)
+    shnum = len(section_list)
+    shstrndx = shnum - 1
 
     ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
     header = ident + struct.pack(
-        "<HHIQQQIHHHHHH", 2, 0x3E, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 4
+        "<HHIQQQIHHHHHH",
+        2, 0x3E, 1, 0, 0, shoff, 0, 64, 0, 0, 64, shnum, shstrndx,
     )
-    body = header + dynstr + dynamic + verneed
+    body = header + dynstr + dynamic + verneed + dynsym
     body += bytes(shstrtab_off - len(body))
     body += shstrtab
     assert len(body) == shoff
@@ -151,6 +173,19 @@ def make_payload(root: Path, checker, *, glibc=((2, 28),)):
     binary_path = payload / "usr" / "bin" / "melomae"
     binary_path.parent.mkdir(parents=True, exist_ok=True)
     binary_path.write_bytes(binary)
+    icon_bodies = {
+        "usr/share/icons/hicolor/32x32/apps/melomae.png": b"icon 32\n",
+        "usr/share/icons/hicolor/128x128/apps/melomae.png": b"icon 128\n",
+        "usr/share/icons/hicolor/256x256@2/apps/melomae.png": b"icon 256\n",
+        "Melomae.png": b"icon 256\n",
+    }
+    for relative, body in icon_bodies.items():
+        target = payload / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        source_body = source / checker.ICON_FILES[relative]
+        source_body.parent.mkdir(parents=True, exist_ok=True)
+        source_body.write_bytes(body)
     control = root / "control"
     control.write_text(CONTROL, encoding="utf-8")
     checker.MODEL_SHA256 = hashlib.sha256(bodies["apollo.onnx"]).hexdigest()
@@ -341,6 +376,71 @@ def test_static_loader_archive_is_not_a_build_tool(tmp_path: Path):
     loader.write_bytes(b"fake archive\n")
     findings = checker.payload_findings(payload, source_root=source, control=control)
     assert not any("build tool" in item for item in findings)
+
+
+def test_renamed_company_library_fails_outside_the_allowlist(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "x86_64-linux-gnu" / "libneutral.so"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_bytes(
+        make_elf(["libc.so.6"], [(2, 28)]) + b"NVIDIA Corporation\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libneutral.so" in item and "NVIDIA company name" in item
+        for item in findings
+    )
+
+
+def test_allowlisted_system_library_with_version_block_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(
+        make_elf(["libc.so.6"], [(2, 28)]) + b"NVIDIA Corporation 510.47.03\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libwebkit2gtk-4.1.so.0" in item and "version" in item for item in findings)
+
+
+def test_allowlisted_system_library_with_nvidia_export_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(
+        make_elf(
+            ["libc.so.6"],
+            [(2, 28)],
+            exports=["nvidia_driver_entry"],
+        )
+        + b"NVIDIA Corporation\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libwebkit2gtk-4.1.so.0" in item and "export" in item for item in findings)
+
+
+def test_duplicate_depends_name_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    control.write_text(
+        CONTROL.replace("libgtk-3-0,", "libgtk-3-0, libgtk-3-0,"),
+        encoding="utf-8",
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("duplicate" in item for item in findings)
+
+
+def test_wrong_icon_hash_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    icon = (
+        payload
+        / "usr/share/icons/hicolor/128x128/apps/melomae.png"
+    )
+    icon.write_bytes(b"stale icon\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("128x128/apps/melomae.png" in item and "icon" in item for item in findings)
 
 
 def test_bundled_system_library_company_string_passes(tmp_path: Path):

@@ -18,8 +18,12 @@ missing from that folder. It fails when the hash of a resource file
 differs from the source file in the source tree, or when the model
 hash differs from the pin in `tools/check_installer.py`. It fails
 when a file in the payload is an NVIDIA file, by the rules of
-`tools/check_no_nvidia.py`. It fails when a build tool stands in the
-payload. It fails when a file names a path of the build machine. It
+`tools/check_no_nvidia.py`. The company rule holds for every file.
+One bundled system library path may hold the bare company name. It
+must never hold a version block, a UTF-16 company value, or an
+NVIDIA export. It fails when an icon file differs from its source
+file. It fails when a build tool stands in the payload. It fails
+when a file names a path of the build machine. It
 fails when an ELF file needs a glibc symbol version newer than 2.35.
 The version names come from the version needs section of the ELF
 file. It fails when the .deb dependency list does not name a package
@@ -133,6 +137,37 @@ FORBIDDEN_PATHS = (
     "C:\\Users\\",
 )
 
+# Bundled system files that may hold the bare company name. The
+# list holds payload relative paths only. It holds no hash. An
+# Ubuntu update changes the file bytes. A listed file may hold
+# the bare ASCII company name. It must never hold a version
+# block, a UTF-16 company value, or an NVIDIA export. Every
+# other file fails on any company hit.
+COMPANY_ALLOWLIST_PATHS = frozenset(
+    {
+        "usr/lib/libwebkit2gtk-4.1.so.0",
+    }
+)
+
+# The icon file of each payload path, with its source file in the
+# source tree. The .deb installs the first three. The AppImage
+# carries the root icon. A payload icon must match its source.
+ICON_FILES = {
+    "usr/share/icons/hicolor/32x32/apps/melomae.png": "src-tauri/icons/32x32.png",
+    "usr/share/icons/hicolor/128x128/apps/melomae.png": (
+        "src-tauri/icons/128x128.png"
+    ),
+    "usr/share/icons/hicolor/256x256@2/apps/melomae.png": (
+        "src-tauri/icons/128x128@2x.png"
+    ),
+    "Melomae.png": "src-tauri/icons/128x128@2x.png",
+}
+DEB_ICON_PATHS = (
+    "usr/share/icons/hicolor/32x32/apps/melomae.png",
+    "usr/share/icons/hicolor/128x128/apps/melomae.png",
+    "usr/share/icons/hicolor/256x256@2/apps/melomae.png",
+)
+
 # The AppImage bundler rewrites one resource library. It adds a
 # RUNPATH of $ORIGIN to libonnxruntime_providers_shared.so with
 # patchelf. The file grows and its hash changes. The needed
@@ -198,9 +233,7 @@ DEB_DEPENDS = (
     "libglib2.0-0 | libglib2.0-0t64",
     "libcairo2 | libcairo2t64",
     "libgdk-pixbuf-2.0-0 | libgdk-pixbuf-2.0-0t64",
-    "libgtk-3-0",
     "libsoup-3.0-0 | libsoup-3.0-0t64",
-    "libwebkit2gtk-4.1-0",
     "libjavascriptcoregtk-4.1-0",
     "libgstreamer1.0-0",
     "libasound2 | libasound2t64",
@@ -291,6 +324,51 @@ def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
     return needed, glibc
 
 
+def elf_exports(data: bytes) -> list[str]:
+    """The exported symbol names of one ELF64 file.
+
+    The names come from the dynamic symbol table. The function
+    raises a ValueError for a file that is not a little endian
+    ELF64 file.
+    """
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise ValueError("not an ELF file")
+    if data[4] != 2 or data[5] != 1:
+        raise ValueError("not a little endian ELF64 file")
+    shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    if shoff == 0 or shnum == 0 or shentsize < 64:
+        return []
+    sections = []
+    for index in range(shnum):
+        start = shoff + index * shentsize
+        fields = struct.unpack_from("<IIQQQQIIQQ", data, start)
+        sections.append(
+            {
+                "type": fields[1],
+                "offset": fields[4],
+                "size": fields[5],
+                "link": fields[6],
+                "entsize": fields[9],
+            }
+        )
+    names: list[str] = []
+    for section in sections:
+        if section["type"] != 11:
+            continue
+        linked = sections[section["link"]]
+        strings = data[linked["offset"] : linked["offset"] + linked["size"]]
+        size = section["entsize"] or 24
+        for pos in range(
+            section["offset"], section["offset"] + section["size"], size
+        ):
+            name_off = struct.unpack_from("<I", data, pos)[0]
+            if name_off:
+                names.append(_string_at(strings, name_off))
+    return names
+
+
 def deb_depends(control_text: str) -> list[str]:
     """The package names of the Depends field of a control file.
 
@@ -334,6 +412,44 @@ def is_build_tool(path: Path) -> bool:
     if any(lower.startswith(prefix) for prefix in BUILD_TOOL_PREFIXES):
         return True
     return any(lower.endswith(suffix) for suffix in BUILD_TOOL_SUFFIXES)
+
+
+VERSION_BLOCK_PATTERN = re.compile(rb"NVIDIA[^0-9]{0,24}\d+\.\d+", re.IGNORECASE)
+
+
+def _allowlist_findings(relative: str, data: bytes) -> list[str]:
+    """The findings for one allowlisted system file.
+
+    The bare ASCII company name passes. A UTF-16 company value
+    is a version block and fails. A version number near the
+    company name fails. An exported symbol with an NVIDIA
+    library fragment in its name fails.
+    """
+    findings: list[str] = []
+    if _no_nvidia.COMPANY_UTF16 in data:
+        findings.append(
+            f"{relative}: NVIDIA company name in a version block"
+        )
+    if VERSION_BLOCK_PATTERN.search(data):
+        findings.append(
+            f"{relative}: NVIDIA version block in an allowlisted system file"
+        )
+    if data[:4] == b"\x7fELF":
+        try:
+            exports = elf_exports(data)
+        except (ValueError, struct.error):
+            exports = []
+        for name in exports:
+            lower = name.lower()
+            if any(fragment in lower for fragment in _no_nvidia.NAME_FRAGMENTS) or (
+                _no_nvidia.NAME_PATTERN.search(lower)
+            ):
+                findings.append(
+                    f"{relative}: NVIDIA export {name} in an"
+                    " allowlisted system file"
+                )
+                break
+    return findings
 
 
 def payload_findings(
@@ -390,17 +506,14 @@ def payload_findings(
         relative = path.relative_to(payload).as_posix()
         if is_build_tool(path):
             findings.append(f"{relative}: build tool in the payload")
-        # The company name rule holds for the files of this app:
-        # its binary and its resource files. A bundled system
-        # library of the AppImage is not a file of this app. A
-        # giant system library can hold the company name as an
-        # ordinary string (a vendor list, for instance). The name
-        # rule holds for every file in all cases.
-        own_file = path.name == "melomae" or (
-            resource_dir is not None and resource_dir in path.parents
-        )
+        # The company name rule holds for every file. One
+        # bundled system library may hold the bare name. The
+        # path list above names it. A listed file still fails on
+        # a version block or an NVIDIA export. The checks after
+        # the read hold those two rules.
+        allowlisted = relative in COMPANY_ALLOWLIST_PATHS
         for finding in _no_nvidia.payload_file_findings(path, relative):
-            if not own_file and finding.endswith("NVIDIA company name"):
+            if allowlisted and finding.endswith("NVIDIA company name"):
                 continue
             findings.append(finding)
         try:
@@ -408,6 +521,8 @@ def payload_findings(
         except OSError:
             findings.append(f"{relative}: cannot read this file")
             continue
+        if allowlisted:
+            findings.extend(_allowlist_findings(relative, data))
         for marker in forbidden:
             if marker in data:
                 findings.append(
@@ -430,8 +545,41 @@ def payload_findings(
                     f" {MAX_GLIBC[0]}.{MAX_GLIBC[1]}"
                 )
 
+    if check_source_hashes and source_root is not None:
+        findings.extend(_icon_findings(payload, source_root))
+
     if control is not None:
         findings.extend(_deb_findings(payload, control, needed_by_file))
+    return findings
+
+
+def _icon_findings(payload: Path, source_root: Path) -> list[str]:
+    """The findings for the icon files of one payload.
+
+    A payload with any .deb icon must carry all three .deb
+    icons. Each icon that stands in the payload must match the
+    hash of its source file. The AppImage root icon follows
+    the same rule.
+    """
+    findings: list[str] = []
+    present = {
+        relative: payload / relative
+        for relative in ICON_FILES
+        if (payload / relative).is_file()
+    }
+    if any(relative in present for relative in DEB_ICON_PATHS):
+        for relative in DEB_ICON_PATHS:
+            if relative not in present:
+                findings.append(f"{relative}: icon missing from the payload")
+    for relative, target in sorted(present.items()):
+        source_file = source_root / ICON_FILES[relative]
+        if not source_file.is_file():
+            findings.append(f"{source_file}: icon source file does not exist")
+        elif sha256_of(target) != sha256_of(source_file):
+            findings.append(
+                f"{relative}: icon hash differs from the source file"
+                f" {source_file}"
+            )
     return findings
 
 
@@ -442,6 +590,13 @@ def _deb_findings(payload, control, needed_by_file) -> list[str]:
     depends = deb_depends(control.read_text(encoding="utf-8"))
     named = set(depends)
     findings: list[str] = []
+    seen: set[str] = set()
+    reported: set[str] = set()
+    for name in depends:
+        if name in seen and name not in reported:
+            findings.append(f"{name}: duplicate name in Depends")
+            reported.add(name)
+        seen.add(name)
     if not any(name in named for name in ALSA_PACKAGES):
         findings.append(
             "Depends: no ALSA package ("
