@@ -303,10 +303,10 @@ impl BridgeService {
     }
 
     fn production_opener(&self) -> Arc<dyn BackendOpener + Send + Sync> {
-        Arc::new(OnnxOpener {
-            runtime: self.batch_runtime_path(),
-            model: self.resolve_model_path(),
-        })
+        Arc::new(OnnxOpener::new(
+            self.batch_runtime_path(),
+            self.resolve_model_path(),
+        ))
     }
 
     fn clear_batch_slot(&self, attempt_id: i64) {

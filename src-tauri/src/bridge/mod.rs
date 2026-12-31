@@ -746,10 +746,7 @@ impl BridgeService {
 
     fn gpu_available(&self) -> bool {
         let runtime = self.batch_runtime_path();
-        self.gpu_available_with(&OnnxOpener {
-            runtime,
-            model: self.resolve_model_path(),
-        })
+        self.gpu_available_with(&OnnxOpener::new(runtime, self.resolve_model_path()))
     }
 
     /// The GPU probe answer for one opener, cached under the model and

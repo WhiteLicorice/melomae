@@ -435,6 +435,7 @@ impl From<rusqlite::Error> for StoreError {
 /// A handle to the SQLite database.
 pub struct Store {
     connection: Connection,
+    path: std::path::PathBuf,
 }
 
 impl Store {
@@ -445,7 +446,8 @@ impl Store {
     /// not disturb that work. Call [`Store::recover_interrupted_jobs`] once at
     /// startup to requeue jobs that an earlier run left in flight.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let mut connection = Connection::open(path)?;
+        let owned = path.as_ref().to_path_buf();
+        let mut connection = Connection::open(&owned)?;
         let found = read_user_version(&connection)?;
         if found > SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchema {
@@ -454,7 +456,16 @@ impl Store {
             });
         }
         migrate(&mut connection, found)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            path: owned,
+        })
+    }
+
+    /// The database file path this handle opened. The pipeline keeps each job resume
+    /// file in a `resume` folder beside the database (ticket 71).
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Moves every interrupted job back to `queued` and returns how many moved.

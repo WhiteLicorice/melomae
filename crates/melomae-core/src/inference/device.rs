@@ -8,7 +8,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings};
+use super::{
+    InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings, ResumeParts,
+};
 
 /// The execution device of a restore (SRS §6.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +65,14 @@ pub trait BackendOpener {
     fn gpu_vram_bytes(&self) -> Option<u64> {
         None
     }
+    /// The model side parts of a resume key (ticket 71): the model hash, the ONNX
+    /// Runtime version, and the execution provider options word. The default holds
+    /// empty strings, so a fake opener stores chunks under empty model parts. The
+    /// production opener fills every field. A wrapper opener must pass the value on,
+    /// as it does for [`gpu_vram_bytes`](BackendOpener::gpu_vram_bytes).
+    fn resume_parts(&self) -> ResumeParts {
+        ResumeParts::default()
+    }
 }
 
 /// Why a GPU restore fell back to the CPU (SRS §6.3).
@@ -115,6 +125,34 @@ pub fn restore_on_device(
     on_fallback: &mut dyn FnMut(&Fallback),
     cancel: &AtomicBool,
 ) -> Result<DeviceReport, InferenceError> {
+    restore_on_device_with_resume(
+        opener,
+        requested,
+        channels,
+        settings_for,
+        progress,
+        on_fallback,
+        cancel,
+        None,
+    )
+}
+
+/// Run a restore on the requested device, with an optional chunk store (ticket 71).
+///
+/// The body follows [`restore_on_device`]. The attempt device stamps itself into the
+/// resume context, so a GPU attempt and its CPU fallback never share stored chunks.
+/// A fallback therefore starts the file again, as ticket 71 scope 5 requires.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_on_device_with_resume(
+    opener: &dyn BackendOpener,
+    requested: Device,
+    channels: &[Vec<f32>],
+    settings_for: &dyn Fn(Device) -> Result<RestoreSettings, InferenceError>,
+    progress: &mut dyn FnMut(RestoreProgress),
+    on_fallback: &mut dyn FnMut(&Fallback),
+    cancel: &AtomicBool,
+    resume: Option<&super::ResumeRequest>,
+) -> Result<DeviceReport, InferenceError> {
     let attempt_gpu = match requested {
         Device::Cpu => false,
         Device::Gpu => true,
@@ -128,6 +166,7 @@ pub fn restore_on_device(
             settings_for,
             progress,
             cancel,
+            resume,
         ) {
             Ok(outcome) => {
                 return Ok(DeviceReport {
@@ -153,6 +192,7 @@ pub fn restore_on_device(
                     settings_for,
                     progress,
                     cancel,
+                    resume,
                 ) {
                     Ok(outcome) => outcome,
                     Err(_error) if cancel.load(Ordering::Relaxed) => RestoreOutcome::Cancelled,
@@ -179,6 +219,7 @@ pub fn restore_on_device(
         settings_for,
         progress,
         cancel,
+        resume,
     ) {
         Ok(outcome) => outcome,
         Err(_error) if cancel.load(Ordering::Relaxed) => RestoreOutcome::Cancelled,
@@ -199,10 +240,12 @@ fn run_on_device(
     settings_for: &dyn Fn(Device) -> Result<RestoreSettings, InferenceError>,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
+    resume: Option<&super::ResumeRequest>,
 ) -> Result<RestoreOutcome, InferenceError> {
     let backend = opener.open(device)?;
     let settings = settings_for(device)?;
-    backend.restore(channels, &settings, progress, cancel)
+    let context = resume.map(|request| super::ResumeContext::from_request(request, device));
+    backend.restore_with_resume(channels, &settings, progress, cancel, context.as_ref())
 }
 
 #[cfg(test)]

@@ -476,10 +476,10 @@ impl super::BridgeService {
             }
             let opener: Arc<dyn BackendOpener + Send + Sync> = match opener {
                 Some(opener) => opener,
-                None => Arc::new(OnnxOpener {
-                    runtime: self.batch_runtime_path(),
-                    model: self.resolve_model_path(),
-                }),
+                None => Arc::new(OnnxOpener::new(
+                    self.batch_runtime_path(),
+                    self.resolve_model_path(),
+                )),
             };
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
@@ -1312,7 +1312,7 @@ mod tests {
             .expect("service opens"),
         );
         seed_gpu(&service, true);
-        let opener = Arc::new(OnnxOpener { runtime, model });
+        let opener = Arc::new(OnnxOpener::new(runtime, model));
         let (_, sink) = stage_sink();
         let started = Instant::now();
         let view = service

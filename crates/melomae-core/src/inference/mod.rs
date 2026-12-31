@@ -17,6 +17,7 @@ pub mod chunk_budget;
 mod device;
 mod onnx;
 pub mod opener;
+pub mod resume;
 
 #[cfg(test)]
 mod chunk_tests;
@@ -25,14 +26,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-pub use device::{restore_on_device, BackendOpener, Device, DeviceReport, Fallback};
+pub use device::{
+    restore_on_device, restore_on_device_with_resume, BackendOpener, Device, DeviceReport, Fallback,
+};
 pub use onnx::{
-    cuda_device_info, nvidia_gpu_present, runtime_version, CudaDeviceInfo, OnnxModel, OnnxOptions,
+    cuda_device_info, cuda_device_name, cuda_driver_version, cudnn_version, nvidia_gpu_present,
+    runtime_version, CudaDeviceInfo, OnnxModel, OnnxOptions,
 };
 pub use opener::{
     chunk_choice, chunk_override_error, chunk_settings, vram_bytes, ChunkChoice, OnnxOpener,
     CHUNK_PAD_SECONDS, OVERLAP_SECONDS,
 };
+pub use resume::{ResumeContext, ResumeParts, ResumeRequest};
 
 /// The production restore backend: the chunked engine over the ONNX model.
 ///
@@ -268,6 +273,21 @@ pub trait RestoreBackend {
         progress: &mut dyn FnMut(RestoreProgress),
         cancel: &AtomicBool,
     ) -> Result<RestoreOutcome, InferenceError>;
+
+    /// Restore one file with an optional chunk store (ticket 71). The default keeps
+    /// no chunks and ignores the context, so a backend without store support runs as
+    /// [`restore`](RestoreBackend::restore) does.
+    fn restore_with_resume(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+        resume: Option<&ResumeContext>,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        let _ = resume;
+        self.restore(channels, settings, progress, cancel)
+    }
 }
 
 /// Convert chunk durations in seconds to sample counts at the sample rate.
@@ -401,6 +421,39 @@ pub struct ChunkedInference<M: Model> {
     model: Mutex<M>,
 }
 
+/// The lazy store slot of one restore. The outer `None` means no chunked channel has
+/// asked yet, so a whole-file restore never creates a resume file.
+type StoreSlot = Option<Option<resume::ChunkStore>>;
+
+/// What a chunked restore needs to open its store once: the slot and the pending ask.
+struct StoreState<'a> {
+    slot: &'a mut StoreSlot,
+    pending: &'a Option<(ResumeContext, ChunkSizes, u64)>,
+}
+
+impl StoreState<'_> {
+    /// Open the store on first use. A failed open stays in the slot as `None`, so
+    /// later chunks do not retry the folder and file work for every chunk.
+    fn store(&mut self) -> Option<&mut resume::ChunkStore> {
+        if self.slot.is_none() {
+            *self.slot = Some(
+                self.pending
+                    .as_ref()
+                    .and_then(|(context, sizes, expected)| {
+                        resume::ChunkStore::open(context, *sizes, *expected)
+                    }),
+            );
+        }
+        self.slot.as_mut().and_then(|held| held.as_mut())
+    }
+}
+
+/// The payload bytes a full store of `channels` needs, with room for record headers.
+fn expected_store_bytes(channels: &[Vec<f32>]) -> u64 {
+    let samples: u64 = channels.iter().map(|channel| channel.len() as u64).sum();
+    samples * 4 + samples / 8 + 4096
+}
+
 impl<M: Model> ChunkedInference<M> {
     /// Wrap a model into a restore backend.
     pub fn new(model: M) -> Self {
@@ -408,21 +461,21 @@ impl<M: Model> ChunkedInference<M> {
             model: Mutex::new(model),
         }
     }
-}
 
-impl<M: Model> RestoreBackend for ChunkedInference<M> {
-    /// Restore all channels in the input order.
+    /// Restore all channels in the input order, with an optional chunk store.
     ///
-    /// Settings resolve first, and a poisoned model lock fails next as a
-    /// typed model error. Both outcomes win over a cancel flag that the
-    /// caller already set. The flag is read again after the last channel,
-    /// so a cancel also covers a call with no channels.
-    fn restore(
+    /// Settings resolve first, and a poisoned model lock fails next as a typed model
+    /// error. Both outcomes win over a cancel flag that the caller already set. The
+    /// flag is read again after the last channel, so a cancel also covers a call with
+    /// no channels. The store opens lazily at the first chunked channel. A whole-file
+    /// run never touches it.
+    fn restore_inner(
         &self,
         channels: &[Vec<f32>],
         settings: &RestoreSettings,
         progress: &mut dyn FnMut(RestoreProgress),
         cancel: &AtomicBool,
+        resume: Option<&ResumeContext>,
     ) -> Result<RestoreOutcome, InferenceError> {
         let sizes = settings.chunk_sizes()?;
         let mut model = match self.model.lock() {
@@ -433,9 +486,38 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
                 ));
             }
         };
+        let pending = resume.and_then(|context| {
+            sizes.map(|chunk_sizes| {
+                // The engine stamps the true dimensions and its own app version, so
+                // a caller slip cannot store chunks under a wrong key (R50 F2). The
+                // caller values still drive the settings peek, where the pipeline
+                // and the CLI pass the same truths.
+                let mut stamped = context.clone();
+                stamped.channels = channels.len() as u32;
+                stamped.frames = channels
+                    .iter()
+                    .map(|channel| channel.len() as u64)
+                    .collect();
+                stamped.app_version = crate::VERSION.to_string();
+                (stamped, chunk_sizes, expected_store_bytes(channels))
+            })
+        });
+        let mut slot: StoreSlot = None;
+        let mut state = StoreState {
+            slot: &mut slot,
+            pending: &pending,
+        };
         let mut restored: Vec<Vec<f32>> = Vec::with_capacity(channels.len());
         for (channel, input) in channels.iter().enumerate() {
-            match restore_channel(&mut *model, input, channel, sizes, progress, cancel)? {
+            match restore_channel(
+                &mut *model,
+                input,
+                channel,
+                sizes,
+                progress,
+                cancel,
+                &mut state,
+            )? {
                 Some(done) => restored.push(done),
                 None => return Ok(RestoreOutcome::Cancelled),
             }
@@ -444,6 +526,29 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
             return Ok(RestoreOutcome::Cancelled);
         }
         Ok(RestoreOutcome::Complete(restored))
+    }
+}
+
+impl<M: Model> RestoreBackend for ChunkedInference<M> {
+    fn restore(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        self.restore_inner(channels, settings, progress, cancel, None)
+    }
+
+    fn restore_with_resume(
+        &self,
+        channels: &[Vec<f32>],
+        settings: &RestoreSettings,
+        progress: &mut dyn FnMut(RestoreProgress),
+        cancel: &AtomicBool,
+        resume: Option<&ResumeContext>,
+    ) -> Result<RestoreOutcome, InferenceError> {
+        self.restore_inner(channels, settings, progress, cancel, resume)
     }
 }
 
@@ -509,13 +614,40 @@ fn restore_channel<M: Model>(
     sizes: Option<ChunkSizes>,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
+    state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     match sizes {
         Some(sizes) if input.len() > sizes.chunk => {
-            restore_chunked(model, input, channel, sizes, progress, cancel)
+            restore_chunked(model, input, channel, sizes, progress, cancel, state)
         }
         _ => restore_whole_file(model, input, channel, progress, cancel),
     }
+}
+
+/// Add one kept chunk into the overlap-add accumulators.
+///
+/// The samples start at `crop` in the buffer, because a live chunk keeps only the
+/// center of its segment output. A stored chunk holds the kept part alone, so its
+/// crop is zero. A non-finite kept sample fails the restore in both cases.
+fn blend_kept(
+    output: &mut [f32],
+    weight_sum: &mut [f32],
+    keep_start: usize,
+    weights: &[f32],
+    samples: &[f32],
+    crop: usize,
+    channel: usize,
+) -> Result<(), InferenceError> {
+    for (offset, &weight) in weights.iter().enumerate() {
+        let index = keep_start + offset;
+        let sample = samples[crop + offset];
+        if !sample.is_finite() {
+            return Err(InferenceError::NonFinite { channel, index });
+        }
+        output[index] += weight * sample;
+        weight_sum[index] += weight;
+    }
+    Ok(())
 }
 
 /// Restore one channel with one model call on the full channel.
@@ -571,14 +703,50 @@ fn restore_chunked<M: Model>(
     sizes: ChunkSizes,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
+    state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     let windows = windows_for(input.len(), sizes);
     let count = windows.len();
     let mut output = vec![0.0f32; input.len()];
     let mut weight_sum = vec![0.0f32; input.len()];
+    let mut store = state.store();
+    let mut replayed = 0usize;
+    let mut replay_reported = false;
     for (index, window) in windows.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
+        }
+        let kept = window.keep_end - window.keep_start;
+        let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
+        let crop = window.keep_start - window.segment_start;
+        // A stored chunk skips the model call. When the stored prefix of this
+        // channel ends, one progress report carries the stored position, so a bar
+        // derived from the indices jumps there at once and never shows an empty
+        // bar after a restart (R50 check 7). The live report for the same chunk
+        // follows it.
+        if let Some(stored) = store
+            .as_deref_mut()
+            .and_then(|held| held.stored(channel, index, kept))
+        {
+            blend_kept(
+                &mut output,
+                &mut weight_sum,
+                window.keep_start,
+                &weights,
+                &stored,
+                0,
+                channel,
+            )?;
+            replayed += 1;
+            continue;
+        }
+        if replayed > 0 && !replay_reported {
+            progress(RestoreProgress {
+                chunk: index,
+                chunks: count,
+                channel,
+            });
+            replay_reported = true;
         }
         progress(RestoreProgress {
             chunk: index,
@@ -596,18 +764,28 @@ fn restore_chunked<M: Model>(
                 got: rendered.len(),
             });
         }
-        let kept = window.keep_end - window.keep_start;
-        let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
-        let crop = window.keep_start - window.segment_start;
-        for (offset, &weight) in weights.iter().enumerate() {
-            let index = window.keep_start + offset;
-            let sample = rendered[crop + offset];
-            if !sample.is_finite() {
-                return Err(InferenceError::NonFinite { channel, index });
-            }
-            output[index] += weight * sample;
-            weight_sum[index] += weight;
+        blend_kept(
+            &mut output,
+            &mut weight_sum,
+            window.keep_start,
+            &weights,
+            &rendered,
+            crop,
+            channel,
+        )?;
+        if let Some(held) = store.as_deref_mut() {
+            held.append(channel, index, &rendered[crop..crop + kept]);
         }
+    }
+    if replayed == count && count > 0 {
+        // Every chunk of this channel came from the store. Report the stored
+        // position once more at the last chunk, so the bar reaches the end of the
+        // channel even though no model call ran (R50 check 7).
+        progress(RestoreProgress {
+            chunk: count - 1,
+            chunks: count,
+            channel,
+        });
     }
     for (sample, sum) in output.iter_mut().zip(weight_sum.iter()) {
         if *sum <= 0.0 {
