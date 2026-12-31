@@ -7,6 +7,7 @@ import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { restoreFocus } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -87,9 +88,12 @@ export function QueueScreen() {
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const emptyActionRef = useRef<HTMLButtonElement | null>(null);
+  const chipGroupRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusJobRef = useRef<number | "empty" | null>(null);
   const pendingFallbackJobRef = useRef<number | null>(null);
   const pendingRowFocusIdRef = useRef<number | null>(null);
+  const pendingChipResetFocusRef = useRef(false);
+  const prevListIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     void refreshJobs().catch(() => {});
@@ -244,11 +248,22 @@ export function QueueScreen() {
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
+  // Move focus to the Queue heading when the reset unmounts a focused chip (F19).
   useEffect(() => {
     if (filter !== null && counts[filter] === 0) {
+      if (chipGroupRef.current?.contains(document.activeElement)) {
+        pendingChipResetFocusRef.current = true;
+      }
       setFilter(null);
     }
   }, [filter, counts]);
+
+  useEffect(() => {
+    if (filter === null && pendingChipResetFocusRef.current) {
+      pendingChipResetFocusRef.current = false;
+      restoreFocus(null, "#heading-queue");
+    }
+  }, [filter]);
 
   // Polite live region: announce stage changes once, never chunk counts.
   useEffect(() => {
@@ -316,6 +331,24 @@ export function QueueScreen() {
     () => (filter === "active" ? [] : visibleItems.filter((item) => item.bucket !== "active")),
     [visibleItems, filter],
   );
+
+  // Move focus to the active card when a focused list row promotes to active (F18).
+  useEffect(() => {
+    const prevListIds = prevListIdsRef.current;
+    prevListIdsRef.current = new Set(listItems.map((item) => item.id));
+    if (
+      focusedJobId === null ||
+      document.activeElement !== document.body ||
+      !prevListIds.has(focusedJobId) ||
+      !activeItems.some((item) => item.id === focusedJobId)
+    ) {
+      return;
+    }
+    const card = document.querySelector<HTMLElement>(
+      `article.queue-active-card[data-job-id='${focusedJobId}']`,
+    );
+    restoreFocus(card, "#heading-queue");
+  }, [focusedJobId, listItems, activeItems]);
 
   const activeRovingId = useMemo(() => {
     if (listItems.length === 0) {
@@ -597,7 +630,7 @@ export function QueueScreen() {
             Queue
           </h1>
           {visibleChips.length > 0 ? (
-            <div className="queue-chip-group" role="group" aria-label="Job filters">
+            <div ref={chipGroupRef} className="queue-chip-group" role="group" aria-label="Job filters">
               {visibleChips.map((chip) => {
                 const selected = filter === chip.bucket;
                 const count = counts[chip.countKey];

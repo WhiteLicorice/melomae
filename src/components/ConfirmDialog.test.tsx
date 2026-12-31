@@ -83,4 +83,105 @@ describe("ConfirmDialog", () => {
     fireEvent.keyDown(dialog, { key: "Tab" });
     expect(document.activeElement).toBe(cancelBtn);
   });
+
+  it("falls back to the screen heading when the opener is disabled on close (F21)", () => {
+    const { rerender } = render(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <button type="button">Cancel all</button>
+        <ConfirmDialog
+          open={false}
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    const opener = screen.getByRole("button", { name: "Cancel all" });
+    opener.focus();
+    rerender(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <button type="button">Cancel all</button>
+        <ConfirmDialog
+          open
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    rerender(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <button type="button" disabled>Cancel all</button>
+        <ConfirmDialog
+          open={false}
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(document.activeElement).toBe(document.getElementById("heading-queue"));
+  });
+
+  it("falls back to the screen heading when the opener is gone on close (F21)", () => {
+    const { rerender } = render(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <button type="button">Open dialog</button>
+        <ConfirmDialog
+          open={false}
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    const opener = screen.getByRole("button", { name: "Open dialog" });
+    opener.focus();
+    rerender(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <button type="button">Open dialog</button>
+        <ConfirmDialog
+          open
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    rerender(
+      <div>
+        <h1 id="heading-queue" tabIndex={-1}>Queue</h1>
+        <ConfirmDialog
+          open={false}
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(document.activeElement).toBe(document.getElementById("heading-queue"));
+  });
 });

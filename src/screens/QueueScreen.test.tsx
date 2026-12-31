@@ -1029,6 +1029,65 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("moves focus to the active card when a focused waiting row starts running (F18)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 9, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 2, inputPath: "D:\\Music\\wait.mp3", state: "queued" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const row = await screen.findByLabelText("wait.mp3");
+    row.focus();
+    expect(document.activeElement).toBe(row);
+
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 9, 1, "restoring", {
+          channels: 1,
+          channel: 0,
+          chunk: 0,
+          chunks: 10,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      const card = document.querySelector<HTMLElement>("article.queue-active-card[data-job-id='2']");
+      expect(card).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+    });
+  });
+
+  it("moves focus to the Queue heading when the focused filter chip resets and unmounts (F19)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 10, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const activeChip = await screen.findByRole("button", { name: /Active\s*1/i });
+    activeChip.focus();
+    fireEvent.click(activeChip);
+    expect(document.activeElement).toBe(activeChip);
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 10, 1, "done"));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(document.getElementById("heading-queue"));
+    });
+  });
+
   it("virtualizes a 500-job stream and renders only the visible rows", async () => {
     const jobs = Array.from({ length: 500 }, (_, i) =>
       makeJob({

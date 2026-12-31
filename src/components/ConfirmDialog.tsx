@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 
+import { restoreFocus } from "./focus";
+
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
@@ -59,7 +61,7 @@ export function ConfirmDialog({
       } else {
         dialog.removeAttribute("open");
       }
-      previousFocusRef.current?.focus();
+      restoreFocus(previousFocusRef.current);
     };
   }, [open, onCancel]);
 
