@@ -9,7 +9,7 @@ Status: in force from 2026-12-31.
 The public voice is a bard who plays inside your house. He shows the broken strings first. He says what you get. He does not apologise for the songs and he does not sell.
 
 - Show first. A picture, a reading, or a label carries the meaning. A sentence explains only when the picture cannot.
-- Say the gain plainly. "Old MP3s in. Lossless FLACs out, top strings restrung." No hedge stands in front of it.
+- Say the gain plainly. "Melomae puts them back, in lossless FLAC." No hedge stands in front of it.
 - Keep the approved words. "Your songs are missing strings", "Fix the ones missing notes", "Same names, same covers, same shelves", "Nothing leaves the house", and "New strings, tuned to the old song" stay as they are.
 - Credit only "mélomane".
 - Second person on public surfaces. Short lines. One idea per line.
@@ -40,7 +40,7 @@ Each sample quotes a string from this repository. The file cites the source.
 
 1. Pitch headline (public pitch), `web/index.html`
    - Before: "Nobody can bring back what an MP3 threw away. Melomae strings a likeness in its place."
-   - After: "Old MP3s in. Lossless FLACs out, top strings restrung."
+   - After: "Melomae puts them back, in lossless FLAC."
    - The first version hedges. It explains a loss first and promises a likeness second. The second version says what the user gets.
 
 2. Pitch section heading (public pitch), `web/index.html`
