@@ -239,6 +239,13 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         parts: opener.resume_parts(),
         threads: current_threads(),
         sample_rate: audio.sample_rate(),
+        channels: audio.channels().len() as u32,
+        frames: audio
+            .channels()
+            .iter()
+            .map(|channel| channel.len() as u64)
+            .collect(),
+        app_version: melomae_core::VERSION.to_string(),
     };
     let settings_for = |device: CoreDevice| -> Result<RestoreSettings, InferenceError> {
         let choice = chunk_choice(args.chunk_seconds, || match device {
@@ -259,7 +266,7 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         // chunk skips the reuse, and the header match decides at store open.
         if args.chunk_seconds.is_none() {
             let fresh = settings.chunk_sizes()?.expect("the choice chunks");
-            if let Some(recorded) = reusable_sizes(&resume_request, device, fresh) {
+            if let Some(recorded) = reusable_sizes(&resume_request, device, fresh, &choice) {
                 if recorded != fresh {
                     settings.chunk_seconds = Some(recorded.chunk as f64 / f64::from(SAMPLE_RATE));
                     budget_line = Some(describe_choice(shape, device, choice, recorded));
