@@ -549,16 +549,25 @@ export function QueueScreen() {
       }
       setJobBusy(jobId, true);
       setBannerError(null);
+      const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
+      const nextItem =
+        currentIdx >= 0
+          ? visibleItems[currentIdx + 1] ?? visibleItems[currentIdx - 1] ?? null
+          : null;
+      pendingFocusJobRef.current = nextItem ? nextItem.id : "empty";
+      pendingFallbackJobRef.current = jobId;
       try {
         await retryJob(jobId);
         await refreshJobs();
       } catch (caught: unknown) {
+        pendingFocusJobRef.current = null;
+        pendingFallbackJobRef.current = null;
         setBannerError(toCommandError(caught, "Could not retry this job."));
       } finally {
         setJobBusy(jobId, false);
       }
     },
-    [retryJob, refreshJobs, setJobBusy],
+    [visibleItems, retryJob, refreshJobs, setJobBusy],
   );
 
   const handleContinue = useCallback(async () => {

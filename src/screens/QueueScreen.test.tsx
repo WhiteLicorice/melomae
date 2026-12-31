@@ -1465,4 +1465,99 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("keeps focus on Retry while saving and when Retry fails", async () => {
+    let rejectRetry: (err: unknown) => void = () => {};
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "cancelled",
+          inputPath: "D:\\Music\\cancelled.mp3",
+          outputPath: "D:\\Out\\cancelled.flac",
+        }),
+      ],
+      retryJob: async () =>
+        new Promise<{ attemptId: number; oldJobId: number }>((_, reject) => {
+          rejectRetry = reject;
+        }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute("aria-disabled", "true");
+    });
+    expect(document.activeElement).toBe(retryBtn);
+
+    await act(async () => {
+      rejectRetry({ code: "batch_running", message: "A batch is already running." });
+    });
+    await waitFor(() => {
+      expect(retryBtn).not.toHaveAttribute("aria-disabled");
+    });
+    expect(document.activeElement).toBe(retryBtn);
+  });
+
+  it("moves focus off body when Retry succeeds and removes the Retry button", async () => {
+    let currentJobs = [
+      makeJob({
+        id: 1,
+        state: "cancelled",
+        inputPath: "D:\\Music\\cancelled.mp3",
+        outputPath: "D:\\Out\\cancelled.flac",
+      }),
+      makeJob({
+        id: 2,
+        state: "queued",
+        inputPath: "D:\\Music\\waiting.mp3",
+      }),
+    ];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_app_state":
+          return makeAppState();
+        case "list_jobs":
+          return currentJobs;
+        case "list_triage_items":
+          return [];
+        case "retry_job":
+          currentJobs = [
+            makeJob({
+              id: 1,
+              state: "queued",
+              inputPath: "D:\\Music\\cancelled.mp3",
+              outputPath: "D:\\Out\\cancelled.flac",
+            }),
+            makeJob({
+              id: 2,
+              state: "queued",
+              inputPath: "D:\\Music\\waiting.mp3",
+            }),
+          ];
+          return { attemptId: 99, oldJobId: 1 };
+        default:
+          return null;
+      }
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(document.activeElement).not.toBe(document.body);
+    });
+  });
+
 });
