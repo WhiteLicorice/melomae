@@ -487,6 +487,7 @@ struct EtaTracker {
     basis: usize,
     baselined: bool,
     expect_replay: bool,
+    previous: Option<RestoreProgress>,
 }
 
 impl EtaTracker {
@@ -497,6 +498,7 @@ impl EtaTracker {
             basis: 0,
             baselined: false,
             expect_replay: false,
+            previous: None,
         }
     }
 
@@ -504,6 +506,7 @@ impl EtaTracker {
         self.started = None;
         self.basis = 0;
         self.baselined = false;
+        self.previous = None;
     }
 
     fn on_progress(&mut self, report: RestoreProgress, now: Instant) -> Option<Duration> {
@@ -512,15 +515,39 @@ impl EtaTracker {
         // channels out of the first channel estimate.
         let completed = report.channel * report.chunks + report.chunk;
         let total = report.chunks * self.channels;
-        if self.started.is_none() && !self.baselined && self.expect_replay && completed > 0 {
-            // The replay report of a resumed run: it carries the stored position
-            // and sets the baseline, but it does not start the clock (R50 F6 and
-            // check 7). The pipeline sets expect_replay only when a resume file
-            // is present, so a first report past chunk zero in a fresh run still
-            // measures normally. Only the chunks this run computes count.
+        if self.started.is_none() && self.expect_replay {
+            // Before the clock starts, a resumed run sends replay reports
+            // only. Each one updates the baseline and starts no clock. The
+            // first live report starts the clock with the baseline at its
+            // own completed count, so only chunks this run computes count
+            // as measured work. The engine sends a live report in three
+            // shapes here. It repeats the replay report of the same chunk
+            // at once. It opens the next channel at chunk zero after the
+            // end report of a full channel. It opens the file at chunk
+            // zero when nothing replayed. A one chunk channel at chunk
+            // zero can still be the end report of a full channel, so that
+            // shape waits for the next report. The pipeline sets
+            // expect_replay only when a resume file is present, so a fresh
+            // run never enters this branch (R50 F6 and check 7, R53
+            // Finding 4).
+            let live = self.previous.is_some_and(|previous| previous == report)
+                || self.previous.is_some_and(|previous| {
+                    report.channel > previous.channel
+                        && report.chunk == 0
+                        && previous.chunk + 1 == previous.chunks
+                })
+                || (self.previous.is_none()
+                    && report.channel == 0
+                    && report.chunk == 0
+                    && report.chunks > 1);
+            self.previous = Some(report);
             self.basis = completed;
-            self.baselined = true;
-            return None;
+            if live {
+                self.started = Some(now);
+                self.baselined = true;
+            } else {
+                return None;
+            }
         }
         if self.started.is_none() {
             self.started = Some(now);
@@ -2137,6 +2164,84 @@ mod tests {
             tracker.on_progress(report(1), at(10)),
             Some(Duration::from_secs(20)),
             "one chunk computed in ten seconds leaves two chunks at twenty seconds"
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_full_first_channel_replay_counts_only_computed_chunks() {
+        // The real engine sequence when channel 0 replayed in full and
+        // channel 1 stored chunk 0 (inference/mod.rs: one end report at the
+        // last chunk of a full channel, then a replay report and its live
+        // twin at the first unstored chunk). Five chunks per channel, ten
+        // seconds per computed chunk.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |channel: usize, chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 5,
+            channel,
+        };
+        assert_eq!(tracker.on_progress(report(0, 4), start), None);
+        assert_eq!(tracker.on_progress(report(1, 1), start), None);
+        assert_eq!(
+            tracker.on_progress(report(1, 1), start),
+            None,
+            "the live twin starts the clock with no computed chunk yet"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 2), at(10)),
+            Some(Duration::from_secs(30)),
+            "three chunks left at ten seconds each"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 3), at(20)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 4), at(30)),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn pipeline_eta_after_a_full_first_channel_and_an_unstored_second_counts_only_computed_chunks()
+     {
+        // The real engine sequence when channel 0 replayed in full and
+        // channel 1 stored nothing: the channel 0 end report, then live
+        // reports from channel 1 chunk 0. Five chunks per channel, ten
+        // seconds per computed chunk.
+        let mut tracker = EtaTracker::new(2);
+        tracker.expect_replay = true;
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        let report = |channel: usize, chunk: usize| RestoreProgress {
+            chunk,
+            chunks: 5,
+            channel,
+        };
+        assert_eq!(tracker.on_progress(report(0, 4), start), None);
+        assert_eq!(
+            tracker.on_progress(report(1, 0), start),
+            None,
+            "the first live report of channel 1 starts the clock"
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 1), at(10)),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 2), at(20)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 3), at(30)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            tracker.on_progress(report(1, 4), at(40)),
+            Some(Duration::from_secs(10))
         );
     }
 
