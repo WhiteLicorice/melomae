@@ -11,12 +11,16 @@ import { remote } from "webdriverio";
 
 // The Linux package walk (ticket 28). This script drives one
 // packaged Melomae binary (the .deb install or the AppImage) through
-// the first-run flow, one short CPU restore from the page, the
-// output file, the notices on the About screen, and Compare with a
-// silent file. The runner has no sound device, so the honest
-// Compare state is the no device state. The script records what it
-// saw in one JSON file. It sets no test hook in the app. The data
-// folders come from the XDG variables of the caller.
+// the first-run flow, one CPU restore from the page, the decoded
+// output file, the notices on the About screen, and Compare. The
+// restore input is the licensed fixture wav with its top end cut
+// by the pinned ffmpeg. The walk proves on the decoded output
+// that sound comes back and that the high band holds more energy
+// than in the input. The runner has no sound device, so the
+// honest Compare state is the no device state. The script records
+// what it saw in one JSON file. It sets no test hook in the app.
+// The data folders come from the XDG variables of the caller.
+// E2E_FFMPEG is required. The walk fails without it.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
@@ -39,8 +43,9 @@ const SHOT_DIR = join(WORK_DIR, "shots");
 const REPORT_FILE = join(WORK_DIR, "linux-packages-measurements.json");
 const INPUT_DIR = join(WORK_DIR, "input");
 const OUTPUT_DIR = join(WORK_DIR, "output");
-const FIXTURE = join(INPUT_DIR, "silent.wav");
-const FIXTURE_SAMPLES = 44100 * 3;
+const FIXTURE = join(INPUT_DIR, "ori_cut.wav");
+const FIXTURE_SAMPLES = 44100 * 6;
+const FFMPEG_BIN = process.env.E2E_FFMPEG ?? "";
 
 const measurements = {
   label: LABEL,
@@ -58,26 +63,135 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-function writeSilentWav(path) {
+// The restore input. The source is fixtures/ori_wav.wav from
+// the JusperLee/Apollo repository. Its licence note stands in
+// fixtures/README.md. The pinned ffmpeg cuts the top end at
+// 3.5 kHz. The walk then holds the app to restoring sound above
+// the cut. Measured on the parity pair in the repo: the stock
+// restore reads 104% of the input RMS, lifts the energy share
+// above 6 kHz from near zero to 4.7%, and differs from the
+// input in 99.9% of samples. The cut fixture reads RMS 5066
+// (98.6% of the full band source) and a high share of 0.00051.
+// The limits in runRestore keep a wide margin under those
+// numbers. No output hash is pinned.
+function makeCutFixture() {
+  if (!FFMPEG_BIN) {
+    throw new Error("E2E_FFMPEG is required for this walk");
+  }
+  const source = process.env.E2E_SOURCE_WAV
+    ? resolve(process.env.E2E_SOURCE_WAV)
+    : join(repoRoot, "fixtures", "ori_wav.wav");
+  if (!existsSync(source)) {
+    throw new Error(`fixture source not found: ${source}. Run git lfs pull`);
+  }
+  const cut = spawnSync(
+    FFMPEG_BIN,
+    [
+      "-v", "error", "-y", "-i", source,
+      "-af", "lowpass=f=3500",
+      "-c:a", "pcm_s16le", FIXTURE,
+    ],
+    { encoding: "utf8" },
+  );
+  if (cut.status !== 0) {
+    throw new Error(`ffmpeg could not cut the fixture: ${cut.stderr}`);
+  }
+}
+
+function decodePcmMono(file, rawName) {
+  const rawPath = join(WORK_DIR, rawName);
+  const decoded = spawnSync(
+    FFMPEG_BIN,
+    [
+      "-v", "error", "-y", "-i", file,
+      "-ac", "1", "-ar", "44100", "-f", "s16le", rawPath,
+    ],
+    { encoding: "utf8" },
+  );
+  if (decoded.status !== 0) {
+    throw new Error(`ffmpeg could not decode ${file}: ${decoded.stderr}`);
+  }
+  const buffer = readFileSync(rawPath);
+  const samples = new Int16Array(buffer.length / 2);
+  for (let i = 0; i < samples.length; i++) {
+    samples[i] = buffer.readInt16LE(i * 2);
+  }
+  return samples;
+}
+
+function measurePcm(samples) {
+  const size = 4096;
+  const hop = 2048;
   const rate = 44100;
-  const seconds = 3;
-  const samples = rate * seconds;
-  const dataSize = samples * 2;
-  const buffer = Buffer.alloc(44 + dataSize);
-  buffer.write("RIFF", 0, "ascii");
-  buffer.writeUInt32LE(36 + dataSize, 4);
-  buffer.write("WAVE", 8, "ascii");
-  buffer.write("fmt ", 12, "ascii");
-  buffer.writeUInt32LE(16, 16);
-  buffer.writeUInt16LE(1, 20);
-  buffer.writeUInt16LE(1, 22);
-  buffer.writeUInt32LE(rate, 24);
-  buffer.writeUInt32LE(rate * 2, 28);
-  buffer.writeUInt16LE(2, 32);
-  buffer.writeUInt16LE(16, 34);
-  buffer.write("data", 36, "ascii");
-  buffer.writeUInt32LE(dataSize, 40);
-  writeFileSync(path, buffer);
+  const cutoff = 6000;
+  const power = new Float64Array(size / 2);
+  const re = new Float64Array(size);
+  const im = new Float64Array(size);
+  let frames = 0;
+  for (let start = 0; start + size <= samples.length; start += hop) {
+    re.fill(0);
+    im.fill(0);
+    for (let i = 0; i < size; i++) {
+      const win = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (size - 1));
+      re[i] = samples[start + i] * win;
+    }
+    for (let i = 1, j = 0; i < size; i++) {
+      let bit = size >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j |= bit;
+      if (i < j) {
+        const tr = re[i];
+        re[i] = re[j];
+        re[j] = tr;
+        const ti = im[i];
+        im[i] = im[j];
+        im[j] = ti;
+      }
+    }
+    for (let len = 2; len <= size; len <<= 1) {
+      const ang = (-2 * Math.PI) / len;
+      const wr = Math.cos(ang);
+      const wi = Math.sin(ang);
+      const half = len >> 1;
+      for (let i = 0; i < size; i += len) {
+        let cwr = 1;
+        let cwi = 0;
+        for (let k = 0; k < half; k++) {
+          const ur = re[i + k];
+          const ui = im[i + k];
+          const vr = re[i + k + half];
+          const vi = im[i + k + half];
+          const tr = vr * cwr - vi * cwi;
+          const ti = vr * cwi + vi * cwr;
+          re[i + k] = ur + tr;
+          im[i + k] = ui + ti;
+          re[i + k + half] = ur - tr;
+          im[i + k + half] = ui - ti;
+          const nextWr = cwr * wr - cwi * wi;
+          cwi = cwr * wi + cwi * wr;
+          cwr = nextWr;
+        }
+      }
+    }
+    for (let k = 0; k < size / 2; k++) {
+      power[k] += re[k] * re[k] + im[k] * im[k];
+    }
+    frames++;
+  }
+  let total = 0;
+  let high = 0;
+  const binHz = rate / size;
+  for (let k = 0; k < power.length; k++) {
+    total += power[k];
+    if (k * binHz >= cutoff) high += power[k];
+  }
+  let sum = 0;
+  for (const sample of samples) sum += sample * sample;
+  return {
+    frames,
+    rms: Math.sqrt(sum / Math.max(1, samples.length)),
+    highShare: total > 0 ? high / total : 0,
+  };
 }
 
 async function waitForDriver(timeoutMs = 30000) {
@@ -343,7 +457,7 @@ async function runRestore() {
       const baseName = titlePath.split(/[\\/]/).pop() ?? "";
       const checkbox = row.querySelector('input[type="checkbox"]');
       if (!checkbox || checkbox.disabled) continue;
-      const shouldCheck = baseName === "silent.wav";
+      const shouldCheck = baseName === "ori_cut.wav";
       if (checkbox.checked !== shouldCheck) checkbox.click();
     }
   });
@@ -363,7 +477,7 @@ async function runRestore() {
   while (Date.now() < deadline) {
     const result = await invoke("list_jobs");
     const jobs = result.ok ? result.value : [];
-    job = jobs.find((entry) => entry.inputPath?.endsWith("silent.wav")) ?? null;
+    job = jobs.find((entry) => entry.inputPath?.endsWith("ori_cut.wav")) ?? null;
     if (job?.state === "done" && job.outputPath && existsSync(job.outputPath)) {
       break;
     }
@@ -416,37 +530,50 @@ async function runRestore() {
     streamInfo,
     provenance,
   };
-  const ffmpeg = process.env.E2E_FFMPEG ?? "";
-  if (ffmpeg) {
-    // Decode the whole output. A header plus corrupt audio
-    // fails here. The decoded length must equal the input.
-    const decodedPath = join(WORK_DIR, "decoded.wav");
-    const decoded = spawnSync(
-      ffmpeg,
-      ["-v", "error", "-y", "-i", job.outputPath, "-c:a", "pcm_s16le", decodedPath],
-      { encoding: "utf8" },
+  // Decode the whole input and the whole output. A header plus
+  // corrupt audio fails here. The decoded lengths must equal
+  // the fixture length. The output must hold real sound. It
+  // must differ from the input. Its high band must hold more
+  // energy than the input high band. Limits keep a wide margin
+  // under the measured parity numbers. No hash is pinned.
+  const inputSamples = decodePcmMono(FIXTURE, "input.raw");
+  const outputSamples = decodePcmMono(job.outputPath, "output.raw");
+  if (inputSamples.length !== FIXTURE_SAMPLES) {
+    throw new Error(
+      `Decoded input holds ${inputSamples.length} samples, expected ${FIXTURE_SAMPLES}`,
     );
-    if (decoded.status !== 0) {
-      throw new Error(`ffmpeg could not decode the output: ${decoded.stderr}`);
-    }
-    const wav = readFileSync(decodedPath);
-    let samples = null;
-    let offset = 12;
-    while (offset + 8 <= wav.length) {
-      const chunkId = wav.toString("ascii", offset, offset + 4);
-      const chunkSize = wav.readUInt32LE(offset + 4);
-      if (chunkId === "data") {
-        samples = chunkSize / 2;
-        break;
-      }
-      offset += 8 + chunkSize + (chunkSize % 2);
-    }
-    if (samples !== FIXTURE_SAMPLES) {
-      throw new Error(
-        `Decoded output holds ${samples} samples, the input holds ${FIXTURE_SAMPLES}`,
-      );
-    }
-    measurements.steps.restore.decodedSamples = samples;
+  }
+  if (outputSamples.length !== FIXTURE_SAMPLES) {
+    throw new Error(
+      `Decoded output holds ${outputSamples.length} samples, expected ${FIXTURE_SAMPLES}`,
+    );
+  }
+  const inputMeasure = measurePcm(inputSamples);
+  const outputMeasure = measurePcm(outputSamples);
+  let differing = 0;
+  for (let i = 0; i < outputSamples.length; i++) {
+    if (outputSamples[i] !== inputSamples[i]) differing++;
+  }
+  const diffFraction = differing / outputSamples.length;
+  measurements.steps.restore.decodedSamples = outputSamples.length;
+  measurements.steps.restore.measure = {
+    input: inputMeasure,
+    output: outputMeasure,
+    diffFraction,
+  };
+  if (outputMeasure.rms < 0.5 * inputMeasure.rms) {
+    throw new Error(
+      `Output RMS ${outputMeasure.rms} is under half the input RMS ${inputMeasure.rms}`,
+    );
+  }
+  if (diffFraction < 0.8) {
+    throw new Error(`Output differs from the input in only ${diffFraction} of samples`);
+  }
+  const highLimit = Math.max(10 * inputMeasure.highShare, 0.005);
+  if (outputMeasure.highShare < highLimit) {
+    throw new Error(
+      `Output high share ${outputMeasure.highShare} is under the limit ${highLimit}`,
+    );
   }
   await shot("04-queue-done");
   return job;
@@ -538,10 +665,13 @@ async function main() {
   if (!existsSync(APP_BINARY)) {
     throw new Error(`App binary not found: ${APP_BINARY}`);
   }
+  if (!FFMPEG_BIN) {
+    throw new Error("E2E_FFMPEG is required for this walk");
+  }
   mkdirSync(INPUT_DIR, { recursive: true });
   mkdirSync(OUTPUT_DIR, { recursive: true });
   mkdirSync(SHOT_DIR, { recursive: true });
-  writeSilentWav(FIXTURE);
+  makeCutFixture();
 
   driver = spawnDriver();
   driver.stderr.on("data", (chunk) => {

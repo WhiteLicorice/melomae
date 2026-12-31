@@ -269,6 +269,20 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # The walk cuts the licensed fixture wav. It stands in
+      # Git LFS. Fetch it like the build job does.
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
       # Newer Ubuntu lines renamed some libraries with a t64
       # suffix. install_any tries the new name, then the old.
       - name: Install the E2E system packages
@@ -432,6 +446,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
 
       - name: Install the E2E system packages
         run: |
