@@ -371,7 +371,7 @@ impl super::BridgeService {
     /// Stored step words this build does not know, in stored order,
     /// each once. The rewrite in `complete_setup_step` keeps them.
     fn unknown_step_words(&self) -> Vec<String> {
-        let raw = match self.store_retry(|store| store.setting(SETTING_SETUP_STEPS)) {
+        let raw = match self.store_read_retry(|store| store.setting(SETTING_SETUP_STEPS)) {
             Ok(Some(text)) => text,
             _ => return Vec::new(),
         };

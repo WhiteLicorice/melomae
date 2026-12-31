@@ -10,6 +10,7 @@ default-run = "melomae"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dev-dependencies]
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
 tauri = { version = "2.13.1", features = ["test"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 

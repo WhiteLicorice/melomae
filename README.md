@@ -17,9 +17,17 @@ Brighter, fuller versions of the songs you already own. Melomae restores your mu
 - **Stop tonight, continue tomorrow.** A stopped job picks up where it left off.
 - **Free and open source.** GPL-3.0-only. No account needed.
 
-## Install
+## Restring your first song
 
-No release is published yet. Melomae runs on Windows 10 and 11 and on Linux with glibc 2.35 or later. To build from source, follow [CONTRIBUTING.md](CONTRIBUTING.md).
+The first release isn't out yet. When it is:
+
+1. Download Melomae from [GitHub Releases](https://github.com/WhiteLicorice/melomae/releases), then install it:
+   - **Windows 10 or 11:** run the `setup.exe` file. Windows may warn you because the app isn't signed. Click "More info", then "Run anyway".
+   - **Linux:** run the `.AppImage`, or install the `.deb`. It needs glibc 2.35 or later.
+2. Pick a folder for the new files.
+3. Drop your music in and press **Restore**.
+
+[INSTALLING.md](INSTALLING.md) shows how to check the download.
 
 ## Links
 

@@ -419,6 +419,60 @@ mod tests {
     }
 
     #[test]
+    fn store_failure_at_read_commands_says_read_and_at_a_write_says_save() {
+        use std::sync::Arc;
+
+        let work = TestWorkspace::new("store-failure-texts");
+        let service = test_service(&work);
+        let dir = work.dir("pair");
+        let input = dir.join("song.wav");
+        let output = dir.join("song_restored.wav");
+        write_stereo_wav(&input, 2.0, 0.5);
+        write_stereo_wav(&output, 2.0, 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let connection = rusqlite::Connection::open(work.db_path()).expect("second connection");
+        connection
+            .execute_batch("DROP TABLE jobs;")
+            .expect("drop the jobs table");
+
+        let reveal = service
+            .reveal_job_output(job_id)
+            .expect_err("the read behind reveal fails");
+        assert_eq!(reveal.code, ErrorCode::StoreError);
+        assert!(
+            reveal.message.contains("could not read its database"),
+            "reveal says read: {}",
+            reveal.message
+        );
+
+        let sink = Arc::new(crate::bridge::CollectSink::default());
+        let retry = service
+            .retry_job(job_id, sink)
+            .expect_err("the read behind retry fails first");
+        assert_eq!(retry.code, ErrorCode::StoreError);
+        assert!(
+            retry.message.contains("could not read its database"),
+            "retry says read: {}",
+            retry.message
+        );
+
+        connection
+            .execute_batch("DROP TABLE settings;")
+            .expect("drop the settings table");
+        let patch = serde_json::json!({ "volume_matching": false });
+        let write = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("the write fails");
+        assert_eq!(write.code, ErrorCode::StoreError);
+        assert!(
+            write.message.contains("could not save to its database"),
+            "a write still says save: {}",
+            write.message
+        );
+    }
+
+    #[test]
     fn history_restored_row_without_settings_stays_compare_possible() {
         let work = TestWorkspace::new("history-fixture-row");
         let service = test_service(&work);

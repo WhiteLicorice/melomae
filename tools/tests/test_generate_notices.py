@@ -151,7 +151,7 @@ def test_the_committed_notice_names_the_bundled_components() -> None:
         "| Apollo model (apollo.onnx) | c68bd80f | CC-BY-SA-4.0 |",
         "| symphonia | 0.6.1 | MPL-2.0 |",
         "| opusic-c | 1.6.1 | BSD-3-Clause |",
-        "| @tauri-apps/api | 2.11.1 | Apache-2.0 OR MIT |",
+        "| @tauri-apps/api | 2.13.0 | Apache-2.0 OR MIT |",
     ):
         assert expected in text, expected
 

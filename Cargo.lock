@@ -2351,6 +2351,7 @@ version = "0.1.0"
 dependencies = [
  "fastrand",
  "melomae-core",
+ "rusqlite",
  "serde",
  "serde_json",
  "specta",
