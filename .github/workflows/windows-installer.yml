@@ -191,6 +191,25 @@ jobs:
           "PROOF_INPUT=$inputDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PROOF_OUTPUT=$outputDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: WebView2 loader policy for the elevated runner
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          # WebView2 150 and later ignores WEBVIEW2_* env vars from
+          # elevated processes. The runner is elevated, so the
+          # driver port from the env var never opens. The HKLM
+          # loader policy survives elevation (MicrosoftEdge
+          # WebView2Feedback 5645).
+          $udf = 'C:\wv2-e2e-udf'
+          New-Item -ItemType Directory -Path $udf -Force | Out-Null
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2'
+          New-Item -Path "$pol\AdditionalBrowserArguments" -Force | Out-Null
+          New-ItemProperty -Path "$pol\AdditionalBrowserArguments" -Name 'melomae.exe' -Value '--remote-debugging-port=0 --disable-gpu' -PropertyType String -Force | Out-Null
+          New-Item -Path "$pol\UserDataFolder" -Force | Out-Null
+          New-ItemProperty -Path "$pol\UserDataFolder" -Name 'melomae.exe' -Value $udf -PropertyType String -Force | Out-Null
+          "WV2_UDF=$udf" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "loader policy set for melomae.exe, user data folder $udf"
+
       - name: Plain first start
         timeout-minutes: 10
         continue-on-error: true
@@ -210,13 +229,15 @@ jobs:
           Write-Host "app alive after 15 seconds, pid $($p.Id)"
           $p.Modules | Where-Object { $_.FileName -like "$env:LOCALAPPDATA\Melomae\*" } |
             ForEach-Object { Write-Host "module: $($_.FileName)" }
-          Stop-Process -Id $p.Id -Force
+          & taskkill.exe /PID $p.Id /T /F | Out-Null
+          Get-ChildItem 'C:\wv2-e2e-udf' -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host 'app stopped, profile folder cleared'
 
       - name: First start and one CPU restore
         timeout-minutes: 20
         shell: pwsh
         run: |
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
           $env:PAYLOAD_EXE = Join-Path $env:LOCALAPPDATA 'Melomae\melomae.exe'
           $env:PAYLOAD_INPUT = $env:PROOF_INPUT
           $env:PAYLOAD_OUT = $env:PROOF_OUTPUT

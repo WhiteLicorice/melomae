@@ -125,12 +125,22 @@ async function run() {
   try {
     await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
     note("driver answered");
+    const userDataFolder = process.env.WV2_UDF;
     browser = await remote({
       hostname: HOST,
       port: DRIVER_PORT,
       path: "/",
       logLevel: "error",
-      capabilities: { "tauri:options": { application: APP_BINARY } },
+      capabilities: {
+        "tauri:options": { application: APP_BINARY },
+        ...(userDataFolder
+          ? {
+              "ms:edgeOptions": {
+                args: [`--user-data-dir=${userDataFolder}`],
+              },
+            }
+          : {}),
+      },
     });
     note("session started");
     await browser.waitUntil(
