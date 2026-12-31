@@ -1138,4 +1138,110 @@ describe("RestoreScreen", () => {
       expect(document.activeElement).toBe(headerBox);
     });
   });
+
+  it("guards Add/Output/Cancel double-clicks, keeps Cancel outside live region, and marks batch running on batch:null", async () => {
+    // 1. Add folder, Add files, and Output folder ignore second click while picker is open.
+    let resolveFolder!: (value: string[] | null) => void;
+    mockOpenDialog.mockImplementationOnce(
+      () => new Promise<string[] | null>((resolve) => { resolveFolder = resolve; }),
+    );
+    const rendered = renderScreen({ triageItems: FIVE_VERDICT_FIXTURES });
+    const addFolderBtn = screen.getByRole("button", { name: "Add folder" });
+    fireEvent.click(addFolderBtn);
+    fireEvent.click(addFolderBtn);
+    expect(mockOpenDialog).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      resolveFolder(null);
+    });
+
+    let resolveFiles!: (value: string[] | null) => void;
+    mockOpenDialog.mockImplementationOnce(
+      () => new Promise<string[] | null>((resolve) => { resolveFiles = resolve; }),
+    );
+    const addFilesBtn = screen.getByRole("button", { name: "Add files" });
+    fireEvent.click(addFilesBtn);
+    fireEvent.click(addFilesBtn);
+    expect(mockOpenDialog).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveFiles(null);
+    });
+
+    let resolveOut!: (value: string[] | null) => void;
+    mockOpenDialog.mockImplementationOnce(
+      () => new Promise<string[] | null>((resolve) => { resolveOut = resolve; }),
+    );
+    const outBtn = screen.getByRole("button", { name: /Output folder/ });
+    fireEvent.click(outBtn);
+    fireEvent.click(outBtn);
+    expect(mockOpenDialog).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      resolveOut(null);
+    });
+
+    // Unreadable row omits aria-selected.
+    const corruptRow = screen
+      .getByRole("checkbox", { name: /Select e-corrupt\.mp3/ })
+      .closest("[role='row']") as HTMLElement;
+    expect(corruptRow).not.toHaveAttribute("aria-selected");
+    const restoreRow = screen
+      .getByRole("checkbox", { name: /Select a-restore\.mp3/ })
+      .closest("[role='row']") as HTMLElement;
+    expect(restoreRow).toHaveAttribute("aria-selected", "true");
+    rendered.unmount();
+
+    // 2. Cancel ignores second click while pending and sits outside the scan live region.
+    let resolveCancel!: (value: null) => void;
+    const onCancelScan = vi.fn(
+      () => new Promise<null>((resolve) => { resolveCancel = resolve; }),
+    );
+    const scanRender = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 20),
+      onCancelScan,
+    });
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelBtn.closest("[aria-live]")).toBeNull();
+    expect(cancelBtn.closest("[role='status']")).toBeNull();
+    expect(screen.getByText("10 / 20").closest("[role='status']")).not.toBeNull();
+    fireEvent.click(cancelBtn);
+    fireEvent.click(cancelBtn);
+    expect(onCancelScan).toHaveBeenCalledOnce();
+    await act(async () => {
+      resolveCancel(null);
+    });
+    scanRender.unmount();
+
+    // 3. Batch counts as running as soon as batch:null has a non-terminal event (before job streams).
+    const batchStartedBridge: BridgeState = {
+      processStartId: 1,
+      streams: {
+        "batch:null": {
+          key: "batch:null",
+          jobId: null,
+          attemptId: 9,
+          lastSeq: 1,
+          latest: {
+            jobId: null,
+            runKind: "batch",
+            attemptId: 9,
+            seq: 1,
+            stage: "running",
+            payload: {
+              kind: "batchProgress",
+              done: 0,
+              total: 3,
+            } as unknown as Envelope["payload"],
+          },
+          latestByStage: {},
+          fallbackMessage: null,
+        },
+      },
+    };
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES,
+      bridge: batchStartedBridge,
+    });
+    expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
+    expect(screen.getByText("Batch running")).toBeInTheDocument();
+  });
 });

@@ -178,7 +178,10 @@ function deriveScanState(bridge: BridgeState): ScanUiState {
   };
 }
 
-function deriveBatchReport(bridge: BridgeState): {
+function deriveBatchReport(
+  bridge: BridgeState,
+  appState: AppStateView | null,
+): {
   running: boolean;
   report: BatchReportView | null;
 } {
@@ -189,6 +192,8 @@ function deriveBatchReport(bridge: BridgeState): {
   if (batchSummary?.payload.kind === "failed") {
     return { running: false, report: null };
   }
+  const hasActiveBatchSummary =
+    batchSummary !== null && batchSummary !== undefined;
   const hasActiveJobStream = Object.entries(bridge.streams).some(
     ([key, stream]) =>
       key.startsWith("batch:") &&
@@ -199,7 +204,12 @@ function deriveBatchReport(bridge: BridgeState): {
       stream.latest.stage !== "cancelled" &&
       stream.latest.stage !== "skipped",
   );
-  return { running: hasActiveJobStream, report: null };
+  const hasRunningAppStateJob = (appState?.running.length ?? 0) > 0;
+  return {
+    running:
+      hasActiveBatchSummary || hasActiveJobStream || hasRunningAppStateJob,
+    report: null,
+  };
 }
 
 export interface RestoreScreenViewProps {
@@ -257,8 +267,14 @@ export function RestoreScreenView({
   );
   const [restoreTouched, setRestoreTouched] = useState(false);
   const [startingBatch, setStartingBatch] = useState(false);
+  const [batchStartAccepted, setBatchStartAccepted] = useState(false);
   const [savingFormat, setSavingFormat] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState<number>(0);
+
+  const pickerOpenRef = useRef<boolean>(false);
+  const cancellingScanRef = useRef<boolean>(false);
 
   const anchorPathRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -309,7 +325,20 @@ export function RestoreScreenView({
   }, [onRefreshTriage]);
 
   const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
-  const batchState = useMemo(() => deriveBatchReport(bridge), [bridge]);
+  const batchState = useMemo(
+    () => deriveBatchReport(bridge, appState),
+    [bridge, appState],
+  );
+
+  // Clear local start-accepted flag once a terminal batch report arrives.
+  const hasTerminalBatch =
+    batchState.report !== null ||
+    bridge.streams["batch:null"]?.latest?.payload.kind === "failed";
+  useEffect(() => {
+    if (hasTerminalBatch && batchStartAccepted) {
+      setBatchStartAccepted(false);
+    }
+  }, [hasTerminalBatch, batchStartAccepted]);
 
   // Stream newly written rows during a running scan (throttled).
   const scanProgressKey =
@@ -714,6 +743,11 @@ export function RestoreScreenView({
   );
 
   const handleAddFolders = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
     setActionError(null);
     try {
       const picked = await pickFolders();
@@ -724,10 +758,18 @@ export function RestoreScreenView({
       setActionError(
         toCommandError(caught, "Melomae could not open the folder picker."),
       );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
     }
   }, [runScan]);
 
   const handleAddFiles = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
     setActionError(null);
     try {
       const picked = await pickAudioFiles();
@@ -738,10 +780,18 @@ export function RestoreScreenView({
       setActionError(
         toCommandError(caught, "Melomae could not open the file picker."),
       );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
     }
   }, [runScan]);
 
   const handlePickOutputFolder = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
     setFolderError(null);
     setActionError(null);
     try {
@@ -755,6 +805,9 @@ export function RestoreScreenView({
       setFolderError(
         toCommandError(caught, "Melomae cannot write to this folder."),
       );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
     }
   }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
 
@@ -776,12 +829,20 @@ export function RestoreScreenView({
   );
 
   const handleCancelScan = useCallback(async () => {
+    if (cancellingScanRef.current) {
+      return;
+    }
+    cancellingScanRef.current = true;
+    setCancellingScan(true);
     try {
       await onCancelScan();
     } catch (caught: unknown) {
       setActionError(
         toCommandError(caught, "Melomae could not cancel the scan."),
       );
+    } finally {
+      cancellingScanRef.current = false;
+      setCancellingScan(false);
     }
   }, [onCancelScan]);
 
@@ -794,7 +855,7 @@ export function RestoreScreenView({
   const modelState = appState?.model.state ?? "ready";
 
   const disabledReason = useMemo(() => {
-    if (batchState.running || startingBatch) {
+    if (batchState.running || startingBatch || batchStartAccepted) {
       return "Batch running";
     }
     if (!outputFolder) {
@@ -816,6 +877,7 @@ export function RestoreScreenView({
   }, [
     batchState.running,
     startingBatch,
+    batchStartAccepted,
     outputFolder,
     folderError,
     selectedTotalCount,
@@ -837,6 +899,7 @@ export function RestoreScreenView({
         restoreEnabled,
       );
       await onStartBatch(items);
+      setBatchStartAccepted(true);
       onNavigateQueue();
     } catch (caught: unknown) {
       setActionError(
@@ -951,12 +1014,12 @@ export function RestoreScreenView({
           Restore
         </h1>
         {scanState.active ? (
-          <div
-            className="restore-scan-inline"
-            role="status"
-            aria-live="polite"
-          >
-            <span className="restore-scan-count tabular">
+          <div className="restore-scan-inline">
+            <span
+              className="restore-scan-count tabular"
+              role="status"
+              aria-live="polite"
+            >
               {scanState.label}
             </span>
             <div
@@ -978,6 +1041,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
+              disabled={cancellingScan}
               onClick={() => void handleCancelScan()}
             >
               Cancel
@@ -989,6 +1053,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
+              disabled={pickerOpen}
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -996,6 +1061,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
+              disabled={pickerOpen}
               onClick={() => void handleAddFiles()}
             >
               Add files
@@ -1075,6 +1141,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn btn-primary"
+              disabled={pickerOpen}
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -1082,6 +1149,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
+              disabled={pickerOpen}
               onClick={() => void handleAddFiles()}
             >
               Add files
@@ -1518,6 +1586,7 @@ export function RestoreScreenView({
               <button
                 type="button"
                 className="btn restore-output-btn"
+                disabled={pickerOpen}
                 title={outputFolder ?? undefined}
                 aria-label={
                   outputFolder
