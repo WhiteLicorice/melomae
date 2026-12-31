@@ -8,6 +8,7 @@ import {
   type LinkId,
   type SetupCommandError,
 } from "../bridge/setupClient";
+import { ErrorAlert } from "../components/ErrorAlert";
 import "./AboutScreen.css";
 
 interface AboutViewProps {
@@ -52,15 +53,7 @@ export function AboutView({
         </h1>
       </header>
 
-      {error !== null ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{error.message}</p>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{error.detail}</pre>
-          </details>
-        </div>
-      ) : null}
+      {error !== null ? <ErrorAlert error={error} /> : null}
 
       <section className="panel about-panel" aria-labelledby="sec-about-melomae">
         <h2 id="sec-about-melomae" className="section-title about-panel-title">
