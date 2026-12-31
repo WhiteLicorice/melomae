@@ -164,9 +164,13 @@ jobs:
       - name: Lint the landing page
         run: pnpm exec eslint web
 
-      # test_web.py reads web/ and README.md. test_license_exception.py reads
-      # README.md.
+      # test_web.py reads web/ and README.md. The README test of
+      # test_license_exception.py reads README.md. The rest of that file reads
+      # license pins and needs the Cargo registry.
       - name: Test Markdown and landing page readers
         env:
           UV_NO_GROUP: export
-        run: uv run --project tools pytest tools/tests/test_web.py tools/tests/test_license_exception.py
+        run: >-
+          uv run --project tools pytest
+          tools/tests/test_web.py
+          tools/tests/test_license_exception.py::test_readme_license_section_names_the_exceptions_file
