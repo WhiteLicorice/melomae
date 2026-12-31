@@ -593,13 +593,22 @@ impl BridgeService {
     }
 
     /// The runtime library a new batch opener loads. A finished CUDA
-    /// install wins. A running batch keeps the opener it started with, so
-    /// a download that finishes mid-batch affects only the next batch.
+    /// install wins, but only while the stored consent is accepted.
+    /// Without acceptance the exe runtime loads, so a decline takes
+    /// effect at the next pick. A running batch keeps the opener it
+    /// started with, so a download that finishes mid-batch affects
+    /// only the next batch.
     pub fn batch_runtime_path(&self) -> PathBuf {
-        pick_runtime_path(
-            &self.resolve_runtime_path(),
-            self.installed_cuda_lib_dir().as_deref(),
-        )
+        let accepted = matches!(
+            self.store_retry(melomae_core::cuda_download::consent_from_store),
+            Ok(melomae_core::cuda_download::CudaConsent::Accepted)
+        );
+        let cuda_dir = if accepted {
+            self.installed_cuda_lib_dir()
+        } else {
+            None
+        };
+        pick_runtime_path(&self.resolve_runtime_path(), cuda_dir.as_deref())
     }
 
     fn gpu_available(&self) -> bool {
@@ -2511,6 +2520,66 @@ mod tests {
         assert!(
             !service.gpu_available_with(&fake),
             "a changed runtime file re-probes true to false"
+        );
+    }
+
+    fn install_cuda_fixture(service: &BridgeService, work: &TempWorkspace) -> PathBuf {
+        let lib_dir = work
+            .dir("cache")
+            .join(melomae_core::cuda_download::default_plan().tag)
+            .join("lib");
+        fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
+        let cuda_runtime = lib_dir.join(runtime_library_name());
+        fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        let _ = service;
+        cuda_runtime
+    }
+
+    #[test]
+    fn batch_runtime_path_follows_consent_with_a_fixed_install() {
+        let work = TempWorkspace::new("consent-runtime-pick");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let cuda_runtime = install_cuda_fixture(&service, &work);
+
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "not asked uses the exe runtime"
+        );
+        service.set_cuda_consent(true).expect("accept records");
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "accepted uses the cuda runtime"
+        );
+        service.set_cuda_consent(false).expect("decline records");
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "declined uses the exe runtime"
+        );
+    }
+
+    #[test]
+    fn gpu_cache_answer_does_not_survive_a_decline() {
+        let work = TempWorkspace::new("consent-gpu-cache");
+        let service = service_in(&work);
+        let _cuda_runtime = install_cuda_fixture(&service, &work);
+        let fake = FlipOpener {
+            available: Arc::new(AtomicBool::new(true)),
+        };
+        service.set_cuda_consent(true).expect("accept records");
+        assert!(
+            service.gpu_available_with(&fake),
+            "accepted probes the cuda runtime"
+        );
+        service.set_cuda_consent(false).expect("decline records");
+        assert!(
+            !service.gpu_available_with(&fake),
+            "after a decline the cached cuda answer must not serve"
         );
     }
 

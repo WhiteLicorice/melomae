@@ -194,6 +194,7 @@ pub struct RunningBenchmark {
 
 impl super::BridgeService {
     /// Whether a benchmark currently holds the model.
+    #[cfg(test)]
     pub(crate) fn benchmark_running(&self) -> bool {
         self.benchmark_slot
             .lock()
@@ -846,6 +847,36 @@ mod tests {
         assert_eq!(view.gpu_minutes, None);
         assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
         assert!(!service.benchmark_running(), "slot must clear after the panic");
+    }
+
+    #[test]
+    fn benchmark_never_tries_the_gpu_after_a_decline() {
+        let work = TempDir::new("bench-decline");
+        let service = service_in(&work);
+        let lib_dir = work
+            .root
+            .join("cache")
+            .join(melomae_core::cuda_download::default_plan().tag)
+            .join("lib");
+        fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
+        let cuda_runtime = lib_dir.join(crate::bridge::runtime_library_name());
+        fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        *service.gpu_cache.lock().expect("gpu cache") =
+            Some(crate::bridge::GpuCacheEntry {
+                model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
+                runtime: crate::bridge::file_fingerprint(&cuda_runtime),
+                available: true,
+            });
+        let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect("benchmark succeeds on the cpu");
+        assert_eq!(view.gpu_minutes, None, "no gpu try after a decline");
+        assert_eq!(
+            *opener.devices.lock().expect("devices"),
+            vec![Device::Cpu]
+        );
     }
 
     #[test]
