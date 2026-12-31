@@ -939,25 +939,59 @@ fn state_view(
 /// Map one load failure to its typed command error. The too-long
 /// message names the longest compare this budget holds, computed at
 /// 44.1 kHz stereo f32, the basis of ticket 23.
+/// The file name of one path, for a user message. A path with no
+/// file name keeps its full text.
+fn file_name_of(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Give one typed error the fixed text that names its file. The
+/// code and the detail stay as built.
+fn with_file_message(mut error: CommandError, message: String) -> CommandError {
+    error.message = message;
+    error
+}
+
 fn load_error_to_command(error: LoadError) -> CommandError {
     match error {
-        LoadError::InputMissing { path } => CommandError::new(
-            ErrorCode::CompareInputMissing,
-            format!("input file missing: {}", display_path(&path)),
+        LoadError::InputMissing { path } => with_file_message(
+            CommandError::new(
+                ErrorCode::CompareInputMissing,
+                format!("input file missing: {}", display_path(&path)),
+            ),
+            format!(
+                "Melomae cannot find the original file \"{}\".",
+                file_name_of(&path)
+            ),
         ),
-        LoadError::OutputMissing { path } => CommandError::new(
-            ErrorCode::CompareOutputMissing,
-            format!("output file missing: {}", display_path(&path)),
+        LoadError::OutputMissing { path } => with_file_message(
+            CommandError::new(
+                ErrorCode::CompareOutputMissing,
+                format!("output file missing: {}", display_path(&path)),
+            ),
+            format!(
+                "Melomae cannot find the restored file \"{}\".",
+                file_name_of(&path)
+            ),
         ),
         LoadError::InputChanged {
             path,
             expected,
             actual,
-        } => CommandError::new(
-            ErrorCode::CompareInputChanged,
+        } => with_file_message(
+            CommandError::new(
+                ErrorCode::CompareInputChanged,
+                format!(
+                    "input file changed: {} (expected {expected}, found {actual})",
+                    display_path(&path)
+                ),
+            ),
             format!(
-                "input file changed: {} (expected {expected}, found {actual})",
-                display_path(&path)
+                "The original file \"{}\" changed since that restore. Run the restore again to compare.",
+                file_name_of(&path)
             ),
         ),
         LoadError::TooLong {
@@ -982,10 +1016,27 @@ fn load_error_to_command(error: LoadError) -> CommandError {
             };
             error
         }
-        LoadError::DecodeFailed { path, reason } => CommandError::new(
-            ErrorCode::CompareDecodeFailed,
-            format!("decode failed for {}: {reason}", display_path(&path)),
-        ),
+        LoadError::DecodeFailed {
+            path,
+            stage,
+            reason,
+        } => {
+            let side = if stage == LoadStage::DecodingOutput {
+                "restored"
+            } else {
+                "original"
+            };
+            with_file_message(
+                CommandError::new(
+                    ErrorCode::CompareDecodeFailed,
+                    format!("decode failed for {}: {reason}", display_path(&path)),
+                ),
+                format!(
+                    "Melomae cannot read the {side} file \"{}\".",
+                    file_name_of(&path)
+                ),
+            )
+        }
         LoadError::Cancelled { stage } => {
             CommandError::new(ErrorCode::Cancelled, format!("load cancelled at {stage:?}"))
         }
@@ -1001,13 +1052,25 @@ fn device_error_to_command(error: DeviceError) -> CommandError {
 /// The typed error of one cheap availability block.
 fn block_error(block: AvailabilityBlock, input_path: &Path, output_path: &Path) -> CommandError {
     match block {
-        AvailabilityBlock::InputMissing => CommandError::new(
-            ErrorCode::CompareInputMissing,
-            format!("input file missing: {}", display_path(input_path)),
+        AvailabilityBlock::InputMissing => with_file_message(
+            CommandError::new(
+                ErrorCode::CompareInputMissing,
+                format!("input file missing: {}", display_path(input_path)),
+            ),
+            format!(
+                "Melomae cannot find the original file \"{}\".",
+                file_name_of(input_path)
+            ),
         ),
-        AvailabilityBlock::OutputMissing => CommandError::new(
-            ErrorCode::CompareOutputMissing,
-            format!("output file missing: {}", display_path(output_path)),
+        AvailabilityBlock::OutputMissing => with_file_message(
+            CommandError::new(
+                ErrorCode::CompareOutputMissing,
+                format!("output file missing: {}", display_path(output_path)),
+            ),
+            format!(
+                "Melomae cannot find the restored file \"{}\".",
+                file_name_of(output_path)
+            ),
         ),
         AvailabilityBlock::EncodeOnly => CommandError::new(
             ErrorCode::CompareEncodeOnly,
@@ -2083,6 +2146,68 @@ mod tests {
             (1900..=2100).contains(&state.length_ms),
             "length {}",
             state.length_ms
+        );
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_errors_name_the_file() {
+        let work = TestWorkspace::new("errors-name-file");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+
+        // A missing input fails the cheap check at open.
+        let (input, output) = pair_files(&work, "missing-input", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        std::fs::remove_file(&input).expect("remove the input");
+        let error = service
+            .open_compare(
+                CompareSource::Job { job_id },
+                Arc::new(CollectCompareSink::default()),
+            )
+            .expect_err("a missing input refuses at open");
+        assert_eq!(error.code, ErrorCode::CompareInputMissing);
+        assert!(
+            error.message.contains("song.wav"),
+            "message names the input file: {}",
+            error.message
+        );
+
+        // An unreadable output fails the load.
+        let (input2, output2) = pair_files(&work, "bad-output", 0.5);
+        let (job_id2, _history_id2) =
+            seed_finished_job(&service, &input2, &output2, true, Some(CPU_LINE));
+        std::fs::write(&output2, b"not audio").expect("corrupt the output");
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id: job_id2 }, sink.clone())
+            .expect("the load starts");
+        let failed = wait_for_failed(&sink, ack.session_id);
+        assert_eq!(failed.code, ErrorCode::CompareDecodeFailed);
+        assert!(
+            failed
+                .message
+                .contains("restored file \"song_restored.wav\""),
+            "message names the restored file: {}",
+            failed.message
+        );
+
+        // An unreadable input fails the load on its side.
+        let (input3, output3) = pair_files(&work, "bad-input", 0.5);
+        let (job_id3, _history_id3) =
+            seed_finished_job(&service, &input3, &output3, true, Some(CPU_LINE));
+        std::fs::write(&input3, b"not audio").expect("corrupt the input");
+        let sink3 = Arc::new(CollectCompareSink::default());
+        let ack3 = service
+            .open_compare(CompareSource::Job { job_id: job_id3 }, sink3.clone())
+            .expect("the load starts");
+        let failed3 = wait_for_failed(&sink3, ack3.session_id);
+        assert_eq!(failed3.code, ErrorCode::CompareDecodeFailed);
+        assert!(
+            failed3.message.contains("original file \"song.wav\""),
+            "message names the original file: {}",
+            failed3.message
         );
         service.close_compare().expect("close");
     }

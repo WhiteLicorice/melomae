@@ -90,7 +90,12 @@ pub enum LoadError {
         budget_bytes: u64,
     },
     /// One file did not decode. The reason comes from the decoder.
-    DecodeFailed { path: PathBuf, reason: String },
+    /// The stage names the side: DecodingInput or DecodingOutput.
+    DecodeFailed {
+        path: PathBuf,
+        stage: LoadStage,
+        reason: String,
+    },
     /// The caller cancelled at this stage.
     Cancelled { stage: LoadStage },
     /// The request itself is invalid, without a file to blame.
@@ -133,7 +138,7 @@ impl fmt::Display for LoadError {
                     )
                 }
             }
-            LoadError::DecodeFailed { path, reason } => {
+            LoadError::DecodeFailed { path, reason, .. } => {
                 write!(formatter, "decode failed for {}: {reason}", path.display())
             }
             LoadError::Cancelled { stage } => write!(formatter, "load cancelled at {stage:?}"),
@@ -758,6 +763,7 @@ fn decode_one(task: DecodeOne) -> Result<AudioBuffer, LoadError> {
     if buffer.frames() == 0 {
         return Err(LoadError::DecodeFailed {
             path: task.path.to_path_buf(),
+            stage: task.stage,
             reason: "the file decodes to no audio frames".to_string(),
         });
     }
@@ -797,6 +803,7 @@ fn map_decode_error(
         }
         _ => LoadError::DecodeFailed {
             path: path.to_path_buf(),
+            stage,
             reason: error.reason().to_string(),
         },
     }
