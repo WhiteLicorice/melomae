@@ -7,7 +7,7 @@
 **Stack:** §H
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** Lane BP complete on `lane/blind-page`. Added blind ABX UI, key separation (`A`/`B`/`X` listen, `1`/`2` answer, `M` start outside blind mode), unmounted version/format/offset/loudness/Generated detail elements during blind trials, disabled checked equal-loudness switch, neutral `Trial N recorded` chip, result panel with proposal sentences (`A result this good by guessing alone is unlikely.` for `p < 0.05`), zero-trial panel (`No trials completed` with no p-value), focus restoration across blind mode transitions, and `compareLastRevisionRef` reset on leave/open. Red run saved in `rep/32-bp-red.txt`. Narrow tests pass (46/46 in `CompareScreen.test.tsx` and `a11y-scan.test.tsx`), `pnpm typecheck` passes, `pnpm lint` passes (0 errors, 1 pre-existing warning in `QueueScreen.tsx`), and `vite build` passes. Headless Edge preview screenshots captured (light, dark, 1100x720, 800x600, 400x300). Waiting for lane BR SHA to merge, build `tPC`, and run `tests/e2e/blind.mjs` with a silent file. Measured switch time belongs to lane BR.
+**Outcome:** Lane BR (bridge): the blind commands run in the bridge and keep the secret. The slot mapping and the per-trial X slot are drawn at session start and per trial from a seedable source (`fastrand`, already in the lock file). The state view masks the version, the gains, and the loudness in a blind session. The volume match is on for the session and the stored setting is not written. Nothing is saved to the history. Measured switch time in blind mode, from `compare_blind_switch_stays_under_50_ms` in a debug build on this machine: select 3.4 µs, answer 6 µs. Both sit far under the 50 ms target of SRS §12.5. The switch itself is the core session version swap at the same position, as in ticket 23. The p-value checks: 9 of 10 gives 0.0107, 5 of 10 gives 0.623, 0 of 5 gives 1, and 1,000 trials stay finite. Lane BP (page): added blind ABX UI, key separation (`A`/`B`/`X` listen, `1`/`2` answer, `M` start outside blind mode), unmounted version/format/offset/loudness/Generated detail elements during blind trials, disabled checked equal-loudness switch, neutral `Trial N recorded` chip, result panel with proposal sentences (`A result this good by guessing alone is unlikely.` for `p < 0.05`), zero-trial panel (`No trials completed` with no p-value), focus restoration across blind mode transitions, `compareLastRevisionRef` reset on leave/open, and optional `pValue != null` guard. Red run saved in `rep/32-bp-red.txt`. Merged lane BR at `7b042c8` (contract) and this merge (behavior), built `tPC/debug/melomae.exe` with `tauri.e2e.conf.json`, and passed `tests/e2e/blind.mjs` (silent WAV: start via `M`, listen `A`/`B`/`X`, 5 trials, reload at Trial 6, leak scan, result, zero trials, leave/return, history unchanged 1 -> 1, real-app light/dark screenshots) and `tests/e2e/compare.mjs`.
 
 ## Goal
 
@@ -42,8 +42,8 @@ Run the tests. They fail because the mode does not exist.
 
 ## Acceptance criteria
 
-- [ ] `Outcome` records the measured switch time in blind mode.
-- [ ] The new tests failed first for the expected reason.
+- [x] `Outcome` records the measured switch time in blind mode.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
