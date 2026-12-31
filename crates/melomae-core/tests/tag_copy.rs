@@ -38,9 +38,10 @@ use crate::tag_fixtures::{
 };
 
 /// The output formats, with the native tag kind and a file-name extension.
-const OUTPUTS: [(OutputFormat, NativeKind, &str); 3] = [
+const OUTPUTS: [(OutputFormat, NativeKind, &str); 4] = [
     (OutputFormat::Flac, NativeKind::Flac, "flac"),
     (OutputFormat::Wav, NativeKind::Wav, "wav"),
+    (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
     (OutputFormat::Opus, NativeKind::Opus, "opus"),
 ];
 
@@ -467,7 +468,7 @@ fn picard_encoder_settings_keeps_its_identity_in_every_output() {
                 written.contains(&("ENCODERSETTINGS".to_string(), ENCODER_SETTINGS.to_string())),
                 "{source:?} -> {extension}: the encoder settings must survive as ENCODERSETTINGS, got {keys:?}"
             );
-            if format == OutputFormat::Wav {
+            if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
                 assert!(
                     keys.iter().any(|key| key == "TSSE"),
                     "{source:?} -> {extension}: a WAV output keeps the TSSE frame, got {keys:?}"
@@ -1474,7 +1475,7 @@ fn picard_initial_key_uses_the_literal_native_names() {
         let target = outputs.join(&format!("key.{extension}"));
         encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             assert!(
                 pairs.contains(&("TKEY".to_string(), KEY_VALUE.to_string())),
                 "{extension}: a WAV output keeps the TKEY frame, got {pairs:?}"
@@ -1526,7 +1527,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
         let target = outputs.join(&format!("bpm-sort.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             assert!(
                 pairs.contains(&("TBPM".to_string(), BPM_INTEGER.to_string())),
                 "{extension}: a WAV output keeps TBPM, got {pairs:?}"
@@ -2644,7 +2645,7 @@ fn website_values_all_survive_in_every_output() {
         let target = outputs.join(&format!("website.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             let urls = raw_id3_urls(&target, "WOAR");
             if urls != vec![want[0].to_string()] {
                 failures.push(format!(
@@ -2750,7 +2751,7 @@ fn movement_values_survive_or_are_reported() {
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             let both = pairs.contains(&("MVIN".to_string(), "1/3".to_string()))
                 && pairs.contains(&("MVIN".to_string(), "2/4".to_string()));
             let reported = report
@@ -3034,8 +3035,8 @@ fn case_and_invalid_custom_names_are_kept_or_reported() {
             vec!["two".to_string()],
             "{extension}: mixedname must keep its own value"
         );
-        if format == OutputFormat::Wav {
-            assert!(report.is_empty(), "WAV: got {report:?}");
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
+            assert!(report.is_empty(), "{extension}: got {report:?}");
         } else {
             assert!(
                 report.contains(&"BAD=KEY".to_string()) && report.contains(&"café".to_string()),

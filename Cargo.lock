@@ -2390,6 +2390,7 @@ dependencies = [
  "fs2",
  "libloading",
  "lofty",
+ "mp3lame-sys",
  "opusic-c",
  "ort",
  "realfft",
@@ -2453,6 +2454,15 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mp3lame-sys"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "136782b3290b236e347af0397ae6a90459b53bf648cd25cc982bf4a027621101"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

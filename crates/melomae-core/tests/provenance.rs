@@ -28,9 +28,10 @@ use crate::common::sine;
 use crate::setup::TempDir;
 
 /// The output formats of SRS §7, with a file-name extension.
-const OUTPUTS: [(OutputFormat, &str); 3] = [
+const OUTPUTS: [(OutputFormat, &str); 4] = [
     (OutputFormat::Flac, "flac"),
     (OutputFormat::Wav, "wav"),
+    (OutputFormat::Mp3, "mp3"),
     (OutputFormat::Opus, "opus"),
 ];
 
@@ -426,7 +427,7 @@ fn provenance_lowercase_field_keeps_an_earlier_value_in_every_output() {
                 .join(format!("{source_name}-to-{extension}.{extension}"));
             encode(&audio(), &output, format, Some(&tags), None).expect("encode the output");
             let written = read_tags(&output).expect("read the output tags");
-            let expected = if format == OutputFormat::Wav {
+            let expected = if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
                 &split
             } else {
                 &joined
