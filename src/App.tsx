@@ -6,6 +6,7 @@ import {
 } from "./bridge/setupClient";
 import { AppShell, type RouteId } from "./components/AppShell";
 import { ErrorAlert } from "./components/ErrorAlert";
+import { ListErrorAlert } from "./components/ListErrorAlert";
 import { AboutScreen } from "./screens/AboutScreen";
 import { FirstRunScreen } from "./screens/FirstRunScreen";
 import { HistoryScreen } from "./screens/HistoryScreen";
@@ -39,7 +40,11 @@ function AppContent() {
     appState,
     error,
     appStateError,
+    jobsError,
+    triageError,
     refresh,
+    refreshJobs,
+    refreshTriage,
     setup,
     setupLoaded,
     setupError,
@@ -103,6 +108,14 @@ function AppContent() {
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
           ) : null}
+          <ListErrorAlert
+            error={jobsError}
+            onRetry={() => void refreshJobs().catch(() => {})}
+          />
+          <ListErrorAlert
+            error={triageError}
+            onRetry={() => void refreshTriage().catch(() => {})}
+          />
           {selectScreen(route)}
         </>
       )}

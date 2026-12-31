@@ -396,6 +396,56 @@ describe("App", () => {
     });
   });
 
+  it("renders jobsError and triageError via ListErrorAlert with retry actions (R44 F1)", async () => {
+    let jobsCalls = 0;
+    let triageCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        jobsCalls++;
+        if (jobsCalls === 1) {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the queue. Try again.",
+            detail: "jobs db locked",
+          });
+        }
+        return Promise.resolve([]);
+      }
+      if (command === "list_triage_items") {
+        triageCalls++;
+        if (triageCalls === 1) {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the scanned files. Try again.",
+            detail: "triage db locked",
+          });
+        }
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+    expect(alerts[1]).toHaveTextContent("Melomae could not read the scanned files. Try again.");
+
+    const retryButtons = screen.getAllByRole("button", { name: "Try again" });
+    fireEvent.click(retryButtons[0]);
+    fireEvent.click(retryButtons[1]);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(jobsCalls).toBe(2);
+      expect(triageCalls).toBe(2);
+    });
+  });
+
   it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {
     const stateWithInvalidKey = {
       ...readyState,
