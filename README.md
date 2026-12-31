@@ -5,7 +5,7 @@
 
   <p><strong>Your songs are missing strings.</strong></p>
 
-  <p>Melomae puts them back, in lossless FLAC. It all happens on your own machine. No audio leaves the house.</p>
+  <p>Melomae puts them back, in lossless FLAC, MP3, Ogg Vorbis, or Opus. It all happens on your own machine. No audio leaves the house.</p>
 
   <p>
     <a href="https://github.com/WhiteLicorice/melomae/releases">Download</a> ·
@@ -23,7 +23,7 @@
 
 ## Why you want it
 
-- **Lossless files.** Your songs come out as 24-bit FLAC, with new highs where the old file has gaps.
+- **Lossless files.** Your songs come out as 24-bit FLAC by default, with new highs where the old file has gaps. You can also write WAV, MP3, Ogg Vorbis, or Opus, and pick the bitrate for each lossy format.
 - **See the missing top end.** Each file shows its cutoff and verdict before you choose.
 - **Same names, same covers, same shelves.** Tags, pictures, and folders stay as they are.
 - **Nothing leaves the house.** Restore runs offline on your machine.
