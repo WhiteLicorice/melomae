@@ -18,8 +18,8 @@ use super::types::{
     PipelineEventView, PlannedView, RetryAck, RunKind,
 };
 use super::{
-    check_output_folder, display_path, parse_bridge_path, spawn_named, worker_failed_error,
-    BatchKind, BridgeService, ClaimKind, EventSink, RunningBatch,
+    check_output_folder, check_waiting_output_folder, display_path, parse_bridge_path, spawn_named,
+    worker_failed_error, BatchKind, BridgeService, ClaimKind, EventSink, RunningBatch,
 };
 
 /// The most batch items one start or preview accepts. A real music
@@ -256,7 +256,7 @@ impl BridgeService {
             }
         }
         for root in &roots {
-            let view = check_output_folder(root);
+            let view = check_waiting_output_folder(root);
             if !view.ok {
                 let reason = view.reason.expect("a failed check carries its reason");
                 return Err(CommandError::folder_refusal(
