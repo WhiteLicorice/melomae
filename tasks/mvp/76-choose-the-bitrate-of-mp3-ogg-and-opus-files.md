@@ -41,7 +41,7 @@ Write one failing test for each item: the format, the bitrate, and the sample ra
 
 ## Acceptance criteria
 
-- [x] An independent decoder reads each format at each bitrate, with the exact number of samples of the source.
+- [x] An independent decoder reads each format at each bitrate, with the exact number of samples of the source. Opus always runs at 48 kHz, so its length is rounded up to the next 48 kHz sample.
 - [x] The decoded file is aligned with the restored audio to the sample.
 - [x] The mean bitrate of a music fixture is within 10 percent of the choice, or the report states why the encoder needs less. The report states the reason: Ogg Vorbis is variable bitrate quality mode, and its choices are shown as approximate (about 128 to 500 kb/s). The measured real-music table is in the report.
 - [x] Every tag and picture of the fixtures survives, or the job report names it.
