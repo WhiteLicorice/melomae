@@ -425,6 +425,8 @@ async function main() {
       port: DRIVER_PORT,
       path: "/",
       logLevel: "error",
+      connectionRetryTimeout: 240000,
+      connectionRetryCount: 1,
       capabilities: { "tauri:options": { application: APP_BINARY } },
     });
     await browser.setWindowSize(1100, 720);

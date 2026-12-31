@@ -321,15 +321,14 @@ jobs:
             sudo apt-get install -y "$PWD/$deb"
             echo "E2E_APP_BINARY=/usr/bin/melomae" >> "$GITHUB_ENV"
           else
+            # Drive the AppImage file itself. The extracted
+            # binary alone cannot find the WebKitGTK helper
+            # processes. The AppRun entry sets the load paths.
+            # Extract-and-run needs no FUSE mount.
             appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
-            mkdir -p appimage-work
-            cp "$appimage" appimage-work/
-            appimage_name=$(basename "$appimage")
-            chmod +x "appimage-work/$appimage_name"
-            (cd appimage-work && "./$appimage_name" --appimage-extract > /dev/null)
-            binary=$(find appimage-work/squashfs-root -path '*/usr/bin/melomae' -type f | head -n 1)
-            test -n "$binary"
-            echo "E2E_APP_BINARY=$PWD/$binary" >> "$GITHUB_ENV"
+            chmod +x "$appimage"
+            echo "E2E_APP_BINARY=$PWD/$appimage" >> "$GITHUB_ENV"
+            echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
           fi
 
       - name: Run the packaged app walk (${{ matrix.form }})
