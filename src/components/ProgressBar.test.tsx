@@ -28,6 +28,14 @@ describe("ProgressBar", () => {
     expect(screen.getByText("Scanning")).toBeInTheDocument();
   });
 
+  it("hides visible stage text when showStageText is false while keeping aria-valuetext (F29)", () => {
+    render(<ProgressBar label="Active progress" value={null} stage="Reading" showStageText={false} />);
+    const bar = screen.getByRole("progressbar", { name: "Active progress" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    expect(bar).toHaveAttribute("aria-valuetext", "Reading");
+    expect(screen.queryByText("Reading")).not.toBeInTheDocument();
+  });
+
   it("clamps out-of-range values to 0..100", () => {
     const { rerender } = render(<ProgressBar label="Job" value={-10} />);
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");

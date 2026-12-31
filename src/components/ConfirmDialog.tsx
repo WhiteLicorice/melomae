@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 
+import { restoreFocus } from "./focus";
+
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
@@ -27,6 +29,11 @@ export function ConfirmDialog({
   const cancelRef = useRef<HTMLButtonElement | null>(null);
   const confirmRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCancelRef = useRef(onCancel);
+
+  useEffect(() => {
+    onCancelRef.current = onCancel;
+  }, [onCancel]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -46,7 +53,7 @@ export function ConfirmDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.preventDefault();
-        onCancel();
+        onCancelRef.current();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -59,9 +66,9 @@ export function ConfirmDialog({
       } else {
         dialog.removeAttribute("open");
       }
-      previousFocusRef.current?.focus();
+      restoreFocus(previousFocusRef.current);
     };
-  }, [open, onCancel]);
+  }, [open]);
 
   if (!open) {
     return null;
@@ -96,12 +103,12 @@ export function ConfirmDialog({
       className="confirm-dialog"
       onCancel={(event) => {
         event.preventDefault();
-        onCancel();
+        onCancelRef.current();
       }}
       onKeyDown={handleDialogKeyDown}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
-          onCancel();
+          onCancelRef.current();
         }
       }}
     >
@@ -116,7 +123,7 @@ export function ConfirmDialog({
           ref={cancelRef}
           type="button"
           className="btn"
-          onClick={onCancel}
+          onClick={() => onCancelRef.current()}
         >
           {cancelLabel}
         </button>

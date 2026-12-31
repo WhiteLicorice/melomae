@@ -4,6 +4,7 @@ import { HelpTip } from "../../components/HelpTip";
 import { ProgressBar } from "../../components/ProgressBar";
 import { StatusChip } from "../../components/StatusChip";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
+import { useCopyFeedback } from "./useCopyFeedback";
 
 interface LocationErrorView {
   message: string;
@@ -30,21 +31,11 @@ export function ActiveJobCard({
   locationError,
 }: ActiveJobCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { label: copyLabel, copy } = useCopyFeedback();
   const verdict = item.verdict ? verdictDisplay(item.verdict) : null;
   const fallbackDetail = item.deviceChip?.fallbackDetail ?? null;
   const technicalDetail = locationError?.detail ?? fallbackDetail;
   const detailsId = `queue-active-details-${item.id}`;
-
-  const copyDetail = () => {
-    if (!technicalDetail || !navigator.clipboard?.writeText) {
-      return;
-    }
-    void navigator.clipboard.writeText(technicalDetail).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
-  };
 
   return (
     <article
@@ -118,6 +109,7 @@ export function ActiveJobCard({
           label={`${item.fileName} progress`}
           value={item.percent}
           stage={item.stageLabel}
+          showStageText={false}
         />
         <div className="queue-active-metrics">
           {item.chunkLabel ? (
@@ -142,8 +134,8 @@ export function ActiveJobCard({
         <div id={detailsId} className="queue-row-details" role="region" aria-label="Technical details">
           <pre className="detail-pre mono">{technicalDetail}</pre>
           <div>
-            <button type="button" className="btn" onClick={copyDetail}>
-              {copied ? "Copied" : "Copy"}
+            <button type="button" className="btn" onClick={() => copy(technicalDetail)}>
+              {copyLabel}
             </button>
           </div>
         </div>

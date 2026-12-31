@@ -316,6 +316,8 @@ describe("QueueScreen", () => {
     const barReading = await screen.findByRole("progressbar");
     expect(barReading).not.toHaveAttribute("aria-valuenow");
     expect(barReading).toHaveAttribute("aria-valuetext", "Reading");
+    const activeCard = screen.getByRole("article", { name: "track-01.mp3" });
+    expect(within(activeCard).getAllByText("Reading")).toHaveLength(1);
     expect(screen.getByText("MP3 128 kb/s")).toBeInTheDocument();
     expect(screen.getByText("Can restore")).toBeInTheDocument();
 
@@ -561,6 +563,90 @@ describe("QueueScreen", () => {
     await waitFor(() => expect(retrySpy).toHaveBeenCalledWith(8));
   });
 
+  it("shows Copy failed briefly in row and active card copy buttons when clipboard rejects (F22)", async () => {
+    const writeText = vi.fn<() => Promise<void>>(async () => {
+      throw new Error("clipboard denied");
+    });
+    Object.assign(navigator, { clipboard: { writeText } });
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 33, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 30, inputPath: "D:\\Music\\active.mp3", state: "restoring" }),
+        makeJob({
+          id: 31,
+          inputPath: "D:\\Music\\broken.mp3",
+          state: "failed",
+          error: "decode error: bad frame",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(30, 33, 1, "restoring", {
+          message: "CUDA out of memory. Falling back to the CPU.",
+        }),
+      );
+    });
+
+    const activeCard = await screen.findByRole("article", { name: "active.mp3" });
+    fireEvent.click(await within(activeCard).findByRole("button", { name: "Details" }));
+    fireEvent.click(within(activeCard).getByRole("button", { name: "Copy" }));
+    expect(await within(activeCard).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+
+    const failedRow = screen.getByRole("article", { name: "broken.mp3" });
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Details" }));
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Copy" }));
+    expect(await within(failedRow).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+
+    writeText.mockResolvedValueOnce(undefined);
+    fireEvent.click(within(failedRow).getByRole("button", { name: "Copy failed" }));
+    expect(await within(failedRow).findByRole("button", { name: "Copied" })).toBeInTheDocument();
+
+    await waitFor(
+      () => {
+        expect(within(activeCard).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+        expect(within(failedRow).getByRole("button", { name: "Copy" })).toBeInTheDocument();
+      },
+      { timeout: 2500 },
+    );
+  });
+
+  it("shows Copy failed when clipboard writeText throws synchronously (F25)", async () => {
+    const writeText = vi.fn<() => Promise<void>>(() => {
+      throw new Error("sync clipboard error");
+    });
+    Object.assign(navigator, { clipboard: { writeText } });
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 32,
+          inputPath: "D:\\Music\\sync-throw.mp3",
+          state: "failed",
+          error: "decode error: bad header",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const row = await screen.findByRole("article", { name: "sync-throw.mp3" });
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Copy" }));
+    expect(await within(row).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+  });
+
   it("detects a stalled event stream after 3 minutes and reconnects", async () => {
     vi.useFakeTimers();
     const attachSpy = vi.fn(async () => 11);
@@ -608,6 +694,57 @@ describe("QueueScreen", () => {
     });
     expect(attachSpy).toHaveBeenCalledTimes(2);
     expect(screen.queryByText("No updates (3 min)")).not.toBeInTheDocument();
+  });
+
+  it("keeps the stall label and Reconnect button when reconnect fails (F23)", async () => {
+    vi.useFakeTimers();
+    let attachCalls = 0;
+    const attachSpy = vi.fn(async () => {
+      attachCalls += 1;
+      if (attachCalls >= 2) {
+        throw new Error("channel closed");
+      }
+      return 11;
+    });
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 11, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 11, state: "restoring" })],
+      attachBatch: attachSpy,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(11, 11, 1, "restoring", { chunk: 1, chunks: 10 }));
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(190_000);
+    });
+    expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(attachSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not reconnect to the batch.");
+    expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
   });
 
   it("reattaches and restores the running job state after a page reload", async () => {
@@ -905,6 +1042,59 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("brings Continue back when a resumed batch finishes before any snapshot shows it running (F17)", async () => {
+    let jobs: JobView[] = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\fast.mp3", state: "queued" }),
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState({ running: [] }));
+      if (command === "list_jobs") return Promise.resolve(jobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "resume_batch") return Promise.resolve({ attemptId: 88 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(continueBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+    });
+
+    jobs = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\fast.mp3", state: "done" }),
+      makeJob({ id: 2, inputPath: "D:\\Music\\next.mp3", state: "queued" }),
+    ];
+    const ch = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch.onmessage?.(
+        finishedEvent(88, 1, [
+          {
+            jobId: 1,
+            inputPath: "D:\\Music\\fast.mp3",
+            outputPath: "D:\\Out\\fast.flac",
+            result: "restored",
+            error: null,
+            skipReason: null,
+            unsupportedFields: [],
+            clamped: 0,
+            device: "cpu",
+            fallbackReason: null,
+            tagWarning: null,
+          },
+        ]),
+      );
+    });
+
+    expect(await screen.findByRole("button", { name: /Waiting\s*1/i })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Continue" })).toBeInTheDocument();
+  });
+
   it("maps job_output_gone to plain text and hides the path behind Details (F9)", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(makeAppState());
@@ -974,6 +1164,197 @@ describe("QueueScreen", () => {
     await waitFor(() => {
       expect(screen.getByText("only.mp3")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
+    });
+  });
+
+  it("moves focus to the active card when a focused waiting row starts running (F18)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 9, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 2, inputPath: "D:\\Music\\wait.mp3", state: "queued" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const row = await screen.findByLabelText("wait.mp3");
+    row.focus();
+    expect(document.activeElement).toBe(row);
+
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 9, 1, "restoring", {
+          channels: 1,
+          channel: 0,
+          chunk: 0,
+          chunks: 10,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      const card = document.querySelector<HTMLElement>("article.queue-active-card[data-job-id='2']");
+      expect(card).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+    });
+  });
+
+  it("moves focus to the Queue heading when the focused filter chip resets and unmounts (F19)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 10, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\only.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const activeChip = await screen.findByRole("button", { name: /Active\s*1/i });
+    activeChip.focus();
+    fireEvent.click(activeChip);
+    expect(document.activeElement).toBe(activeChip);
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 10, 1, "done"));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(document.getElementById("heading-queue"));
+    });
+  });
+
+  it("keeps focus on another chip that stays mounted when the selected filter resets (F24)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 24, lastSeq: 0 }] }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\active.mp3", state: "restoring" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\waiting.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const activeChip = await screen.findByRole("button", { name: /Active\s*1/i });
+    const waitingChip = screen.getByRole("button", { name: /Waiting\s*1/i });
+    fireEvent.click(activeChip);
+    waitingChip.focus();
+    expect(document.activeElement).toBe(waitingChip);
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 24, 1, "done"));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
+    });
+    expect(document.activeElement).toBe(waitingChip);
+  });
+
+  it("moves focus to the next and previous row on arrow keys from a row button", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\first.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\second.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const firstRow = await screen.findByLabelText("first.mp3");
+    const secondRow = screen.getByLabelText("second.mp3");
+    const firstCancel = within(firstRow).getByRole("button", { name: "Cancel" });
+    firstCancel.focus();
+    fireEvent.keyDown(firstCancel, { key: "ArrowDown" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(secondRow);
+    });
+
+    const secondCancel = within(secondRow).getByRole("button", { name: "Cancel" });
+    secondCancel.focus();
+    fireEvent.keyDown(secondCancel, { key: "ArrowUp" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(firstRow);
+    });
+  });
+
+  it("keeps focus on the row button at the first and last row edges (F26)", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\first.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\second.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const firstRow = await screen.findByLabelText("first.mp3");
+    const secondRow = screen.getByLabelText("second.mp3");
+    const firstCancel = within(firstRow).getByRole("button", { name: "Cancel" });
+    const secondCancel = within(secondRow).getByRole("button", { name: "Cancel" });
+
+    firstCancel.focus();
+    fireEvent.keyDown(firstCancel, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(firstCancel);
+
+    secondCancel.focus();
+    fireEvent.keyDown(secondCancel, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(secondCancel);
+  });
+
+  it("supports Home, End, PageDown, and PageUp from a row button (F27)", async () => {
+    const jobs = Array.from({ length: 12 }, (_, i) =>
+      makeJob({
+        id: i + 1,
+        inputPath: `D:\\Music\\row-${String(i + 1).padStart(2, "0")}.mp3`,
+        state: "queued",
+      }),
+    );
+    setupInvoke({ jobs });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const row1 = await screen.findByLabelText("row-01.mp3");
+    const row1Cancel = within(row1).getByRole("button", { name: "Cancel" });
+    row1Cancel.focus();
+    fireEvent.keyDown(row1Cancel, { key: "PageDown" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-09.mp3"));
+    });
+
+    const row9Cancel = within(screen.getByLabelText("row-09.mp3")).getByRole("button", { name: "Cancel" });
+    row9Cancel.focus();
+    fireEvent.keyDown(row9Cancel, { key: "PageUp" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-01.mp3"));
+    });
+
+    row1Cancel.focus();
+    fireEvent.keyDown(row1Cancel, { key: "End" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-12.mp3"));
+    });
+
+    const row12Cancel = within(screen.getByLabelText("row-12.mp3")).getByRole("button", { name: "Cancel" });
+    row12Cancel.focus();
+    fireEvent.keyDown(row12Cancel, { key: "Home" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-01.mp3"));
     });
   });
 

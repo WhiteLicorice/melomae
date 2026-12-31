@@ -358,4 +358,16 @@ describe("stylesheet contract", () => {
       /\.restore-row:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--color-focus\)\s*;[^}]*outline-offset\s*:\s*-2px\s*;/i,
     );
   });
+
+  it("uses one flex-filled scroll area in Queue with a three-row list minimum (F28)", () => {
+    const queueCss = stripComments(
+      readFileSync(join(srcDir, "screens", "QueueScreen.css"), "utf8") as string,
+    );
+    expect(queueCss).not.toMatch(/\.queue-list-viewport\s*\{[^}]*max-height\s*:\s*calc\(\s*100vh/i);
+    expect(queueCss).toMatch(/\.app-main:has\(\.queue-screen\)\s*\{[^}]*display\s*:\s*flex\s*;/);
+    expect(queueCss).toMatch(/\.work-area:has\(\.queue-screen\)\s*\{[^}]*min-height\s*:\s*0\s*;/);
+    expect(queueCss).toMatch(/\.queue-screen\s*\{[^}]*min-height\s*:\s*0\s*;/);
+    expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*flex\s*:\s*0\s+1\s+auto\s*;/);
+    expect(queueCss).toMatch(/\.queue-list-viewport\s*\{[^}]*min-height\s*:\s*156px\s*;/);
+  });
 });

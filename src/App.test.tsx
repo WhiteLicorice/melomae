@@ -572,6 +572,38 @@ describe("App", () => {
     ).toHaveLength(1);
   });
 
+  it("shows jobsError and triageError inside Queue rather than in the shell", async () => {
+    window.location.hash = "#/queue";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read the queue. Try again.",
+          detail: "jobs db locked",
+        });
+      }
+      if (command === "list_triage_items") {
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read the scanned files. Try again.",
+          detail: "triage db locked",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    const heading = await screen.findByRole("heading", { level: 1, name: "Queue" });
+    const queueSection = heading.closest("section");
+    expect(queueSection).not.toBeNull();
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(2);
+    expect(queueSection).toContainElement(alerts[0]);
+    expect(queueSection).toContainElement(alerts[1]);
+  });
+
   it("wires Settings to validate_output_folder and set_settings and shows invalid keys", async () => {
     const stateWithInvalidKey = {
       ...readyState,

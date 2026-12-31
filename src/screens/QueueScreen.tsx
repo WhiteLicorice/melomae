@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
-import type { CommandError, JobOutcomeView, PipelineEventView, TriageView } from "../bindings";
+import type { CommandError, JobOutcomeView, TriageView } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import { toCommandError } from "../bridge/errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { ListErrorAlert } from "../components/ListErrorAlert";
+import { restoreFocus } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -19,8 +21,6 @@ import {
   type QueueCounts,
 } from "./queue/queueModel";
 import "./QueueScreen.css";
-
-type ProgressWithChannels = PipelineEventView & { channels?: number | null };
 
 interface FilterChipSpec {
   bucket: QueueBucket;
@@ -85,12 +85,16 @@ export function QueueScreen() {
   const cancellingAllRef = useRef(false);
   const continuePendingRef = useRef(false);
   const observedBatchRunningRef = useRef(false);
+  const continueAttemptIdRef = useRef<number | null>(null);
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const emptyActionRef = useRef<HTMLButtonElement | null>(null);
+  const chipGroupRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusJobRef = useRef<number | "empty" | null>(null);
   const pendingFallbackJobRef = useRef<number | null>(null);
   const pendingRowFocusIdRef = useRef<number | null>(null);
+  const pendingChipResetFocusRef = useRef(false);
+  const prevListIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     void refreshJobs().catch(() => {});
@@ -100,15 +104,26 @@ export function QueueScreen() {
   const batchRunning =
     appState?.running.some((entry) => entry.kind === "batch") ?? false;
 
-  // Clear continueStarted once a running batch finishes cleanly.
+  // Clear continueStarted once a running batch finishes cleanly, or when the
+  // batch ends before any app-state snapshot showed it running (F17).
   useEffect(() => {
     if (batchRunning) {
       observedBatchRunningRef.current = true;
-    } else if (observedBatchRunningRef.current) {
+      return;
+    }
+    const batchSummary = bridge.streams["batch:null"];
+    const summaryKind = batchSummary?.latest?.payload.kind;
+    const endedForAttempt =
+      continueStarted &&
+      continueAttemptIdRef.current !== null &&
+      batchSummary?.attemptId === continueAttemptIdRef.current &&
+      (summaryKind === "batchFinished" || summaryKind === "failed");
+    if (observedBatchRunningRef.current || endedForAttempt) {
       observedBatchRunningRef.current = false;
+      continueAttemptIdRef.current = null;
       setContinueStarted(false);
     }
-  }, [batchRunning]);
+  }, [batchRunning, continueStarted, bridge.streams]);
 
   // Capture smoothed ETAs, monotonic whole-file progress highs, accumulated
   // batch outcomes across attempts (F3), and event timestamps.
@@ -153,7 +168,7 @@ export function QueueScreen() {
       if (payload?.kind === "batchProgress" && stream.jobId !== null) {
         const jobId = stream.jobId;
         lastEventAtRef.current.set(jobId, now);
-        const event = payload.event as ProgressWithChannels;
+        const event = payload.event;
 
         // Track whole-file monotonic progress high per attempt.
         const prevAttempt = maxPercentAttemptRef.current.get(jobId);
@@ -234,11 +249,30 @@ export function QueueScreen() {
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
+  // Move focus to the Queue heading only when the reset unmounts the focused chip (F19, F24).
   useEffect(() => {
     if (filter !== null && counts[filter] === 0) {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        chipGroupRef.current?.contains(activeEl) &&
+        activeEl.getAttribute("aria-pressed") === "true"
+      ) {
+        pendingChipResetFocusRef.current = true;
+      }
       setFilter(null);
     }
   }, [filter, counts]);
+
+  useEffect(() => {
+    if (filter === null && pendingChipResetFocusRef.current) {
+      pendingChipResetFocusRef.current = false;
+      const activeEl = document.activeElement;
+      if (!activeEl || activeEl === document.body || !activeEl.isConnected) {
+        restoreFocus(null, "#heading-queue");
+      }
+    }
+  }, [filter]);
 
   // Polite live region: announce stage changes once, never chunk counts.
   useEffect(() => {
@@ -306,6 +340,24 @@ export function QueueScreen() {
     () => (filter === "active" ? [] : visibleItems.filter((item) => item.bucket !== "active")),
     [visibleItems, filter],
   );
+
+  // Move focus to the active card when a focused list row promotes to active (F18).
+  useEffect(() => {
+    const prevListIds = prevListIdsRef.current;
+    prevListIdsRef.current = new Set(listItems.map((item) => item.id));
+    if (
+      focusedJobId === null ||
+      document.activeElement !== document.body ||
+      !prevListIds.has(focusedJobId) ||
+      !activeItems.some((item) => item.id === focusedJobId)
+    ) {
+      return;
+    }
+    const card = document.querySelector<HTMLElement>(
+      `article.queue-active-card[data-job-id='${focusedJobId}']`,
+    );
+    restoreFocus(card, "#heading-queue");
+  }, [focusedJobId, listItems, activeItems]);
 
   const activeRovingId = useMemo(() => {
     if (listItems.length === 0) {
@@ -383,8 +435,10 @@ export function QueueScreen() {
 
   const handleRowKeyDown = useCallback(
     (index: number, event: KeyboardEvent<HTMLElement>) => {
-      // Only handle navigation keys originating from the row itself.
-      if (event.target !== event.currentTarget || listItems.length === 0) {
+      const isRow = event.target === event.currentTarget;
+      const isRowButton =
+        event.target instanceof Element && event.target.closest("button") !== null;
+      if (listItems.length === 0 || (!isRow && !isRowButton)) {
         return;
       }
       const pageStep = 8;
@@ -412,6 +466,9 @@ export function QueueScreen() {
           return;
       }
       event.preventDefault();
+      if (nextIdx === index) {
+        return;
+      }
       const targetItem = listItems[nextIdx];
       if (!targetItem) {
         return;
@@ -511,10 +568,12 @@ export function QueueScreen() {
     setContinuePending(true);
     setBannerError(null);
     try {
-      await resumeBatch();
+      const ack = await resumeBatch();
+      continueAttemptIdRef.current = ack.attemptId;
       setContinueStarted(true);
       await refresh();
     } catch (caught: unknown) {
+      continueAttemptIdRef.current = null;
       setContinueStarted(false);
       setBannerError(toCommandError(caught, "Could not continue the batch."));
     } finally {
@@ -525,13 +584,13 @@ export function QueueScreen() {
 
   const handleReconnect = useCallback(async () => {
     setBannerError(null);
-    const now = Date.now();
-    for (const id of activeIds) {
-      lastEventAtRef.current.set(id, now);
-    }
-    setStalledJobIds(new Set());
     try {
       await reattachBatch();
+      const now = Date.now();
+      for (const id of activeIds) {
+        lastEventAtRef.current.set(id, now);
+      }
+      setStalledJobIds(new Set());
     } catch (caught: unknown) {
       setBannerError(toCommandError(caught, "Could not reconnect to the batch."));
     }
@@ -571,7 +630,6 @@ export function QueueScreen() {
 
   const hasCancellable = counts.active + counts.waiting > 0;
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
-  const visibleError = bannerError ?? jobsError ?? triageError;
   const visibleChips =
     items.length === 0
       ? []
@@ -585,7 +643,7 @@ export function QueueScreen() {
             Queue
           </h1>
           {visibleChips.length > 0 ? (
-            <div className="queue-chip-group" role="group" aria-label="Job filters">
+            <div ref={chipGroupRef} className="queue-chip-group" role="group" aria-label="Job filters">
               {visibleChips.map((chip) => {
                 const selected = filter === chip.bucket;
                 const count = counts[chip.countKey];
@@ -634,20 +692,15 @@ export function QueueScreen() {
         {announcement}
       </div>
 
-      {visibleError ? (
-        <ErrorAlert
-          error={visibleError}
-          onRetry={
-            bannerError
-              ? undefined
-              : jobsError
-                ? () => void refreshJobs().catch(() => {})
-                : triageError
-                  ? () => void refreshTriage().catch(() => {})
-                  : undefined
-          }
-        />
-      ) : null}
+      {bannerError ? <ErrorAlert error={bannerError} /> : null}
+      <ListErrorAlert
+        error={jobsError}
+        onRetry={() => void refreshJobs().catch(() => {})}
+      />
+      <ListErrorAlert
+        error={triageError}
+        onRetry={() => void refreshTriage().catch(() => {})}
+      />
 
       {!jobsLoaded && items.length === 0 ? (
         <p className="body-text">Loading</p>
