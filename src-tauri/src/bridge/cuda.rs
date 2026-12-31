@@ -23,6 +23,36 @@ use super::{
     EventSink, RunningCuda,
 };
 
+/// The agreements of the platform's pinned download. An agreement is listed
+/// only when the plan holds an archive for it. Off Windows the plan is empty,
+/// so the list is empty and the page offers no download.
+pub(crate) fn platform_agreements() -> Vec<&'static melomae_core::cuda_download::CudaAgreement> {
+    let plan = default_plan();
+    cuda_agreements()
+        .iter()
+        .filter(|agreement| {
+            plan.archives.iter().any(|archive| {
+                agreement.component == archive.component
+                    || agreement
+                        .component
+                        .starts_with(&format!("{} (", archive.component))
+            })
+        })
+        .collect()
+}
+
+/// The agreement views of the platform's pinned download.
+pub(crate) fn view_agreements() -> Vec<CudaAgreementView> {
+    platform_agreements()
+        .into_iter()
+        .map(|agreement| CudaAgreementView {
+            component: agreement.component.to_string(),
+            agreement: agreement.agreement.to_string(),
+            url: agreement.url.to_string(),
+        })
+        .collect()
+}
+
 /// The plan archives that no agreement covers, named with publisher
 /// and license. The name and version come from the plan component
 /// text. The publisher and license map by component name.
@@ -205,14 +235,7 @@ impl BridgeService {
                 CudaConsent::Accepted => ConsentView::Accepted,
                 CudaConsent::Declined => ConsentView::Declined,
             },
-            agreements: cuda_agreements()
-                .iter()
-                .map(|agreement| CudaAgreementView {
-                    component: agreement.component.to_string(),
-                    agreement: agreement.agreement.to_string(),
-                    url: agreement.url.to_string(),
-                })
-                .collect(),
+            agreements: view_agreements(),
             other_components: other_components(),
             installed,
             lib_dir: lib_dir.as_deref().map(display_path),

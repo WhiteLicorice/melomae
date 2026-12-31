@@ -3875,11 +3875,18 @@ mod tests {
 
         let state = service.get_cuda_state().expect("cuda state");
         assert_eq!(state.consent, ConsentView::NotAsked);
-        assert!(!state.agreements.is_empty());
-        assert!(state
-            .agreements
-            .iter()
-            .all(|a| a.url.starts_with("https://")));
+        if cfg!(windows) {
+            assert!(!state.agreements.is_empty());
+            assert!(state
+                .agreements
+                .iter()
+                .all(|a| a.url.starts_with("https://")));
+        } else {
+            assert!(
+                state.agreements.is_empty(),
+                "the Linux plan holds no archive, so the view names no agreement"
+            );
+        }
 
         let error = service
             .start_cuda_download_with_probe(sink.clone(), Arc::new(NoCudaProbe))
@@ -4328,6 +4335,7 @@ mod tests {
         service.release_run(400);
     }
 
+    #[cfg(windows)]
     #[test]
     fn cuda_view_other_components_cover_every_plan_archive() {
         let work = TempWorkspace::new("cuda-other");
@@ -4352,22 +4360,20 @@ mod tests {
                 archive.component
             );
         }
-        if cfg!(windows) {
-            assert_eq!(
-                view.other_components.len(),
-                1,
-                "unexpected extra otherComponents: {:?}",
-                view.other_components
-            );
-            let onnx = view
-                .other_components
-                .iter()
-                .find(|other| other.name == "ONNX Runtime")
-                .expect("onnx runtime is listed");
-            assert_eq!(onnx.version, "1.31.1");
-            assert_eq!(onnx.publisher, "Microsoft");
-            assert_eq!(onnx.license, "MIT");
-        }
+        assert_eq!(
+            view.other_components.len(),
+            1,
+            "unexpected extra otherComponents: {:?}",
+            view.other_components
+        );
+        let onnx = view
+            .other_components
+            .iter()
+            .find(|other| other.name == "ONNX Runtime")
+            .expect("onnx runtime is listed");
+        assert_eq!(onnx.version, "1.31.1");
+        assert_eq!(onnx.publisher, "Microsoft");
+        assert_eq!(onnx.license, "MIT");
     }
 
     /// Off Windows the download plan holds no archive yet (B-071). The view
@@ -4387,6 +4393,11 @@ mod tests {
             view.other_components.is_empty(),
             "no archive means no other components: {:?}",
             view.other_components
+        );
+        assert!(
+            view.agreements.is_empty(),
+            "no archive means no agreement list: {:?}",
+            view.agreements
         );
         assert_eq!(view.download_bytes, Some(0), "nothing to download");
         assert!(!view.installed, "nothing is installed");

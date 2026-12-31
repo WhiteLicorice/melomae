@@ -762,8 +762,9 @@ impl super::BridgeService {
     /// Open one NVIDIA agreement link.
     pub fn open_cuda_agreement(&self, index: usize) -> Result<(), CommandError> {
         let opener = self.link_opener()?;
-        let agreement = melomae_core::cuda_download::agreements()
+        let agreement = super::cuda::platform_agreements()
             .get(index)
+            .copied()
             .ok_or_else(|| {
                 CommandError::new(
                     ErrorCode::LinkUnavailable,
@@ -1980,14 +1981,24 @@ mod tests {
             .expect_err("missing notice file is link_unavailable");
         assert_eq!(error.code, ErrorCode::LinkUnavailable);
 
-        service
-            .open_cuda_agreement(0)
-            .expect("first agreement opens");
-        let expected = melomae_core::cuda_download::agreements()[0].url;
-        assert_eq!(
-            opener.urls.lock().expect("urls").last().map(String::as_str),
-            Some(expected)
-        );
+        #[cfg(windows)]
+        {
+            service
+                .open_cuda_agreement(0)
+                .expect("first agreement opens");
+            let expected = crate::bridge::cuda::platform_agreements()[0].url;
+            assert_eq!(
+                opener.urls.lock().expect("urls").last().map(String::as_str),
+                Some(expected)
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                crate::bridge::cuda::platform_agreements().is_empty(),
+                "the Linux plan holds no archive, so no agreement opens"
+            );
+        }
         let error = service
             .open_cuda_agreement(999)
             .expect_err("bad index is link_unavailable");

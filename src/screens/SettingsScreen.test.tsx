@@ -532,7 +532,19 @@ describe("SettingsForm", () => {
       ...patch,
     } as SettingsView));
     const onOpenNvidiaSetup = vi.fn();
-    const cuda = { consent: "not_asked" as const, agreements: [], otherComponents: [], installed: false, libDir: null };
+    const cuda = {
+      consent: "not_asked" as const,
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+      ],
+      otherComponents: [],
+      installed: false,
+      libDir: null,
+    };
 
     // Card present, setup still open -> Device row has no chip, GPU setup shows Not set up + button.
     const { rerender } = render(
@@ -703,13 +715,20 @@ describe("SettingsForm", () => {
     } as SettingsView));
     const onOpenNvidiaSetup = vi.fn();
     const onOpenAbout = vi.fn();
+    const cudaAgreements = [
+      {
+        component: "CUDA Runtime 12.9.79 (cudart)",
+        agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+        url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+      },
+    ];
 
     const { rerender } = render(
       <SettingsForm
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "not_asked", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -728,7 +747,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "declined", agreements: [], otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "declined", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -741,13 +760,28 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\cuda" }}
+        cuda={{ consent: "accepted", agreements: cudaAgreements, otherComponents: [], installed: true, libDir: "C:\\cuda" }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
       />,
     );
     expect(screen.getByText("Installed")).toBeInTheDocument();
+
+    // No archive on this system (Linux until B-071): Not available, no button.
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null }}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onOpenAbout={onOpenAbout}
+      />,
+    );
+    expect(screen.getByText("Not available")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Set up GPU" })).not.toBeInTheDocument();
   });
 
   it("restores the saved output folder value and shows an inline field error with aria-invalid and focus (F1, F7)", async () => {
