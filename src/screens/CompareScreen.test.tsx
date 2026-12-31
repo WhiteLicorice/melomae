@@ -2537,7 +2537,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(formatBlindPValue(0.00001)).toBe("< 0.0001");
   });
 
-  it("R76 F3: never contradicts the displayed p-value and the sentence near 0.05", async () => {
+  it("never contradicts the displayed p-value and the sentence near 0.05", async () => {
     const { formatBlindResultSummary } = await import("./compare/compareModel");
     // 272 of 506 gives p around 0.04995: must display 0.04995 and unlikely.
     const under = formatBlindResultSummary(0.04995);
@@ -2552,7 +2552,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(roundsToThreshold.sentence).toMatch(/consistent with guessing/i);
   });
 
-  it("R76 F4: guards double clicks and double keys for answers and End test using aria-disabled", async () => {
+  it("guards double clicks and double keys for answers and End test using aria-disabled", async () => {
     let answerCalls = 0;
     let endCalls = 0;
     let resolveAnswer!: (s: CompareStateView) => void;
@@ -2656,7 +2656,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(await screen.findByText("1 of 1 correct")).toBeInTheDocument();
   });
 
-  it("R76 F5: shows recorded chip and announces only after the bridge confirms the next trial", async () => {
+  it("shows recorded chip and announces only after the bridge confirms the next trial", async () => {
     let rejectAnswer!: (err: unknown) => void;
     let resolveAnswer!: (s: CompareStateView) => void;
     let callCount = 0;
@@ -2717,7 +2717,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(statusRegion.textContent).toContain("Trial 1 recorded.");
   });
 
-  it("R76 F6: blocks Space and arrows from driving the hidden player on the result screen and pauses at End test", async () => {
+  it("blocks Space and arrows from driving the hidden player on the result screen and pauses at End test", async () => {
     const onPlay = vi.fn();
     const onPause = vi.fn();
     const onSeekBy = vi.fn();
@@ -2779,7 +2779,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(spaceEvt.defaultPrevented).toBe(false);
   });
 
-  it("R76 F6/F7: pauses playback on End test, defers blind:null event until result arrives, and focuses the result heading", async () => {
+  it("pauses playback on End test, defers blind:null event until result arrives, and focuses the result heading", async () => {
     const calls: string[] = [];
     let resolveEnd!: (r: unknown) => void;
 
@@ -2852,7 +2852,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     });
   });
 
-  it("R78 F1 (page, view): blocks Play and Space while a blind End is pending and keeps focus with aria-disabled", () => {
+  it("page, view: blocks Play and Space while a blind End is pending and keeps focus with aria-disabled", () => {
     const onPlay = vi.fn();
     const onPause = vi.fn();
     const { rerender } = render(
@@ -2901,7 +2901,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(onPause).not.toHaveBeenCalled();
   });
 
-  it("R78 F1 (page, provider): comparePlay sends no command while a blind End is pending", async () => {
+  it("page, provider: comparePlay sends no command while a blind End is pending", async () => {
     const calls: string[] = [];
     let resolveEnd!: (r: unknown) => void;
     const blindTrial1 = makeBlindState(1, "x", {

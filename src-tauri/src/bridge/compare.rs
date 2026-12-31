@@ -2031,7 +2031,7 @@ impl BridgeService {
                     // paused for every play timing: a play that
                     // landed before the end, and a page pause that
                     // failed or never ran. No sound stands behind
-                    // the result panel. R78 finding F1.
+                    // the result panel.
                     let _ = core.pause();
                     core.set_volume_matching(setting);
                     let trials = i64::try_from(finished.outcomes.len()).unwrap_or(i64::MAX);

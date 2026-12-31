@@ -2272,7 +2272,7 @@ fn real_resume_from_partial() {
     }
 }
 
-/// Probe for fix round 3 point 7. Record whether Windows renames a
+/// Probe for whether Windows renames a
 /// folder that holds a loaded DLL. Always passes. The printed result
 /// goes into the lane report.
 #[test]
@@ -2303,7 +2303,7 @@ fn probe_rename_folder_with_loaded_dll() {
 }
 
 /// A finished install in the cache reads as ready. No download runs.
-/// Fix round 3: after the swap rewrite, the cache that the first real
+/// After the swap rewrite, the cache that the first real
 /// download filled must still be accepted as installed.
 #[test]
 #[ignore]

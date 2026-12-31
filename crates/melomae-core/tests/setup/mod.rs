@@ -693,7 +693,7 @@ fn decode_reference(
     run(&borrowed);
 }
 
-// --- Builders for the hostile and edge-case WebM inputs of the task 03 fix round ---------------
+// --- Builders for the hostile and edge-case WebM inputs of the task 03 container checks ---------------
 
 /// How to rewrite a WebM's `SimpleBlock`s into padded `BlockGroup`s.
 #[derive(Clone, Copy)]

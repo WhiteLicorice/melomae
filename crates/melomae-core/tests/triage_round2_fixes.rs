@@ -1,4 +1,4 @@
-//! Fix round 2 for task 16: the start selection must reach the end of a short file.
+//! Task 16 triage checks: the start selection must reach the end of a short file.
 //!
 //! Every input is built in test setup and removed in teardown. Nothing is committed.
 

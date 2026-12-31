@@ -42,7 +42,7 @@ pub(super) fn write(
     cancel: &AtomicBool,
 ) -> WriteResult {
     // The resample covers the whole buffer. It takes the flag, so a cancel
-    // lands inside it and not after ten seconds of work (fix round 5, point 2).
+    // lands inside it and not after ten seconds of work.
     let resampled = source
         .resample_to_with_cancel(OUTPUT_RATE, cancel)
         .ok_or(EncodeFailure::Cancelled)?;

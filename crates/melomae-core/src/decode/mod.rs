@@ -233,7 +233,7 @@ impl AudioBuffer {
         target_sample_rate: u32,
         cancel: &AtomicBool,
     ) -> Option<AudioBuffer> {
-        // The flag comes first, also at an equal rate (fix round 5, point 17).
+        // The flag comes first, also at an equal rate.
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -397,7 +397,7 @@ pub fn decode_file_with_sha256(
     decode_file_with_sha256_and_cancel(path, &AtomicBool::new(false), None)
 }
 
-/// Decode a file, resample it, hash it, unless `cancel` is set (fix round 3, F1).
+/// Decode a file, resample it, hash it, unless `cancel` is set.
 ///
 /// The flag is checked between packets and between resample chunks. A set
 /// flag returns a [`DecodeErrorKind::Cancelled`] error with no hash. Any
@@ -433,7 +433,7 @@ pub fn decode_file_with_sha256_and_cancel(
     let native = match decode_source(path, Box::new(source), cancel, max_target_frames) {
         Ok(native) => native,
         Err(error) => {
-            // A cancelled decode skips the finish (fix round 5, point 3). The
+            // A cancelled decode skips the finish. The
             // caller discards the hash of a cancelled job, so reading the
             // unread tail for it is wasted work.
             if error.kind() == DecodeErrorKind::Cancelled {
@@ -1527,7 +1527,7 @@ mod tests {
             "the chunked resample matches the whole-buffer resample"
         );
 
-        // Fix round 5 (point 17): the equal-rate shortcut checks the flag
+        // The equal-rate shortcut checks the flag
         // first. The borrowed form still clones at an equal rate, but a set
         // flag must cancel before that clone.
         let same_rate = AudioBuffer::new(44_100, vec![vec![0.0, 0.25, -0.5]]);

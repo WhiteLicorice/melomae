@@ -515,7 +515,7 @@ impl<M: Model> ChunkedInference<M> {
         let pending = resume.and_then(|context| {
             sizes.map(|chunk_sizes| {
                 // The engine stamps the true dimensions and its own app version, so
-                // a caller slip cannot store chunks under a wrong key (R50 F2). The
+                // a caller slip cannot store chunks under a wrong key. The
                 // caller values still drive the settings peek, where the pipeline
                 // and the CLI pass the same truths.
                 let mut stamped = context.clone();
@@ -748,7 +748,7 @@ fn restore_chunked<M: Model>(
         // A stored chunk skips the model call. When the stored prefix of this
         // channel ends, one progress report carries the stored position, so a bar
         // derived from the indices jumps there at once and never shows an empty
-        // bar after a restart (R50 check 7). The live report for the same chunk
+        // bar after a restart. The live report for the same chunk
         // follows it.
         if let Some(stored) = store
             .as_deref_mut()
@@ -806,7 +806,7 @@ fn restore_chunked<M: Model>(
     if replayed == count && count > 0 {
         // Every chunk of this channel came from the store. Report the stored
         // position once more at the last chunk, so the bar reaches the end of the
-        // channel even though no model call ran (R50 check 7).
+        // channel even though no model call ran.
         progress(RestoreProgress {
             chunk: count - 1,
             chunks: count,

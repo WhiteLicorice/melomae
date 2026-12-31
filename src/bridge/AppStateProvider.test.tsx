@@ -952,7 +952,7 @@ describe("AppStateProvider", () => {
     return calls;
   }
 
-  it("issues writes for different settings in parallel and merges each answer into its own field (R74 F3)", async () => {
+  it("issues writes for different settings in parallel and merges each answer into its own field", async () => {
     const calls = settingsProbeHarness();
     render(
       <AppStateProvider>
@@ -1002,7 +1002,7 @@ describe("AppStateProvider", () => {
     );
   });
 
-  it("keeps writes to the same setting in order so the last choice is stored (R74 F3)", async () => {
+  it("keeps writes to the same setting in order so the last choice is stored", async () => {
     const calls = settingsProbeHarness();
     render(
       <AppStateProvider>

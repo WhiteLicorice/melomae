@@ -398,7 +398,7 @@ pub fn encode_with_bitrate(
     encode_with_temporary_and_bitrate(source, target, format, bitrate, tags, cancel, None)
 }
 
-/// Encode like [`encode`], with a caller-chosen temporary path (fix round 3, F3).
+/// Encode like [`encode`], with a caller-chosen temporary path.
 ///
 /// The pipeline records the temporary path in the job row before the encode
 /// starts, so startup recovery after a crash removes exactly that file and
@@ -473,9 +473,9 @@ fn encode_transaction(
         Err(EncodeFailure::Io(error)) => return Err(EncodeError::new(target, error.to_string())),
     }
 
-    // A caller-supplied verbatim target loses its prefix here (fix round 5,
-    // point 7). Folder creation and the publish then see one resolved plain
-    // path. The publish re-adds the prefix for the rename itself.
+    // A caller-supplied verbatim target loses its prefix here. Folder
+    // creation and the publish then see one resolved plain path. The publish
+    // re-adds the prefix for the rename itself.
     let normalized =
         normalize_target(target).map_err(|reason| EncodeError::new(target, reason.to_string()))?;
     let target = normalized.as_path();
@@ -565,7 +565,7 @@ fn encode_transaction(
 ///
 /// A non-finite sample means a failed numerical result upstream. It must not be written as
 /// silence, so it is rejected instead of replaced. The scan covers the whole buffer, so it
-/// checks the cancel flag per block (fix round 5, point 2).
+/// checks the cancel flag per block.
 fn validate(source: &AudioBuffer, cancel: &AtomicBool) -> Result<(), EncodeFailure> {
     let message = |text: String| EncodeFailure::Message(text);
     if source.frames() == 0 {
@@ -1038,7 +1038,7 @@ fn normalize_target(target: &Path) -> Result<PathBuf, EncodeFailure> {
     Ok(target.to_path_buf())
 }
 
-/// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
+/// The verbatim wide form of `path`, for a raw Win32 call.
 ///
 /// A raw Win32 call refuses a path over the classic limit unless the
 /// program carries the long-path manifest entry, and Melomae has none.

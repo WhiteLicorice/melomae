@@ -122,8 +122,7 @@ ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
 /// is made. The provenance value, the encode temporary path, and the input
 /// hash land before the encode starts. Startup recovery after a crash then
 /// pairs the output file with its job by the exact recorded value and writes
-/// the recorded hash, with no second read of the input (fix round 3, F3 and
-/// F8; fix round 5, point 1). Every column is nullable. An older job row
+/// the recorded hash, with no second read of the input. Every column is nullable. An older job row
 /// reads back with none of them.
 const MIGRATION_5: &str = r#"
 ALTER TABLE jobs ADD COLUMN verdict TEXT;
@@ -392,7 +391,7 @@ pub struct Job {
     pub state: JobState,
     pub error: Option<String>,
     pub created_at: i64,
-    /// The triage verdict the job carries, recorded at insert (fix round 3, F8).
+    /// The triage verdict the job carries, recorded at insert.
     pub verdict: Option<Verdict>,
     /// The chunk budget text, recorded when the settings choice is made.
     pub settings: Option<String>,
@@ -909,8 +908,8 @@ impl Store {
     /// Sets or clears the recorded encode temporary path of a job.
     ///
     /// `finish_job` settles the column in its transaction. Recovery calls this to
-    /// clear a stale path after a successful sweep of a row that is not ending
-    /// (R46 F5). An unknown job id returns [`StoreError::JobNotFound`].
+    /// clear a stale path after a successful sweep of a row that is not ending.
+    /// An unknown job id returns [`StoreError::JobNotFound`].
     pub fn set_job_temp_path(&self, id: JobId, temp_path: Option<&str>) -> Result<(), StoreError> {
         let changed = self.connection.execute(
             "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
@@ -949,7 +948,7 @@ impl Store {
     /// becomes `error` in the same commit, so a failed job always carries its reason beside
     /// its state. A crash cannot split the row from the state, and no rerun writes a second
     /// row for the same ending. The transaction also settles `temp_path` from
-    /// `keep_temp_path` (R46 F5, R51 F1): `None` clears the column, so a finished row
+    /// `keep_temp_path`: `None` clears the column, so a finished row
     /// never makes a later start touch its old temporary path again. `Some(path)`
     /// keeps that path, for a temporary the caller could not remove. The settle
     /// commits with the ending, so no second write can split the two.
@@ -2338,7 +2337,7 @@ mod tests {
             .unwrap();
         assert_eq!(store.history().unwrap().len(), 2);
 
-        // A finished job cannot finish again (fix round 3, M3). The refusal
+        // A finished job cannot finish again. The refusal
         // writes nothing: the state and the history stay as they were.
         let again = store.finish_job(
             failed_id,
@@ -2353,7 +2352,7 @@ mod tests {
         assert_eq!(store.history().unwrap().len(), 2);
     }
 
-    /// R51 F1: a finish with a kept temp path commits the terminal state
+    /// A finish with a kept temp path commits the terminal state
     /// and the kept path in one transaction. No second write can split
     /// the ending from the record.
     #[test]

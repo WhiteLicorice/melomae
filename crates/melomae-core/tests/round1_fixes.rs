@@ -1,8 +1,7 @@
-//! Task 03 fix round 1: the blocking container findings, exercised through the public API.
+//! Task 03 container checks: whole-file readers, hostile padding, the selected track,
+//! signed interior padding, and a clean EOF, exercised through the public API.
 //!
-//! Every test builds its input in a temporary directory and removes it when the test ends. Each
-//! one corresponds to a finding in `review-03.md`: F2 (whole-file readers), F1 (hostile padding),
-//! F3 (the selected track), F4 (signed interior padding), and F5 (a clean EOF).
+//! Every test builds its input in a temporary directory and removes it when the test ends.
 
 mod common;
 mod setup;

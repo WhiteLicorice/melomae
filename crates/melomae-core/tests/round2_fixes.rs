@@ -1,8 +1,7 @@
-//! Task 03 fix round 2: the blocking container findings, exercised through the public API.
+//! Task 03 container checks: a truncated non-Opus file is an error, the `OpusHead` output gain,
+//! and the documented channel order, exercised through the public API.
 //!
-//! Every test builds its input in a temporary directory and removes it when the test ends. Each
-//! one corresponds to a finding in `review-03c.md`: B1 (a truncated non-Opus file is an error),
-//! B4 (the `OpusHead` output gain), and C2 (the documented channel order).
+//! Every test builds its input in a temporary directory and removes it when the test ends.
 
 mod common;
 mod setup;

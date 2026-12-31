@@ -288,7 +288,7 @@ fn e2e_restore_webm_runs_and_reports_the_tags_it_did_not_copy() {
     assert!(decoded.frames() > 0, "the output must hold audio");
 }
 
-/// Ticket 43 fix round 3, finding N1: an Ogg FLAC source has no tag reader
+/// An Ogg FLAC source has no tag reader
 /// for the stream inside the Ogg container. The restore still runs.
 /// One stderr line says that its tags were not copied.
 /// The line uses words that are true for an Ogg file.

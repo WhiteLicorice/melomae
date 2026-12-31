@@ -349,13 +349,13 @@ pub fn cuda_device_info(cuda_folder: &Path) -> Option<CudaDeviceInfo> {
 
 /// The name of device 0 from the NVIDIA driver library.
 ///
-/// The pinned `cudart64_12.dll` has no `cudaDeviceGetName` (R53 Finding 2),
+/// The pinned `cudart64_12.dll` has no `cudaDeviceGetName`,
 /// so the query uses the driver API `cuDeviceGetName` in the driver
 /// library at [`driver_library_path`], the one helper this module uses
 /// for the driver library path. The folder argument stays for the caller, and
 /// the name does not depend on it. Any failed call gives `None`. The resume
 /// key records the name, because a GPU swap changes the kernels under an
-/// unchanged device label (R50 F1).
+/// unchanged device label.
 pub fn cuda_device_name(_cuda_folder: &Path) -> Option<String> {
     let library = unsafe { libloading::Library::new(driver_library_path()) }.ok()?;
     let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> =
@@ -382,7 +382,7 @@ pub fn cuda_device_name(_cuda_folder: &Path) -> Option<String> {
 
 /// The driver version encoded by the CUDA runtime in `cuda_folder`, as the runtime
 /// reports it. Any failed call gives `None`. The resume key records the number,
-/// because a driver update can change the CUDA kernels (R50 F1).
+/// because a driver update can change the CUDA kernels.
 pub fn cuda_driver_version(cuda_folder: &Path) -> Option<i32> {
     let cudart = CUDA_DYLIBS.iter().find(|name| name.contains("cudart"))?;
     let library = unsafe { libloading::Library::new(cuda_folder.join(cudart)) }.ok()?;
@@ -396,13 +396,13 @@ pub fn cuda_driver_version(cuda_folder: &Path) -> Option<i32> {
 }
 
 /// The cuDNN version reported by the first cuDNN library in `cuda_folder`.
-/// Any failure gives `None`. The resume key records the number (R50 F1).
+/// Any failure gives `None`. The resume key records the number.
 ///
 /// The query runs the preload first, in the same order and with the same
 /// search path as the GPU open path, and then reads the symbol from the
 /// already loaded module. A direct load of a cuDNN library before that
 /// preload makes the CUDA provider die at open with an invalid handle
-/// (R53 Finding 1, measured on the pinned runtime folder). A folder with
+/// (measured on the pinned runtime folder). A folder with
 /// no cuDNN library, such as the CPU runtime folder, loads nothing.
 pub fn cudnn_version(cuda_folder: &Path) -> Option<usize> {
     if !ort::ep::cuda::CUDNN_DYLIBS
@@ -428,7 +428,7 @@ pub fn cudnn_version(cuda_folder: &Path) -> Option<usize> {
 
 /// Whether a session on the device in `cuda_folder` runs with TF32. The answer
 /// applies the same [`tf32_enabled`] rule as the loader, so the resume key records
-/// the outcome this machine runs with (R50 F1).
+/// the outcome this machine runs with.
 pub(crate) fn tf32_outcome(cuda_folder: &Path) -> bool {
     cuda_device_info(cuda_folder).is_some_and(|info| {
         tf32_enabled(Some((

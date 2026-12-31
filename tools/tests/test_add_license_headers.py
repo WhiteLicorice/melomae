@@ -1,4 +1,4 @@
-"""Tests for the header script forms (task 66, review R34 finding F9).
+"""Tests for the header script forms (task 66).
 
 The script in `tools/add_license_headers.py` prepares the two-line
 license header for the shipped sources. It must keep a byte order

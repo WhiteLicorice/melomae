@@ -574,7 +574,7 @@ fn e2e_restore_four_minutes_on_cpu() {
     );
 }
 
-/// Fix round 1, B4: SRS §7.4 requires the job to report how many samples it clamped. An over-range
+/// SRS §7.4 requires the job to report how many samples it clamped. An over-range
 /// input restores with samples outside +/-1.0, so the FLAC run must print the actual count on
 /// stderr. The WAV output carries the restored floats exactly, so its count is the reference for
 /// the FLAC count; neither format writes to stdout.

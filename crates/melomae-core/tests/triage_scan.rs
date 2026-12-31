@@ -995,7 +995,7 @@ fn triage_scan_removes_the_row_of_a_deleted_file_root() {
     );
 }
 
-// --- Fix round 1 (review R4): a row goes only with proof that the file is gone ----------
+// --- A row goes only with proof that the file is gone ----------
 
 /// Rows under a folder root that gives `NotFound` stay.
 ///
@@ -1292,7 +1292,7 @@ fn triage_scan_reports_a_dangling_link_and_keeps_its_row() {
     );
 }
 
-// --- Fix round 2 (review R8): a root that goes away during the scan, and the 8.3 short name ---
+// --- A root that goes away during the scan, and the 8.3 short name ---
 
 /// The 8.3 short name of `path`, from `GetShortPathNameW`.
 ///

@@ -245,7 +245,7 @@ impl CommandError {
     /// that names the folder and says what to do. The detail holds
     /// the system text only when it says more than the message.
     /// Empty or repeated text holds no detail, so the page shows
-    /// no Details disclosure for it. Ticket 41. R72 finding 5.
+    /// no Details disclosure for it. Ticket 41.
     pub fn folder_refusal(code: ErrorCode, message: impl Into<String>, system_text: &str) -> Self {
         let message = message.into();
         let detail = if system_text.trim().is_empty() || system_text == message {

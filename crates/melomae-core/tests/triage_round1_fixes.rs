@@ -1,4 +1,4 @@
-//! Fix round 1 for task 16: window selection over the whole file, every channel at each position,
+//! Task 16 triage checks: window selection over the whole file, every channel at each position,
 //! a sub-second modification time, and the bit depth of float PCM.
 //!
 //! Every input is built in test setup and removed in teardown. Nothing is committed.

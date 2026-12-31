@@ -5,7 +5,7 @@
 //! the nearest 24-bit value with no dither. Samples outside the +/-1.0 range are clamped to the
 //! 24-bit rails, and the count of clamped samples is returned.
 //!
-//! The writer streams (fix round 5, point 16). It writes the STREAMINFO block first with the
+//! The writer streams. It writes the STREAMINFO block first with the
 //! total sample count, encodes one block at a time through the public
 //! `flacenc::encode_fixed_size_frame`, writes each frame at once, and patches the frame sizes
 //! and the MD5 by seek at the end. Frames encode in runs of consecutive frames, one run per
@@ -60,7 +60,7 @@ enum EncodeThreadFailure {
     Message(String),
 }
 
-/// The failure for a panicked encoder thread, with its payload text when it has one (R46 F3).
+/// The failure for a panicked encoder thread, with its payload text when it has one.
 ///
 /// A panic in the encoder is a normal encode error of the job. It must not crash the thread
 /// that runs the batch.
@@ -82,7 +82,7 @@ const OFFSET_MIN_FRAME_SIZE: u64 = 12;
 const OFFSET_MAX_FRAME_SIZE: u64 = 15;
 const OFFSET_MD5: u64 = 26;
 
-// The sink never errors (R46 F1). A cancel and a write failure both make
+// The sink never errors. A cancel and a write failure both make
 // it discard bits, because the frame writer unwraps a destination error
 // and would panic. The writer reads the recorded state after each frame
 // and returns the failure itself.
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_preset_flag_stops_the_writer_before_any_block() {
-        // Deterministic cancel pin (fix round 5, point 9): with the flag set
+        // Deterministic cancel pin: with the flag set
         // before the first block, no frame buffer fills and the writer
         // reaches no output byte. The timed latency test stays as a safety
         // net only.
@@ -501,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_full_disk_mid_frame_returns_the_write_error_without_panicking() {
-        // R46 F1: the frame writer unwraps a destination error, so the sink
+        // The frame writer unwraps a destination error, so the sink
         // must record the first write error, discard the rest, and let the
         // caller return it after the frame.
         let frames = 4096 * 24;
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn a_thread_panic_payload_becomes_an_encoder_failure_message() {
-        // R46 F3: a panic in an encode thread is a normal encode error of
+        // A panic in an encode thread is a normal encode error of
         // that job, with the payload text kept. The join site must not
         // expect, because an expect would crash the batch worker.
         let failure = thread_failure(Box::new("the window table broke".to_string()));

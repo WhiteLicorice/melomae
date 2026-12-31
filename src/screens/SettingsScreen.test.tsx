@@ -630,7 +630,7 @@ describe("SettingsForm", () => {
     ).toHaveAttribute("aria-disabled", "true");
   });
 
-  it("ignores a second click on Browse while the dialog is open (R58 F3)", async () => {
+  it("ignores a second click on Browse while the dialog is open", async () => {
     let resolveDialog!: (value: string | null) => void;
     mockOpenDialog.mockImplementationOnce(
       () =>
@@ -664,7 +664,7 @@ describe("SettingsForm", () => {
     });
   });
 
-  it("does not mark the folder input aria-invalid on Browse dialog error and keeps newer typed text (R58 F4)", async () => {
+  it("does not mark the folder input aria-invalid on Browse dialog error and keeps newer typed text", async () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,
       outputFolder: patch.outputFolder ?? "D:\\Music\\Initial",
@@ -852,7 +852,7 @@ describe("SettingsForm", () => {
     expect(input).toHaveValue("D:\\Music\\Second");
   });
 
-  it("does not mark the field invalid or steal focus when an earlier failed folder save resolves after newer typing (R36 F6)", async () => {
+  it("does not mark the field invalid or steal focus when an earlier failed folder save resolves after newer typing", async () => {
     let rejectFirst!: (err: unknown) => void;
     const onSave = vi.fn(
       () =>
@@ -941,7 +941,7 @@ describe("SettingsForm", () => {
     expect(wavRadio).not.toHaveAttribute("aria-disabled", "true");
   });
 
-  it("keeps focus on Save folder after a save with aria-disabled and the dirty guard, and keeps a user who moved away in place (R91b-F2)", async () => {
+  it("keeps focus on Save folder after a save with aria-disabled and the dirty guard, and keeps a user who moved away in place", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSave = vi.fn(
       () =>

@@ -81,17 +81,17 @@ pub struct ResumeParts {
     /// The execution provider options that can change a result, in one word string.
     pub ep_options: String,
     /// The GPU model name, or empty when no GPU query answers. A GPU swap changes
-    /// the kernels under an unchanged device label (R50 F1).
+    /// the kernels under an unchanged device label.
     pub gpu_name: String,
     /// The CUDA driver version as reported by the runtime, or empty when no GPU
-    /// query answers. A driver update can change the CUDA kernels (R50 F1).
+    /// query answers. A driver update can change the CUDA kernels.
     pub driver_version: String,
     /// The cuDNN version as reported by the loaded library, or empty when no GPU
-    /// query answers (R50 F1).
+    /// query answers.
     pub cudnn_version: String,
     /// The TF32 outcome for this machine, `on` or `off`. The loader enables TF32
     /// only for one tested compute capability, so the outcome belongs in the key
-    /// next to the rule (R50 F1).
+    /// next to the rule.
     pub tf32: String,
 }
 
@@ -116,7 +116,7 @@ pub struct ResumeRequest {
     /// true lengths the same way.
     pub frames: Vec<u64>,
     /// The app version. An app update always starts the file again, which also
-    /// covers a decode change that forgot its own mark (R50 F2).
+    /// covers a decode change that forgot its own mark.
     pub app_version: String,
 }
 
@@ -484,7 +484,7 @@ fn scan_records(file: &mut File, header_len: usize) -> (ChunkIndex, u64) {
             crc = crc_feed(crc, &block[..want]);
             // A non-finite sample under a valid CRC marks the record damaged. The
             // scan stops there, so the record and its tail drop and the caller
-            // computes those chunks again (R50 F3).
+            // computes those chunks again.
             if block[..want]
                 .chunks_exact(4)
                 .any(|part| !f32::from_le_bytes(part.try_into().expect("four bytes")).is_finite())
@@ -671,7 +671,7 @@ impl ChunkStore {
 /// when every key field but the chunk length matches. A recorded chunk at or below
 /// the fresh one fits the budget behind the fresh choice, because the peak model
 /// grows with the chunk length. A recorded chunk larger than the fresh one also
-/// stands under the tolerance rule of R50 check 4, per pool: the host total
+/// stands under the tolerance rule per pool: the host total
 /// (whole-file reserve plus host peak) faces the host budget, and the video
 /// peak alone faces the video budget. Each may exceed its budget by at most
 /// one step of predicted peak at the recorded length, and it must keep a
@@ -904,7 +904,7 @@ mod tests {
         let good_len = fs::metadata(&file).expect("read the file metadata").len();
         // A torn tail longer than every record the resume appends. Without the
         // truncate at open the file keeps this length, because the next append
-        // rewrites only the first torn record in place (R50 finding 8).
+        // rewrites only the first torn record in place.
         {
             let mut tail = OpenOptions::new()
                 .append(true)
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn video_tolerance_keeps_the_recorded_chunk_without_the_host_reserve() {
-        // R53 Finding 3 numbers. A 60 minute stereo reserve of 3 810 240 000
+        // A 60 minute stereo reserve of 3 810 240 000
         // bytes lives in host memory. The fresh GPU chooser charges it to the
         // host budget only, so the tolerance rule must not charge it to the
         // video budget either.

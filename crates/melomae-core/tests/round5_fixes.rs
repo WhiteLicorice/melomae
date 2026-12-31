@@ -1,6 +1,6 @@
-//! Task 03 fix round 5: an MP3 whose ID3v2 tag is large must still report a truncated payload.
+//! Task 03 container checks: an MP3 whose ID3v2 tag is large must still report a truncated payload.
 //!
-//! The finding is NEW1: `mp3_declares_frame_count` read a fixed 8 KiB prefix, so a first MPEG frame
+//! `mp3_declares_frame_count` once read a fixed 8 KiB prefix, so a first MPEG frame
 //! past that prefix was never seen and the declared-count check was skipped. Each case builds a
 //! declared-count MP3 with a larger tag and checks that the intact file decodes to the oracle length
 //! and that a cut is an error.

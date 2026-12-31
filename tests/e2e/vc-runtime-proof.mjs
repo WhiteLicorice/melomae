@@ -1,5 +1,4 @@
-// Missing-runtime proof for ticket 77 (IN-fix4 point 5,
-// IN-fix5 cold start).
+// Missing-runtime proof for ticket 77, including cold start.
 //
 // The windows-installer workflow runs this driver against the
 // installed app on a throwaway GitHub runner. Phase one takes

@@ -132,7 +132,7 @@ fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
 }
 
 /// Map a core batch report. A store failure keeps its own code so the
-/// page shows it in the terminal event (orchestrator point 6).
+/// page shows it in the terminal event.
 pub fn batch_report_view(report: BatchReport) -> BatchReportView {
     let outcomes = report
         .outcomes

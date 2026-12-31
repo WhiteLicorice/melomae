@@ -1,7 +1,7 @@
-//! Task 03 fix round 4: the MP3 declared-count and family-255 WebM cases, through the public API.
+//! Task 03 container checks: the MP3 declared-count and family-255 WebM cases, through the public API.
 //!
-//! Each test builds its input in a temporary directory and removes it when the test ends. E1 is the
-//! finding: an MP3 with no frame-count header must still decode when a terminal tag is appended.
+//! Each test builds its input in a temporary directory and removes it when the test ends. An MP3
+//! with no frame-count header must still decode when a terminal tag is appended.
 
 mod common;
 mod setup;

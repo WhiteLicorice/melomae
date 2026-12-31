@@ -319,7 +319,7 @@ fn each_header_change_starts_from_zero() {
     // The stop during call 3 stores chunks 0, 1, and 2 of the only channel.
     // The saved file comes from the same one channel input the cases resume,
     // so the channel count and frame counts match and each case fails on its
-    // own mutated field (R53 Finding 5).
+    // own mutated field.
     let (_, saved) = partial_file(&dir, "saved", &channels[..1], &base_settings, 3);
 
     // Each case mutates one key value. The run must call the model for every chunk

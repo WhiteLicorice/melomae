@@ -539,7 +539,7 @@ describe("FirstRunScreen", () => {
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
   });
 
-  it("moves focus to Retry when the speed test ends by Cancel (R58 F2)", async () => {
+  it("moves focus to Retry when the speed test ends by Cancel", async () => {
     let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
       () =>
@@ -719,7 +719,7 @@ describe("FirstRunScreen", () => {
     expect(screen.getByText("Cancelled", { selector: ".status-chip" })).toBeInTheDocument();
   });
 
-  it("moves focus to Retry when the speed test fails (R58 F2)", async () => {
+  it("moves focus to Retry when the speed test fails", async () => {
     let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
       () =>
@@ -809,7 +809,7 @@ describe("FirstRunScreen", () => {
     expect(steps[2]).toHaveAttribute("data-state", "pending");
   });
 
-  it("ignores a second click on Browse while the dialog is open (R58 F3)", async () => {
+  it("ignores a second click on Browse while the dialog is open", async () => {
     let resolveDialog!: (value: string | null) => void;
     mockOpenDialog.mockReset();
     mockOpenDialog.mockImplementationOnce(
@@ -832,7 +832,7 @@ describe("FirstRunScreen", () => {
     });
   });
 
-  it("does not mark the folder input aria-invalid on completeStep failure or Browse dialog error (R58 F4)", async () => {
+  it("does not mark the folder input aria-invalid on completeStep failure or Browse dialog error", async () => {
     const completeStep = vi.fn().mockRejectedValueOnce({
       code: "store_error",
       message: "Melomae could not save setup progress. Try again.",
