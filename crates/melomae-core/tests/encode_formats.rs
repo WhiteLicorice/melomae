@@ -625,11 +625,13 @@ fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
             melomae_core::decode::decode_file_native(&target).expect("decode the golden output");
         assert_eq!(decoded.channel_count(), channels);
         assert_eq!(decoded.frames(), frames);
-        for (channel, plane) in decoded.channels().iter().enumerate() {
-            for (frame, sample) in plane.iter().enumerate() {
+        for (channel, (plane, want_plane)) in
+            decoded.channels().iter().zip(expected.iter()).enumerate()
+        {
+            for (frame, (sample, want)) in plane.iter().zip(want_plane.iter()).enumerate() {
                 assert_eq!(
                     quantize24(*sample),
-                    expected[channel][frame],
+                    *want,
                     "channels={channels} frames={frames} channel={channel} frame={frame}",
                 );
             }
@@ -637,9 +639,11 @@ fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
 
         // (2b) The header MD5 is the digest of the interleaved input samples.
         let mut interleaved = Vec::with_capacity(frames * channels);
-        for frame in 0..frames {
-            for channel in 0..channels {
-                interleaved.push(expected[channel][frame]);
+        let mut channel_iters: Vec<std::slice::Iter<'_, i32>> =
+            expected.iter().map(|plane| plane.iter()).collect();
+        for _ in 0..frames {
+            for plane_iter in &mut channel_iters {
+                interleaved.push(*plane_iter.next().expect("the frame count matches"));
             }
         }
         let mut context = Context::new(24, channels);
