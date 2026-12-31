@@ -32,17 +32,24 @@ use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, Triag
 /// Parse one path text from the page. Empty text, NUL bytes, and
 /// relative paths fail for that file. A relative path would resolve
 /// against the process folder, which depends on how the app started.
-/// Verbatim (`\\?\`) and device (`\\.\`) namespace texts also fail:
-/// the page sends plain paths, and the bridge turns a validated plain
-/// path into the form the core needs. A plain network path
+/// Verbatim and device namespace texts also fail, in every slash
+/// form and with or without the separator after the prefix: the page
+/// sends plain paths, and the bridge turns a validated plain path
+/// into the form the core needs. A plain network path
 /// (`\\server\share\...`) is a normal case and passes.
 /// The bridge never lossy-converts a path into another path.
 pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
-    if text.starts_with("\\\\?\\")
-        || text.starts_with("\\\\.\\")
-        || text.starts_with("//?/")
-        || text.starts_with("//./")
-    {
+    // A namespace prefix is two separators (either slash, mixed
+    // included) plus `?` or `.`, with or without a separator after it.
+    // The separatorless forms (`\\?C:\...`) read as network paths to
+    // `Path::is_absolute`, so the check must not require the separator.
+    // A plain network path (`\\server\share\...`) starts with a letter
+    // at the third character and passes.
+    let mut chars = text.chars();
+    let namespace_form = matches!(chars.next(), Some('\\' | '/'))
+        && matches!(chars.next(), Some('\\' | '/'))
+        && matches!(chars.next(), Some('?' | '.'));
+    if namespace_form {
         return Err(CommandError::new(
             ErrorCode::InvalidPath,
             format!("path text uses a namespace prefix: {text}"),
@@ -1486,13 +1493,34 @@ mod tests {
             r"\\?\D:\music\song.wav",
             r"\\.\pipe\melomae",
             r"\\?\UNC\server\share\song.wav",
+            // Separatorless forms read as network paths and must fail too.
+            r"\\?C:\music\song.wav",
+            r"\\.C:\music\song.wav",
+            r"\\?UNC\server\share\song.wav",
+            // Forward slash forms, with and without the separator.
+            r"//?/C:/music/song.wav",
+            r"//./C:/music/song.wav",
+            r"//?C:/music/song.wav",
+            r"//.C:/music/song.wav",
+            // Mixed slash forms.
+            r"\/?C:\music\song.wav",
+            r"\/.\C:\music\song.wav",
+            r"/\?C:\music\song.wav",
+            r"/\.C:\music\song.wav",
+            r"\/?\C:\music\song.wav",
         ] {
             let error = parse_bridge_path(text).expect_err("namespace text must fail");
             assert_eq!(error.code, ErrorCode::InvalidPath, "text: {text}");
+            assert!(
+                error.detail.contains("namespace prefix"),
+                "text {text} refuses as a namespace form: {}",
+                error.detail
+            );
         }
         let unc =
             parse_bridge_path(r"\\server\share\song.wav").expect("a plain network path parses");
         assert_eq!(unc, PathBuf::from(r"\\server\share\song.wav"));
+        parse_bridge_path("//server/share/song.wav").expect("a plain forward network path parses");
         assert_eq!(
             display_path(Path::new(r"\\?\D:\music\song.wav")),
             r"D:\music\song.wav"
