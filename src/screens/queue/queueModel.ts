@@ -242,13 +242,13 @@ export function remainingSecondsFromEnd(
 export function friendlyLocationError(err: CommandError): string {
   switch (err.code) {
     case "job_output_gone":
-      return "Could not open file location. The output file is missing.";
+      return "Could not open file location. The output file is missing. Restore the file or run the job again.";
     case "job_no_output":
-      return "Could not open file location. No output file exists.";
+      return "Could not open file location. No output file exists. Run the job again.";
     case "job_not_found":
-      return "Could not open file location. The job was not found.";
+      return "Could not open file location. The job was not found. Close Melomae and open it again.";
     default:
-      return "Could not open file location.";
+      return "Could not open file location. Try again.";
   }
 }
 

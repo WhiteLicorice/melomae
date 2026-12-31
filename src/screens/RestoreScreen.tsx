@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -394,6 +395,8 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
+  const cancellingScanChipRef = useRef<HTMLSpanElement | null>(null);
+  const wasCancellingScanRef = useRef<boolean>(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -481,6 +484,15 @@ export function RestoreScreenView({
       setCancellingScan(false);
     }
   }, [scanState.active, cancellingScan]);
+
+  useLayoutEffect(() => {
+    if (cancellingScan) {
+      restoreFocusIfLost(cancellingScanChipRef.current, "#heading-restore");
+    } else if (wasCancellingScanRef.current) {
+      restoreFocusIfLost(addFolderBtnRef.current, "#heading-restore");
+    }
+    wasCancellingScanRef.current = cancellingScan;
+  }, [cancellingScan]);
   const batchState = useMemo(
     () => deriveBatchReport(bridge, appState),
     [bridge, appState],
@@ -536,7 +548,7 @@ export function RestoreScreenView({
         });
       } catch (caught: unknown) {
         setActionError(
-          toCommandError(caught, "Melomae could not start the scan."),
+          toCommandError(caught, "Melomae could not start the scan. Try again."),
         );
       } finally {
         scanStartingRef.current = false;
@@ -981,7 +993,7 @@ export function RestoreScreenView({
   );
 
   const handleAddFolders = useCallback(async () => {
-    if (pickerOpenRef.current) {
+    if (pickerOpenRef.current || scanActiveRef.current || scanStartingRef.current) {
       return;
     }
     pickerOpenRef.current = true;
@@ -994,7 +1006,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the folder picker."),
+        toCommandError(caught, "Melomae could not open the folder picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1003,7 +1015,7 @@ export function RestoreScreenView({
   }, [runScan]);
 
   const handleAddFiles = useCallback(async () => {
-    if (pickerOpenRef.current) {
+    if (pickerOpenRef.current || scanActiveRef.current || scanStartingRef.current) {
       return;
     }
     pickerOpenRef.current = true;
@@ -1016,7 +1028,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the file picker."),
+        toCommandError(caught, "Melomae could not open the file picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1047,7 +1059,7 @@ export function RestoreScreenView({
       } catch (caught: unknown) {
         const folderErr = toCommandError(
           caught,
-          "Melomae cannot write to this folder.",
+          "Melomae cannot write to this folder. Choose another folder.",
         );
         if (onReportOutputFolderError) {
           setFolderError(null);
@@ -1058,7 +1070,7 @@ export function RestoreScreenView({
       }
     } catch (caught: unknown) {
       setActionError(
-        toCommandError(caught, "Melomae could not open the folder picker."),
+        toCommandError(caught, "Melomae could not open the folder picker. Try again."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1108,7 +1120,7 @@ export function RestoreScreenView({
               if (pendingBitrateChoiceRef.current === null) {
                 failed = toCommandError(
                   caught,
-                  "Melomae could not save the bitrate.",
+                  "Melomae could not save the bitrate. Try again.",
                 );
                 setPendingBitrate(null);
                 setBitrateSaveError(failed);
@@ -1138,7 +1150,7 @@ export function RestoreScreenView({
     } catch (caught: unknown) {
       setCancellingScan(false);
       setActionError(
-        toCommandError(caught, "Melomae could not cancel the scan."),
+        toCommandError(caught, "Melomae could not cancel the scan. Try again."),
       );
     } finally {
       cancellingScanRef.current = false;
@@ -1285,7 +1297,7 @@ export function RestoreScreenView({
     } catch (caught: unknown) {
       const startError = toCommandError(
         caught,
-        "Melomae could not start the batch.",
+        "Melomae could not start the batch. Try again.",
       );
       if (isOutputFolderError(startError)) {
         if (mountedRef.current || onReportStartError === undefined) {
@@ -1483,7 +1495,9 @@ export function RestoreScreenView({
               />
             </div>
             {cancellingScan ? (
-              <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+              <span ref={cancellingScanChipRef} tabIndex={-1}>
+                <StatusChip tone="muted" shape="open-dot" label="Cancelling" />
+              </span>
             ) : (
               <button
                 type="button"
@@ -1500,7 +1514,9 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen || scanState.active}
+              aria-disabled={
+                pickerOpen || scanState.active ? "true" : undefined
+              }
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -1508,7 +1524,9 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen || scanState.active}
+              aria-disabled={
+                pickerOpen || scanState.active ? "true" : undefined
+              }
               onClick={() => void handleAddFiles()}
             >
               Add files
@@ -1557,7 +1575,7 @@ export function RestoreScreenView({
             <ErrorAlert
               error={activeFolderError}
               retryLabel="Choose folder"
-              onRetry={() => void handlePickOutputFolder()}
+              onRetry={() => handleAlertRetry(() => handlePickOutputFolder())}
             />
           ) : null}
           {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
@@ -1566,7 +1584,11 @@ export function RestoreScreenView({
           ) : null}
           <ListErrorAlert
             error={triageError}
-            onRetry={() => void onRefreshTriage().catch(() => {})}
+            onRetry={() =>
+              handleAlertRetry(async () => {
+                await onRefreshTriage().catch(() => {});
+              })
+            }
           />
         </div>
       ) : null}
@@ -1632,7 +1654,7 @@ export function RestoreScreenView({
               ref={addFolderBtnRef}
               type="button"
               className="btn btn-primary"
-              disabled={pickerOpen}
+              aria-disabled={pickerOpen ? "true" : undefined}
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -1640,7 +1662,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen}
+              aria-disabled={pickerOpen ? "true" : undefined}
               onClick={() => void handleAddFiles()}
             >
               Add files
@@ -2148,7 +2170,7 @@ export function RestoreScreenView({
               <button
                 type="button"
                 className="btn restore-output-btn"
-                disabled={pickerOpen}
+                aria-disabled={pickerOpen ? "true" : undefined}
                 title={outputFolder ?? undefined}
                 aria-label={
                   outputFolder
@@ -2185,7 +2207,10 @@ export function RestoreScreenView({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={disabledReason !== null}
+                disabled={
+                  disabledReason !== null && disabledReason !== "Starting"
+                }
+                aria-disabled={disabledReason !== null ? "true" : undefined}
                 onClick={() => void handleStartBatch()}
               >
                 {startLabel}

@@ -18,7 +18,7 @@ const repoRoot = resolve(__dirname, "..", "..");
 const DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4570");
 const NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4571");
 const HOST = "127.0.0.1";
-const PART = process.env.E2E_KB_PART ?? "fr-restore"; // "fr-restore" | "queue" | "contrast"
+const PART = process.env.E2E_KB_PART ?? "fr-restore"; // "fr-restore" | "queue" | "settings" | "contrast"
 
 const APP_BINARY = resolve(process.env.E2E_APP_BINARY);
 const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
@@ -722,6 +722,123 @@ async function runRestoreKeyboard(browser, results) {
   results.restore.actions.push({ name: "encode-1-finished-in-queue", ok: true });
 }
 
+async function runSettingsKeyboard(browser, results) {
+  const workDir = join(E2E_DATA_DIR, "kb-settings");
+  if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
+  const outA = join(workDir, "out-a");
+  const outB = join(workDir, "out-b");
+  const outC = join(workDir, "out-c");
+  mkdirSync(outA, { recursive: true });
+  mkdirSync(outB, { recursive: true });
+  mkdirSync(outC, { recursive: true });
+
+  await browser.execute(
+    async (folder) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      await invoke("set_settings", { patch: { outputFolder: folder, outputFormat: "flac" } });
+      for (const step of ["caveat", "outputFolder", "benchmark"]) {
+        await invoke("complete_setup_step", { step });
+      }
+    },
+    outA,
+  );
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000 },
+  );
+  await browser.setWindowSize(1100, 720);
+  await sleep(150);
+  await (await browser.$("//nav[@aria-label='Primary']//button[normalize-space(.)='Settings']")).click();
+  await browser.waitUntil(async () => (await browser.$("h1").getText()) === "Settings", {
+    timeout: 10000,
+  });
+  await sleep(150);
+
+  results.settings = { actions: [] };
+  const assertFocusNotBody = async (step) => {
+    const info = await readFocusDetailed(browser);
+    results.stops.push({ step, ...info });
+    if (!info || info.isBody) {
+      results.faults.push(
+        `${step}: focus fell to document.body after activation (${JSON.stringify(info)})`,
+      );
+    }
+    return info;
+  };
+
+  await browser.execute(() => document.getElementById("heading-settings")?.focus());
+  const folderInput = await tabUntil(browser, (f) => f?.id === "setting-output-folder", 8);
+  if (!folderInput) {
+    throw new Error("Could not Tab to the Settings folder input");
+  }
+
+  const saveAndAssert = async (key, folder, label) => {
+    await browser.$("#setting-output-folder").setValue(folder);
+    await sleep(80);
+    const saveStop = await tabUntil(browser, (f) => f?.text === "Save folder", 6);
+    if (!saveStop) {
+      throw new Error(`Could not Tab to Save folder for the ${label} case`);
+    }
+    const before = await readFocusDetailed(browser);
+    results.settings.actions.push({ name: `save-folder-${label}-before`, ...before });
+    await pressKey(browser, key);
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(() => {
+          const row = document.getElementById("setting-output-folder")?.closest(".setting-row");
+          if (!row) return false;
+          return [...row.querySelectorAll(".status-chip")].some((el) =>
+            (el.textContent ?? "").trim().includes("Saved"),
+          );
+        }),
+      { timeout: 10000, timeoutMsg: `Settings did not show Saved after Save folder by ${label}` },
+    );
+    await sleep(160);
+    const after = await assertFocusNotBody(`settings-save-folder-by-${label}`);
+    results.settings.actions.push({
+      name: `save-folder-${label}-after`,
+      tag: after?.tag ?? null,
+      id: after?.id ?? null,
+      text: after?.text ?? null,
+      isBody: after?.isBody ?? null,
+    });
+    return after;
+  };
+
+  await saveAndAssert("Space", outB, "space");
+  await saveAndAssert("Enter", outC, "enter");
+
+  // Walk the remaining Settings controls with real keys and assert no activation drops focus to body.
+  await browser.execute(() => document.getElementById("heading-settings")?.focus());
+  const activateAndAssert = async (name, predicate, key) => {
+    const hit = await tabUntil(browser, predicate, 16);
+    if (!hit) {
+      results.faults.push(`settings-walk: Tab could not reach ${name}`);
+      return;
+    }
+    await pressKey(browser, key);
+    await sleep(250);
+    await assertFocusNotBody(`settings-activate-${name}`);
+  };
+
+  await activateAndAssert(
+    "output-format-arrow",
+    (f) => f?.role === "radio" && f?.text === "FLAC",
+    "ArrowRight",
+  );
+  await activateAndAssert(
+    "restore-switch",
+    (f) => f?.id === "setting-restore-default",
+    "Space",
+  );
+  await activateAndAssert(
+    "volume-switch",
+    (f) => f?.id === "setting-volume-matching",
+    "Space",
+  );
+}
+
 async function runQueueKeyboardAndContrast(browser, results) {
   const workDir = join(E2E_DATA_DIR, "kb-queue");
   if (existsSync(workDir)) rmSync(workDir, { recursive: true, force: true });
@@ -1123,6 +1240,19 @@ async function run() {
         await waitForTauriInvoke(browser);
         await runFirstRunKeyboard(browser, results);
         await runRestoreKeyboard(browser, results);
+      } finally {
+        if (browser) { try { await browser.deleteSession(); } catch {} }
+        await stopProcessTree(driver);
+      }
+    } else if (PART === "settings") {
+      const driver = spawnDriver();
+      let browser = null;
+      try {
+        await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+        browser = await startSession();
+        await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+        await waitForTauriInvoke(browser);
+        await runSettingsKeyboard(browser, results);
       } finally {
         if (browser) { try { await browser.deleteSession(); } catch {} }
         await stopProcessTree(driver);

@@ -769,7 +769,9 @@ describe("QueueScreen", () => {
       await Promise.resolve();
     });
     expect(attachSpy).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole("alert")).toHaveTextContent("Could not reconnect to the batch.");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Could not reconnect to the batch. Try again.",
+    );
     expect(screen.getByText("No updates (3 min)")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
   });
@@ -1217,7 +1219,8 @@ describe("QueueScreen", () => {
     fireEvent.click(btn);
     fireEvent.click(btn);
     expect(resumeSpy).toHaveBeenCalledTimes(1);
-    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute("aria-disabled", "true");
+    expect(btn).not.toBeDisabled();
     await act(async () => {
       resolveResume({ attemptId: 99 });
       await Promise.resolve();
@@ -1305,7 +1308,9 @@ describe("QueueScreen", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Open location" }));
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Could not open file location. The output file is missing.");
+    expect(alert).toHaveTextContent(
+      "Could not open file location. The output file is missing. Restore the file or run the job again.",
+    );
     expect(alert.textContent).not.toContain("D:\\Out\\secret\\song.flac");
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByText(/D:\\Out\\secret\\song\.flac/)).toBeInTheDocument();
@@ -1350,7 +1355,7 @@ describe("QueueScreen", () => {
       await screen.findByRole("button", { name: "Open location" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not open file location. The output file is missing.",
+      "Could not open file location. The output file is missing. Restore the file or run the job again.",
     );
     await waitFor(() =>
       expect(createdChannels.length).toBeGreaterThanOrEqual(1),
@@ -1421,7 +1426,7 @@ describe("QueueScreen", () => {
       await screen.findByRole("button", { name: "Open location" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Could not open file location. The output file is missing.",
+      "Could not open file location. The output file is missing. Restore the file or run the job again.",
     );
     await waitFor(() =>
       expect(createdChannels.length).toBeGreaterThanOrEqual(1),
@@ -1456,14 +1461,14 @@ describe("QueueScreen", () => {
     const retry = await screen.findByRole("button", { name: "Retry" });
     expect(
       screen.getByText(
-        "Could not open file location. The output file is missing.",
+        "Could not open file location. The output file is missing. Restore the file or run the job again.",
       ),
     ).toBeInTheDocument();
     fireEvent.click(retry);
     await waitFor(() =>
       expect(
         screen.queryByText(
-          "Could not open file location. The output file is missing.",
+          "Could not open file location. The output file is missing. Restore the file or run the job again.",
         ),
       ).not.toBeInTheDocument(),
     );
@@ -2764,7 +2769,9 @@ describe("QueueScreen", () => {
         within(card).getByText("Cancelling", { selector: ".status-chip" }),
       ).toBeInTheDocument();
     });
-    expect(within(card).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(card).getByRole("button", { name: "Cancel" }),
+    ).toHaveAttribute("aria-disabled", "true");
 
     act(() => {
       createdChannels[0].onmessage?.(progressEvent(1, 5, 2, "cancelled"));

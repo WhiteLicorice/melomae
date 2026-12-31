@@ -1134,7 +1134,9 @@ describe("accessibility scans of all screens and states", () => {
       screen.getByRole("button", { name: "Output: Output, D:\\Output" }),
     );
     expect(
-      await screen.findByText("Melomae could not open the folder picker."),
+      await screen.findByText(
+        "Melomae could not open the folder picker. Try again.",
+      ),
     ).toBeInTheDocument();
     const wrap = document.querySelector(".restore-alerts") as HTMLElement;
     expect(wrap).not.toBeNull();

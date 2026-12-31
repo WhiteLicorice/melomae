@@ -14,7 +14,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { remote } from "webdriverio";
 
-import { assertE2eBinary, assertWebView2MatchesDriver } from "./preflight.mjs";
+import {
+  assertE2eBinary,
+  assertWebView2MatchesDriver,
+  decodePng,
+  formatPaintedColor,
+  pngPixel,
+  samePaintedColor,
+} from "./preflight.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..", "..");
@@ -199,16 +206,24 @@ async function stopProcessTree(child) {
   }
 }
 
-async function setColorScheme(browser, value) {
+async function setColorScheme(browser, value, options = {}) {
+  return setEmulatedMedia(browser, options.port ?? DRIVER_PORT, value, options);
+}
+
+async function setEmulatedMedia(browser, port, value, options = {}) {
+  const features = [{ name: "prefers-color-scheme", value }];
+  if (options.forcedColors === true) {
+    features.push({ name: "forced-colors", value: "active" });
+  }
   for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
     const res = await fetch(
-      `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+      `http://${HOST}:${port}/session/${browser.sessionId}/${endpoint}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           cmd: "Emulation.setEmulatedMedia",
-          params: { features: [{ name: "prefers-color-scheme", value }] },
+          params: { features },
         }),
       },
     );
@@ -218,6 +233,140 @@ async function setColorScheme(browser, value) {
     }
   }
   return false;
+}
+
+function parseCssRgb(value) {
+  const match = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(value ?? "");
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3]), 255] : null;
+}
+
+function samePaintedColorName(first, second) {
+  const a = parseCssRgb(first);
+  const b = parseCssRgb(second);
+  if (a && b) return samePaintedColor(a, b);
+  return first === second;
+}
+
+function cssColorsDiffer(first, second) {
+  const a = parseCssRgb(first);
+  const b = parseCssRgb(second);
+  if (a && b) return !samePaintedColor(a, b);
+  return first !== second;
+}
+
+async function assertForcedProgressFill(browser, label, options = {}) {
+  const sizes = options.sizes ?? [
+    { name: "1100x720", width: 1100, height: 720 },
+    { name: "800x600-200pct", width: 400, height: 300 },
+  ];
+  const records = [];
+  for (const theme of ["light", "dark"]) {
+    const ok = await setColorScheme(browser, theme, {
+      forcedColors: true,
+      port: options.port,
+    });
+    if (!ok) throw new Error(`Failed to set forced colors ${theme}`);
+    for (const size of sizes) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(250);
+      await browser.execute(() => {
+        document
+          .querySelector(".queue-active-card .progress-track")
+          ?.scrollIntoView({ block: "center", inline: "center" });
+      });
+      await sleep(200);
+      const metrics = await browser.execute(() => {
+        const track = document.querySelector(".queue-active-card .progress-track");
+        const fill = track?.querySelector(".progress-fill");
+        if (!track || !fill) return null;
+        const tr = track.getBoundingClientRect();
+        const fr = fill.getBoundingClientRect();
+        const cs = getComputedStyle(fill);
+        const ts = getComputedStyle(track);
+        const percent = Number.parseFloat(fill.style.width);
+        const expectedWidth = ((tr.width - 2) * percent) / 100;
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          track: { left: tr.left, top: tr.top, width: tr.width, height: tr.height },
+          fill: {
+            left: fr.left,
+            top: fr.top,
+            width: fr.width,
+            height: fr.height,
+            background: cs.backgroundColor,
+            opacity: cs.opacity,
+            expectedWidth,
+            styleWidth: fill.style.width,
+          },
+          trackBackground: ts.backgroundColor,
+          trackBorder: ts.borderTopColor,
+          forcedActive: window.matchMedia("(forced-colors: active)").matches,
+        };
+      });
+      if (!metrics) {
+        throw new Error(`Forced-colors progress bar missing in ${label}-${theme}-${size.name}`);
+      }
+      if (!metrics.forcedActive) {
+        throw new Error(`Forced colors did not activate in ${label}-${theme}-${size.name}`);
+      }
+      if (!(metrics.fill.width > 0) || metrics.fill.styleWidth === "0%") {
+        throw new Error(
+          `Progress fill has no painted width in ${label}-${theme}-${size.name}: ${JSON.stringify(metrics.fill)}`,
+        );
+      }
+      if (Math.abs(metrics.fill.width - metrics.fill.expectedWidth) > 2) {
+        throw new Error(
+          `Progress fill width does not match its value in ${label}-${theme}-${size.name}: ${JSON.stringify(metrics.fill)}`,
+        );
+      }
+      const shot = await browser.takeScreenshot();
+      const png = decodePng(Buffer.from(shot, "base64"));
+      const sx = png.width / metrics.innerWidth;
+      const sy = png.height / metrics.innerHeight;
+      const sample = (x, y) => pngPixel(png, x * sx, y * sy);
+      const fillX = metrics.fill.left + Math.min(metrics.fill.width - 2, 6);
+      const fillY = metrics.fill.top + metrics.fill.height / 2;
+      const fillPixel = sample(fillX, fillY);
+      const trackBackgroundPixel = parseCssRgb(metrics.trackBackground);
+      let trackPixel;
+      if (metrics.fill.width >= metrics.track.width - 3) {
+        trackPixel = trackBackgroundPixel;
+      } else {
+        const trackX =
+          metrics.fill.left +
+          metrics.fill.width +
+          Math.max(4, (metrics.track.width - metrics.fill.width) / 2);
+        const trackY = metrics.track.top + metrics.track.height / 2;
+        trackPixel = sample(trackX, trackY);
+      }
+      if (!trackPixel || samePaintedColor(fillPixel, trackPixel)) {
+        throw new Error(
+          `Forced-colors progress fill and track have the same painted color in ${label}-${theme}-${size.name}: ` +
+            `fill ${formatPaintedColor(fillPixel)} at (${Math.round(fillX)}, ${Math.round(fillY)}), ` +
+            `track ${trackPixel ? formatPaintedColor(trackPixel) : "missing"}`,
+        );
+      }
+      if (!cssColorsDiffer(metrics.fill.background, metrics.trackBackground)) {
+        throw new Error(
+          `Forced-colors progress fill and track share a computed color in ${label}-${theme}-${size.name}: ${JSON.stringify(metrics)}`,
+        );
+      }
+      records.push({
+        label,
+        theme,
+        size: size.name,
+        fillStyleWidth: metrics.fill.styleWidth,
+        fillBackground: metrics.fill.background,
+        trackBackground: metrics.trackBackground,
+        trackBorder: metrics.trackBorder,
+        fillPixel: formatPaintedColor(fillPixel),
+        trackPixel: trackPixel ? formatPaintedColor(trackPixel) : null,
+      });
+    }
+  }
+  await setColorScheme(browser, "light", { port: options.port });
+  return records;
 }
 
 async function markSetupComplete(browser) {
@@ -1040,12 +1189,14 @@ async function run() {
       const isFallback = scene === "active-fallback" || scene === "active-full-list";
       const isReading = scene === "active-reading";
       const isFullList = scene === "active-full-list";
+      const isComplete = scene === "active-100";
       return `
 <script>
 (() => {
   const isFallback = ${isFallback ? "true" : "false"};
   const isReading = ${isReading ? "true" : "false"};
   const isFullList = ${isFullList ? "true" : "false"};
+  const isComplete = ${isComplete ? "true" : "false"};
   const activePath = isFallback
     ? "D:\\\\Music\\\\Album\\\\04 - Live Session (Tape Master).mp3"
     : "D:\\\\Music\\\\Album\\\\01 - Midnight Signal.mp3";
@@ -1084,7 +1235,11 @@ async function run() {
       ? [
           { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "decoding", payload: { kind: "batchProgress", event: { stage: "decoding", chunk: null, chunks: null, channel: null, channels: null, etaSeconds: null } } }
         ]
-      : isFallback
+      : isComplete
+        ? [
+            { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 11, chunks: 12, channel: 0, channels: 1, etaSeconds: 0 } } }
+          ]
+        : isFallback
         ? [
             { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 1, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080, message: "the GPU restore failed: CUDA out of memory. Falling back to the CPU." } } },
             { processStartId: 100, runKind: "batch", attemptId: 10, jobId: 1, seq: 2, stage: "restoring", payload: { kind: "batchProgress", event: { stage: "restoring", chunk: 3, chunks: 12, channel: 1, channels: 2, etaSeconds: 1080 } } }
@@ -1152,10 +1307,11 @@ async function run() {
             ? "image/svg+xml"
             : "application/octet-stream";
 
-    for (const scene of ["active-gpu", "active-fallback", "active-full-list", "active-reading"]) {
+    for (const scene of ["active-gpu", "active-fallback", "active-full-list", "active-reading", "active-100"]) {
       const isFallback = scene === "active-fallback" || scene === "active-full-list";
       const isReading = scene === "active-reading";
       const isFullList = scene === "active-full-list";
+      const isComplete = scene === "active-100";
       const server = createServer((req, res) => {
         const reqPath = (req.url ?? "/").split("?")[0];
         if (reqPath === "/" || reqPath === "/index.html") {
@@ -1211,9 +1367,11 @@ async function run() {
             }
             return isReading
               ? text.includes("Reading")
-              : isFallback
-                ? text.includes("CPU instead of GPU") && text.includes("16 / 24")
-                : text.includes("8 / 24");
+              : isComplete
+                ? text.includes("12 / 12")
+                : isFallback
+                  ? text.includes("CPU instead of GPU") && text.includes("16 / 24")
+                  : text.includes("8 / 24");
           },
           { timeout: 10000, timeoutMsg: `Recorded stream did not render for ${scene}` },
         );
@@ -1289,6 +1447,64 @@ async function run() {
             await edgeBrowser.saveScreenshot(file);
             measurements.screenshots.push({ label: scene, theme, size: size.name, layout, file });
           }
+        }
+        if (scene === "active-gpu") {
+          const records = await assertForcedProgressFill(edgeBrowser, "queue-active-gpu", {
+            port: edgePort,
+            sizes: [
+              { name: "1100x720", width: 1100, height: 720 },
+              { name: "800x600-200pct", width: 400, height: 300 },
+            ],
+          });
+          measurements.forcedProgressFillGpu = { label: "queue-active-gpu", ok: true, records };
+        }
+        if (scene === "active-100") {
+          const records = await assertForcedProgressFill(edgeBrowser, "queue-active-100", {
+            port: edgePort,
+            sizes: [{ name: "1100x720", width: 1100, height: 720 }],
+          });
+          measurements.forcedProgressFillComplete = { label: "queue-active-100", ok: true, records };
+        }
+        if (scene === "active-reading") {
+          for (const theme of ["light", "dark"]) {
+            const ok = await setColorScheme(edgeBrowser, theme, {
+              forcedColors: true,
+              port: edgePort,
+            });
+            if (!ok) throw new Error(`Failed to set forced colors ${theme}`);
+            const zero = await edgeBrowser.execute(() => {
+              const track = document.querySelector(".queue-active-card .progress-track");
+              const fill = track?.querySelector(".progress-fill");
+              if (!track || !fill) return null;
+              const ts = getComputedStyle(track);
+              const fs = getComputedStyle(fill);
+              return {
+                fillBackground: fs.backgroundColor,
+                trackBackground: ts.backgroundColor,
+                trackBorder: ts.borderTopColor,
+                fillWidth: fill.getBoundingClientRect().width,
+                forcedActive: window.matchMedia("(forced-colors: active)").matches,
+              };
+            });
+            if (!zero || !zero.forcedActive) {
+              throw new Error(`Forced-colors 0 percent bar missing in active-reading ${theme}`);
+            }
+            if (zero.fillWidth !== 0) {
+              throw new Error(`Expected 0% fill width in active-reading ${theme}, got ${zero.fillWidth}`);
+            }
+            if (samePaintedColorName(zero.fillBackground, zero.trackBackground)) {
+              throw new Error(
+                `Forced-colors 0 percent fill and track share a color in active-reading ${theme}: ${JSON.stringify(zero)}`,
+              );
+            }
+            if (samePaintedColorName(zero.trackBorder, zero.trackBackground)) {
+              throw new Error(
+                `Forced-colors 0 percent track border is not visible in active-reading ${theme}: ${JSON.stringify(zero)}`,
+              );
+            }
+          }
+          await setColorScheme(edgeBrowser, "light", { port: edgePort });
+          measurements.forcedProgressZero = { label: "queue-active-reading", ok: true };
         }
       } finally {
         server.close();

@@ -93,8 +93,12 @@ export function ActiveJobCard({
             <button
               type="button"
               className="btn"
-              disabled={isBusy}
-              onClick={() => onOpenLocation(item.id)}
+              aria-disabled={isBusy ? "true" : undefined}
+              onClick={() => {
+                if (!isBusy) {
+                  onOpenLocation(item.id);
+                }
+              }}
             >
               Open location
             </button>
@@ -102,8 +106,12 @@ export function ActiveJobCard({
           <button
             type="button"
             className="btn btn-danger"
-            disabled={isBusy || isCancelling}
-            onClick={() => onCancel(item.id)}
+            aria-disabled={isBusy || isCancelling ? "true" : undefined}
+            onClick={() => {
+              if (!isBusy && !isCancelling) {
+                onCancel(item.id);
+              }
+            }}
           >
             Cancel
           </button>
