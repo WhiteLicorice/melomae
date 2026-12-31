@@ -209,6 +209,34 @@ def test_readme_licence_table_lists_the_clips() -> None:
     assert "CC BY-SA 4.0" in licence
 
 
+def test_one_main_wraps_the_sections() -> None:
+    text = INDEX.read_text(encoding="utf-8")
+    assert text.count("<main") == 1
+    main_open = text.index("<main")
+    main_close = text.index("</main>")
+    assert text.index("<nav") < main_open
+    assert text.index("<header") < main_open
+    assert text.index("<footer") > main_close
+    for section in ("section-hear", "section-songs", "section-home", "section-end"):
+        assert main_open < text.index(section) < main_close, section
+
+
+def test_forced_colors_distinguish_pressed_controls() -> None:
+    css = STYLE.read_text(encoding="utf-8")
+    assert "@media (forced-colors: active)" in css
+    block = css.split("@media (forced-colors: active)", 1)[1]
+    assert '[aria-pressed="true"]' in block
+    assert "outline" in block
+
+
+def test_audio_context_failure_is_handled() -> None:
+    script = SCRIPT.read_text(encoding="utf-8")
+    hero, hear = script.split("// The hear section", 1)
+    assert "try" in hero and "catch" in hero
+    hear_start = hear.split("function start(", 1)[1]
+    assert "try" in hear_start.split("function pause(", 1)[0]
+
+
 def test_workflow_runs_only_when_dispatched() -> None:
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "workflow_dispatch:" in text

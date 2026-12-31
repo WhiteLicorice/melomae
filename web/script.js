@@ -57,11 +57,18 @@
     if (!AC) {
       return;
     }
-    if (!audio) {
-      audio = new AC();
+    try {
+      if (!audio) {
+        audio = new AC();
+      }
+    } catch (err) {
+      return;
     }
     if (audio.state === "suspended") {
-      audio.resume();
+      var resumed = audio.resume();
+      if (resumed && resumed.catch) {
+        resumed.catch(function () {});
+      }
     }
     var freq = FREQS[index];
     var t = audio.currentTime;
@@ -282,10 +289,18 @@
         note.textContent = "The song did not load. Press Play to try again.";
         return;
       }
-      ctx = new AC();
+      try {
+        ctx = new AC();
+      } catch (err) {
+        note.textContent = "The song did not load. Press Play to try again.";
+        return;
+      }
     }
     if (ctx.state === "suspended") {
-      ctx.resume();
+      var resumed = ctx.resume();
+      if (resumed && resumed.catch) {
+        resumed.catch(function () {});
+      }
     }
     loading = true;
     playButton.disabled = true;

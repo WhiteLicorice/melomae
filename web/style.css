@@ -101,11 +101,11 @@ a:hover { text-decoration-thickness: 3px; }
 .art-home { border-radius: 10px; }
 .h2-home { margin: 0; font: 700 clamp(28px, 3.2vw, 42px)/1 'Texturina', Georgia, serif; color: var(--paper-ink); text-wrap: balance; }
 
-.section-end { padding: 96px 0 20px; }
+.section-end { padding: 96px 0 0; }
 .wrap-end { display: flex; flex-direction: column; gap: 26px; margin-bottom: 84px; }
 .h2-end { margin: 0; font: 700 clamp(38px, 6vw, 76px)/1 'Texturina', Georgia, serif; color: var(--gold); text-wrap: balance; }
 .lede { margin: 0; font-size: 26px; }
-.foot { position: relative; max-width: 1180px; box-sizing: border-box; width: 100%; margin: 0 auto; padding: 0 28px 36px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 28px; font-size: 17px; color: var(--cream); }
+.foot { position: relative; max-width: 1180px; box-sizing: border-box; width: 100%; margin: 0 auto; padding: 0 28px 56px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 28px; font-size: 17px; color: var(--cream); }
 .foot-links { display: flex; gap: 22px; }
 .foot-link { color: var(--cream); }
 
@@ -138,6 +138,13 @@ a:hover { text-decoration-thickness: 3px; }
 @media (max-width: 700px) {
   .lute { width: 120%; right: -50%; }
   .string { height: 46px; }
+}
+@media (min-width: 640px) and (max-width: 960px) {
+  .song-pick { grid-template-columns: 1fr 1fr; }
+}
+@media (forced-colors: active) {
+  .switch-btn[aria-pressed="true"],
+  .song-btn[aria-pressed="true"] { outline: 3px solid CanvasText; outline-offset: -3px; text-decoration: underline; text-decoration-thickness: 2px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
