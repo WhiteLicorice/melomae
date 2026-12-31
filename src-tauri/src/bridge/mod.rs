@@ -515,12 +515,16 @@ pub struct BridgeService {
     #[cfg(test)]
     test_nvidia_gpu: Mutex<Option<bool>>,
     #[cfg(test)]
-    folder_check_seam: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
+    folder_check_seam: Mutex<Option<FolderCheckSeam>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
 /// plugin. Tests install a recording seam.
 type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
+
+/// The output folder check seam for tests.
+#[cfg(test)]
+type FolderCheckSeam = Arc<dyn Fn(&Path) + Send + Sync>;
 
 fn default_reveal_opener() -> Arc<RevealOpener> {
     Arc::new(|_| Ok(()))
@@ -787,7 +791,7 @@ impl BridgeService {
     /// Install the output folder check seam for tests. The hook
     /// runs at the start of every folder check of this service.
     #[cfg(test)]
-    pub fn set_folder_check_seam(&self, seam: Option<Arc<dyn Fn(&Path) + Send + Sync>>) {
+    pub fn set_folder_check_seam(&self, seam: Option<FolderCheckSeam>) {
         *self
             .folder_check_seam
             .lock()

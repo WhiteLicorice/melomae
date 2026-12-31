@@ -160,10 +160,7 @@ fn write_probe(probe: &Path) -> std::io::Result<()> {
         .open(probe)?;
     #[cfg(test)]
     if take_probe_write_failure() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "probe write seam failure",
-        ));
+        return Err(std::io::Error::other("probe write seam failure"));
     }
     file.write_all(b"melomae")
 }
