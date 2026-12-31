@@ -1339,4 +1339,37 @@ describe("RestoreScreen", () => {
     expect(box("c.mp3").checked).toBe(true);
     expect(screen.getByText("3 of 5")).toBeInTheDocument(); // c + b (hidden) + d (hidden)
   });
+
+  it("moves focus to Add folder when a rescan leaves zero rows (F2)", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const makeProps = (items: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems: items,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(items),
+    });
+
+    const { rerender } = render(<RestoreScreenView {...makeProps([only])} />);
+    const row0 = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    expect(document.activeElement).toBe(row0);
+
+    rerender(<RestoreScreenView {...makeProps([])} />);
+    const addFolderBtn = await screen.findByRole("button", {
+      name: "Add folder",
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(addFolderBtn);
+    });
+  });
 });

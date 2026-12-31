@@ -283,6 +283,7 @@ export function RestoreScreenView({
   const anchorPathRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const addFolderBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastProgressRefreshRef = useRef<number>(0);
   const pendingFocusIndexRef = useRef<number | null>(null);
   const gridRowFocusedRef = useRef<boolean>(false);
@@ -993,7 +994,12 @@ export function RestoreScreenView({
     if (visibleRows.length === 0) {
       gridRowFocusedRef.current = false;
       focusedPathRef.current = null;
-      headerCheckboxRef.current?.focus();
+      setFocusedPath(null);
+      if (triageItems.length === 0) {
+        addFolderBtnRef.current?.focus();
+      } else {
+        headerCheckboxRef.current?.focus();
+      }
       return;
     }
     const currentIndex = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
@@ -1024,7 +1030,7 @@ export function RestoreScreenView({
         nearestEl.focus();
       }
     }
-  }, [visibleRows, virtualRows, safeFocusedIndex, setFocusedRow]);
+  }, [visibleRows, virtualRows, safeFocusedIndex, setFocusedRow, triageItems.length]);
 
   const isModelError =
     disabledReason === "Model missing" || disabledReason === "Model damaged";
@@ -1163,6 +1169,7 @@ export function RestoreScreenView({
           <p className="restore-empty-status">Drop music here</p>
           <div className="restore-empty-actions">
             <button
+              ref={addFolderBtnRef}
               type="button"
               className="btn btn-primary"
               disabled={pickerOpen}
