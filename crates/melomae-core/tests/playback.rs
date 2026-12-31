@@ -59,7 +59,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if counting_on() {
-            ALLOC_CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+            // An allocation made before the counting started frees inside the window.
+            // Saturate so its free cannot wrap the counter.
+            let size = layout.size();
+            ALLOC_CURRENT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_sub(size))
+                })
+                .ok();
         }
         unsafe { System.dealloc(ptr, layout) }
     }
