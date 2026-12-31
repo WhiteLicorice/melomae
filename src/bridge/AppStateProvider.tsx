@@ -975,11 +975,15 @@ export function AppStateProvider({
       handleCompareEvent(token, event);
     });
     compareChannelRef.current = channel;
+    compareSessionMayBeOpenRef.current = true;
 
-    void commands
-      .attachCompare(channel)
+    const attachAttempt = commands.attachCompare(channel);
+    const attachSettled = attachAttempt
       .then((ack) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          if (ack === null) {
+            compareSessionMayBeOpenRef.current = false;
+          }
           return;
         }
         if (ack === null) {
@@ -1020,6 +1024,7 @@ export function AppStateProvider({
       })
       .catch((caught: unknown) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          compareSessionMayBeOpenRef.current = false;
           return;
         }
         compareSessionMayBeOpenRef.current = false;
@@ -1040,6 +1045,12 @@ export function AppStateProvider({
           ),
         }));
       });
+    compareOpenInFlightRef.current = attachSettled;
+    void attachSettled.finally(() => {
+      if (compareOpenInFlightRef.current === attachSettled) {
+        compareOpenInFlightRef.current = null;
+      }
+    });
   }, [detachCompareChannel, fetchCompareMeta, handleCompareEvent]);
 
   useEffect(() => {
