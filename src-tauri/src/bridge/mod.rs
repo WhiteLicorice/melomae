@@ -381,10 +381,13 @@ fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryVie
 }
 
 fn job_view(job: &Job) -> JobView {
+    let output_format = self::history::output_format_of(job.output_path.as_deref());
     JobView {
         id: job.id,
         input_path: job.input_path.clone(),
         output_path: job.output_path.clone(),
+        output_format,
+        bitrate_kbps: self::history::bitrate_for_format(output_format, job.bitrate_kbps),
         restore_enabled: job.restore_enabled,
         state: job_state_view(job.state),
         error: job.error.clone(),
@@ -1479,7 +1482,7 @@ mod tests {
             "message must not be raw serde text"
         );
 
-        let bad_format = serde_json::json!({ "output_format": "mp3" });
+        let bad_format = serde_json::json!({ "output_format": "m4a" });
         let error = service
             .set_settings(bad_format.as_object().expect("object"))
             .expect_err("bad format must fail");
@@ -1505,6 +1508,82 @@ mod tests {
         assert_eq!(view.device, DeviceSetting::Auto);
         assert!(view.volume_matching);
         assert_eq!(view.output_folder, None);
+    }
+
+    #[test]
+    fn ticket76_settings_accept_mp3_and_ogg_formats() {
+        let work = TempWorkspace::new("ticket76-formats");
+        let service = service_in(&work);
+        for word in ["mp3", "ogg"] {
+            let patch = serde_json::json!({ "output_format": word });
+            let view = service
+                .set_settings(patch.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{word} must be accepted: {error:?}"));
+            assert_eq!(view.output_format.as_str(), word);
+        }
+    }
+
+    #[test]
+    fn ticket76_settings_remember_bitrate_per_format_and_refuse_500() {
+        let work = TempWorkspace::new("ticket76-bitrate");
+        let service = service_in(&work);
+        for (key, word, expected) in [
+            ("mp3_bitrate", "mp3_bitrate", 192_u32),
+            ("ogg_bitrate", "ogg_bitrate", 500_u32),
+            ("opus_bitrate", "opus_bitrate", 128_u32),
+        ] {
+            let patch = serde_json::json!({ word: expected });
+            service
+                .set_settings(patch.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("{word} must be accepted: {error:?}"));
+            let stored = {
+                let store = service.store.lock().expect("store lock");
+                store.setting(key).expect("read the stored setting")
+            };
+            assert_eq!(stored.as_deref(), Some(expected.to_string().as_str()));
+        }
+        for (key, name) in [("mp3_bitrate", "MP3"), ("opus_bitrate", "Opus")] {
+            let patch = serde_json::json!({ key: 500 });
+            let error = service
+                .set_settings(patch.as_object().expect("object"))
+                .expect_err("500 must be refused");
+            assert_eq!(error.code, ErrorCode::InvalidSettings);
+            assert!(error.message.contains("500"), "{}", error.message);
+            assert!(error.message.contains(name), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn ticket76_old_opus_setting_reads_256_and_defaults_are_per_format() {
+        let work = TempWorkspace::new("ticket76-defaults");
+        let service = service_in(&work);
+        {
+            let store = service.store.lock().expect("store lock");
+            store
+                .set_setting("output_format", "opus")
+                .expect("seed opus");
+        }
+        let view = serde_json::to_value(service.get_settings().expect("settings read"))
+            .expect("serialize the settings view");
+        assert_eq!(view["opusBitrate"], 256, "{view}");
+        assert_eq!(view["mp3Bitrate"], 320, "{view}");
+        assert_eq!(view["oggBitrate"], 320, "{view}");
+    }
+
+    #[test]
+    fn ticket76_typed_settings_patch_carries_the_bitrate_fields() {
+        let work = TempWorkspace::new("ticket76-typed-bitrate");
+        let service = service_in(&work);
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({ "oggBitrate": 500 }))
+            .expect("the typed patch carries oggBitrate");
+        let view = service
+            .set_settings_patch(&patch)
+            .expect("the patch applies");
+        let value = serde_json::to_value(&view).expect("serialize the view");
+        assert_eq!(value["oggBitrate"], 500, "{value}");
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "mp3Bitrate": "high" }));
+        assert!(bad.is_err(), "a word is not a bitrate number");
     }
 
     #[test]
@@ -2741,6 +2820,7 @@ mod tests {
                         recorded_at: 100 + index,
                         restore_ran: None,
                         device: None,
+                        bitrate_kbps: None,
                     })
                     .expect("history row inserts");
             }
@@ -4755,7 +4835,7 @@ mod tests {
         {
             let store = service.store.lock().expect("store lock");
             store
-                .set_setting("output_format", "mp3")
+                .set_setting("output_format", "m4a")
                 .expect("seed bad format");
             store.set_setting("device", "tpu").expect("seed bad device");
             store
@@ -4811,7 +4891,7 @@ mod tests {
         // A wrong word fails the typed parse itself. The page provider
         // maps that framework error to a user message (R33 F3 ruling).
         let bad: Result<SettingsPatch, _> =
-            serde_json::from_value(serde_json::json!({ "outputFormat": "mp3" }));
+            serde_json::from_value(serde_json::json!({ "outputFormat": "m4a" }));
         assert!(bad.is_err(), "wrong format word must not parse");
         let bad: Result<SettingsPatch, _> =
             serde_json::from_value(serde_json::json!({ "device": "tpu" }));

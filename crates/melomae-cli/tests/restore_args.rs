@@ -88,11 +88,11 @@ fn restore_accepts_the_gpu_device() {
 /// An unknown format is a clap usage error, exit code 2.
 #[test]
 fn restore_rejects_an_unknown_format_with_a_usage_error() {
-    let output = run(&["restore", "in.wav", "out.mp3", "--format", "mp3"]);
+    let output = run(&["restore", "in.wav", "out.m4a", "--format", "m4a"]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("mp3"),
+        stderr.contains("m4a"),
         "the error must name the value: {stderr}"
     );
 }

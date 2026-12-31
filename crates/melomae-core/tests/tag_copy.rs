@@ -1368,8 +1368,8 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
     for row in PICARD_ROWS {
         for (format, pairs, _report) in &measured {
             let key = match format {
-                OutputFormat::Wav => row.wav,
-                OutputFormat::Flac | OutputFormat::Opus => row.vorbis,
+                OutputFormat::Wav | OutputFormat::Mp3 => row.wav,
+                OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => row.vorbis,
             };
             if !pairs.contains(&(key.to_string(), row.value.to_string())) {
                 failures.push(format!(

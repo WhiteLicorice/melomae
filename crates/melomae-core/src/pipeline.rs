@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::decode::{decode_file_with_sha256_cancel, hash_file, DecodeErrorKind};
-use crate::encode::{encode_with_temporary, EncodeResult, OutputFormat};
+use crate::encode::{encode_with_temporary_and_bitrate, Bitrate, EncodeResult, OutputFormat};
 use crate::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
@@ -49,6 +49,9 @@ pub struct PipelineConfig {
     pub output_root: PathBuf,
     /// The output format of every job (SRS section 7).
     pub format: OutputFormat,
+    /// The bitrate choice of a lossy format, or `None` for the format's default or for FLAC and
+    /// WAV.
+    pub bitrate: Option<Bitrate>,
     /// The requested device (SRS section 6.9).
     pub device: Device,
     /// A fixed chunk in seconds, or `None` for the free memory choice (SRS section 6.4).
@@ -937,9 +940,33 @@ pub fn plan_batch(
 /// resume must not write new data into the old file name.
 fn format_from_output_path(path: &Path) -> Option<OutputFormat> {
     let extension = path.extension()?.to_str()?;
-    [OutputFormat::Flac, OutputFormat::Wav, OutputFormat::Opus]
-        .into_iter()
-        .find(|format| format.extension().eq_ignore_ascii_case(extension))
+    [
+        OutputFormat::Flac,
+        OutputFormat::Wav,
+        OutputFormat::Mp3,
+        OutputFormat::Vorbis,
+        OutputFormat::Opus,
+    ]
+    .into_iter()
+    .find(|format| format.extension().eq_ignore_ascii_case(extension))
+}
+
+/// Resolve the bitrate choice of one job from its format and its recorded choice.
+///
+/// A stored choice must still be one the format accepts. `None` selects the format's default, so
+/// an older Opus job without a stored bitrate keeps 256 kb/s. FLAC and WAV resolve to `None`.
+fn resolve_job_bitrate(
+    format: OutputFormat,
+    stored_kbps: Option<u32>,
+) -> Result<Option<Bitrate>, String> {
+    let requested =
+        match stored_kbps {
+            Some(kbps) => Some(Bitrate::from_kbps(kbps).ok_or_else(|| {
+                format!("the recorded bitrate {kbps} kb/s is not a bitrate choice")
+            })?),
+            None => None,
+        };
+    format.resolve_bitrate(requested)
 }
 
 /// One job to run: a fresh row from a batch, a pending row, or a retry row.
@@ -949,6 +976,7 @@ struct JobSpec {
     output_path: Option<PathBuf>,
     verdict: Option<Verdict>,
     restore_enabled: bool,
+    bitrate_kbps: Option<u32>,
 }
 
 /// The folder that holds the resume files of the jobs in `store`.
@@ -1027,6 +1055,7 @@ fn history_row(
         recorded_at: now_unix(),
         restore_ran,
         device,
+        bitrate_kbps: spec.bitrate_kbps,
     }
 }
 
@@ -1321,6 +1350,12 @@ fn run_one_job_inner(
             &base,
         );
     };
+    let bitrate = match resolve_job_bitrate(format, spec.bitrate_kbps) {
+        Ok(bitrate) => bitrate,
+        Err(reason) => {
+            return finish_failed(store, spec, None, None, reason, false, events, &base);
+        }
+    };
 
     // Skip before the decode. A winner of this batch owns the output name.
     // A file already on disk wins over the decode too. The history row needs
@@ -1393,6 +1428,7 @@ fn run_one_job_inner(
                 store,
                 config,
                 format,
+                bitrate,
                 spec,
                 opener,
                 handle,
@@ -1424,6 +1460,7 @@ fn run_one_job_inner(
         store,
         config,
         format,
+        bitrate,
         spec,
         opener,
         handle,
@@ -1442,6 +1479,7 @@ fn run_restored(
     store: &Store,
     config: &PipelineConfig,
     format: OutputFormat,
+    bitrate: Option<Bitrate>,
     spec: &JobSpec,
     opener: &CachedOpener<'_>,
     handle: &BatchHandle,
@@ -1695,10 +1733,11 @@ fn run_restored(
         return Err(stop(spec, error));
     }
 
-    let (result, unsupported) = match encode_with_temporary(
+    let (result, unsupported) = match encode_with_temporary_and_bitrate(
         &restored_audio,
         &output,
         format,
+        bitrate,
         Some(&tags),
         Some(&job_token),
         Some(&temporary),
@@ -1825,11 +1864,15 @@ pub fn run_batch(
             .then_with(|| left.input_root.cmp(&right.input_root))
     });
 
+    let bitrate = config
+        .format
+        .resolve_bitrate(config.bitrate)
+        .map_err(PipelineError::Plan)?;
     let planned = plan_batch(&sorted, &config.output_root, config.format)?;
 
     // One transaction inserts the whole batch with its output paths. A crash
     // leaves no half batch and no job without a path.
-    let rows: Vec<(String, bool, Option<String>, Option<Verdict>)> = sorted
+    let rows: Vec<(String, bool, Option<String>, Option<Verdict>, Option<u32>)> = sorted
         .iter()
         .zip(planned.iter())
         .map(|(item, output)| {
@@ -1838,10 +1881,11 @@ pub fn run_batch(
                 item.restore_enabled,
                 Some(output.to_string_lossy().into_owned()),
                 item.verdict,
+                bitrate.map(Bitrate::kbps),
             )
         })
         .collect();
-    let job_ids = store.insert_jobs(&rows)?;
+    let job_ids = store.insert_jobs_with_bitrate(&rows)?;
 
     let mut specs = Vec::with_capacity(sorted.len());
     for ((item, output), job_id) in sorted.iter().zip(planned.iter()).zip(job_ids.iter()) {
@@ -1852,6 +1896,7 @@ pub fn run_batch(
             output_path: Some(output.clone()),
             verdict: item.verdict,
             restore_enabled: item.restore_enabled,
+            bitrate_kbps: bitrate.map(Bitrate::kbps),
         });
     }
     let (outcomes, stopped) = run_specs(store, config, specs, opener, handle, events);
@@ -1882,6 +1927,7 @@ pub fn run_pending_jobs(
             output_path: job.output_path.as_deref().map(PathBuf::from),
             verdict: job.verdict,
             restore_enabled: job.restore_enabled,
+            bitrate_kbps: job.bitrate_kbps,
         })
         .collect();
     for spec in &specs {
@@ -1924,11 +1970,12 @@ pub fn retry_failed_job(
              Start the batch again."
         )));
     };
-    let new_ids = store.insert_jobs(&[(
+    let new_ids = store.insert_jobs_with_bitrate(&[(
         job.input_path.clone(),
         job.restore_enabled,
         Some(output.clone()),
         job.verdict,
+        job.bitrate_kbps,
     )])?;
     let new_id = new_ids[0];
     handle.register_job(new_id);
@@ -1938,6 +1985,7 @@ pub fn retry_failed_job(
         output_path: Some(PathBuf::from(&output)),
         verdict: job.verdict,
         restore_enabled: job.restore_enabled,
+        bitrate_kbps: job.bitrate_kbps,
     };
     let (mut outcomes, stopped) = run_specs(store, config, vec![spec], opener, handle, events);
     if let Some(stopped) = stopped {
@@ -2146,6 +2194,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
                 .restore_enabled
                 .then(|| history_device_of_settings(job.settings.as_deref()))
                 .flatten(),
+            bitrate_kbps: job.bitrate_kbps,
         };
         // Sweep first, then settle in the finish transaction (R51 F1). A
         // later refusal must not strand this repaired temporary (R46 F4).
@@ -2226,6 +2275,36 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn ticket76_an_old_opus_job_with_no_stored_bitrate_resolves_to_256() {
+        assert_eq!(
+            resolve_job_bitrate(OutputFormat::Opus, None),
+            Ok(Some(Bitrate::Kbps256))
+        );
+        assert_eq!(
+            resolve_job_bitrate(OutputFormat::Mp3, None),
+            Ok(Some(Bitrate::Kbps320))
+        );
+        assert_eq!(
+            resolve_job_bitrate(OutputFormat::Vorbis, None),
+            Ok(Some(Bitrate::Kbps320))
+        );
+        assert_eq!(resolve_job_bitrate(OutputFormat::Flac, None), Ok(None));
+        assert_eq!(
+            resolve_job_bitrate(OutputFormat::Vorbis, Some(500)),
+            Ok(Some(Bitrate::Kbps500))
+        );
+        let refused = resolve_job_bitrate(OutputFormat::Mp3, Some(500))
+            .expect_err("500 kb/s is refused for MP3");
+        assert!(
+            refused.contains("500 kb/s") && refused.contains("MP3"),
+            "{refused}"
+        );
+        let unknown = resolve_job_bitrate(OutputFormat::Opus, Some(999))
+            .expect_err("999 kb/s is not a choice");
+        assert!(unknown.contains("999"), "{unknown}");
+    }
 
     #[test]
     fn pipeline_eta_is_none_before_a_measurement_and_scales_after_it() {
@@ -2671,6 +2750,7 @@ mod tests {
             output_path: Some(PathBuf::from("C:\\out\\a.flac")),
             verdict: None,
             restore_enabled: true,
+            bitrate_kbps: None,
         };
         let skipped = finish_skipped(
             &store,
@@ -2695,6 +2775,7 @@ mod tests {
             output_path: Some(PathBuf::from("C:\\out\\b.flac")),
             verdict: None,
             restore_enabled: true,
+            bitrate_kbps: None,
         };
         let failed = finish_failed(
             &store,

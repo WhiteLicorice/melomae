@@ -87,8 +87,10 @@ fn canonical_values(tags: &TagSet, format: OutputFormat) -> Vec<String> {
         .custom()
         .iter()
         .filter(|field| match format {
-            OutputFormat::Wav => field.name() == FIELD,
-            OutputFormat::Flac | OutputFormat::Opus => field.name().eq_ignore_ascii_case(FIELD),
+            OutputFormat::Wav | OutputFormat::Mp3 => field.name() == FIELD,
+            OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
+                field.name().eq_ignore_ascii_case(FIELD)
+            }
         })
         .collect();
     let names: Vec<&str> = tags.custom().iter().map(|field| field.name()).collect();
@@ -298,6 +300,7 @@ fn provenance_history_row_holds_the_input_sha256() {
             recorded_at: 1_797_000_000,
             restore_ran: Some(true),
             device: Some(HistoryDevice::Gpu),
+            bitrate_kbps: None,
         })
         .expect("insert the history row");
     let rows = store.history().expect("read the history");
@@ -539,7 +542,15 @@ fn raw_provenance_pairs(bytes: &[u8], format: OutputFormat) -> Vec<(String, Stri
                 + 8;
             vorbis_block_pairs(&bytes[start..])
         }
-        OutputFormat::Wav => panic!("a WAV file holds no Vorbis block"),
+        OutputFormat::Wav | OutputFormat::Mp3 => panic!("an ID3 file holds no Vorbis block"),
+        OutputFormat::Vorbis => {
+            let start = bytes
+                .windows(24)
+                .position(|window| &window[..7] == b"\x03vorbis")
+                .expect("the Vorbis comment header")
+                + 7;
+            vorbis_block_pairs(&bytes[start..])
+        }
     };
     pairs
         .into_iter()
@@ -602,7 +613,10 @@ fn provenance_joins_every_case_variant_for_a_vorbis_output() {
             let extension = match format {
                 OutputFormat::Flac => "flac",
                 OutputFormat::Opus => "opus",
-                OutputFormat::Wav => unreachable!("the loop holds Vorbis formats only"),
+                OutputFormat::Vorbis => "ogg",
+                OutputFormat::Wav | OutputFormat::Mp3 => {
+                    unreachable!("the loop holds Vorbis formats only")
+                }
             };
             let mut tags = source_tags.clone();
             provenance::stamp(&mut tags, &value, format);

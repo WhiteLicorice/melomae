@@ -13,16 +13,13 @@ use opusic_c::{Application, Bitrate, Channels, Encoder, SampleRate};
 use crate::decode::AudioBuffer;
 
 use super::ogg::{PageWriter, FLAG_BEGIN_OF_STREAM, FLAG_END_OF_STREAM};
-use super::{EncodeFailure, EncodeOutcome, WriteResult};
+use super::{Bitrate as BitrateChoice, EncodeFailure, EncodeOutcome, OutputFormat, WriteResult};
 
 /// Opus codes every stream at 48 kHz.
 const OUTPUT_RATE: u32 = 48_000;
 
 /// A 20 ms frame, at 48 kHz.
 const FRAME_SAMPLES: usize = OUTPUT_RATE as usize / 50;
-
-/// The target bit rate, in bits per second.
-const BITRATE: u32 = 256_000;
 
 /// The Ogg stream serial number. Any value is legal.
 const SERIAL: u32 = 0x4d45_4c4f;
@@ -33,6 +30,7 @@ const MAX_PACKET: usize = 8_192;
 pub(super) fn write(
     writer: &mut dyn Write,
     source: &AudioBuffer,
+    bitrate: Option<BitrateChoice>,
     cancel: &AtomicBool,
 ) -> WriteResult {
     // The resample covers the whole buffer. It takes the flag, so a cancel
@@ -55,8 +53,17 @@ pub(super) fn write(
         .map_err(|error| {
             EncodeFailure::Message(format!("build the Opus encoder: {}", error.message()))
         })?;
+    let bitrate_bps = bitrate
+        .map(BitrateChoice::kbps)
+        .or_else(|| {
+            OutputFormat::Opus
+                .default_bitrate()
+                .map(BitrateChoice::kbps)
+        })
+        .unwrap_or(256)
+        .saturating_mul(1_000);
     encoder
-        .set_bitrate(Bitrate::Value(BITRATE))
+        .set_bitrate(Bitrate::Value(bitrate_bps))
         .map_err(|error| {
             EncodeFailure::Message(format!("set the Opus bit rate: {}", error.message()))
         })?;

@@ -64,6 +64,10 @@ pub struct HistoryRowView {
     /// The output format from the output path extension, when the
     /// extension names one.
     pub output_format: Option<OutputFormatView>,
+    /// The lossy output bitrate in kb/s for the output format. Null for
+    /// FLAC and WAV, and when the row has no output format. An older
+    /// Opus row with no stored choice reads 256.
+    pub bitrate_kbps: Option<u32>,
     /// The device that produced the output, recorded on the row at
     /// the ending. `None` on a failed or skipped row, and on an
     /// older restored row whose settings name no device.
@@ -112,14 +116,34 @@ pub(crate) fn history_encode_only(row: &HistoryRow) -> bool {
 }
 
 /// The output format of one output path extension.
-fn output_format_of(output_path: Option<&str>) -> Option<OutputFormatView> {
+pub(crate) fn output_format_of(output_path: Option<&str>) -> Option<OutputFormatView> {
     let extension = Path::new(output_path?).extension()?.to_str()?;
     match extension.to_ascii_lowercase().as_str() {
         "flac" => Some(OutputFormatView::Flac),
         "wav" => Some(OutputFormatView::Wav),
+        "mp3" => Some(OutputFormatView::Mp3),
+        "ogg" => Some(OutputFormatView::Ogg),
         "opus" => Some(OutputFormatView::Opus),
         _ => None,
     }
+}
+
+/// The bitrate shown for an output format. A lossy format shows its stored choice when it is
+/// still valid, and the format default otherwise. An older Opus row with no stored choice reads
+/// 256 kb/s. FLAC and WAV have no bitrate.
+pub(crate) fn bitrate_for_format(
+    format: Option<OutputFormatView>,
+    stored_kbps: Option<u32>,
+) -> Option<u32> {
+    let format = format?;
+    let core = format.as_core();
+    if !core.supports_bitrate() {
+        return None;
+    }
+    stored_kbps
+        .and_then(|kbps| core.resolve_bitrate_kbps(Some(kbps)).ok().flatten())
+        .or_else(|| core.default_bitrate())
+        .map(melomae_core::encode::Bitrate::kbps)
 }
 
 /// The view word of one recorded history device.
@@ -144,6 +168,7 @@ pub(crate) fn history_block(row: &HistoryRow) -> Option<AvailabilityBlock> {
 fn history_row_view(entry: &HistoryEntry) -> HistoryRowView {
     let row = &entry.row;
     let block = history_block(row);
+    let output_format = output_format_of(row.output_path.as_deref());
     HistoryRowView {
         id: entry.id,
         recorded_at: row.recorded_at,
@@ -152,7 +177,8 @@ fn history_row_view(entry: &HistoryEntry) -> HistoryRowView {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| row.input_path.clone()),
         verdict: row.verdict.map(super::verdict_view),
-        output_format: output_format_of(row.output_path.as_deref()),
+        output_format,
+        bitrate_kbps: bitrate_for_format(output_format, row.bitrate_kbps),
         device: device_of(row.device),
         result: super::history_result_view(row.result),
         input_path: row.input_path.clone(),
@@ -242,6 +268,7 @@ mod tests {
             recorded_at: 1_700_000_000,
             restore_ran: settings.is_some().then_some(true),
             device,
+            bitrate_kbps: None,
         }
     }
 

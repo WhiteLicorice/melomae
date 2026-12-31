@@ -1,16 +1,19 @@
-//! Encode restored audio to FLAC, WAV, or Opus.
+//! Encode restored audio to FLAC, WAV, MP3, Ogg Vorbis, or Opus.
 //!
-//! [`encode`] writes one [`AudioBuffer`] to a file. It picks the writer for the output format,
-//! writes the stream to a temporary file next to the target, and renames the file into place only
-//! when the stream is complete. FLAC and WAV keep the sample rate of the input; Opus resamples to
-//! 48 kHz, which libopus always codes.
+//! [`encode`] writes one [`AudioBuffer`] to a file. It picks the writer for the output format, uses
+//! the format's default bitrate, writes the stream to a temporary file next to the target, and
+//! renames the file into place only when the stream is complete. FLAC, WAV, MP3, and Ogg Vorbis
+//! write 44.1 kHz. Opus resamples to 48 kHz, which libopus always codes.
 //!
 //! FLAC uses the pure-Rust `flacenc` encoder at 24 bits. WAV uses the IEEE float 32-bit form, so
-//! it is bit-exact. Opus uses the vendored libopus from `opusic-c` and a small Ogg writer.
+//! it is bit-exact. MP3 uses the bundled LAME C library. Ogg Vorbis uses the bundled libvorbis C
+//! library. Opus uses the vendored libopus from `opusic-c` and a small Ogg writer.
 
 mod flac;
+mod mp3;
 mod ogg;
 mod opus;
+mod vorbis;
 mod wav;
 
 use std::fmt;
@@ -24,15 +27,78 @@ use crate::decode::AudioBuffer;
 use crate::tag_copy::TagSet;
 
 /// The output format of a restore.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputFormat {
     /// FLAC, 24-bit, at the input sample rate. This is the default.
     Flac,
     /// WAV, IEEE float 32-bit, at the input sample rate.
     Wav,
-    /// Opus in Ogg, 48 kHz, 256 kb/s VBR.
+    /// MP3, 44.1 kHz constant bitrate, with joint stereo for stereo or mono for mono.
+    Mp3,
+    /// Ogg Vorbis, 44.1 kHz variable bitrate.
+    Vorbis,
+    /// Opus in Ogg, 48 kHz, variable bitrate.
     Opus,
 }
+
+/// A bitrate choice of a lossy output format, in kilobits per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bitrate {
+    /// 128 kb/s.
+    Kbps128,
+    /// 192 kb/s.
+    Kbps192,
+    /// 256 kb/s.
+    Kbps256,
+    /// 320 kb/s.
+    Kbps320,
+    /// 500 kb/s. Ogg Vorbis only.
+    Kbps500,
+}
+
+impl Bitrate {
+    /// Every choice, in ascending order.
+    pub const ALL: [Bitrate; 5] = [
+        Bitrate::Kbps128,
+        Bitrate::Kbps192,
+        Bitrate::Kbps256,
+        Bitrate::Kbps320,
+        Bitrate::Kbps500,
+    ];
+
+    /// The choice in kilobits per second.
+    pub const fn kbps(self) -> u32 {
+        match self {
+            Self::Kbps128 => 128,
+            Self::Kbps192 => 192,
+            Self::Kbps256 => 256,
+            Self::Kbps320 => 320,
+            Self::Kbps500 => 500,
+        }
+    }
+
+    /// The choice for a value in kilobits per second, or `None` when it is not a choice.
+    pub fn from_kbps(kbps: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| choice.kbps() == kbps)
+    }
+}
+
+/// The MP3 choices: 128, 192, 256, and 320 kb/s.
+const MP3_BITRATES: [Bitrate; 4] = [
+    Bitrate::Kbps128,
+    Bitrate::Kbps192,
+    Bitrate::Kbps256,
+    Bitrate::Kbps320,
+];
+
+/// The Ogg Vorbis choices: 128, 192, 256, 320, and 500 kb/s.
+const VORBIS_BITRATES: [Bitrate; 5] = [
+    Bitrate::Kbps128,
+    Bitrate::Kbps192,
+    Bitrate::Kbps256,
+    Bitrate::Kbps320,
+    Bitrate::Kbps500,
+];
 
 impl OutputFormat {
     /// The file-name extension for the format, without the dot.
@@ -40,13 +106,106 @@ impl OutputFormat {
         match self {
             Self::Flac => "flac",
             Self::Wav => "wav",
+            Self::Mp3 => "mp3",
+            Self::Vorbis => "ogg",
             Self::Opus => "opus",
+        }
+    }
+
+    /// The name of the format for messages and labels.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flac => "FLAC",
+            Self::Wav => "WAV",
+            Self::Mp3 => "MP3",
+            Self::Vorbis => "Ogg",
+            Self::Opus => "Opus",
         }
     }
 
     /// Whether the format stores integers, and therefore clamps samples outside the +/-1.0 range.
     pub fn is_integer(self) -> bool {
-        matches!(self, Self::Flac)
+        matches!(self, Self::Flac | Self::Mp3)
+    }
+
+    /// Whether the format takes a bitrate choice.
+    pub fn supports_bitrate(self) -> bool {
+        matches!(self, Self::Mp3 | Self::Vorbis | Self::Opus)
+    }
+
+    /// The bitrate choices the format accepts, in ascending order. FLAC and WAV accept none.
+    pub fn allowed_bitrates(self) -> &'static [Bitrate] {
+        match self {
+            Self::Flac | Self::Wav => &[],
+            Self::Mp3 => &MP3_BITRATES,
+            Self::Vorbis => &VORBIS_BITRATES,
+            Self::Opus => &MP3_BITRATES,
+        }
+    }
+
+    /// The default bitrate: 320 kb/s for MP3 and Ogg Vorbis, 256 kb/s for Opus, and none for FLAC
+    /// and WAV.
+    pub fn default_bitrate(self) -> Option<Bitrate> {
+        match self {
+            Self::Flac | Self::Wav => None,
+            Self::Mp3 | Self::Vorbis => Some(Bitrate::Kbps320),
+            Self::Opus => Some(Bitrate::Kbps256),
+        }
+    }
+
+    /// Resolve a requested bitrate for this format.
+    ///
+    /// `None` selects the default of the format. A FLAC or WAV target refuses any choice. A
+    /// lossy target refuses a choice outside [`OutputFormat::allowed_bitrates`], with a message
+    /// that names the format and its choices.
+    pub fn resolve_bitrate(self, requested: Option<Bitrate>) -> Result<Option<Bitrate>, String> {
+        if !self.supports_bitrate() {
+            if requested.is_some() {
+                return Err(format!("{} has no bitrate choice.", self.label()));
+            }
+            return Ok(None);
+        }
+        let Some(choice) = requested else {
+            return Ok(self.default_bitrate());
+        };
+        if self.allowed_bitrates().contains(&choice) {
+            return Ok(Some(choice));
+        }
+        Err(self.bitrate_refusal(choice.kbps()))
+    }
+
+    /// Resolve a requested bitrate given in kilobits per second.
+    ///
+    /// `None` selects the default of the format. A value that is not a choice fails with the same
+    /// text as a choice the format does not allow.
+    pub fn resolve_bitrate_kbps(self, requested: Option<u32>) -> Result<Option<Bitrate>, String> {
+        match requested {
+            None => self.resolve_bitrate(None),
+            Some(kbps) => match Bitrate::from_kbps(kbps) {
+                Some(choice) => self.resolve_bitrate(Some(choice)),
+                None if self.supports_bitrate() => Err(self.bitrate_refusal(kbps)),
+                None => Err(format!("{} has no bitrate choice.", self.label())),
+            },
+        }
+    }
+
+    /// The refusal text for a bitrate the format does not take.
+    fn bitrate_refusal(self, kbps: u32) -> String {
+        let allowed = self
+            .allowed_bitrates()
+            .iter()
+            .map(|item| item.kbps().to_string())
+            .collect::<Vec<_>>();
+        let listed = match allowed.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("{}, or {last}", rest.join(", "))
+            }
+            _ => allowed.join(", "),
+        };
+        format!(
+            "{kbps} kb/s is not available for {}. Choose {listed} kb/s.",
+            self.label()
+        )
     }
 }
 
@@ -193,7 +352,23 @@ pub fn encode(
     tags: Option<&TagSet>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
-    encode_with_temporary(source, target, format, tags, cancel, None)
+    encode_with_bitrate(source, target, format, None, tags, cancel)
+}
+
+/// Encode like [`encode`], with a bitrate choice for a lossy format.
+///
+/// `bitrate` with `None` selects the format's default: 320 kb/s for MP3 and Ogg Vorbis, and
+/// 256 kb/s for Opus. FLAC and WAV refuse a choice. A lossy format refuses a choice that its
+/// [`OutputFormat::allowed_bitrates`] does not list.
+pub fn encode_with_bitrate(
+    source: &AudioBuffer,
+    target: &Path,
+    format: OutputFormat,
+    bitrate: Option<Bitrate>,
+    tags: Option<&TagSet>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(EncodeResult, Vec<String>), EncodeError> {
+    encode_with_temporary_and_bitrate(source, target, format, bitrate, tags, cancel, None)
 }
 
 /// Encode like [`encode`], with a caller-chosen temporary path (fix round 3, F3).
@@ -211,8 +386,41 @@ pub fn encode_with_temporary(
     cancel: Option<&AtomicBool>,
     temporary_override: Option<&Path>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
+    encode_with_temporary_and_bitrate(
+        source,
+        target,
+        format,
+        None,
+        tags,
+        cancel,
+        temporary_override,
+    )
+}
+
+/// Encode with a bitrate choice and a caller-chosen temporary path.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_with_temporary_and_bitrate(
+    source: &AudioBuffer,
+    target: &Path,
+    format: OutputFormat,
+    bitrate: Option<Bitrate>,
+    tags: Option<&TagSet>,
+    cancel: Option<&AtomicBool>,
+    temporary_override: Option<&Path>,
+) -> Result<(EncodeResult, Vec<String>), EncodeError> {
     let cancel = cancel.unwrap_or(&NEVER_CANCELLED);
-    encode_transaction(source, target, format, tags, cancel, temporary_override)
+    let bitrate = format
+        .resolve_bitrate(bitrate)
+        .map_err(|reason| EncodeError::new(target, reason))?;
+    encode_transaction(
+        source,
+        target,
+        format,
+        bitrate,
+        tags,
+        cancel,
+        temporary_override,
+    )
 }
 
 /// Encode one stream and, when given, its tags, in the one order that keeps the completion
@@ -224,6 +432,7 @@ fn encode_transaction(
     source: &AudioBuffer,
     target: &Path,
     format: OutputFormat,
+    bitrate: Option<Bitrate>,
     tags: Option<&TagSet>,
     cancel: &AtomicBool,
     temporary_override: Option<&Path>,
@@ -260,7 +469,7 @@ fn encode_transaction(
         Some(path) => path.to_path_buf(),
         None => temporary_path_for(target),
     };
-    let outcome = match write_stream(&temporary, source, format, cancel) {
+    let outcome = match write_stream(&temporary, source, format, bitrate, cancel) {
         Ok(outcome) => outcome,
         Err(EncodeFailure::Cancelled) => {
             let _ = fs::remove_file(&temporary);
@@ -367,6 +576,7 @@ fn write_stream(
     path: &Path,
     source: &AudioBuffer,
     format: OutputFormat,
+    bitrate: Option<Bitrate>,
     cancel: &AtomicBool,
 ) -> WriteResult {
     let file = fs::File::create(path)?;
@@ -374,7 +584,9 @@ fn write_stream(
     let outcome = match format {
         OutputFormat::Flac => flac::write(&mut writer, source, cancel),
         OutputFormat::Wav => wav::write(&mut writer, source),
-        OutputFormat::Opus => opus::write(&mut writer, source, cancel),
+        OutputFormat::Mp3 => mp3::write(&mut writer, source, bitrate, cancel),
+        OutputFormat::Vorbis => vorbis::write(&mut writer, source, bitrate, cancel),
+        OutputFormat::Opus => opus::write(&mut writer, source, bitrate, cancel),
     }?;
     writer.flush()?;
     Ok(outcome)

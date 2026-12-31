@@ -160,11 +160,139 @@ mod tests {
             "melomae-cli",
             "restore",
             "in.flac",
-            "out.mp3",
+            "out.m4a",
             "--format",
-            "mp3",
+            "m4a",
         ])
-        .expect_err("mp3 output must be rejected");
+        .expect_err("m4a output must be rejected");
         assert_eq!(error.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn ticket76_mp3_and_ogg_formats_parse() {
+        for format in ["mp3", "ogg"] {
+            let cli = Cli::try_parse_from([
+                "melomae-cli",
+                "restore",
+                "in.flac",
+                "out.x",
+                "--format",
+                format,
+            ])
+            .unwrap_or_else(|error| panic!("{format} must parse: {error}"));
+            let Command::Restore(args) = cli.command;
+            assert_eq!(args.format.label(), format);
+        }
+    }
+
+    #[test]
+    fn ticket76_bitrate_flag_parses_for_opus() {
+        let cli = Cli::try_parse_from([
+            "melomae-cli",
+            "restore",
+            "in.flac",
+            "out.opus",
+            "--format",
+            "opus",
+            "--bitrate",
+            "192",
+        ])
+        .expect("--bitrate must parse");
+        let Command::Restore(args) = cli.command;
+        assert_eq!(args.format.label(), "opus");
+    }
+
+    #[test]
+    fn ticket76_500_parses_for_ogg() {
+        Cli::try_parse_from([
+            "melomae-cli",
+            "restore",
+            "in.flac",
+            "out.ogg",
+            "--format",
+            "ogg",
+            "--bitrate",
+            "500",
+        ])
+        .expect("Ogg at 500 kb/s must parse");
+    }
+
+    #[test]
+    fn ticket76_500_is_refused_for_mp3_and_opus_with_a_clear_text() {
+        for (format, name) in [("mp3", "MP3"), ("opus", "Opus")] {
+            let cli = match Cli::try_parse_from([
+                "melomae-cli",
+                "restore",
+                "in.flac",
+                "out.x",
+                "--format",
+                format,
+                "--bitrate",
+                "500",
+            ]) {
+                Ok(cli) => cli,
+                Err(error) => panic!("{format} 500 must be refused after parsing: {error}"),
+            };
+            let Command::Restore(args) = cli.command;
+            let error = args
+                .resolve_bitrate()
+                .expect_err("500 must be refused for MP3 and Opus");
+            assert!(
+                error.contains("500"),
+                "{format}: the text names 500: {error}"
+            );
+            assert!(
+                error.contains(name),
+                "{format}: the text names the format: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn ticket76_flac_refuses_a_bitrate_choice() {
+        let cli = Cli::try_parse_from([
+            "melomae-cli",
+            "restore",
+            "in.mp3",
+            "out.flac",
+            "--format",
+            "flac",
+            "--bitrate",
+            "320",
+        ])
+        .expect("--bitrate parses before validation");
+        let Command::Restore(args) = cli.command;
+        let error = args
+            .resolve_bitrate()
+            .expect_err("FLAC has no bitrate choice");
+        assert!(error.contains("FLAC"), "the text names FLAC: {error}");
+        assert!(
+            error.contains("bitrate"),
+            "the text names the bitrate: {error}"
+        );
+    }
+
+    #[test]
+    fn ticket76_defaults_are_320_for_mp3_and_ogg_and_256_for_opus() {
+        use melomae_core::encode::Bitrate;
+        for (format, expected) in [
+            ("mp3", Some(Bitrate::Kbps320)),
+            ("ogg", Some(Bitrate::Kbps320)),
+            ("opus", Some(Bitrate::Kbps256)),
+            ("flac", None),
+            ("wav", None),
+        ] {
+            let cli = Cli::try_parse_from([
+                "melomae-cli",
+                "restore",
+                "in.flac",
+                "out.x",
+                "--format",
+                format,
+            ])
+            .expect("the format parses");
+            let Command::Restore(args) = cli.command;
+            assert_eq!(args.resolve_bitrate(), Ok(expected), "{format}");
+        }
     }
 }

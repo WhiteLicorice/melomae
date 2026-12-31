@@ -371,6 +371,10 @@ pub enum OutputFormatView {
     Flac,
     /// WAV files.
     Wav,
+    /// MP3 files.
+    Mp3,
+    /// Ogg Vorbis files.
+    Ogg,
     /// Opus files.
     Opus,
 }
@@ -381,7 +385,20 @@ impl OutputFormatView {
         match self {
             OutputFormatView::Flac => "flac",
             OutputFormatView::Wav => "wav",
+            OutputFormatView::Mp3 => "mp3",
+            OutputFormatView::Ogg => "ogg",
             OutputFormatView::Opus => "opus",
+        }
+    }
+
+    /// The core output format.
+    pub fn as_core(&self) -> melomae_core::encode::OutputFormat {
+        match self {
+            OutputFormatView::Flac => melomae_core::encode::OutputFormat::Flac,
+            OutputFormatView::Wav => melomae_core::encode::OutputFormat::Wav,
+            OutputFormatView::Mp3 => melomae_core::encode::OutputFormat::Mp3,
+            OutputFormatView::Ogg => melomae_core::encode::OutputFormat::Vorbis,
+            OutputFormatView::Opus => melomae_core::encode::OutputFormat::Opus,
         }
     }
 }
@@ -537,8 +554,14 @@ pub enum ScanProgressKindView {
 pub struct SettingsPatch {
     /// The default output folder as text.
     pub output_folder: Option<String>,
-    /// One of flac, wav, or opus.
+    /// One of flac, wav, mp3, ogg, or opus.
     pub output_format: Option<OutputFormatView>,
+    /// The remembered MP3 bitrate in kb/s: 128, 192, 256, or 320.
+    pub mp3_bitrate: Option<u32>,
+    /// The remembered Ogg Vorbis bitrate in kb/s: 128, 192, 256, 320, or 500.
+    pub ogg_bitrate: Option<u32>,
+    /// The remembered Opus bitrate in kb/s: 128, 192, 256, or 320.
+    pub opus_bitrate: Option<u32>,
     /// Whether a new batch restores by default.
     pub restore_default: Option<bool>,
     /// One of auto, cpu, or gpu.
@@ -556,8 +579,14 @@ pub struct SettingsPatch {
 pub struct SettingsView {
     /// The default output folder as text, or null before the first run sets one.
     pub output_folder: Option<String>,
-    /// One of flac, wav, or opus. The default is flac.
+    /// One of flac, wav, mp3, ogg, or opus. The default is flac.
     pub output_format: OutputFormatView,
+    /// The remembered MP3 bitrate in kb/s. The default is 320.
+    pub mp3_bitrate: u32,
+    /// The remembered Ogg Vorbis bitrate in kb/s. The default is 320.
+    pub ogg_bitrate: u32,
+    /// The remembered Opus bitrate in kb/s. The default is 256.
+    pub opus_bitrate: u32,
     /// Whether a new batch restores by default. The default is true.
     pub restore_default: bool,
     /// One of auto, cpu, or gpu. The default is auto.
@@ -627,6 +656,11 @@ pub struct JobView {
     pub input_path: String,
     /// The planned or written output path text, when the job has one.
     pub output_path: Option<String>,
+    /// The output format from the output path extension, when the extension names one.
+    pub output_format: Option<OutputFormatView>,
+    /// The lossy output bitrate in kb/s, when the format takes one. An older Opus job with no
+    /// stored choice reads 256.
+    pub bitrate_kbps: Option<u32>,
     /// Whether this job restores.
     pub restore_enabled: bool,
     /// The job state word from the store, such as queued or restoring.

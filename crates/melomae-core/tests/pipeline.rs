@@ -269,6 +269,7 @@ fn config(output_root: PathBuf) -> PipelineConfig {
     PipelineConfig {
         output_root,
         format: OutputFormat::Flac,
+        bitrate: None,
         device: Device::Cpu,
         chunk_seconds: Some(6.0),
     }
@@ -2530,6 +2531,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
         recorded_at: 1,
         restore_ran: Some(true),
         device: Some(melomae_core::store::HistoryDevice::Cpu),
+        bitrate_kbps: None,
     };
     let error = store
         .finish_job(job_id, Some(&bad), JobState::Done, None, None)
@@ -2648,6 +2650,126 @@ fn pipeline_pending_job_takes_its_verdict_from_its_row() {
         store.job(job_id).expect("read the job").verdict,
         Some(Verdict::Lossless)
     );
+}
+
+#[test]
+fn ticket76_a_resumed_job_keeps_its_recorded_bitrate_after_the_setting_changes() {
+    let dir = TempDir::new("melomae-pipeline-pending-bitrate");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.opus");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("pending-bitrate");
+    let store = db.open();
+    let job_id = store
+        .insert_jobs_with_bitrate(&[(
+            input.to_string_lossy().into_owned(),
+            false,
+            Some(output.to_string_lossy().into_owned()),
+            None,
+            Some(192),
+        )])
+        .expect("insert the job")[0];
+
+    // The config now says 320 kb/s. The recorded 192 kb/s must win.
+    let mut cfg = config(output_root.clone());
+    cfg.format = OutputFormat::Opus;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps320);
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(&store, &cfg, &opener, &BatchHandle::new(), &mut |_| {})
+        .expect("run the pending job");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(store.job(job_id).unwrap().bitrate_kbps, Some(192));
+    let history = store.history().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].bitrate_kbps,
+        Some(192),
+        "the resumed job keeps its recorded bitrate"
+    );
+}
+
+#[test]
+fn ticket76_a_retried_job_keeps_its_recorded_bitrate() {
+    let dir = TempDir::new("melomae-pipeline-retry-bitrate");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.opus");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("retry-bitrate");
+    let store = db.open();
+    let job_id = store
+        .insert_jobs_with_bitrate(&[(
+            input.to_string_lossy().into_owned(),
+            false,
+            Some(output.to_string_lossy().into_owned()),
+            None,
+            Some(128),
+        )])
+        .expect("insert the job")[0];
+    store
+        .finish_job(job_id, None, JobState::Cancelled, None, None)
+        .expect("cancel the old job");
+
+    let mut cfg = config(output_root.clone());
+    cfg.format = OutputFormat::Opus;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps320);
+    let opener = FakeOpener::new();
+    let outcome = retry_failed_job(
+        &store,
+        &cfg,
+        job_id,
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("retry the job");
+    assert_eq!(outcome.result, JobResult::Restored);
+    let new_job = store.job(outcome.job_id).unwrap();
+    assert_eq!(new_job.bitrate_kbps, Some(128));
+    let history = store.history().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].bitrate_kbps,
+        Some(128),
+        "the retry keeps the recorded bitrate"
+    );
+}
+
+#[test]
+fn ticket76_a_batch_with_500_for_mp3_is_refused_before_any_job() {
+    let dir = TempDir::new("melomae-pipeline-mp3-500");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("mp3-500");
+    let store = db.open();
+    let mut cfg = config(output_root);
+    cfg.format = OutputFormat::Mp3;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps500);
+    let error = run_batch(
+        &store,
+        &cfg,
+        &[item(&input_root, input)],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect_err("500 kb/s is refused for MP3");
+    assert!(error.to_string().contains("500 kb/s"), "{error}");
+    assert!(error.to_string().contains("MP3"), "{error}");
+    assert!(store.jobs().unwrap().is_empty());
+    assert!(store.history().unwrap().is_empty());
 }
 
 #[test]
