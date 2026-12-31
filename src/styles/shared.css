@@ -686,3 +686,57 @@
   gap: var(--space-sm);
   padding-top: var(--space-2xs);
 }
+
+/* Forced colors (Windows High Contrast) */
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
+  .switch-input {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border-color: CanvasText;
+  }
+
+  .switch-input::before {
+    background-color: CanvasText;
+  }
+
+  .switch-input:checked {
+    background-color: Highlight;
+    border-color: Highlight;
+  }
+
+  .switch-input:checked::before {
+    background-color: HighlightText;
+  }
+
+  .switch-input:disabled,
+  .switch-input[aria-disabled="true"] {
+    border-color: GrayText;
+    opacity: 1;
+  }
+
+  .switch-input:disabled::before,
+  .switch-input[aria-disabled="true"]::before {
+    background-color: GrayText;
+  }
+
+  .segmented-option-active,
+  .segmented-option-active:hover:not(:disabled) {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+    outline: 2px solid HighlightText;
+    outline-offset: -3px;
+  }
+
+  .segmented-option-active:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

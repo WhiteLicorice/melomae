@@ -1788,6 +1788,7 @@ export function AppStateProvider({
           }
           if (isFolderPatch) {
             outputFolderSeqRef.current += 1;
+            outputFolderInFlightRef.current = null;
             setOutputFolderError(null);
             setOutputFolderStatus(
               updated.outputFolder

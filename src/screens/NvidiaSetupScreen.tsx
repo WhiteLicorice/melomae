@@ -13,6 +13,7 @@ import {
   toSetupError,
   type SetupCommandError,
 } from "../bridge/setupClient";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { restoreFocus } from "../components/focus";
 import { ProgressBar } from "../components/ProgressBar";
 import { StatusChip, type StatusTone } from "../components/StatusChip";
@@ -296,15 +297,7 @@ export function NvidiaSetupView({
         </div>
       </header>
 
-      {activeError !== null ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{activeError.message}</p>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{activeError.detail}</pre>
-          </details>
-        </div>
-      ) : null}
+      {activeError !== null ? <ErrorAlert error={activeError} /> : null}
 
       <section className="panel" aria-labelledby="sec-nvidia-agreements">
         <h2 id="sec-nvidia-agreements" className="section-title">

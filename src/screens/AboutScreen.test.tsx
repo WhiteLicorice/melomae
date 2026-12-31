@@ -134,4 +134,33 @@ describe("AboutView", () => {
     );
     expect(screen.getByText("notice missing")).toBeInTheDocument();
   });
+
+  it("hides Details when error detail is empty, whitespace, or duplicates message (F4)", async () => {
+    const onOpenLink = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This link is not available yet.",
+        detail: "",
+      })
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This link is not available yet.",
+        detail: "   ",
+      })
+      .mockRejectedValueOnce({
+        code: "link_unavailable",
+        message: "This link is not available yet.",
+        detail: "This link is not available yet.",
+      });
+    render(<AboutView {...makeProps({ onOpenLink })} />);
+
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.click(screen.getByRole("button", { name: "Third-party notices" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "This link is not available yet.",
+      );
+      expect(screen.queryByText("Details")).not.toBeInTheDocument();
+    }
+  });
 });
