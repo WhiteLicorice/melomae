@@ -2639,7 +2639,6 @@ mod tests {
             &failed,
             Ok(outcome) if outcome.result == JobResult::Cancelled
         );
-        drop(events);
         let _ = std::fs::remove_file(&db_path);
         let skipped_text = match &skipped {
             Ok(outcome) => format!("Ok({:?})", outcome.result),
