@@ -246,7 +246,7 @@ export function friendlyLocationError(err: CommandError): string {
     case "job_no_output":
       return "Could not open file location. No output file exists. Run the job again.";
     case "job_not_found":
-      return "Could not open file location. The job was not found. Refresh the queue and try again.";
+      return "Could not open file location. The job was not found. Close Melomae and open it again.";
     default:
       return "Could not open file location. Try again.";
   }
