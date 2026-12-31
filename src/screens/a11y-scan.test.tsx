@@ -103,6 +103,9 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
     settings: {
       outputFolder: "D:\\Output",
       outputFormat: "flac",
+      mp3Bitrate: 320,
+      oggBitrate: 320,
+      opusBitrate: 256,
       restoreDefault: true,
       device: "auto",
       volumeMatching: true,

@@ -202,6 +202,48 @@ describe("HistoryScreen", () => {
     expect(await screen.findByText("recovered-song.mp3")).toBeInTheDocument();
   });
 
+  it("shows the format with its remembered bitrate, such as MP3 320", async () => {
+    mockListHistoryPage.mockResolvedValue(
+      makePage(
+        [
+          makeRow({
+            id: 1,
+            fileName: "song.mp3",
+            outputFormat: "mp3",
+            bitrateKbps: 320,
+            result: "restored",
+          }),
+        ],
+        null,
+        1,
+      ),
+    );
+    render(<HistoryScreen />);
+    const grid = await screen.findByRole("grid", { name: "History" });
+    expect(within(grid).getByText("MP3 320")).toBeInTheDocument();
+  });
+
+  it("shows an Ogg Vorbis bitrate as approximate, such as Ogg ~500", async () => {
+    mockListHistoryPage.mockResolvedValue(
+      makePage(
+        [
+          makeRow({
+            id: 1,
+            fileName: "song.ogg",
+            outputFormat: "ogg",
+            bitrateKbps: 500,
+            result: "restored",
+          }),
+        ],
+        null,
+        1,
+      ),
+    );
+    render(<HistoryScreen />);
+    const grid = await screen.findByRole("grid", { name: "History" });
+    expect(within(grid).getByText("Ogg ~500")).toBeInTheDocument();
+  });
+
   it("renders table columns newest first with Restore verdict labels, empty device name, and encode-only result", async () => {
     const rows = [
       makeRow({
@@ -1020,7 +1062,9 @@ describe("HistoryScreen", () => {
       });
       const tableWrap = document.querySelector(".history-table-wrap") as HTMLElement;
       expect(tableWrap.hasAttribute("inert")).toBe(true);
-      expect(panel.contains(document.activeElement)).toBe(true);
+      await waitFor(() => {
+        expect(panel.contains(document.activeElement)).toBe(true);
+      });
 
       fireEvent.keyDown(panel, { key: "Escape" });
       await waitFor(() => {

@@ -79,6 +79,72 @@
   display: contents;
 }
 
+.settings-panel .setting-label {
+  flex: 0 0 auto;
+}
+
+.setting-control-format,
+.setting-control-bitrate {
+  flex: 1 1 0;
+}
+
+.setting-control-bitrate .segmented-option {
+  padding-left: var(--space-2xs);
+  padding-right: var(--space-2xs);
+}
+
+/* The full bitrate row (five choices plus the reserved chip slot) needs about
+   544 px of row width. At 900 px the viewport leaves that room; narrower
+   windows keep the compact padding and wrap as before. */
+@media (min-width: 900px) {
+  .setting-control-bitrate .segmented-option {
+    padding-left: var(--space-sm);
+    padding-right: var(--space-sm);
+  }
+}
+
+@media (max-width: 639px) {
+  .setting-control-format .segmented-option {
+    padding-left: var(--space-2xs);
+    padding-right: var(--space-2xs);
+  }
+
+  .setting-control-bitrate .segmented {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .setting-control-bitrate .segmented-option {
+    flex: 1 0 32%;
+    border-bottom: 1px solid var(--color-control-edge);
+  }
+
+  .setting-control-bitrate .segmented-option:last-child {
+    border-right: 1px solid var(--color-control-edge);
+  }
+}
+
+/* Reserve the Saved chip and format detail slots so changing format does not move the controls. */
+.setting-control-format > [aria-live="polite"],
+.setting-control-bitrate > [aria-live="polite"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  min-width: 64px;
+}
+
+.setting-control-format > [aria-live="polite"]:empty,
+.setting-control-bitrate > [aria-live="polite"]:empty {
+  display: inline-flex;
+}
+
+.setting-format-meta {
+  min-width: 112px;
+  text-align: right;
+}
+
 .disclosure-inline-btn {
   position: relative;
   display: inline-flex;

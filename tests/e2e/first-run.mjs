@@ -445,7 +445,12 @@ async function run() {
     );
     await opusBtn.click();
     await browser.waitUntil(
-      async () => (await browser.$$("//header//span[contains(normalize-space(.),'Saved')]")).length > 0,
+      async () =>
+        (
+          await browser.$$(
+            "//div[@id='setting-output-format']/ancestor::div[contains(@class,'setting-row')][1]//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
+          )
+        ).length > 0,
       { timeout: 10000, timeoutMsg: "Saved chip did not appear after selecting Opus" },
     );
     const activeAfterOpus = await browser.execute(() => ({
@@ -465,7 +470,12 @@ async function run() {
       { timeout: 10000, timeoutMsg: "Volume switch did not toggle off" },
     );
     await browser.waitUntil(
-      async () => (await browser.$$("//header//span[contains(normalize-space(.),'Saved')]")).length > 0,
+      async () =>
+        (
+          await browser.$$(
+            "//*[@id='setting-volume-matching']/ancestor::div[contains(@class,'setting-row')][1]//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]",
+          )
+        ).length > 0,
       { timeout: 10000, timeoutMsg: "Saved chip did not appear after toggling switch" },
     );
     const activeAfterSwitch = await browser.execute(() => ({

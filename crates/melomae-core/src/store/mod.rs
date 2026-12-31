@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -172,8 +172,54 @@ SET device = CASE
 WHERE result = 'restored';
 "#;
 
+/// Migration 7: `jobs` and `history` gain `bitrate_kbps`.
+///
+/// A lossy job records the bitrate choice it started with, so a resumed or retried job keeps its
+/// own choice after the setting changes. The history row records the same choice for the format
+/// label. The columns stay nullable: an older job or history row has no stored choice, and an
+/// older Opus row reads as 256 kb/s in the bridge.
+const MIGRATION_7: &str = r#"
+ALTER TABLE jobs ADD COLUMN bitrate_kbps INTEGER;
+ALTER TABLE history ADD COLUMN bitrate_kbps INTEGER;
+"#;
+
 /// The row identifier of a job.
 pub type JobId = i64;
+
+/// One queued job to insert in a batch: the input and planned output paths, the restore choice,
+/// the triage verdict, and the lossy bitrate choice in kb/s when the format has one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJobRow {
+    /// The input file path text.
+    pub input_path: String,
+    /// Whether the job restores the audio.
+    pub restore_enabled: bool,
+    /// The planned output path text, when the job has one.
+    pub output_path: Option<String>,
+    /// The triage verdict recorded on the row, when known.
+    pub verdict: Option<Verdict>,
+    /// The lossy output bitrate in kb/s, or `None` for FLAC, WAV, or an older caller.
+    pub bitrate_kbps: Option<u32>,
+}
+
+impl From<(String, bool, Option<String>, Option<Verdict>)> for NewJobRow {
+    fn from(
+        (input_path, restore_enabled, output_path, verdict): (
+            String,
+            bool,
+            Option<String>,
+            Option<Verdict>,
+        ),
+    ) -> Self {
+        Self {
+            input_path,
+            restore_enabled,
+            output_path,
+            verdict,
+            bitrate_kbps: None,
+        }
+    }
+}
 
 /// Every state of the job state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +402,8 @@ pub struct Job {
     pub temp_path: Option<String>,
     /// The SHA-256 of the input the decode read, recorded before the encode.
     pub input_sha256: Option<String>,
+    /// The lossy output bitrate in kilobits per second, when the job has one.
+    pub bitrate_kbps: Option<u32>,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -440,6 +488,8 @@ pub struct HistoryRow {
     pub recorded_at: i64,
     pub restore_ran: Option<bool>,
     pub device: Option<HistoryDevice>,
+    /// The lossy output bitrate in kilobits per second, when the row has one.
+    pub bitrate_kbps: Option<u32>,
 }
 
 /// One history row with its row id. The id of the last row of a page is
@@ -630,7 +680,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -771,7 +821,7 @@ impl Store {
     /// Reads every job in insertion order.
     pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
              FROM jobs ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -782,29 +832,33 @@ impl Store {
         Ok(items)
     }
 
-    /// Inserts a whole batch of queued jobs with their output paths in one transaction.
+    /// Inserts a whole batch of queued jobs with their output paths and bitrate choices in one
+    /// transaction.
     ///
-    /// Each item is `(input path, restore enabled, output path, verdict)`.
-    /// The commit is all or nothing, so a crash cannot leave a batch half
-    /// inserted or a job without its output path. The returned IDs follow
-    /// the item order.
-    pub fn insert_jobs(
-        &self,
-        items: &[(String, bool, Option<String>, Option<Verdict>)],
-    ) -> Result<Vec<JobId>, StoreError> {
+    /// Each item is a [`NewJobRow`] or, for callers with no bitrate choice, the legacy
+    /// `(input path, restore enabled, output path, verdict)` tuple. The commit is all or nothing,
+    /// so a crash cannot leave a batch half inserted or a job without its output path. The
+    /// returned IDs follow the item order.
+    pub fn insert_jobs<I>(&self, items: &[I]) -> Result<Vec<JobId>, StoreError>
+    where
+        I: Clone + Into<NewJobRow>,
+    {
         let transaction = self.connection.unchecked_transaction()?;
         let mut ids = Vec::with_capacity(items.len());
-        for (input_path, restore_enabled, output_path, verdict) in items {
+        for item in items {
+            let row: NewJobRow = item.clone().into();
             transaction.execute(
                 "INSERT INTO jobs (
-                     input_path, output_path, restore_enabled, state, created_at, verdict)
-                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+                     input_path, output_path, restore_enabled, state, created_at, verdict,
+                     bitrate_kbps)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6)",
                 params![
-                    input_path,
-                    output_path,
-                    restore_enabled,
+                    row.input_path,
+                    row.output_path,
+                    row.restore_enabled,
                     now_unix(),
-                    verdict.map(Verdict::as_str)
+                    row.verdict.map(Verdict::as_str),
+                    row.bitrate_kbps.map(i64::from)
                 ],
             )?;
             ids.push(transaction.last_insert_rowid());
@@ -935,7 +989,7 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let job = {
             let mut statement = transaction.prepare(
-                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
                  FROM jobs WHERE id = ?1",
             )?;
             let mut rows = statement.query([id])?;
@@ -1009,7 +1063,7 @@ impl Store {
     pub fn history(&self) -> Result<Vec<HistoryRow>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at, restore_ran, device
+                    provenance, result, recorded_at, restore_ran, device, bitrate_kbps
              FROM history ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -1040,7 +1094,7 @@ impl Store {
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         let mut statement = self.connection.prepare(
             "SELECT id, input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at, restore_ran, device
+                    provenance, result, recorded_at, restore_ran, device, bitrate_kbps
              FROM history
              WHERE (?1 IS NULL OR id < ?1)
                AND (?2 IS NULL OR instr(ml_lower(input_path), ml_lower(?2)) > 0)
@@ -1077,7 +1131,7 @@ impl Store {
     pub fn history_entry(&self, id: i64) -> Result<Option<HistoryEntry>, StoreError> {
         let mut statement = self.connection.prepare(
             "SELECT id, input_path, input_sha256, output_path, verdict, settings,
-                    provenance, result, recorded_at, restore_ran, device
+                    provenance, result, recorded_at, restore_ran, device, bitrate_kbps
              FROM history WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -1133,8 +1187,8 @@ fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), S
     connection.execute(
         "INSERT INTO history (
              input_path, input_sha256, output_path, verdict, settings,
-             provenance, result, recorded_at, restore_ran, device)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             provenance, result, recorded_at, restore_ran, device, bitrate_kbps)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             row.input_path,
             row.input_sha256.as_deref(),
@@ -1146,6 +1200,7 @@ fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), S
             row.recorded_at,
             row.restore_ran.map(|ran| ran as i64),
             row.device.map(HistoryDevice::as_str),
+            row.bitrate_kbps.map(i64::from),
         ],
     )?;
     Ok(())
@@ -1181,6 +1236,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 6 {
         transaction.execute_batch(MIGRATION_6)?;
     }
+    if from < 7 {
+        transaction.execute_batch(MIGRATION_7)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -1208,6 +1266,9 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
         provenance: row.get(9)?,
         temp_path: row.get(10)?,
         input_sha256: row.get(11)?,
+        bitrate_kbps: row
+            .get::<_, Option<i64>>(12)?
+            .and_then(|value| u32::try_from(value).ok()),
     })
 }
 
@@ -1249,6 +1310,9 @@ fn history_from_row(row: &Row<'_>) -> Result<HistoryRow, StoreError> {
             .get::<_, Option<String>>(9)?
             .map(|value| value.parse())
             .transpose()?,
+        bitrate_kbps: row
+            .get::<_, Option<i64>>(10)?
+            .and_then(|value| u32::try_from(value).ok()),
     })
 }
 
@@ -1275,6 +1339,9 @@ fn history_entry_from_row(row: &Row<'_>) -> Result<HistoryEntry, StoreError> {
                 .get::<_, Option<String>>(10)?
                 .map(|value| value.parse())
                 .transpose()?,
+            bitrate_kbps: row
+                .get::<_, Option<i64>>(11)?
+                .and_then(|value| u32::try_from(value).ok()),
         },
     })
 }
@@ -1405,11 +1472,119 @@ mod tests {
     }
 
     #[test]
+    fn ticket76_migration_7_adds_the_bitrate_columns() {
+        let db = TempDb::new("migrate7");
+        let store = Store::open(db.path()).expect("open the store");
+        assert_eq!(
+            store.schema_version().unwrap(),
+            7,
+            "migration 7 is the one new migration"
+        );
+        assert!(columns(&store, "jobs").contains(&"bitrate_kbps".to_string()));
+        assert!(columns(&store, "history").contains(&"bitrate_kbps".to_string()));
+    }
+
+    #[test]
+    fn ticket76_a_version_6_database_opens_with_its_settings_and_null_bitrates() {
+        let db = TempDb::new("migrate6-old");
+        {
+            let connection = Connection::open(db.path()).unwrap();
+            connection.execute_batch(MIGRATION_1).unwrap();
+            connection.execute_batch(MIGRATION_2).unwrap();
+            connection.execute_batch(MIGRATION_3).unwrap();
+            connection.execute_batch(MIGRATION_4).unwrap();
+            connection.execute_batch(MIGRATION_5).unwrap();
+            connection.execute_batch(MIGRATION_6).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA user_version = 6;
+                     INSERT INTO settings (key, value) VALUES ('output_format', 'opus');
+                     INSERT INTO settings (key, value) VALUES ('output_dir', '/music/out');
+                     INSERT INTO jobs (input_path, output_path, restore_enabled, state, created_at)
+                     VALUES ('/music/a.mp3', '/music/out/a.opus', 0, 'done', 1700000000);
+                     INSERT INTO history
+                         (input_path, input_sha256, output_path, result, recorded_at)
+                     VALUES ('/music/a.mp3', 'abc', '/music/out/a.opus', 'restored', 1700000000);",
+                )
+                .unwrap();
+        }
+        let store = Store::open(db.path()).expect("open the old database");
+        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(
+            store.setting("output_format").unwrap().as_deref(),
+            Some("opus"),
+            "the old format setting keeps its meaning"
+        );
+        assert_eq!(
+            store.setting("output_dir").unwrap().as_deref(),
+            Some("/music/out")
+        );
+        assert_eq!(
+            store.job(1).unwrap().bitrate_kbps,
+            None,
+            "an old job has no stored bitrate"
+        );
+        let history = store.history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history[0].bitrate_kbps, None,
+            "an old history row has no stored bitrate"
+        );
+    }
+
+    #[test]
+    fn ticket76_a_job_and_history_row_keep_their_stored_bitrate() {
+        let db = TempDb::new("bitrate-store");
+        let store = Store::open(db.path()).unwrap();
+        let ids = store
+            .insert_jobs(&[
+                NewJobRow {
+                    input_path: "/music/a.wav".to_string(),
+                    restore_enabled: false,
+                    output_path: Some("/out/a.mp3".to_string()),
+                    verdict: None,
+                    bitrate_kbps: Some(192),
+                },
+                NewJobRow {
+                    input_path: "/music/b.wav".to_string(),
+                    restore_enabled: false,
+                    output_path: Some("/out/b.ogg".to_string()),
+                    verdict: None,
+                    bitrate_kbps: Some(500),
+                },
+            ])
+            .unwrap();
+        assert_eq!(store.job(ids[0]).unwrap().bitrate_kbps, Some(192));
+        assert_eq!(store.job(ids[1]).unwrap().bitrate_kbps, Some(500));
+        let row = HistoryRow {
+            input_path: "/music/a.wav".to_string(),
+            input_sha256: Some("abc".to_string()),
+            output_path: Some("/out/a.mp3".to_string()),
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result: HistoryResult::Restored,
+            recorded_at: 1_700_000_000,
+            restore_ran: Some(false),
+            device: None,
+            bitrate_kbps: Some(192),
+        };
+        store.insert_history(&row).unwrap();
+        assert_eq!(store.history().unwrap()[0].bitrate_kbps, Some(192));
+        assert_eq!(
+            store.history_page(10, None, None).unwrap().entries[0]
+                .row
+                .bitrate_kbps,
+            Some(192)
+        );
+    }
+
+    #[test]
     fn migration_builds_the_schema_from_an_empty_file() {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1488,7 +1663,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1563,7 +1738,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1576,6 +1751,7 @@ mod tests {
                 recorded_at: 1_700_000_000,
                 restore_ran: Some(true),
                 device: None,
+                bitrate_kbps: None,
             },
             HistoryRow {
                 input_path: "/music/b.mp3".to_string(),
@@ -1588,6 +1764,7 @@ mod tests {
                 recorded_at: 1_700_000_100,
                 restore_ran: None,
                 device: None,
+                bitrate_kbps: None,
             },
             HistoryRow {
                 input_path: "/music/c.mp3".to_string(),
@@ -1600,6 +1777,7 @@ mod tests {
                 recorded_at: 1_700_000_200,
                 restore_ran: Some(true),
                 device: None,
+                bitrate_kbps: None,
             },
         ];
         assert_eq!(store.history().unwrap(), expected);
@@ -1681,8 +1859,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                6,
-                "a version {version} store opens at version 6"
+                7,
+                "a version {version} store opens at version 7"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -1729,8 +1907,8 @@ mod tests {
             let store = Store::open(db.path()).unwrap();
             assert_eq!(
                 store.schema_version().unwrap(),
-                6,
-                "a version {version} store opens at version 6"
+                7,
+                "a version {version} store opens at version 7"
             );
             let job = store.job(1).unwrap();
             assert_eq!(
@@ -1762,7 +1940,7 @@ mod tests {
 
         let fresh = TempDb::new("migrate5-fresh");
         let store = Store::open(fresh.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
         let mut names = Vec::new();
         let mut rows = statement.query([]).unwrap();
@@ -1851,7 +2029,7 @@ mod tests {
         let db = version5_db_with_history("migrate6");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         let rows = store.history().unwrap();
         let by_name = |name: &str| {
             rows.iter()
@@ -2016,6 +2194,7 @@ mod tests {
             recorded_at: 1_700_000_300,
             restore_ran: None,
             device: None,
+            bitrate_kbps: None,
         };
         store.insert_history(&row).unwrap();
 
@@ -2047,6 +2226,7 @@ mod tests {
                 recorded_at: 1_700_000_400,
                 restore_ran: None,
                 device: None,
+                bitrate_kbps: None,
             };
             let error = store.insert_history(&row).unwrap_err();
             match error {
@@ -2068,6 +2248,7 @@ mod tests {
             recorded_at: 1_700_000_500,
             restore_ran: None,
             device: None,
+            bitrate_kbps: None,
         };
         let error = store.insert_history(&row).unwrap_err();
         assert!(
@@ -2092,6 +2273,7 @@ mod tests {
             recorded_at: 1_700_000_600,
             restore_ran: None,
             device: None,
+            bitrate_kbps: None,
         };
         let new_job = |store: &Store| store.insert_job("/music/a.mp3", true).unwrap();
 
@@ -2415,6 +2597,7 @@ mod tests {
             recorded_at,
             restore_ran: Some(true),
             device: None,
+            bitrate_kbps: None,
         }
     }
 

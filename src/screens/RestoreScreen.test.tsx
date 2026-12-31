@@ -58,6 +58,9 @@ function makeSettings(overrides: Partial<SettingsView> = {}): SettingsView {
   return {
     outputFolder: "D:\\Output",
     outputFormat: "flac",
+    mp3Bitrate: 320,
+    oggBitrate: 320,
+    opusBitrate: 256,
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
@@ -2434,6 +2437,141 @@ describe("RestoreScreen", () => {
     expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
     expect(screen.queryByText("Scan cancelled")).not.toBeInTheDocument();
     expect(screen.getByText(/path\(s\) could not be opened/)).toBeInTheDocument();
+  });
+
+  it("offers five formats and shows the bitrate select only for lossy formats", () => {
+    renderScreen({ triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1) });
+    const format = screen.getByRole("combobox", { name: "Output format" });
+    expect(
+      Array.from(format.querySelectorAll("option")).map((option) => option.textContent),
+    ).toEqual(["FLAC", "MP3", "Ogg", "Opus", "WAV"]);
+    expect(screen.queryByRole("combobox", { name: "Bitrate kb/s" })).toBeNull();
+
+    const settings = makeSettings({
+      outputFormat: "ogg",
+      mp3Bitrate: 192,
+      oggBitrate: 500,
+      opusBitrate: 256,
+    });
+    renderScreen({
+      appState: makeAppState({ settings }),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+    });
+    const bitrates = screen.getAllByRole("combobox", { name: "Bitrate kb/s" });
+    const bitrate = bitrates[bitrates.length - 1] as HTMLSelectElement;
+    expect(
+      Array.from(bitrate.querySelectorAll("option")).map((option) => option.textContent),
+    ).toEqual([
+      "~128 kb/s",
+      "~192 kb/s",
+      "~256 kb/s",
+      "~320 kb/s",
+      "~500 kb/s",
+    ]);
+    expect(bitrate).toHaveValue("500");
+    expect(bitrate.querySelector('option[value="500"]')).toHaveAttribute(
+      "aria-label",
+      "about 500 kb/s",
+    );
+  });
+
+  it("switches to the remembered bitrate of the new format when the format changes", () => {
+    const settings = makeSettings({
+      outputFormat: "ogg",
+      mp3Bitrate: 192,
+      oggBitrate: 500,
+      opusBitrate: 256,
+    });
+    const onSaveSettings = vi.fn(async (patch: SettingsPatch) => ({
+      ...settings,
+      ...patch,
+    } as SettingsView));
+    renderScreen({
+      appState: makeAppState({ settings }),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "mp3" },
+    });
+    expect(onSaveSettings).toHaveBeenCalledWith({ outputFormat: "mp3" });
+    const bitrate = screen.getByRole("combobox", { name: "Bitrate kb/s" });
+    expect(
+      Array.from(bitrate.querySelectorAll("option")).map((option) => option.textContent),
+    ).toEqual(["128", "192", "256", "320"]);
+    expect(bitrate).toHaveValue("192");
+  });
+
+  it("saves the bitrate with its own state, reverts on failure, and shows the error", async () => {
+    const settings = makeSettings({
+      outputFormat: "ogg",
+      mp3Bitrate: 320,
+      oggBitrate: 320,
+      opusBitrate: 256,
+    });
+    let rejectSave!: (reason: unknown) => void;
+    const onSaveSettings = vi.fn(
+      (patch: SettingsPatch) => {
+        if ("oggBitrate" in patch) {
+          return new Promise<SettingsView>((_resolve, reject) => {
+            rejectSave = reject;
+          });
+        }
+        return Promise.resolve({ ...settings, ...patch } as SettingsView);
+      },
+    );
+    renderScreen({
+      appState: makeAppState({ settings }),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const bitrate = screen.getByRole("combobox", { name: "Bitrate kb/s" });
+    fireEvent.change(bitrate, { target: { value: "500" } });
+    expect(onSaveSettings).toHaveBeenCalledWith({ oggBitrate: 500 });
+    expect(bitrate).toHaveValue("500");
+    expect(screen.getByText("Saving")).toBeInTheDocument();
+    await act(async () => {
+      rejectSave({ code: "io_error", message: "Could not save", detail: "disk" });
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not save");
+    expect(bitrate).toHaveValue("320");
+    expect(screen.queryByText("Saving")).toBeNull();
+  });
+
+  it("waits for a pending bitrate save before it starts the batch", async () => {
+    const settings = makeSettings({
+      outputFormat: "ogg",
+      mp3Bitrate: 320,
+      oggBitrate: 320,
+      opusBitrate: 256,
+    });
+    let resolveBitrate!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      (patch: SettingsPatch) =>
+        new Promise<SettingsView>((resolve) => {
+          if ("oggBitrate" in patch) {
+            resolveBitrate = resolve;
+          } else {
+            resolve({ ...settings, ...patch } as SettingsView);
+          }
+        }),
+    );
+    const onStartBatch = vi.fn(async () => ({ attemptId: 2 }));
+    renderScreen({
+      appState: makeAppState({ settings }),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Bitrate kb/s" }), {
+      target: { value: "500" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).not.toHaveBeenCalled();
+    await act(async () => {
+      resolveBitrate({ ...settings, oggBitrate: 500 });
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
   });
 
   it("keeps the format select focusable without aria-disabled while saving", async () => {

@@ -300,6 +300,30 @@ describe("queueModel", () => {
       label: "Already full bandwidth",
       shape: "■",
     });
+
+    const queue = deriveQueueItems({
+      jobs: [
+        {
+          id: 1,
+          inputPath: "D:\\a.mp3",
+          outputPath: "D:\\out\\a.mp3",
+          outputFormat: "mp3",
+          bitrateKbps: 320,
+          restoreEnabled: true,
+          state: "done" as const,
+          createdAt: 1,
+          unsupportedFields: [],
+          clamped: 0,
+        },
+      ],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(queue.items[0].formatLabel).toBe("MP3 320");
   });
 
   it("computes 1-based monotonic whole-file progress across stereo channels (F1)", () => {

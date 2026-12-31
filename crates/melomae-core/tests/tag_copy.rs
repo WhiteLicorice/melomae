@@ -23,6 +23,7 @@ use lofty::id3::v2::{
     TextInformationFrame, UniqueFileIdentifierFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
 use lofty::picture::PictureType;
+use lofty::picture::{MimeType, Picture};
 use lofty::prelude::TagExt;
 use lofty::tag::TagType;
 use lofty::TextEncoding;
@@ -38,9 +39,11 @@ use crate::tag_fixtures::{
 };
 
 /// The output formats, with the native tag kind and a file-name extension.
-const OUTPUTS: [(OutputFormat, NativeKind, &str); 3] = [
+const OUTPUTS: [(OutputFormat, NativeKind, &str); 5] = [
     (OutputFormat::Flac, NativeKind::Flac, "flac"),
     (OutputFormat::Wav, NativeKind::Wav, "wav"),
+    (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+    (OutputFormat::Vorbis, NativeKind::Vorbis, "ogg"),
     (OutputFormat::Opus, NativeKind::Opus, "opus"),
 ];
 
@@ -467,7 +470,7 @@ fn picard_encoder_settings_keeps_its_identity_in_every_output() {
                 written.contains(&("ENCODERSETTINGS".to_string(), ENCODER_SETTINGS.to_string())),
                 "{source:?} -> {extension}: the encoder settings must survive as ENCODERSETTINGS, got {keys:?}"
             );
-            if format == OutputFormat::Wav {
+            if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
                 assert!(
                     keys.iter().any(|key| key == "TSSE"),
                     "{source:?} -> {extension}: a WAV output keeps the TSSE frame, got {keys:?}"
@@ -1368,8 +1371,8 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
     for row in PICARD_ROWS {
         for (format, pairs, _report) in &measured {
             let key = match format {
-                OutputFormat::Wav => row.wav,
-                OutputFormat::Flac | OutputFormat::Opus => row.vorbis,
+                OutputFormat::Wav | OutputFormat::Mp3 => row.wav,
+                OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => row.vorbis,
             };
             if !pairs.contains(&(key.to_string(), row.value.to_string())) {
                 failures.push(format!(
@@ -1474,7 +1477,7 @@ fn picard_initial_key_uses_the_literal_native_names() {
         let target = outputs.join(&format!("key.{extension}"));
         encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             assert!(
                 pairs.contains(&("TKEY".to_string(), KEY_VALUE.to_string())),
                 "{extension}: a WAV output keeps the TKEY frame, got {pairs:?}"
@@ -1526,7 +1529,7 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
         let target = outputs.join(&format!("bpm-sort.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None).expect("encode");
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             assert!(
                 pairs.contains(&("TBPM".to_string(), BPM_INTEGER.to_string())),
                 "{extension}: a WAV output keeps TBPM, got {pairs:?}"
@@ -2644,7 +2647,7 @@ fn website_values_all_survive_in_every_output() {
         let target = outputs.join(&format!("website.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             let urls = raw_id3_urls(&target, "WOAR");
             if urls != vec![want[0].to_string()] {
                 failures.push(format!(
@@ -2750,7 +2753,7 @@ fn movement_values_survive_or_are_reported() {
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
         let pairs = native_pairs(&target, kind);
-        if format == OutputFormat::Wav {
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             let both = pairs.contains(&("MVIN".to_string(), "1/3".to_string()))
                 && pairs.contains(&("MVIN".to_string(), "2/4".to_string()));
             let reported = report
@@ -2772,6 +2775,273 @@ fn movement_values_survive_or_are_reported() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn ticket76_mp3_ogg_and_opus_carry_a_5mb_cover_lyrics_two_artists_and_non_latin_text() {
+    let dir = setup::TempDir::new("melomae-ticket76-big-tags");
+    let source = dir.join("source.mp3");
+    let title = "Café 日本語 Привет";
+    let artist_one = "Björk";
+    let artist_two = "坂本龍一";
+    let lyrics = "第一行\nThe second line — Привет";
+    let cover = vec![0x5Au8; 5 * 1024 * 1024];
+    let cover_clone = cover.clone();
+    write_id3(&source, move |tag| {
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TIT2".to_string().into()),
+            TextEncoding::UTF8,
+            title,
+        )));
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TPE1".to_string().into()),
+            TextEncoding::UTF8,
+            format!("{artist_one}\0{artist_two}"),
+        )));
+        tag.insert(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            TextEncoding::UTF8,
+            *b"eng",
+            "",
+            lyrics,
+        )));
+        tag.insert_picture(
+            Picture::unchecked(cover_clone)
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .description("Front 5 MB")
+                .build(),
+        );
+    });
+
+    let tags = read_tags(&source).expect("read the source tags");
+    let audio = decode_file(&source).expect("decode the source");
+    for (format, extension, kind) in [
+        (OutputFormat::Mp3, "mp3", NativeKind::Mp3),
+        (OutputFormat::Vorbis, "ogg", NativeKind::Vorbis),
+        (OutputFormat::Opus, "opus", NativeKind::Opus),
+    ] {
+        let target = dir.join(&format!("out.{extension}"));
+        let (_, report) =
+            encode(&audio, &target, format, Some(&tags), None).expect("encode the tagged output");
+        assert!(
+            report.is_empty(),
+            "the {extension} output reports losses: {report:?}"
+        );
+
+        let written = read_tags(&target).expect("read the output tags back");
+        let texts: Vec<String> = written
+            .standard()
+            .iter()
+            .filter_map(|item| item.value().text().map(str::to_string))
+            .collect();
+        assert!(texts.contains(&title.to_string()), "{extension}: {texts:?}");
+        assert!(
+            texts.contains(&artist_one.to_string()),
+            "{extension}: {texts:?}"
+        );
+        assert!(
+            texts.contains(&artist_two.to_string()),
+            "{extension}: {texts:?}"
+        );
+        assert!(
+            texts.contains(&lyrics.to_string()),
+            "{extension}: {texts:?}"
+        );
+        let pictures = written.pictures();
+        assert_eq!(pictures.len(), 1, "{extension}");
+        assert_eq!(pictures[0].data(), cover.as_slice(), "{extension}");
+        assert_eq!(
+            pictures[0].pic_type(),
+            PictureType::CoverFront,
+            "{extension}"
+        );
+        assert_eq!(pictures[0].description(), Some("Front 5 MB"), "{extension}");
+
+        let pairs = native_pairs(&target, kind);
+        match kind {
+            NativeKind::Mp3 => {
+                assert!(
+                    pairs.contains(&("TIT2".to_string(), title.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+                assert!(
+                    pairs.contains(&("TPE1".to_string(), artist_one.to_string()))
+                        && pairs.contains(&("TPE1".to_string(), artist_two.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+            }
+            NativeKind::Vorbis | NativeKind::Opus => {
+                assert!(
+                    pairs.contains(&("TITLE".to_string(), title.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+                assert!(
+                    pairs.contains(&("ARTIST".to_string(), artist_one.to_string()))
+                        && pairs.contains(&("ARTIST".to_string(), artist_two.to_string())),
+                    "{extension}: {pairs:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let output = std::process::Command::new(ffprobe())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags:stream_tags:stream=codec_name:stream_disposition=attached_pic",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&target)
+            .output()
+            .expect("run the pinned ffprobe");
+        let dump = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success(),
+            "{extension}: ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // ffprobe's ID3 reader prints only the first value of a multi-value TPE1 frame, so the two
+        // artists are proven by lofty and the native frame walk above. ffprobe checks the rest.
+        for needle in [
+            title,
+            artist_one,
+            "The second line",
+            "第一行",
+            "attached_pic=1",
+        ] {
+            assert!(
+                dump.contains(needle),
+                "{extension}: ffprobe did not report {needle:?}\n{dump}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ticket76_mp3_sources_id3v1_ape_m4a_and_opus_carry_or_report_their_fields() {
+    let dir = setup::TempDir::new("melomae-ticket76-tag-sources");
+    let outputs = setup::TempDir::new("melomae-ticket76-tag-sources-out");
+
+    // An ID3v1-only MP3: one second of audio with no ID3v2 tag and a 128-byte ID3v1 tag.
+    let id3v1 = dir.join("id3v1.mp3");
+    let tone = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![
+            common::sine(44_100, 330.0, 0.4, 44_100),
+            common::sine(44_100, 550.0, 0.4, 44_100),
+        ],
+    );
+    let (result, _) = encode(&tone, &id3v1, OutputFormat::Mp3, None, None).expect("encode base");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut bytes = std::fs::read(&id3v1).expect("read the mp3");
+    assert!(!bytes.starts_with(b"ID3"), "the base has no ID3v2 tag");
+    let mut tag = vec![0u8; 128];
+    tag[..3].copy_from_slice(b"TAG");
+    tag[3..3 + 11].copy_from_slice(b"LegacyTitle");
+    tag[33..33 + 12].copy_from_slice(b"LegacyArtist");
+    tag[63..63 + 12].copy_from_slice(b"LegacyAlbum ");
+    tag[93..93 + 4].copy_from_slice(b"1999");
+    tag[127] = 255;
+    bytes.extend_from_slice(&tag);
+    std::fs::write(&id3v1, bytes).expect("write the ID3v1 MP3");
+
+    // An MP3 with an APEv2 tag and no ID3v2 tag.
+    let ape = dir.join("ape.mp3");
+    std::fs::copy(&id3v1, &ape).expect("copy the base MP3");
+    // Remove the ID3v1 tag before appending APEv2.
+    let mut ape_bytes = std::fs::read(&ape).expect("read the copy");
+    ape_bytes.truncate(ape_bytes.len() - 128);
+    std::fs::write(&ape, ape_bytes).expect("strip the ID3v1 tag");
+    setup::write_apev2_tag(&ape);
+
+    // The M4A source fixture and a new Opus source with Vorbis comments.
+    let fixtures = TagFixtures::build();
+    let m4a = fixtures.path(Source::M4a);
+    let opus = dir.join("source.opus");
+    let left = common::sine(44_100, 440.0, 0.4, 44_100);
+    let right = common::sine(44_100, 660.0, 0.4, 44_100);
+    let audio = melomae_core::decode::AudioBuffer::new(44_100, vec![left, right]);
+    let donor = dir.join("opus-fields.mp3");
+    write_id3(&donor, |tag| {
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TIT2".to_string().into()),
+            TextEncoding::UTF8,
+            "Opus Title",
+        )));
+        tag.insert(Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TPE1".to_string().into()),
+            TextEncoding::UTF8,
+            "Opus Artist",
+        )));
+    });
+    let tags = read_tags(&donor).expect("read the tag donor");
+    let (result, _) = encode(&audio, &opus, OutputFormat::Opus, Some(&tags), None)
+        .expect("encode the Opus source");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+
+    for (label, source, expected) in [
+        (
+            "id3v1",
+            &id3v1,
+            vec!["LegacyTitle", "LegacyArtist", "LegacyAlbum"],
+        ),
+        ("ape", &ape, vec!["Headerless VBR"]),
+        ("m4a", &m4a, vec![TITLE, "Fixture Artist"]),
+        ("opus", &opus, vec!["Opus Title", "Opus Artist"]),
+    ] {
+        let tags = read_tags(source).expect("read the source tags");
+        let audio = decode_file(source).expect("decode the source");
+        for (format, extension, kind) in [
+            (OutputFormat::Mp3, "mp3", NativeKind::Mp3),
+            (OutputFormat::Vorbis, "ogg", NativeKind::Vorbis),
+        ] {
+            let target = outputs.join(&format!("{label}.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{label} -> {extension}: {error}"));
+            let written = native_manifest(&target, kind);
+            println!("{label} -> {extension}: report={report:?} written={written:?}");
+            let written_text = format!("{written:?}");
+            for field in &expected {
+                assert!(
+                    written_text.contains(field) || !report.is_empty(),
+                    "{label} -> {extension}: {field:?} neither survived nor was reported: {report:?} {written:?}"
+                );
+            }
+            let probe = std::process::Command::new(ffprobe())
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format_tags:stream_tags",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(&target)
+                .output()
+                .expect("run ffprobe");
+            assert!(
+                probe.status.success(),
+                "{label} -> {extension}: ffprobe failed"
+            );
+            let dump = String::from_utf8_lossy(&probe.stdout).into_owned();
+            for field in &expected {
+                assert!(
+                    dump.contains(field) || !report.is_empty(),
+                    "{label} -> {extension}: ffprobe did not read {field:?} and no loss was reported\n{dump}\n{report:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Control: the license row from a rear view. Three source families hold the same license values;
@@ -3034,8 +3304,8 @@ fn case_and_invalid_custom_names_are_kept_or_reported() {
             vec!["two".to_string()],
             "{extension}: mixedname must keep its own value"
         );
-        if format == OutputFormat::Wav {
-            assert!(report.is_empty(), "WAV: got {report:?}");
+        if matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
+            assert!(report.is_empty(), "{extension}: got {report:?}");
         } else {
             assert!(
                 report.contains(&"BAD=KEY".to_string()) && report.contains(&"café".to_string()),

@@ -853,6 +853,12 @@ export type HistoryRowView = {
 	 */
 	outputFormat?: OutputFormatView | null,
 	/**
+	 *  The lossy output bitrate in kb/s for the output format. Null for
+	 *  FLAC and WAV, and when the row has no output format. An older
+	 *  Opus row with no stored choice reads 256.
+	 */
+	bitrateKbps?: number | null,
+	/**
 	 *  The device that produced the output, recorded on the row at
 	 *  the ending. `None` on a failed or skipped row, and on an
 	 *  older restored row whose settings name no device.
@@ -965,6 +971,13 @@ export type JobView = {
 	inputPath: string,
 	/**  The planned or written output path text, when the job has one. */
 	outputPath?: string | null,
+	/**  The output format from the output path extension, when the extension names one. */
+	outputFormat?: OutputFormatView | null,
+	/**
+	 *  The lossy output bitrate in kb/s, when the format takes one. An older Opus job with no
+	 *  stored choice reads 256.
+	 */
+	bitrateKbps?: number | null,
 	/**  Whether this job restores. */
 	restoreEnabled: boolean,
 	/**  The job state word from the store, such as queued or restoring. */
@@ -1095,6 +1108,10 @@ export type OutputFormatView =
 "flac" | 
 /**  WAV files. */
 "wav" | 
+/**  MP3 files. */
+"mp3" | 
+/**  Ogg Vorbis files. */
+"ogg" | 
 /**  Opus files. */
 "opus";
 
@@ -1228,8 +1245,14 @@ export type ScanSkipView = {
 export type SettingsPatch = {
 	/**  The default output folder as text. */
 	outputFolder?: string | null,
-	/**  One of flac, wav, or opus. */
+	/**  One of flac, wav, mp3, ogg, or opus. */
 	outputFormat?: OutputFormatView | null,
+	/**  The remembered MP3 bitrate in kb/s: 128, 192, 256, or 320. */
+	mp3Bitrate?: number | null,
+	/**  The remembered Ogg Vorbis bitrate in kb/s: 128, 192, 256, 320, or 500. */
+	oggBitrate?: number | null,
+	/**  The remembered Opus bitrate in kb/s: 128, 192, 256, or 320. */
+	opusBitrate?: number | null,
 	/**  Whether a new batch restores by default. */
 	restoreDefault?: boolean | null,
 	/**  One of auto, cpu, or gpu. */
@@ -1242,8 +1265,14 @@ export type SettingsPatch = {
 export type SettingsView = {
 	/**  The default output folder as text, or null before the first run sets one. */
 	outputFolder?: string | null,
-	/**  One of flac, wav, or opus. The default is flac. */
+	/**  One of flac, wav, mp3, ogg, or opus. The default is flac. */
 	outputFormat: OutputFormatView,
+	/**  The remembered MP3 bitrate in kb/s. The default is 320. */
+	mp3Bitrate: number,
+	/**  The remembered Ogg Vorbis bitrate in kb/s. The default is 320. */
+	oggBitrate: number,
+	/**  The remembered Opus bitrate in kb/s. The default is 256. */
+	opusBitrate: number,
 	/**  Whether a new batch restores by default. The default is true. */
 	restoreDefault: boolean,
 	/**  One of auto, cpu, or gpu. The default is auto. */

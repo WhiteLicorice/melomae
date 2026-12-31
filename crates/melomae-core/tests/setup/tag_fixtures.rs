@@ -476,6 +476,8 @@ pub enum NativeKind {
     Flac,
     /// Vorbis comments in an Ogg Opus stream.
     Opus,
+    /// Vorbis comments in an Ogg Vorbis stream.
+    Vorbis,
 }
 
 /// The native tag of one source family.
@@ -590,7 +592,7 @@ fn native_items(path: &Path, kind: NativeKind) -> Vec<(String, String)> {
                 }
             }
         }
-        NativeKind::Flac | NativeKind::Opus => {
+        NativeKind::Flac | NativeKind::Opus | NativeKind::Vorbis => {
             for (key, value) in read_native_vorbis(path, kind) {
                 native.push((key, value));
             }
@@ -748,7 +750,11 @@ fn read_native_vorbis(path: &Path, kind: NativeKind) -> Vec<(String, String)> {
             .expect("read the Opus")
             .vorbis_comments()
             .clone(),
-        _ => unreachable!("only FLAC and Opus carry Vorbis comments here"),
+        NativeKind::Vorbis => lofty::ogg::VorbisFile::read_from(&mut file, options)
+            .expect("read the Ogg Vorbis")
+            .vorbis_comments()
+            .clone(),
+        _ => unreachable!("only FLAC, Opus, and Vorbis carry Vorbis comments here"),
     };
     comments
         .items()

@@ -24,12 +24,14 @@ import {
 } from "../components/outputFolder";
 import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { StatusChip } from "../components/StatusChip";
+import type { OutputFormatView } from "../bindings";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./FirstRunScreen.css";
 
 interface FirstRunScreenProps {
   initialStep: SetupStep;
   initialOutputFolder: string;
+  initialOutputFormat?: OutputFormatView;
   initialBenchmark: BenchmarkView | null;
   completeStep: (step: SetupStep) => Promise<SetupView>;
   validateOutputFolder: (path: string) => Promise<unknown>;
@@ -229,6 +231,7 @@ function writeBenchCancelled(cancelled: boolean): void {
 export function FirstRunScreen({
   initialStep,
   initialOutputFolder,
+  initialOutputFormat = "flac",
   initialBenchmark,
   completeStep,
   validateOutputFolder,
@@ -742,7 +745,7 @@ export function FirstRunScreen({
                 </span>
                 <div className="setup-tree-col">
                   <span className="label-text">Output</span>
-                  <span className="setup-tree-path mono">{`${outputLabel}\\Artist\\Song.flac`}</span>
+                  <span className="setup-tree-path mono">{`${outputLabel}\\Artist\\Song.${initialOutputFormat}`}</span>
                 </div>
               </div>
 

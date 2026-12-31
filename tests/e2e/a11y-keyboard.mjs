@@ -685,7 +685,7 @@ async function runRestoreKeyboard(browser, results) {
     isBody: document.activeElement === document.body,
   }));
   results.restore.actions.push({ name: "format-change", fmtBefore, fmtAfter: fmtAfterInfo, fmtRestored: fmtRestoredInfo });
-  if (fmtAfterInfo.isBody || fmtAfterInfo.value !== "wav" || fmtRestoredInfo.isBody || fmtRestoredInfo.value !== "flac") {
+  if (fmtAfterInfo.isBody || fmtAfterInfo.value !== "mp3" || fmtRestoredInfo.isBody || fmtRestoredInfo.value !== "flac") {
     results.faults.push(`Format select focus/value fault: before=${fmtBefore} after=${JSON.stringify(fmtAfterInfo)} restored=${JSON.stringify(fmtRestoredInfo)}`);
   }
 

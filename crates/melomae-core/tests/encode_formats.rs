@@ -185,12 +185,10 @@ fn e2e_encode_opus_decodes_and_correlates_with_the_input() {
     let decoded = decode_file(&target).expect("decode the Opus we wrote");
     assert_eq!(decoded.sample_rate(), TARGET_SAMPLE_RATE);
 
-    // 1 ms at the target rate.
-    let tolerance = TARGET_SAMPLE_RATE as usize / 1_000;
-    let delta = decoded.frames().abs_diff(frames);
-    assert!(
-        delta <= tolerance,
-        "Opus length {} is off the input {frames} by {delta}, more than {tolerance} frames",
+    assert_eq!(
+        decoded.frames(),
+        frames,
+        "Opus length {} is off the input {frames}",
         decoded.frames()
     );
 

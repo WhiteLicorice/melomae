@@ -56,7 +56,11 @@ This document defines how Melomae is built. `docs/melomae-srs.md` defines what i
 | Decode Opus | libopus (reference decoder), built from vendored source | BSD-3-Clause |
 | Resample | rubato, high-quality sinc | MIT |
 | Encode FLAC 24-bit | a pure-Rust encoder, or libFLAC | ticket 06 confirms |
+| Encode MP3 | LAME 4.1 from bundled source, through `mp3lame-sys` 0.2.1 | LGPL-3.0 (crate), LAME LGPL-2.0-or-later |
+| Encode Ogg Vorbis | libvorbis with aoTuV and Lancer patches from bundled source, through `vorbis_rs` 0.5.6, `aotuv_lancer_vorbis_sys` 0.1.6, and `ogg_next_sys` 0.1.5 | BSD-3-Clause |
 | Encode Opus | libopus, in an Ogg container | BSD-3-Clause |
+
+- The MP3 and Ogg Vorbis encoders build their bundled C source with `cc`: MSVC on Windows and gcc on Ubuntu 22.04. They need no cmake, autotools, or extra system package.
 
 - Symphonia has no Opus decoder. Its Opus work was an open WIP pull request (#398) on 2026-09-24. Do not use a partial Opus decoder.
 - Opus always decodes at 48 kHz. Melomae resamples it to 44.1 kHz for Apollo. The owner's old pipeline resampled with ffmpeg swr at `filter_size=256:phase_shift=24:cutoff=0.98` (`C:\Lab\Apollo\inference2.py:39`). Ticket 03 measured rubato against that reference. The folder that held it no longer exists.

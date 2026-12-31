@@ -104,14 +104,16 @@ impl TagSet {
     /// `value` comes last. With no match, a new field `name` holds the value.
     pub(crate) fn push_custom_value(&mut self, name: &str, value: &str, format: OutputFormat) {
         match format {
-            OutputFormat::Wav => match self.custom.iter_mut().find(|field| field.name == name) {
-                Some(field) => field.values.push(value.to_string()),
-                None => self.custom.push(CustomField {
-                    name: name.to_string(),
-                    values: vec![value.to_string()],
-                }),
-            },
-            OutputFormat::Flac | OutputFormat::Opus => {
+            OutputFormat::Wav | OutputFormat::Mp3 => {
+                match self.custom.iter_mut().find(|field| field.name == name) {
+                    Some(field) => field.values.push(value.to_string()),
+                    None => self.custom.push(CustomField {
+                        name: name.to_string(),
+                        values: vec![value.to_string()],
+                    }),
+                }
+            }
+            OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
                 let matches: Vec<usize> = self
                     .custom
                     .iter()
@@ -156,7 +158,7 @@ impl TagSet {
                 names.push(field.name.clone());
             }
         }
-        if format != OutputFormat::Wav {
+        if !matches!(format, OutputFormat::Wav | OutputFormat::Mp3) {
             for carried in &self.carried {
                 names.push(carried.name.clone());
             }
@@ -227,11 +229,11 @@ impl fmt::Display for TagError {
 
 impl std::error::Error for TagError {}
 
-/// The tag type a WAV, FLAC, or Opus output carries.
+/// The tag type a WAV, MP3, FLAC, Ogg Vorbis, or Opus output carries.
 fn target_tag_type(format: OutputFormat) -> TagType {
     match format {
-        OutputFormat::Wav => TagType::Id3v2,
-        OutputFormat::Flac | OutputFormat::Opus => TagType::VorbisComments,
+        OutputFormat::Wav | OutputFormat::Mp3 => TagType::Id3v2,
+        OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => TagType::VorbisComments,
     }
 }
 
@@ -516,13 +518,13 @@ fn custom_is_supported(field: &CustomField, format: OutputFormat) -> bool {
     }
     match format {
         // A TXXX frame needs a non-empty description. A mapped field needs an ID3 name at all.
-        OutputFormat::Wav => match picard_mapping(&field.name) {
+        OutputFormat::Wav | OutputFormat::Mp3 => match picard_mapping(&field.name) {
             Some(mapping) => mapping.id3.is_some(),
             None => !field.name.is_empty(),
         },
         // A Vorbis key holds ASCII 0x20 through 0x7D, and no `=`. A Picard field whose Vorbis key is
         // parameterized or two-part has no plain key the copier can write, so it is named instead.
-        OutputFormat::Flac | OutputFormat::Opus => {
+        OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
             is_valid_vorbis_key(&field.name) && !is_parameterized_picard_field(&field.name)
         }
     }
@@ -571,6 +573,8 @@ fn file_type_for(format: OutputFormat) -> FileType {
     match format {
         OutputFormat::Flac => FileType::Flac,
         OutputFormat::Wav => FileType::Wav,
+        OutputFormat::Mp3 => FileType::Mpeg,
+        OutputFormat::Vorbis => FileType::Vorbis,
         OutputFormat::Opus => FileType::Opus,
     }
 }
@@ -1139,8 +1143,8 @@ fn items_of(comments: &VorbisComments) -> Vec<(String, String)> {
 /// The caller reads [`TagSet::unsupported_for`] for the fields the target cannot hold.
 pub fn write_into(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<(), TagError> {
     match format {
-        OutputFormat::Wav => write_id3(path, tags),
-        OutputFormat::Flac | OutputFormat::Opus => write_vorbis(path, tags),
+        OutputFormat::Wav | OutputFormat::Mp3 => write_id3(path, tags),
+        OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => write_vorbis(path, tags),
     }
 }
 

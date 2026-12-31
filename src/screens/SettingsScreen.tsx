@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
 import { version } from "../../package.json";
 import type {
@@ -25,6 +32,17 @@ import {
   type SegmentedOption,
 } from "../components/SegmentedControl";
 import { StatusChip, type StatusTone } from "../components/StatusChip";
+import {
+  BITRATE_CHOICES,
+  FORMAT_DETAILS,
+  FORMAT_LABEL,
+  bitrateForFormat,
+  bitrateChoiceAriaLabel,
+  bitrateChoiceLabel,
+  bitratePatch,
+  isLossyFormat,
+  type LossyFormat,
+} from "./outputFormat";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./SettingsScreen.css";
 
@@ -45,6 +63,7 @@ interface SettingsFormProps {
 type SettingsFieldKey =
   | "outputFolder"
   | "outputFormat"
+  | "bitrate"
   | "restoreDefault"
   | "device"
   | "volumeMatching";
@@ -65,6 +84,9 @@ type PickerErrorState = CommandError | null;
 const INVALID_KEY_LABELS: Record<string, string> = {
   output_folder: "Default output folder",
   output_format: "Output format",
+  mp3_bitrate: "MP3 bitrate",
+  ogg_bitrate: "Ogg bitrate",
+  opus_bitrate: "Opus bitrate",
   restore_default: "Restore by default",
   device: "Device",
   volume_matching: "Equal loudness when comparing",
@@ -73,22 +95,15 @@ const INVALID_KEY_LABELS: Record<string, string> = {
 const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
   outputFolder: "error-output-folder",
   outputFormat: "error-output-format",
+  bitrate: "error-bitrate",
   restoreDefault: "error-restore-default",
   device: "error-device",
   volumeMatching: "error-volume-matching",
 };
 
-const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = [
-  { value: "flac", label: "FLAC" },
-  { value: "wav", label: "WAV" },
-  { value: "opus", label: "Opus" },
-];
-
-const FORMAT_DETAILS: Record<OutputFormatView, string> = {
-  flac: "24-bit, 44.1 kHz",
-  wav: "32-bit float, 44.1 kHz",
-  opus: "Ogg, 48 kHz, 256 kb/s",
-};
+const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = (
+  ["flac", "mp3", "ogg", "opus", "wav"] as const
+).map((value) => ({ value, label: FORMAT_LABEL[value] }));
 
 function isSaveError(value: unknown): value is CommandError {
   return (
@@ -276,6 +291,10 @@ export function SettingsForm({
         return document.querySelector<HTMLElement>(
           "#setting-output-format [tabindex='0']",
         );
+      case "bitrate":
+        return document.querySelector<HTMLElement>(
+          "#setting-bitrate [tabindex='0']",
+        );
       case "restoreDefault":
         return document.getElementById("setting-restore-default");
       case "device":
@@ -287,7 +306,7 @@ export function SettingsForm({
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pendingKey = pendingRetryFocusRef.current;
     if (pendingKey === null) {
       return;
@@ -402,9 +421,15 @@ export function SettingsForm({
     }
   };
 
+  const isBitratePatch = (patch: SettingsPatch): boolean =>
+    "mp3Bitrate" in patch ||
+    "oggBitrate" in patch ||
+    "opusBitrate" in patch;
+
   const patchFieldKey = (patch: SettingsPatch): SettingsFieldKey => {
     if ("outputFolder" in patch) return "outputFolder";
     if ("outputFormat" in patch) return "outputFormat";
+    if (isBitratePatch(patch)) return "bitrate";
     if ("restoreDefault" in patch) return "restoreDefault";
     if ("device" in patch) return "device";
     return "volumeMatching";
@@ -430,6 +455,11 @@ export function SettingsForm({
       const nextVal: SettingsView = { ...baseVal };
       if ("outputFolder" in patch) nextVal.outputFolder = updated.outputFolder;
       if ("outputFormat" in patch) nextVal.outputFormat = updated.outputFormat;
+      if (isBitratePatch(patch)) {
+        nextVal.mp3Bitrate = updated.mp3Bitrate;
+        nextVal.oggBitrate = updated.oggBitrate;
+        nextVal.opusBitrate = updated.opusBitrate;
+      }
       if ("restoreDefault" in patch) nextVal.restoreDefault = updated.restoreDefault;
       if ("device" in patch) nextVal.device = updated.device;
       if ("volumeMatching" in patch) nextVal.volumeMatching = updated.volumeMatching;
@@ -472,6 +502,9 @@ export function SettingsForm({
         onClearOutputFolderError?.();
       }
       setFieldStatus(fieldKey, { kind: "saved" });
+      if ("outputFormat" in patch) {
+        setFieldStatus("bitrate", { kind: "idle" });
+      }
     } catch (caught: unknown) {
       const rawError: CommandError = isSaveError(caught)
         ? caught
@@ -606,6 +639,19 @@ export function SettingsForm({
   ];
 
   const modelInfo = modelStatusInfo(model.state);
+  const showBitrate = isLossyFormat(current.outputFormat);
+  const currentBitrate = bitrateForFormat(current, current.outputFormat);
+  const bitrateOptions: ReadonlyArray<SegmentedOption<string>> =
+    isLossyFormat(current.outputFormat)
+      ? BITRATE_CHOICES[current.outputFormat].map((kbps) => ({
+          value: String(kbps),
+          label: bitrateChoiceLabel(current.outputFormat as LossyFormat, kbps),
+          ariaLabel: bitrateChoiceAriaLabel(
+            current.outputFormat as LossyFormat,
+            kbps,
+          ),
+        }))
+      : [];
 
   return (
     <section className="screen" aria-labelledby="heading-settings">
@@ -718,8 +764,8 @@ export function SettingsForm({
               <span id="label-output-format" className="setting-label field-label">
                 Output format
               </span>
-              <div className="setting-control">
-                <span id="meta-output-format" className="muted-text mono setting-meta">
+              <div className="setting-control setting-control-format">
+                <span id="meta-output-format" className="muted-text mono setting-meta setting-format-meta">
                   {FORMAT_DETAILS[current.outputFormat]}
                 </span>
                 <SegmentedControl
@@ -736,6 +782,44 @@ export function SettingsForm({
             </div>
             {renderFieldError("outputFormat")}
           </div>
+
+          {showBitrate && currentBitrate !== null ? (
+            <div className="setting-row-block">
+              <div className="setting-row">
+                <span id="label-bitrate" className="setting-label field-label">
+                  Bitrate
+                </span>
+                <div className="setting-control setting-control-bitrate">
+                  <SegmentedControl
+                    id="setting-bitrate"
+                    ariaLabelledBy="label-bitrate setting-bitrate-unit"
+                    options={bitrateOptions}
+                    value={String(currentBitrate)}
+                    busy={isFieldSaving("bitrate")}
+                    onChange={(next) => {
+                      if (isLossyFormat(current.outputFormat)) {
+                        void applyPatch(
+                          bitratePatch(current.outputFormat, Number(next)),
+                        );
+                      }
+                    }}
+                  />
+                  <span
+                    id="setting-bitrate-unit"
+                    className={
+                      current.outputFormat === "ogg"
+                        ? "sr-only"
+                        : "muted-text mono setting-meta"
+                    }
+                  >
+                    kb/s
+                  </span>
+                  <span aria-live="polite">{renderFieldChip("bitrate")}</span>
+                </div>
+              </div>
+              {renderFieldError("bitrate")}
+            </div>
+          ) : null}
         </div>
       </section>
 

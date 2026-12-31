@@ -8,6 +8,7 @@ import type {
   JobView,
 } from "../../bindings";
 import { fileNameFromPath, parseProvenanceDevice } from "../queue/queueModel";
+import { formatWithBitrate } from "../outputFormat";
 
 export type CompareOrigin = "queue" | "history";
 
@@ -182,8 +183,11 @@ export function formatCompareFormat(value: string | null | undefined): string | 
       return "FLAC";
     case "wav":
       return "WAV";
-    case "opus":
+    case "mp3":
+      return "MP3";
     case "ogg":
+      return "Ogg";
+    case "opus":
       return "Opus";
     default:
       return raw.length > 0 && raw.length <= 6 ? raw.toUpperCase() : null;
@@ -227,7 +231,9 @@ export function formatCompareDate(
 export function compareMetaFromJob(job: JobView): CompareMeta {
   return {
     fileName: fileNameFromPath(job.inputPath),
-    outputFormat: formatCompareFormat(job.outputPath),
+    outputFormat:
+      formatWithBitrate(job.outputFormat, job.bitrateKbps) ??
+      formatCompareFormat(job.outputPath),
     device: formatCompareDevice(parseProvenanceDevice(job.provenance)),
     recordedAt: job.createdAt,
     inputPath: job.inputPath,
@@ -238,7 +244,9 @@ export function compareMetaFromJob(job: JobView): CompareMeta {
 export function compareMetaFromHistory(row: HistoryRowView): CompareMeta {
   return {
     fileName: row.fileName || fileNameFromPath(row.inputPath),
-    outputFormat: formatCompareFormat(row.outputFormat ?? row.outputPath),
+    outputFormat:
+      formatWithBitrate(row.outputFormat, row.bitrateKbps) ??
+      formatCompareFormat(row.outputFormat ?? row.outputPath),
     device: formatCompareDevice(row.device ?? parseProvenanceDevice(row.provenance)),
     recordedAt: row.recordedAt,
     inputPath: row.inputPath,

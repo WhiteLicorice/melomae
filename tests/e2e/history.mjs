@@ -743,11 +743,18 @@ async function captureMatrix(browser, label, measurements, options = {}) {
       const layout = await browser.execute(() => ({
         scrollWidth: document.documentElement.scrollWidth,
         clientWidth: document.documentElement.clientWidth,
+        scrollHeight: document.documentElement.scrollHeight,
+        clientHeight: document.documentElement.clientHeight,
         virtualRows: document.querySelectorAll("[data-history-id]").length,
       }));
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
           `Horizontal overflow in history-PH-${label}-${theme}-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      if (layout.scrollHeight > layout.clientHeight) {
+        throw new Error(
+          `Document scrolls in history-PH-${label}-${theme}-${size.name}: ${layout.scrollHeight} > ${layout.clientHeight}`,
         );
       }
       let rowCheck = null;

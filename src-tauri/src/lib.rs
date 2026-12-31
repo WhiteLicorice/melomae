@@ -735,6 +735,9 @@ mod tests {
             Ok(bridge::SettingsView {
                 output_folder: None,
                 output_format: bridge::OutputFormatView::Flac,
+                mp3_bitrate: 320,
+                ogg_bitrate: 320,
+                opus_bitrate: 256,
                 restore_default: true,
                 device: bridge::DeviceSetting::Auto,
                 volume_matching: true,

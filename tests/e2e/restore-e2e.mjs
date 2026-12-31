@@ -305,6 +305,21 @@ async function checkLayout(browser, label, options = {}) {
       ? outputBtn.getBoundingClientRect().height
       : null;
 
+    const fieldGaps = [];
+    for (const field of document.querySelectorAll(".restore-bar-field")) {
+      const label = field.querySelector(".label-text");
+      const control = field.querySelector("select, input");
+      if (!label || !control) continue;
+      const lr = label.getBoundingClientRect();
+      if (lr.width <= 1 || lr.height <= 1) continue;
+      const cr = control.getBoundingClientRect();
+      fieldGaps.push({
+        field: field.className,
+        label: (label.textContent ?? "").trim(),
+        gap: Number((cr.left - lr.right).toFixed(2)),
+      });
+    }
+
     const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
     const viewport = document.querySelector(".restore-grid-viewport");
     const viewportOverflowX =
@@ -483,6 +498,8 @@ async function checkLayout(browser, label, options = {}) {
     return {
       scrollWidth: doc.scrollWidth,
       clientWidth: doc.clientWidth,
+      documentScrollHeight: doc.scrollHeight,
+      documentClientHeight: doc.clientHeight,
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
       overflowX: doc.scrollWidth > doc.clientWidth,
@@ -511,6 +528,7 @@ async function checkLayout(browser, label, options = {}) {
         formatSelectHeight !== null && outputBtnHeight !== null
           ? Math.abs(formatSelectHeight - outputBtnHeight)
           : null,
+      fieldGaps,
       markerCount: markers.length,
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
@@ -528,6 +546,18 @@ async function checkLayout(browser, label, options = {}) {
   }
   if (info.overflowX) {
     throw new Error(`Horizontal page overflow on ${label}: ${info.scrollWidth} > ${info.clientWidth}`);
+  }
+  if (info.documentScrollHeight > info.documentClientHeight) {
+    throw new Error(
+      `Document scrolls on ${label}: scrollHeight=${info.documentScrollHeight} > clientHeight=${info.documentClientHeight}`,
+    );
+  }
+  for (const gap of info.fieldGaps) {
+    if (gap.gap < 7.5 || gap.gap > 12.5) {
+      throw new Error(
+        `Restore bar label "${gap.label}" is ${gap.gap}px from its control on ${label} (expected 8 to 12 px)`,
+      );
+    }
   }
   if (info.innerWidth >= 640 && info.viewportOverflowX) {
     throw new Error(`Horizontal table overflow on ${label}: ${info.viewportScrollWidth} > ${info.viewportClientWidth}`);
@@ -839,6 +869,136 @@ async function run() {
     await browser.setWindowSize(400, 300);
     await sleep(150);
     await saveShot(browser, "real-scan-light-400x300.png", measurements);
+
+    // Every format at every size: document height, bar label gap, no horizontal overflow.
+    const restoreFormatScroll = [];
+    for (const format of ["flac", "mp3", "ogg", "opus", "wav"]) {
+      await browser.setWindowSize(1100, 720);
+      await sleep(120);
+      await browser.execute((value) => {
+        const sel = document.querySelector('select[aria-label="Output format"]');
+        const setter = Object.getOwnPropertyDescriptor(
+          HTMLSelectElement.prototype,
+          "value",
+        ).set;
+        setter.call(sel, value);
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }, format);
+      await browser.waitUntil(
+        async () =>
+          (await browser.execute(
+            () => document.querySelector('select[aria-label="Output format"]')?.value,
+          )) === format,
+        { timeout: 5000, timeoutMsg: `Restore did not select ${format}` },
+      );
+      if (format !== "flac" && format !== "wav") {
+        await browser.waitUntil(
+          async () => (await browser.$$('select[aria-label="Bitrate kb/s"]')).length > 0,
+          { timeout: 5000, timeoutMsg: `Bitrate select missing for ${format}` },
+        );
+      }
+      for (const [width, height, sizeName] of [
+        [1100, 720, "1100x720"],
+        [800, 600, "800x600"],
+        [400, 300, "400x300"],
+      ]) {
+        await browser.setWindowSize(width, height);
+        await sleep(180);
+        const info = await checkLayout(
+          browser,
+          `format-sweep-${format}-${sizeName}`,
+        );
+        restoreFormatScroll.push({
+          format,
+          size: sizeName,
+          scrollHeight: info.documentScrollHeight,
+          clientHeight: info.documentClientHeight,
+        });
+      }
+    }
+    measurements.restoreFormatScroll = restoreFormatScroll;
+
+    // A Saving chip in the reserved slot must not move either select.
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await browser.execute(() => {
+      const sel = document.querySelector('select[aria-label="Output format"]');
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      ).set;
+      setter.call(sel, "ogg");
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await browser.waitUntil(
+      async () => (await browser.$$('select[aria-label="Bitrate kb/s"]')).length > 0,
+      { timeout: 5000 },
+    );
+    await sleep(250);
+    const selectRects = () =>
+      browser.execute(() => {
+        const out = {};
+        for (const field of document.querySelectorAll(".restore-bar-field")) {
+          const select = field.querySelector("select");
+          if (!select) continue;
+          const r = select.getBoundingClientRect();
+          out[select.getAttribute("aria-label")] = {
+            left: Number(r.left.toFixed(2)),
+            top: Number(r.top.toFixed(2)),
+            width: Number(r.width.toFixed(2)),
+          };
+        }
+        return out;
+      });
+    const beforeChip = await selectRects();
+    await browser.execute(() => {
+      for (const slot of document.querySelectorAll(".restore-field-status")) {
+        const chip = document.createElement("span");
+        chip.className = "status-chip status-chip-muted";
+        chip.innerHTML = '<span aria-hidden="true">◌</span> Saving';
+        slot.appendChild(chip);
+      }
+    });
+    await sleep(120);
+    const duringChip = await selectRects();
+    await browser.execute(() => {
+      for (const slot of document.querySelectorAll(".restore-field-status")) {
+        slot.querySelector(".status-chip")?.remove();
+      }
+    });
+    await sleep(120);
+    const afterChip = await selectRects();
+    measurements.restoreChipStability = { beforeChip, duringChip, afterChip };
+    for (const key of Object.keys(beforeChip)) {
+      if (
+        beforeChip[key].left !== duringChip[key].left ||
+        beforeChip[key].top !== duringChip[key].top ||
+        beforeChip[key].left !== afterChip[key].left
+      ) {
+        throw new Error(
+          `Restore select "${key}" moved when the Saving chip showed: ${JSON.stringify({ beforeChip, duringChip, afterChip })}`,
+        );
+      }
+    }
+
+    // Leave the batch on FLAC as the rest of the script expects.
+    await browser.execute(() => {
+      const sel = document.querySelector('select[aria-label="Output format"]');
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLSelectElement.prototype,
+        "value",
+      ).set;
+      setter.call(sel, "flac");
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.querySelector('select[aria-label="Output format"]')?.value,
+        )) === "flac",
+      { timeout: 5000 },
+    );
+    await sleep(300);
 
     await setWideFont(browser, true);
     for (const [width, height, sizeName] of [

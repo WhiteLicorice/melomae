@@ -24,6 +24,7 @@
 ## Why you want it
 
 - **Lossless files.** Your songs come out as 24-bit FLAC, with new highs where the old file has gaps.
+- **Your format.** FLAC, WAV, MP3, Ogg Vorbis, or Opus, up to 500 kb/s.
 - **See the missing top end.** Each file shows its cutoff and verdict before you choose.
 - **Same names, same covers, same shelves.** Tags, pictures, and folders stay as they are.
 - **Nothing leaves the house.** Restore runs offline on your machine.

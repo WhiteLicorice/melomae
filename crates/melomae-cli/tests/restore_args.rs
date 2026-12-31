@@ -26,12 +26,14 @@ fn an_existing_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
 }
 
+/// Run the CLI binary at the given path with the given arguments and capture its output.
+fn run_exe(exe: &Path, args: &[&str]) -> Output {
+    Command::new(exe).args(args).output().expect("run the CLI")
+}
+
 /// Run the CLI with the given arguments and capture its output.
 fn run(args: &[&str]) -> Output {
-    Command::new(cli())
-        .args(args)
-        .output()
-        .expect("run the CLI")
+    run_exe(&cli(), args)
 }
 
 /// Test-first plan: the restore subcommand must exist and print its options.
@@ -88,11 +90,11 @@ fn restore_accepts_the_gpu_device() {
 /// An unknown format is a clap usage error, exit code 2.
 #[test]
 fn restore_rejects_an_unknown_format_with_a_usage_error() {
-    let output = run(&["restore", "in.wav", "out.mp3", "--format", "mp3"]);
+    let output = run(&["restore", "in.wav", "out.m4a", "--format", "m4a"]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("mp3"),
+        stderr.contains("m4a"),
         "the error must name the value: {stderr}"
     );
 }
@@ -199,20 +201,46 @@ fn restore_names_a_missing_runtime_file() {
 }
 
 /// With no `--model`, the entry looks beside the executable and, missing the file,
-/// exits 1 and names the default name and the flag.
+/// exits 1 and names the default name and the flag. The binary is copied into its own
+/// empty folder so a model in the build folder cannot affect the result.
 #[test]
 fn restore_names_the_default_model_beside_the_executable() {
-    let output = run(&[
-        "restore",
-        "in.wav",
-        "out.flac",
-        "--onnxruntime",
-        an_existing_file().to_str().unwrap(),
-    ]);
+    let dir = TempDir::new("melomae-cli-default-model");
+    let exe_name = if cfg!(windows) {
+        "melomae-cli.exe"
+    } else {
+        "melomae-cli"
+    };
+    let copied = dir.join(exe_name);
+    fs::copy(cli(), &copied).expect("copy the CLI binary into an empty folder");
+    assert!(
+        !dir.join("apollo.onnx").exists(),
+        "the copied folder must hold no default model"
+    );
+    let output = run_exe(
+        &copied,
+        &[
+            "restore",
+            "in.wav",
+            "out.flac",
+            "--onnxruntime",
+            an_existing_file().to_str().unwrap(),
+        ],
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("apollo.onnx"), "{stderr}");
     assert!(stderr.contains("--model"), "{stderr}");
+}
+
+#[test]
+fn restore_help_says_ogg_vorbis_is_variable_and_about() {
+    let output = run(&["restore", "--help"]);
+    assert!(output.status.success(), "restore --help must succeed");
+    let text = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    assert!(text.contains("variable bitrate"), "{text}");
+    assert!(text.contains("about 128"), "{text}");
+    assert!(text.contains("about 500"), "{text}");
 }
 
 /// Ticket 77: a missing or too old Microsoft Visual C++ runtime exits 1,
