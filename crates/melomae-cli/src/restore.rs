@@ -467,7 +467,10 @@ fn output_folder_message(
                 parent.display()
             )
         }
-        None => format!("the output directory {} is not usable.", parent.display()),
+        None => format!(
+            "the output directory {} is not usable. Pick a different folder.",
+            parent.display()
+        ),
     };
     let system = if check.system_text.is_empty() || check.system_text == sentence {
         String::new()
@@ -755,6 +758,17 @@ mod tests {
                 "the {reason:?} refusal ends with what to do: {message}"
             );
         }
+        let unknown = OutputFolderCheck {
+            ok: false,
+            reason: None,
+            system_text: String::new(),
+            probe_name: String::new(),
+        };
+        let message = output_folder_message(Path::new("out"), &unknown);
+        assert!(
+            message.ends_with("Pick a different folder."),
+            "the fallback refusal ends with what to do: {message}"
+        );
     }
 
     #[test]
