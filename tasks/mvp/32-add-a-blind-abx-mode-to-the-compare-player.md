@@ -7,7 +7,7 @@
 **Stack:** §H
 **Assigned to:** Agent
 **Started:** —
-**Outcome:** —
+**Outcome:** Lane BR (bridge): the blind commands run in the bridge and keep the secret. The slot mapping and the per-trial X slot are drawn at session start and per trial from a seedable source (`fastrand`, already in the lock file). The state view masks the version, the gains, and the loudness in a blind session. The volume match is on for the session and the stored setting is not written. Nothing is saved to the history. Measured switch time in blind mode, from `compare_blind_switch_stays_under_50_ms` in a debug build on this machine: select 3.4 µs, answer 6 µs. Both sit far under the 50 ms target of SRS §12.5. The switch itself is the core session version swap at the same position, as in ticket 23. Lane BP (page) is still open. The p-value checks: 9 of 10 gives 0.0107, 5 of 10 gives 0.623, 0 of 5 gives 1, and 1,000 trials stay finite.
 
 ## Goal
 
