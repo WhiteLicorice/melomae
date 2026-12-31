@@ -30,6 +30,8 @@
   flex: 1 1 200px;
   min-width: 0;
   max-width: 360px;
+  height: 32px;
+  min-height: 32px;
 }
 
 .history-clear-btn {
@@ -96,7 +98,7 @@
   z-index: 5;
   display: grid;
   grid-template-columns:
-    112px minmax(180px, 1fr) 172px 46px 42px 96px 96px;
+    112px minmax(148px, 1fr) 172px 52px 56px 116px 112px;
   align-items: center;
   gap: var(--space-xs);
   min-height: var(--row-height);
@@ -135,7 +137,7 @@
   right: 0;
   display: grid;
   grid-template-columns:
-    112px minmax(180px, 1fr) 172px 46px 42px 96px 96px;
+    112px minmax(148px, 1fr) 172px 52px 56px 116px 112px;
   align-items: center;
   gap: var(--space-xs);
   height: var(--row-height);

@@ -6,15 +6,43 @@ on:
       - "build/**"
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/changed_code.py
+
   verify:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     strategy:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The model, the parity inputs, and the triage fixture are in Git LFS. Checkout does not fetch
       # them, so list them, restore `.git/lfs` from the cache, then pull. The
@@ -24,7 +52,7 @@ jobs:
         run: git lfs ls-files --long > .git/lfs-objects.txt
 
       - name: Cache the Git LFS objects
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .git/lfs
           key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
@@ -35,7 +63,7 @@ jobs:
       # The pinned ffmpeg for the decode tests. `pnpm verify` runs tools/fetch_ffmpeg.py, which
       # downloads it on a cache miss. Do not use apt or choco ffmpeg: the versions differ.
       - name: Cache the pinned ffmpeg
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .cache/ffmpeg
           key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
@@ -43,7 +71,7 @@ jobs:
       # The pinned ONNX Runtime the engine loads at run time (task 33). `pnpm verify` runs
       # tools/fetch_onnxruntime.py, which downloads it on a cache miss.
       - name: Cache the pinned ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .cache/onnxruntime
           key: onnxruntime-${{ runner.os }}-v1.31.1
@@ -51,7 +79,7 @@ jobs:
       # The pinned cargo-deny (task 26). `pnpm verify` runs tools/cargo_deny.py, which
       # downloads it on a cache miss.
       - name: Cache the pinned cargo-deny
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .cache/cargo-deny
           key: cargo-deny-${{ runner.os }}-0.20.2
@@ -68,24 +96,24 @@ jobs:
             patchelf \
             libssl-dev
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
         with:
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
@@ -95,3 +123,53 @@ jobs:
       - run: pnpm verify
         env:
           UV_NO_GROUP: export
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'false' && needs.changes.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate the task board
+        run: python tasks/validate_board.py
+
+      - name: Test the task board validator
+        run: python -m unittest discover -s tasks -p "test_*.py"
+
+      # eslint parses web/script.js even with no rules matched. Run it for the
+      # landing page only.
+      - name: Lint the landing page
+        run: pnpm exec eslint web
+
+      # Both tests import DESIGN.md with Vite's ?raw query.
+      - name: Test Markdown design readers
+        run: pnpm exec vitest run tests/design.test.ts tests/stylesheet.test.ts
+
+      # test_web.py reads web/ and README.md. The README test of
+      # test_license_exception.py reads README.md. The rest of that file reads
+      # license pins and needs the Cargo registry.
+      - name: Test Markdown and landing page readers
+        env:
+          UV_NO_GROUP: export
+        run: >-
+          uv run --project tools pytest
+          tools/tests/test_web.py
+          tools/tests/test_license_exception.py::test_readme_license_section_names_the_exceptions_file

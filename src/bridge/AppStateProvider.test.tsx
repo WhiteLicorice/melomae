@@ -63,6 +63,20 @@ function Probe({ onRender }: { onRender?: () => void }) {
       <span data-testid="route">{app.route}</span>
       <span data-testid="load-error-msg">{app.error?.message ?? ""}</span>
       <span data-testid="load-error-detail">{app.error?.detail ?? ""}</span>
+      <span data-testid="state-error-msg">{app.appStateError?.message ?? ""}</span>
+      <span data-testid="running">
+        {(app.appState?.running ?? [])
+          .map((run) => `${run.kind}:${run.attemptId}`)
+          .join(",")}
+      </span>
+      <span data-testid="pending-jobs">
+        {(app.appState?.pendingJobs ?? []).map((job) => job.id).join(",")}
+      </span>
+      <span data-testid="cuda-consent">{app.appState?.cuda.consent ?? ""}</span>
+      <span data-testid="setup-steps">
+        {app.setup ? (app.setup.completedSteps ?? []).join(",") : "none"}
+      </span>
+      <span data-testid="setup-error">{app.setupError?.message ?? ""}</span>
       <span data-testid="jobs">{app.jobs.length}</span>
       <span data-testid="jobs-loaded">{String(app.jobsLoaded)}</span>
       <span data-testid="jobs-error">{app.jobsError?.message ?? ""}</span>
@@ -104,6 +118,33 @@ function Probe({ onRender }: { onRender?: () => void }) {
       </button>
       <button type="button" onClick={() => void app.startCudaDownload().catch(() => {})}>
         Start CUDA
+      </button>
+      <button
+        type="button"
+        onClick={() => void app.setCudaConsent(true).catch(() => {})}
+      >
+        Accept CUDA
+      </button>
+      <button
+        type="button"
+        onClick={() => void app.setCudaConsent(false).catch(() => {})}
+      >
+        Decline CUDA
+      </button>
+      <button type="button" onClick={() => void app.retrySetup().catch(() => {})}>
+        Retry Setup
+      </button>
+      <button
+        type="button"
+        onClick={() => void app.completeSetupStep("caveat").catch(() => {})}
+      >
+        Complete Caveat
+      </button>
+      <button
+        type="button"
+        onClick={() => void app.completeSetupStep("outputFolder").catch(() => {})}
+      >
+        Complete Output
       </button>
     </div>
   );
@@ -829,6 +870,167 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("folder-err")).toHaveTextContent("");
   });
 
+  function SettingsProbe() {
+    const app = useApp();
+    return (
+      <div>
+        <span data-testid="settings-format">
+          {app.appState?.settings.outputFormat ?? ""}
+        </span>
+        <span data-testid="settings-device">
+          {app.appState?.settings.device ?? ""}
+        </span>
+        <span data-testid="settings-folder">
+          {app.appState?.settings.outputFolder ?? ""}
+        </span>
+        <span data-testid="device-configured">
+          {app.appState?.device.configured ?? ""}
+        </span>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFormat: "opus" }).catch(() => {})}
+        >
+          Save Format Opus
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFormat: "wav" }).catch(() => {})}
+        >
+          Save Format Wav
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ device: "cpu" }).catch(() => {})}
+        >
+          Save Device CPU
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.saveSettings({ outputFolder: "D:\\Dead" }).catch(() => {})}
+        >
+          Save Folder Dead
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            void app
+              .startBatchAfterSave([
+                {
+                  inputRoot: "D:\\Music",
+                  inputPath: "D:\\Music\\a.mp3",
+                  restoreEnabled: true,
+                },
+              ])
+              .catch(() => {})
+          }
+        >
+          Start After Save
+        </button>
+      </div>
+    );
+  }
+
+  function settingsProbeHarness() {
+    const calls: Array<{
+      patch: Record<string, unknown>;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_settings") {
+        const patch =
+          (args as { patch?: Record<string, unknown> } | undefined)?.patch ?? {};
+        return new Promise<unknown>((resolve, reject) => {
+          calls.push({ patch, resolve, reject });
+        });
+      }
+      if (command === "start_batch") return Promise.resolve({ attemptId: 9 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    return calls;
+  }
+
+  it("issues writes for different settings in parallel and merges each answer into its own field (R74 F3)", async () => {
+    const calls = settingsProbeHarness();
+    render(
+      <AppStateProvider>
+        <SettingsProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Opus" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Device CPU" }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[0].patch).toEqual({ outputFormat: "opus" });
+    expect(calls[1].patch).toEqual({ device: "cpu" });
+
+    // The device answer lands first and still carries the old format.
+    await act(async () => {
+      calls[1].resolve({ ...readyState.settings, device: "cpu" });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("settings-device")).toHaveTextContent("cpu");
+      expect(screen.getByTestId("device-configured")).toHaveTextContent("cpu");
+    });
+
+    // The older format answer lands later with the old device; it must not put auto back.
+    await act(async () => {
+      calls[0].resolve({ ...readyState.settings, outputFormat: "opus" });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-format")).toHaveTextContent("opus"),
+    );
+    expect(screen.getByTestId("settings-device")).toHaveTextContent("cpu");
+    expect(screen.getByTestId("device-configured")).toHaveTextContent("cpu");
+
+    // A stuck folder write holds back no device write and no start.
+    fireEvent.click(screen.getByRole("button", { name: "Save Folder Dead" }));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    fireEvent.click(screen.getByRole("button", { name: "Save Device CPU" }));
+    await waitFor(() => expect(calls).toHaveLength(4));
+    expect(calls[3].patch).toEqual({ device: "cpu" });
+    fireEvent.click(screen.getByRole("button", { name: "Start After Save" }));
+    await waitFor(() =>
+      expect(
+        invokeMock.mock.calls.filter((call) => call[0] === "start_batch"),
+      ).toHaveLength(1),
+    );
+  });
+
+  it("keeps writes to the same setting in order so the last choice is stored (R74 F3)", async () => {
+    const calls = settingsProbeHarness();
+    render(
+      <AppStateProvider>
+        <SettingsProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("get_app_state", undefined, undefined),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Opus" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Format Wav" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].patch).toEqual({ outputFormat: "opus" });
+
+    await act(async () => {
+      calls[0].resolve({ ...readyState.settings, outputFormat: "opus" });
+    });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].patch).toEqual({ outputFormat: "wav" });
+    await act(async () => {
+      calls[1].resolve({ ...readyState.settings, outputFormat: "wav" });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("settings-format")).toHaveTextContent("wav"),
+    );
+  });
+
   it("sets outputFolderError when the stored folder check fails and clears it when a focus check succeeds (F10)", async () => {
     let statusCalls = 0;
     const savedState = {
@@ -892,5 +1094,472 @@ describe("AppStateProvider", () => {
       expect(statusCalls).toBe(2);
       expect(screen.getByTestId("folder-err")).toBeEmptyDOMElement();
     });
+  });
+
+  it("keeps the newer successful refresh state when an older refresh fails later", async () => {
+    let stateCalls = 0;
+    const resolvers: Array<{
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) return Promise.resolve(readyState);
+        return new Promise((resolve, reject) => {
+          resolvers.push({ resolve, reject });
+        });
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder,benchmark",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    await waitFor(() => expect(resolvers).toHaveLength(2));
+
+    await act(async () => {
+      resolvers[1].resolve(readyState);
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("state-error-msg")).toHaveTextContent(""),
+    );
+
+    await act(async () => {
+      resolvers[0].reject({
+        code: "store_error",
+        message: "Melomae could not refresh its state. Try again.",
+        detail: "older failure",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("load-error-msg")).toHaveTextContent("");
+    expect(screen.getByTestId("state-error-msg")).toHaveTextContent("");
+  });
+
+  it("keeps a new run when a state reload started before the start resolves later", async () => {
+    let stateCalls = 0;
+    let resolveReload!: (value: unknown) => void;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) return Promise.resolve(readyState);
+        return new Promise((resolve) => {
+          resolveReload = resolve;
+        });
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "start_batch") return Promise.resolve({ attemptId: 9 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder,benchmark",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    await waitFor(() => expect(stateCalls).toBe(2));
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("running")).toHaveTextContent("batch:9"),
+    );
+
+    await act(async () => {
+      resolveReload({
+        ...readyState,
+        running: [],
+        pendingJobs: [
+          {
+            id: 77,
+            inputPath: "D:\\Music\\old.mp3",
+            restoreEnabled: true,
+            state: "queued",
+            createdAt: 1,
+          },
+        ],
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("running")).toHaveTextContent("batch:9");
+    expect(screen.getByTestId("pending-jobs")).toHaveTextContent("");
+  });
+
+  it("keeps the newest CUDA consent answer when two consent calls overlap", async () => {
+    const cudaCalls: Array<{ resolve: (value: unknown) => void }> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_cuda_consent") {
+        return new Promise((resolve) => {
+          cudaCalls.push({ resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder,benchmark",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() => expect(cudaCalls).toHaveLength(2));
+    await act(async () => {
+      cudaCalls[1].resolve({ ...readyState.cuda, consent: "declined" });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
+    );
+    await act(async () => {
+      cudaCalls[0].resolve({ ...readyState.cuda, consent: "accepted" });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+  });
+
+  it("keeps a newer CUDA consent when an older state reload resolves later", async () => {
+    let stateCalls = 0;
+    let resolveReload!: (value: unknown) => void;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) return Promise.resolve(readyState);
+        return new Promise((resolve) => {
+          resolveReload = resolve;
+        });
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_cuda_consent") {
+        return Promise.resolve({ ...readyState.cuda, consent: "accepted" });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder,benchmark",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    await waitFor(() => expect(stateCalls).toBe(2));
+    fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
+    );
+    await act(async () => {
+      resolveReload(readyState);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted");
+  });
+
+  it("keeps the newest setup answer when two setup loads overlap", async () => {
+    const setupCalls: Array<{
+      resolve: (value: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return new Promise((resolve) => {
+          setupCalls.push({ resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(setupCalls).toHaveLength(1));
+    await act(async () => {
+      setupCalls[0].resolve({
+        completedSteps: ["caveat"],
+        benchmark: null,
+      });
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry Setup" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry Setup" }));
+    await waitFor(() => expect(setupCalls).toHaveLength(3));
+    await act(async () => {
+      setupCalls[2].resolve({
+        completedSteps: ["caveat", "outputFolder"],
+        benchmark: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder",
+      ),
+    );
+    await act(async () => {
+      setupCalls[1].resolve({
+        completedSteps: ["caveat"],
+        benchmark: null,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+      "caveat,outputFolder",
+    );
+  });
+
+  it("keeps a complete step result when an older setup load resolves later", async () => {
+    const stepCalls: Array<{ resolve: (value: unknown) => void }> = [];
+    let setupLoadCount = 0;
+    let resolveSecondLoad!: (value: unknown) => void;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        setupLoadCount++;
+        if (setupLoadCount === 1) {
+          return Promise.resolve({ completedSteps: [], benchmark: null });
+        }
+        return new Promise((resolve) => {
+          resolveSecondLoad = resolve;
+        });
+      }
+      if (command === "complete_setup_step") {
+        return new Promise((resolve) => {
+          stepCalls.push({ resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(setupLoadCount).toBe(1));
+    fireEvent.click(screen.getByRole("button", { name: "Complete Caveat" }));
+    await waitFor(() => expect(stepCalls).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Retry Setup" }));
+    await waitFor(() => expect(setupLoadCount).toBe(2));
+
+    await act(async () => {
+      stepCalls[0].resolve({ completedSteps: ["caveat"], benchmark: null });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent("caveat"),
+    );
+    await act(async () => {
+      resolveSecondLoad({ completedSteps: [], benchmark: null });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("setup-steps")).toHaveTextContent("caveat");
+  });
+
+  it("keeps the newest complete step answer when two step calls overlap", async () => {
+    const stepCalls: Array<{ resolve: (value: unknown) => void }> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({ completedSteps: [], benchmark: null });
+      }
+      if (command === "complete_setup_step") {
+        return new Promise((resolve) => {
+          stepCalls.push({ resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("setup-steps")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Complete Caveat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Complete Output" }));
+    await waitFor(() => expect(stepCalls).toHaveLength(2));
+    await act(async () => {
+      stepCalls[1].resolve({
+        completedSteps: ["outputFolder"],
+        benchmark: null,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent("outputFolder"),
+    );
+    await act(async () => {
+      stepCalls[0].resolve({ completedSteps: ["caveat"], benchmark: null });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("setup-steps")).toHaveTextContent("outputFolder");
+  });
+
+  it("ignores a late start ack after a newer start owns the active channel", async () => {
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        cb(0);
+        return 1;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+    const startCalls: Array<{ resolve: (value: unknown) => void }> = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "start_batch") {
+        return new Promise((resolve) => {
+          startCalls.push({ resolve });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder,benchmark",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => expect(startCalls).toHaveLength(2));
+    expect(createdChannels).toHaveLength(2);
+    const firstChannel = createdChannels[0];
+    const secondChannel = createdChannels[1];
+
+    await act(async () => {
+      startCalls[1].resolve({ attemptId: 2 });
+      await Promise.resolve();
+    });
+    await act(async () => {
+      startCalls[0].resolve({ attemptId: 1 });
+      await Promise.resolve();
+    });
+    act(() => {
+      secondChannel.onmessage?.({
+        jobId: 1,
+        runKind: "batch",
+        attemptId: 2,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId: 1,
+            stage: "restoring",
+            chunk: 0,
+            chunks: 2,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+          },
+        },
+      } as Envelope);
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("latest-seq")).toHaveTextContent("1"),
+    );
+    act(() => {
+      firstChannel.onmessage?.({
+        jobId: 2,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId: 2,
+            stage: "restoring",
+            chunk: 0,
+            chunks: 2,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+          },
+        },
+      } as Envelope);
+    });
+    expect(screen.getByTestId("streams")).not.toHaveTextContent("batch:2");
+    rafSpy.mockRestore();
+    cafSpy.mockRestore();
   });
 });

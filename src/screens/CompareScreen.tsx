@@ -342,6 +342,7 @@ export function CompareScreenView({
     state,
     isBlind,
     showBlindResult,
+    blindPending,
     onPlay,
     onPause,
     onSeekTo,
@@ -358,6 +359,7 @@ export function CompareScreenView({
       state,
       isBlind,
       showBlindResult,
+      blindPending,
       onPlay,
       onPause,
       onSeekTo,
@@ -428,6 +430,9 @@ export function CompareScreenView({
           return;
         }
         event.preventDefault();
+        if (actionsRef.current.blindPending) {
+          return;
+        }
         if (currentState.playing) {
           actionsRef.current.onPause();
         } else {
@@ -1065,7 +1070,17 @@ export function CompareScreenView({
                   <button
                     type="button"
                     className="btn btn-primary compare-play-btn"
-                    onClick={state.playing ? onPause : onPlay}
+                    aria-disabled={isBlindBusy ? "true" : undefined}
+                    onClick={() => {
+                      if (isBlindBusy) {
+                        return;
+                      }
+                      if (state.playing) {
+                        onPause();
+                      } else {
+                        onPlay();
+                      }
+                    }}
                   >
                     {state.playing ? "Pause" : "Play"}
                   </button>

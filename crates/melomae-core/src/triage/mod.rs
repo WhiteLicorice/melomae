@@ -3037,7 +3037,11 @@ mod tests {
                 ScanProgress::Visiting { .. } => None,
             })
             .collect();
-        assert_eq!(found, vec![1, 3], "walk events: {events:?}");
+        // The reports between the first and the last depend on the clock.
+        // A slow machine sends more of them.
+        assert_eq!(found.first(), Some(&1), "walk events: {events:?}");
+        assert_eq!(found.last(), Some(&3), "walk events: {events:?}");
+        assert!(found.is_sorted_by(|a, b| a < b), "walk events: {events:?}");
         let visiting: Vec<(usize, usize)> = events
             .iter()
             .filter_map(|event| match event {
@@ -3045,7 +3049,12 @@ mod tests {
                 ScanProgress::Found(_) => None,
             })
             .collect();
-        assert_eq!(visiting, vec![(1, 3), (3, 3)], "visit events: {events:?}");
+        assert_eq!(visiting.first(), Some(&(1, 3)), "visit events: {events:?}");
+        assert_eq!(visiting.last(), Some(&(3, 3)), "visit events: {events:?}");
+        assert!(
+            visiting.is_sorted_by(|a, b| a.0 < b.0 && a.1 == b.1),
+            "visit events: {events:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

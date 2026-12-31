@@ -25,6 +25,7 @@ import type {
   CudaAck,
   CudaView,
   Envelope,
+  JobOutcomeView,
   JobView,
   OutputFolderView,
   OutputFormatView,
@@ -56,6 +57,7 @@ import {
   type CompareStatus,
 } from "../screens/compare/compareModel";
 import { clearHistoryViewSnapshot } from "../screens/history/historyModel";
+import type { EtaRecord } from "../screens/queue/queueModel";
 import { restoreFocus } from "../components/focus";
 import {
   applyEnvelope,
@@ -94,6 +96,14 @@ function isTerminalPayload(event: Envelope): boolean {
   );
 }
 
+const SETTINGS_STORED_KEY_BY_FIELD: Record<string, string> = {
+  outputFolder: "output_folder",
+  outputFormat: "output_format",
+  restoreDefault: "restore_default",
+  device: "device",
+  volumeMatching: "volume_matching",
+};
+
 function parseRoute(hash: string): RouteId | null {
   const raw = hash.replace(/^#\/?/, "").toLowerCase();
   if (
@@ -128,6 +138,53 @@ export interface CompareOpener {
   origin: CompareOrigin;
   source: CompareSource;
   selector: string;
+}
+
+/**
+ * Queue stream trackers held by the provider so that leaving Queue and coming
+ * back keeps the smoothed time left, seen sequence numbers, accumulated
+ * outcomes, and tick timeline.
+ */
+export interface QueueTrackingState {
+  etaByJob: Map<number, EtaRecord>;
+  maxPercentByJob: Map<number, number>;
+  maxPercentAttempt: Map<number, number>;
+  outcomesByJob: Map<number, JobOutcomeView>;
+  lastFinishedKey: string | null;
+  lastEventAt: Map<number, number>;
+  lastSeqSeen: Map<string, { attemptId: number; seq: number }>;
+  prevTickMs: number | null;
+  prevTickPerfMs: number | null;
+  tickJumpedAtMs: number | null;
+}
+
+function createQueueTrackingState(): QueueTrackingState {
+  return {
+    etaByJob: new Map(),
+    maxPercentByJob: new Map(),
+    maxPercentAttempt: new Map(),
+    outcomesByJob: new Map(),
+    lastFinishedKey: null,
+    lastEventAt: new Map(),
+    lastSeqSeen: new Map(),
+    prevTickMs: null,
+    prevTickPerfMs: null,
+    tickJumpedAtMs: null,
+  };
+}
+
+/** Lets only the newest started request apply its answer. */
+function createLatestRequest() {
+  let current = 0;
+  return {
+    begin(): number {
+      current += 1;
+      return current;
+    },
+    isCurrent(token: number): boolean {
+      return token === current;
+    },
+  };
 }
 
 function createInitialCompareSession(initialRoute: RouteId): CompareSessionState {
@@ -190,7 +247,9 @@ export interface AppContextValue {
   formatSaveError: CommandError | null;
   saveOutputFormat: (format: OutputFormatView) => Promise<CommandError | null>;
   restoreStartPending: boolean;
+  pendingStartItems: BatchItemInput[] | null;
   startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
+  queueTracking: QueueTrackingState;
   outputFolderStatus: OutputFolderView | null;
   outputFolderError: CommandError | null;
   outputFolderCheckVisible: boolean;
@@ -281,10 +340,25 @@ export function AppStateProvider({
     null,
   );
   const [restoreStartPending, setRestoreStartPending] = useState(false);
+  const [pendingStartItems, setPendingStartItems] =
+    useState<BatchItemInput[] | null>(null);
+  const [queueTracking] = useState<QueueTrackingState>(
+    createQueueTrackingState,
+  );
+  const [appStateRequest] = useState(createLatestRequest);
+  const [setupLoadRequest] = useState(createLatestRequest);
+  const [setupStepRequest] = useState(createLatestRequest);
+  const [cudaConsentRequest] = useState(createLatestRequest);
   const pendingFormatChoiceRef = useRef<OutputFormatView | null>(null);
   const formatSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
   const pendingStartRef = useRef<Promise<BatchAck> | null>(null);
-  const saveSettingsChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const saveSettingsChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const settingsWriteSeqRef = useRef(0);
+  const cudaWriteSeqRef = useRef(0);
+  const setupWriteSeqRef = useRef(0);
+  const runClaimSeqRef = useRef(0);
+  const runStartSeqRef = useRef(0);
+  const acceptedRunStartSeqRef = useRef<Partial<Record<RunKind, number>>>({});
   const [outputFolderStatus, setOutputFolderStatus] =
     useState<OutputFolderView | null>(null);
   const [outputFolderError, setOutputFolderError] =
@@ -314,11 +388,10 @@ export function AppStateProvider({
   }, [setupClientProp]);
   const shouldFocusHeading = useRef(false);
   const activeRunsRef = useRef<Partial<Record<RunKind, ActiveRun>>>({});
-  const pendingEnvelopesRef = useRef<Envelope[]>([]);
+  const pendingEnvelopesRef = useRef<Array<{ event: Envelope; receivedAtMs: number }>>([]);
   const rafIdRef = useRef<number | null>(null);
   const jobsSeqRef = useRef(0);
   const triageSeqRef = useRef(0);
-  const appStateSeqRef = useRef(0);
   const hasAutoRoutedQueueRef = useRef(false);
   const routeRef = useRef<RouteId>(route);
   const jobsRef = useRef<JobView[]>(jobs);
@@ -327,6 +400,7 @@ export function AppStateProvider({
   const compareChannelRef = useRef<Channel<CompareEvent> | null>(null);
   const compareSessionMayBeOpenRef = useRef(false);
   const comparePendingCloseRef = useRef<Promise<void> | null>(null);
+  const compareOpenInFlightRef = useRef<Promise<void> | null>(null);
   const compareQueuedOpenIdRef = useRef(0);
   const compareLastRevisionRef = useRef(-1);
   const compareMetaRetryDoneRef = useRef(false);
@@ -478,7 +552,12 @@ export function AppStateProvider({
     }
     pendingEnvelopesRef.current = [];
     if (aliveRef.current) {
-      setBridge((prev) => queued.reduce(applyEnvelope, prev));
+      setBridge((prev) =>
+        queued.reduce(
+          (state, item) => applyEnvelope(state, item.event, item.receivedAtMs),
+          prev,
+        ),
+      );
     }
   }, [cancelScheduledFlush]);
 
@@ -678,13 +757,28 @@ export function AppStateProvider({
   }, []);
 
   const enqueueCloseCompare = useCallback((): Promise<void> => {
-    compareSessionMayBeOpenRef.current = false;
     const prev = comparePendingCloseRef.current;
-    const startClose = () =>
-      commands.closeCompare().then(
-        () => undefined,
-        () => undefined,
-      );
+    const startClose = async () => {
+      // Wait for any openCompare call to settle before sending the close.
+      // close_compare passes while the state is empty, so a close sent before
+      // the open installs its session lets the late open stay open.
+      const inFlightOpen = compareOpenInFlightRef.current;
+      if (inFlightOpen) {
+        await inFlightOpen;
+      }
+      if (!compareSessionMayBeOpenRef.current) {
+        return;
+      }
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await commands.closeCompare();
+          compareSessionMayBeOpenRef.current = false;
+          return;
+        } catch {
+          // A failed close must not block the chain or hide a session.
+        }
+      }
+    };
     const next = (prev ? prev.then(startClose) : startClose()).finally(() => {
       if (comparePendingCloseRef.current === next) {
         comparePendingCloseRef.current = null;
@@ -789,15 +883,36 @@ export function AppStateProvider({
           handleCompareEvent(token, event);
         });
         compareChannelRef.current = channel;
+        const priorSessionMayBeOpen = compareSessionMayBeOpenRef.current;
         compareSessionMayBeOpenRef.current = true;
 
         try {
-          await commands.openCompare(source, channel);
+          const openAttempt = commands.openCompare(source, channel);
+          const openSettled = openAttempt.then(
+            () => undefined,
+            () => undefined,
+          );
+          compareOpenInFlightRef.current = openSettled;
+          try {
+            await openAttempt;
+          } finally {
+            if (compareOpenInFlightRef.current === openSettled) {
+              compareOpenInFlightRef.current = null;
+            }
+          }
         } catch (caught: unknown) {
-          if (!aliveRef.current || compareTokenRef.current !== token) {
+          // A failed open installs no session. If the user already left or
+          // opened another song, keep the idle state and let no close run.
+          if (!priorSessionMayBeOpen) {
+            compareSessionMayBeOpenRef.current = false;
+          }
+          if (
+            !aliveRef.current ||
+            compareTokenRef.current !== token ||
+            compareQueuedOpenIdRef.current !== openId
+          ) {
             return;
           }
-          compareSessionMayBeOpenRef.current = false;
           detachCompareChannel();
           setCompare((prev) => ({
             ...prev,
@@ -810,6 +925,22 @@ export function AppStateProvider({
               "Melomae could not open this compare. Try again.",
             ),
           }));
+          return;
+        }
+
+        if (
+          !aliveRef.current ||
+          compareTokenRef.current !== token ||
+          compareQueuedOpenIdRef.current !== openId
+        ) {
+          // The user left or opened another song while openCompare ran.
+          // Wait for the queued close, or queue one now, so the late session
+          // cannot stay open behind the current screen.
+          if (comparePendingCloseRef.current === null) {
+            await enqueueCloseCompare();
+          } else {
+            await comparePendingCloseRef.current;
+          }
         }
       };
 
@@ -922,11 +1053,15 @@ export function AppStateProvider({
       handleCompareEvent(token, event);
     });
     compareChannelRef.current = channel;
+    compareSessionMayBeOpenRef.current = true;
 
-    void commands
-      .attachCompare(channel)
+    const attachAttempt = commands.attachCompare(channel);
+    const attachSettled = attachAttempt
       .then((ack) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          if (ack === null) {
+            compareSessionMayBeOpenRef.current = false;
+          }
           return;
         }
         if (ack === null) {
@@ -967,6 +1102,7 @@ export function AppStateProvider({
       })
       .catch((caught: unknown) => {
         if (!aliveRef.current || compareTokenRef.current !== token) {
+          compareSessionMayBeOpenRef.current = false;
           return;
         }
         compareSessionMayBeOpenRef.current = false;
@@ -987,6 +1123,12 @@ export function AppStateProvider({
           ),
         }));
       });
+    compareOpenInFlightRef.current = attachSettled;
+    void attachSettled.finally(() => {
+      if (compareOpenInFlightRef.current === attachSettled) {
+        compareOpenInFlightRef.current = null;
+      }
+    });
   }, [detachCompareChannel, fetchCompareMeta, handleCompareEvent]);
 
   useEffect(() => {
@@ -1067,6 +1209,9 @@ export function AppStateProvider({
 
   const comparePlay = useCallback(
     async () => {
+      if (compareBlindEndingRef.current) {
+        return;
+      }
       await runCompareCommand(
         () => commands.comparePlay(),
         "Could not start playback. Check your sound device and try again.",
@@ -1356,29 +1501,76 @@ export function AppStateProvider({
     }
   }, []);
 
-  const reloadAppStateSnapshot = useCallback(async (): Promise<AppStateView> => {
-    const seq = ++appStateSeqRef.current;
-    try {
-      const state = await loadAppState();
-      if (aliveRef.current && seq === appStateSeqRef.current) {
+  const reloadAppStateSnapshot = useCallback(
+    async (reportLoadError = false): Promise<AppStateView | null> => {
+      const request = appStateRequest.begin();
+      const settingsWriteSeq = settingsWriteSeqRef.current;
+      const cudaWriteSeq = cudaWriteSeqRef.current;
+      const runClaimSeq = runClaimSeqRef.current;
+      const merge = (
+        prev: AppStateView | null,
+        state: AppStateView,
+      ): AppStateView => {
+        if (prev === null) {
+          return state;
+        }
+        const keepSettings = settingsWriteSeq !== settingsWriteSeqRef.current;
+        const keepCuda = cudaWriteSeq !== cudaWriteSeqRef.current;
+        const keepRun =
+          runClaimSeq !== runClaimSeqRef.current &&
+          prev.processStartId === state.processStartId;
+        if (!keepSettings && !keepCuda && !keepRun) {
+          return state;
+        }
+        return {
+          ...state,
+          ...(keepSettings
+            ? {
+                settings: prev.settings,
+                device: { ...state.device, configured: prev.settings.device },
+              }
+            : {}),
+          ...(keepCuda ? { cuda: prev.cuda } : {}),
+          ...(keepRun
+            ? { running: prev.running, pendingJobs: prev.pendingJobs }
+            : {}),
+        };
+      };
+      try {
+        const state = await loadAppState();
+        if (!aliveRef.current || !appStateRequest.isCurrent(request)) {
+          return null;
+        }
         setError(null);
         setAppStateError(null);
-        setAppState(state);
+        const next = merge(appStateRef.current, state);
+        appStateRef.current = next;
+        setAppState((prev) => {
+          const merged = merge(prev, state);
+          appStateRef.current = merged;
+          return merged;
+        });
         setBridge((prev) => applySnapshot(prev, state.processStartId));
-      }
-      return state;
-    } catch (caught: unknown) {
-      if (aliveRef.current && seq === appStateSeqRef.current) {
-        setAppStateError(
-          toCommandError(
-            caught,
-            "Melomae could not refresh its state. Try again.",
-          ),
+        return next;
+      } catch (caught: unknown) {
+        if (!aliveRef.current || !appStateRequest.isCurrent(request)) {
+          return null;
+        }
+        const err = toCommandError(
+          caught,
+          reportLoadError
+            ? "Melomae could not load. Try again."
+            : "Melomae could not refresh its state. Try again.",
         );
+        setAppStateError(err);
+        if (reportLoadError) {
+          setError(err);
+        }
+        throw err;
       }
-      throw caught;
-    }
-  }, []);
+    },
+    [appStateRequest],
+  );
 
   const clearRun = useCallback((kind: RunKind, token?: symbol) => {
     const existing = activeRunsRef.current[kind];
@@ -1402,7 +1594,10 @@ export function AppStateProvider({
         return;
       }
 
-      pendingEnvelopesRef.current.push(event);
+      pendingEnvelopesRef.current.push({
+        event,
+        receivedAtMs: Date.now(),
+      });
       if (!isTerminalPayload(event)) {
         scheduleFlush();
         return;
@@ -1446,6 +1641,7 @@ export function AppStateProvider({
       kind: RunKind,
       invoke: (channel: Channel<Envelope>) => Promise<TAck>,
     ): Promise<TAck> => {
+      const startSeq = ++runStartSeqRef.current;
       const token = Symbol(kind);
       let accepted = false;
       const buffered: Envelope[] = [];
@@ -1459,6 +1655,28 @@ export function AppStateProvider({
 
       try {
         const ack = await invoke(channel);
+        // A newer start for this kind already owns the active channel.
+        if (startSeq < (acceptedRunStartSeqRef.current[kind] ?? 0)) {
+          channel.onmessage = () => {};
+          buffered.length = 0;
+          return ack;
+        }
+        acceptedRunStartSeqRef.current[kind] = startSeq;
+        runClaimSeqRef.current += 1;
+        setAppState((prev) => {
+          if (prev === null) {
+            return prev;
+          }
+          const next: AppStateView = {
+            ...prev,
+            running: [
+              ...prev.running.filter((run) => run.kind !== kind),
+              { kind, attemptId: ack.attemptId, lastSeq: 0 },
+            ],
+          };
+          appStateRef.current = next;
+          return next;
+        });
         const existing = activeRunsRef.current[kind];
         if (existing) {
           existing.channel.onmessage = () => {};
@@ -1563,15 +1781,25 @@ export function AppStateProvider({
   );
 
   const loadSetup = useCallback(async (): Promise<void> => {
+    const request = setupLoadRequest.begin();
+    const setupWriteSeq = setupWriteSeqRef.current;
     try {
       const loaded = await getSetupClient().getSetup();
-      if (aliveRef.current) {
+      if (
+        aliveRef.current &&
+        setupLoadRequest.isCurrent(request) &&
+        setupWriteSeq === setupWriteSeqRef.current
+      ) {
         setSetupError(null);
         setSetup(loaded);
         setSetupLoaded(true);
       }
     } catch (caught: unknown) {
-      if (aliveRef.current) {
+      if (
+        aliveRef.current &&
+        setupLoadRequest.isCurrent(request) &&
+        setupWriteSeq === setupWriteSeqRef.current
+      ) {
         setSetupError(
           toCommandError(
             caught,
@@ -1580,13 +1808,12 @@ export function AppStateProvider({
         );
       }
     }
-  }, [getSetupClient]);
+  }, [getSetupClient, setupLoadRequest]);
 
   const refresh = useCallback(async (): Promise<void> => {
-    setError(null);
     try {
-      const state = await reloadAppStateSnapshot();
-      if (!aliveRef.current) {
+      const state = await reloadAppStateSnapshot(true);
+      if (!aliveRef.current || state === null) {
         return;
       }
       void loadSetup();
@@ -1595,21 +1822,17 @@ export function AppStateProvider({
       if (state.running.length > 0) {
         await attachRunning(state.running);
       }
-    } catch (caught: unknown) {
-      if (aliveRef.current) {
-        const err = toCommandError(caught, "Melomae could not load. Try again.");
-        setError(err);
-        setAppStateError(err);
-      }
+    } catch {
+      // reloadAppStateSnapshot reported the current failure.
     }
   }, [attachRunning, loadSetup, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
 
   useEffect(() => {
     let active = true;
-    const seq = ++appStateSeqRef.current;
+    const request = appStateRequest.begin();
     loadAppState()
       .then(async (state) => {
-        if (!active || seq !== appStateSeqRef.current) {
+        if (!active || !appStateRequest.isCurrent(request)) {
           return;
         }
         setError(null);
@@ -1635,7 +1858,7 @@ export function AppStateProvider({
         }
       })
       .catch((caught: unknown) => {
-        if (active && seq === appStateSeqRef.current) {
+        if (active && appStateRequest.isCurrent(request)) {
           const err = toCommandError(caught, "Melomae could not load. Try again.");
           setError(err);
           setAppStateError(err);
@@ -1644,7 +1867,7 @@ export function AppStateProvider({
     return () => {
       active = false;
     };
-  }, [attachRunning, loadSetup, refreshJobs, refreshTriage]);
+  }, [appStateRequest, attachRunning, loadSetup, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
     (roots: string[]): Promise<ScanAck> =>
@@ -1664,6 +1887,7 @@ export function AppStateProvider({
         return pendingStartRef.current;
       }
       setRestoreStartPending(true);
+      setPendingStartItems(items);
       setFormatSaveError(null);
       const task = (async (): Promise<BatchAck> => {
         const loop = formatSaveLoopRef.current;
@@ -1680,6 +1904,7 @@ export function AppStateProvider({
         if (pendingStartRef.current === task) {
           pendingStartRef.current = null;
           setRestoreStartPending(false);
+          setPendingStartItems(null);
         }
       };
       void task.then(clearPending, clearPending);
@@ -1712,27 +1937,36 @@ export function AppStateProvider({
 
   const setCudaConsent = useCallback(
     async (accepted: boolean): Promise<CudaView> => {
+      const request = cudaConsentRequest.begin();
       const updated = await commands.setCudaConsent(accepted);
-      if (aliveRef.current) {
-        setAppState((prev) =>
-          prev === null ? prev : { ...prev, cuda: updated },
-        );
+      if (aliveRef.current && cudaConsentRequest.isCurrent(request)) {
+        cudaWriteSeqRef.current += 1;
+        setAppState((prev) => {
+          if (prev === null) {
+            return prev;
+          }
+          const next: AppStateView = { ...prev, cuda: updated };
+          appStateRef.current = next;
+          return next;
+        });
       }
       return updated;
     },
-    [],
+    [cudaConsentRequest],
   );
 
   const completeSetupStep = useCallback(
     async (step: SetupStep): Promise<SetupView> => {
+      const request = setupStepRequest.begin();
       const updated = await getSetupClient().completeSetupStep(step);
-      if (aliveRef.current) {
+      if (aliveRef.current && setupStepRequest.isCurrent(request)) {
+        setupWriteSeqRef.current += 1;
         setSetup(updated);
         setSetupLoaded(true);
       }
       return updated;
     },
-    [getSetupClient],
+    [getSetupClient, setupStepRequest],
   );
 
   const runBenchmark = useCallback(
@@ -1785,6 +2019,7 @@ export function AppStateProvider({
         if (aliveRef.current) {
           if ("outputFormat" in patch) {
             setRestoreStartError(null);
+            setFormatSaveError(null);
           }
           if (isFolderPatch) {
             outputFolderSeqRef.current += 1;
@@ -1801,25 +2036,65 @@ export function AppStateProvider({
                 : null,
             );
           }
+          const appliedFields = Object.keys(patch);
+          settingsWriteSeqRef.current += 1;
           setAppState((prev) => {
-            const next =
-              prev === null
-                ? prev
-                : {
-                    ...prev,
-                    settings: updated,
-                    device: { ...prev.device, configured: updated.device },
-                  };
+            if (prev === null) {
+              return prev;
+            }
+            // Each answer carries a full snapshot. Apply only the fields this
+            // write changed, so a parallel write to another field keeps the
+            // newer value it already put on the screen.
+            const nextSettings: SettingsView = { ...prev.settings };
+            const appliedStoredKeys = new Set<string>();
+            for (const field of appliedFields) {
+              const storedKey = SETTINGS_STORED_KEY_BY_FIELD[field];
+              if (storedKey !== undefined) {
+                appliedStoredKeys.add(storedKey);
+              }
+              if (field === "outputFolder") {
+                nextSettings.outputFolder = updated.outputFolder;
+              } else if (field === "outputFormat") {
+                nextSettings.outputFormat = updated.outputFormat;
+              } else if (field === "restoreDefault") {
+                nextSettings.restoreDefault = updated.restoreDefault;
+              } else if (field === "device") {
+                nextSettings.device = updated.device;
+              } else if (field === "volumeMatching") {
+                nextSettings.volumeMatching = updated.volumeMatching;
+              }
+            }
+            const nextInvalidKeys = prev.settings.invalidKeys.filter(
+              (key) => !appliedStoredKeys.has(key),
+            );
+            for (const key of updated.invalidKeys) {
+              if (appliedStoredKeys.has(key) && !nextInvalidKeys.includes(key)) {
+                nextInvalidKeys.push(key);
+              }
+            }
+            nextSettings.invalidKeys = nextInvalidKeys;
+            const next: AppStateView = {
+              ...prev,
+              settings: nextSettings,
+              device:
+                "device" in patch
+                  ? { ...prev.device, configured: nextSettings.device }
+                  : prev.device,
+            };
             appStateRef.current = next;
             return next;
           });
         }
         return updated;
       };
-      const result = saveSettingsChainRef.current
-        .catch(() => undefined)
-        .then(run);
-      saveSettingsChainRef.current = result.catch(() => undefined);
+      const patchFields = Object.keys(patch);
+      const chains = saveSettingsChainsRef.current;
+      const previous = patchFields.map((field) => chains.get(field));
+      const result = Promise.all(previous).then(run);
+      const settled = result.catch(() => undefined);
+      for (const field of patchFields) {
+        chains.set(field, settled);
+      }
       return result;
     },
     [clearOutputFolderTimer],
@@ -1893,7 +2168,9 @@ export function AppStateProvider({
       formatSaveError,
       saveOutputFormat,
       restoreStartPending,
+      pendingStartItems,
       startBatchAfterSave,
+      queueTracking,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,
@@ -1965,7 +2242,9 @@ export function AppStateProvider({
       formatSaveError,
       saveOutputFormat,
       restoreStartPending,
+      pendingStartItems,
       startBatchAfterSave,
+      queueTracking,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,

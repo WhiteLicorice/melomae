@@ -22,7 +22,7 @@ Put the installer on GitHub Releases, and make each document true from that minu
 
 1. Build the packages from the tagged commit. Run `tools/check_installer.py` and `tools/check_no_nvidia.py` on each one.
 2. Upload each package with its SHA-256 file to a draft release. Download both again and compare the checksum.
-3. Remove the line "The first release isn't out yet. When it is:" from `README.md`. Remove the line "No release is published yet." from `INSTALLING.md`.
+3. Remove the line "No release is published yet." from `INSTALLING.md`. The owner already changed the opening line of the README steps.
 4. Search `README.md`, `INSTALLING.md`, `FEATURES.md`, and `web/` for other text that says the same. Name only the systems that have a package in this release.
 5. Check that each file name in the steps matches the file on the release page.
 6. Publish the release after the owner approves it. Push the document change directly after that.

@@ -56,6 +56,7 @@ function AppContent() {
     setupLoaded,
     setupError,
     retrySetup,
+    openLink,
     saveSettings,
     completeSetupStep,
     runBenchmark,
@@ -109,7 +110,7 @@ function AppContent() {
 
   if (appState !== null && !setupLoaded && setupError !== null) {
     return (
-      <AppShell route={route} onNavigate={navigate}>
+      <AppShell route={route} onNavigate={navigate} onOpenLink={openLink}>
         <ErrorAlert
           title="Could not load setup"
           titleId="heading-setup-error"
@@ -134,7 +135,7 @@ function AppContent() {
         }}
         runBenchmark={runBenchmark}
         cancelBenchmark={cancelBenchmark}
-        refreshError={refreshError}
+        refreshError={refreshError ?? setupError}
         onRetryRefresh={() => void refresh()}
         onFinished={() => navigate("restore")}
       />
@@ -142,7 +143,12 @@ function AppContent() {
   }
 
   return (
-    <AppShell route={route} activeOrigin={compare.origin} onNavigate={navigate}>
+    <AppShell
+      route={route}
+      activeOrigin={compare.origin}
+      onNavigate={navigate}
+      onOpenLink={openLink}
+    >
       {error !== null && appState === null ? (
         <ErrorAlert
           title="Could not load"
@@ -154,6 +160,9 @@ function AppContent() {
         <>
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
+          ) : null}
+          {setupError !== null ? (
+            <ErrorAlert error={setupError} onRetry={() => void retrySetup()} />
           ) : null}
           {route !== "queue" ? (
             <ListErrorAlert

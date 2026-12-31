@@ -295,6 +295,12 @@
   border-color: var(--color-danger);
 }
 
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
 .field-label {
   font-size: var(--text-body-size);
   font-weight: 600;

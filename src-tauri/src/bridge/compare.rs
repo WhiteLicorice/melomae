@@ -3276,6 +3276,17 @@ mod tests {
         assert!(!emitted.playing, "no sound stands behind the result panel");
         let current = service.get_compare_state().expect("state after the end");
         assert!(!current.playing);
+        let again = service
+            .compare_play()
+            .expect("play after the blind end starts the sound again");
+        assert!(again.playing, "Back to compare plays again on a press");
+        assert!(
+            service
+                .get_compare_state()
+                .expect("state after the new play")
+                .playing,
+            "the new play stands in the compare state"
+        );
         service.close_compare().expect("close");
     }
 
