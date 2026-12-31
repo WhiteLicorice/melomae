@@ -8,9 +8,10 @@
 //! The writer streams (fix round 5, point 16). It writes the STREAMINFO block first with the
 //! total sample count, encodes one block at a time through the public
 //! `flacenc::encode_fixed_size_frame`, writes each frame at once, and patches the frame sizes
-//! and the MD5 by seek at the end. A small window of frames encodes in parallel with scoped
-//! threads and writes in order. Nothing of the encoded stream is retained: peak memory is the
-//! audio buffer plus a small window. The bytes equal the former whole-stream writer.
+//! and the MD5 by seek at the end. Frames encode in runs of consecutive frames, one run per
+//! thread, because `flacenc` keeps its working buffers in thread locals that a fresh thread
+//! rebuilds for every frame. Nothing of the encoded stream is retained: peak memory is the
+//! audio buffer plus one batch. The bytes equal the former whole-stream writer.
 
 use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
@@ -40,9 +41,25 @@ const MIN_SAMPLE: i32 = -8_388_608;
 /// How much encoded audio the streaming sink holds before it writes through.
 const FLUSH_BYTES: usize = 64 * 1024;
 
-/// Frames per parallel encode window. A window holds its frame buffers and frames (a few MB
-/// at most), so the bound stays far below 64 MB over the audio buffer.
-const WINDOW_FRAMES: usize = 16;
+/// Consecutive frames one encoder thread encodes before it ends. The encoder keeps its
+/// window table and buffers in thread locals, so a thread that stops after one frame pays
+/// that setup for every frame. A run amortizes it over the run.
+const RUN_FRAMES: usize = 32;
+
+/// The most encoder threads in flight, whatever the machine offers.
+const MAX_THREADS: usize = 16;
+
+/// The batch memory budget in bytes. A batch holds its frame buffers and its encoded
+/// frames. The budget keeps the batch plus the encoder thread locals inside the 64 MB the
+/// brief allows over the audio buffer.
+const BATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// How an encoder thread stopped. It crosses the thread join as data because the encoder
+/// error type is not Send.
+enum EncodeThreadFailure {
+    Cancelled,
+    Message(String),
+}
 
 /// File offsets inside the STREAMINFO block the final patch writes. The block starts after the
 /// 4 byte magic and its own 4 byte header: minimum frame size (3 bytes) at 12, maximum frame
@@ -207,6 +224,18 @@ pub(super) fn write<W: Write + Seek>(
     let mut min_frame_size = u32::MAX;
     let mut max_frame_size = 0u32;
 
+    // One thread per available core, at most MAX_THREADS. Each thread encodes a run of
+    // RUN_FRAMES consecutive frames per batch. The batch frame count also fits the memory
+    // budget at about 7 bytes per sample (4 for the frame buffer, about 3 for the encoded
+    // frame of noise).
+    let threads = std::thread::available_parallelism()
+        .map(|parallel| parallel.get())
+        .unwrap_or(1)
+        .min(MAX_THREADS);
+    let per_frame_bytes = (block_size * channels * 7).max(1);
+    let by_memory = (BATCH_BUDGET_BYTES / per_frame_bytes).max(threads);
+    let batch_frames = (threads * RUN_FRAMES).min(by_memory).max(1);
+
     {
         let mut sink = StreamingSink {
             writer,
@@ -227,10 +256,10 @@ pub(super) fn write<W: Write + Seek>(
 
         let mut block_start = 0usize;
         while block_start < frames {
-            // Fill one window of frame buffers in order. The context fill updates the MD5 and the
-            // frame number in the same order the former reader did.
+            // Fill one batch of frame buffers in order. The context fill updates the MD5 and
+            // the frame number in the same order the former reader did.
             let mut window: Vec<(FrameBuf, usize)> = Vec::new();
-            while window.len() < WINDOW_FRAMES && block_start + window.len() * block_size < frames {
+            while window.len() < batch_frames && block_start + window.len() * block_size < frames {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(EncodeFailure::Cancelled);
                 }
@@ -257,23 +286,38 @@ pub(super) fn write<W: Write + Seek>(
                 window.push((framebuf, frame_number));
             }
 
-            // Encode the window in parallel. Each frame encodes from its own buffer, so the
-            // results are the same frames the sequential loop produced.
-            let encoded: Vec<Result<flacenc::component::Frame, String>> =
+            // Encode the batch in runs. Each thread takes RUN_FRAMES consecutive frame
+            // buffers and checks the flag between its frames, so its encoder thread locals
+            // build once per run. The runs join in batch order and write in that order.
+            let encoded: Vec<Result<Vec<flacenc::component::Frame>, EncodeThreadFailure>> =
                 std::thread::scope(|scope| {
                     let config = &config;
                     let info = &info;
+                    let cancel = &cancel;
                     let handles: Vec<_> = window
-                        .iter()
-                        .map(|(framebuf, frame_number)| {
+                        .chunks(RUN_FRAMES)
+                        .map(|run| {
                             scope.spawn(move || {
-                                flacenc::encode_fixed_size_frame(
-                                    config,
-                                    framebuf,
-                                    *frame_number,
-                                    info,
-                                )
-                                .map_err(|error| error.to_string())
+                                let mut frames = Vec::with_capacity(run.len());
+                                for (framebuf, frame_number) in run {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return Err(EncodeThreadFailure::Cancelled);
+                                    }
+                                    match flacenc::encode_fixed_size_frame(
+                                        config,
+                                        framebuf,
+                                        *frame_number,
+                                        info,
+                                    ) {
+                                        Ok(frame) => frames.push(frame),
+                                        Err(error) => {
+                                            return Err(EncodeThreadFailure::Message(
+                                                error.to_string(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(frames)
                             })
                         })
                         .collect();
@@ -283,17 +327,22 @@ pub(super) fn write<W: Write + Seek>(
                         .collect()
                 });
 
-            for frame in encoded {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(EncodeFailure::Cancelled);
-                }
-                let frame = frame.map_err(|error| {
-                    EncodeFailure::Message(format!("the FLAC encoder failed: {error}"))
+            for run in encoded {
+                let run = run.map_err(|failure| match failure {
+                    EncodeThreadFailure::Cancelled => EncodeFailure::Cancelled,
+                    EncodeThreadFailure::Message(message) => {
+                        EncodeFailure::Message(format!("the FLAC encoder failed: {message}"))
+                    }
                 })?;
-                let frame_bytes = (frame.count_bits() / 8) as u32;
-                min_frame_size = min_frame_size.min(frame_bytes);
-                max_frame_size = max_frame_size.max(frame_bytes);
-                frame.write(&mut sink).map_err(map_sink_error)?;
+                for frame in run {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EncodeFailure::Cancelled);
+                    }
+                    let frame_bytes = (frame.count_bits() / 8) as u32;
+                    min_frame_size = min_frame_size.min(frame_bytes);
+                    max_frame_size = max_frame_size.max(frame_bytes);
+                    frame.write(&mut sink).map_err(map_sink_error)?;
+                }
             }
             block_start += window.len() * block_size;
         }
