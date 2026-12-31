@@ -439,6 +439,51 @@ describe("SettingsForm", () => {
     expect(input).toHaveValue("D:\\Music\\Second");
   });
 
+  it("does not mark the field invalid or steal focus when an earlier failed folder save resolves after newer typing (R36 F6)", async () => {
+    let rejectFirst!: (err: unknown) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<SettingsView>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    fireEvent.change(input, { target: { value: "D:\\Music\\First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(onSave).toHaveBeenCalledWith({ outputFolder: "D:\\Music\\First" });
+
+    // User types newer text and moves focus away before the first save fails.
+    fireEvent.change(input, { target: { value: "D:\\Music\\Second" } });
+    const volumeSwitch = screen.getByRole("switch", {
+      name: "Equal loudness when comparing",
+    });
+    volumeSwitch.focus();
+
+    rejectFirst({
+      code: "output_folder_unusable",
+      message: "Melomae cannot write to this folder. Choose another folder.",
+      detail: "Permission denied (os error 5)",
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+    });
+    expect(input).toHaveValue("D:\\Music\\Second");
+    expect(input).not.toHaveAttribute("aria-invalid");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(volumeSwitch).toHaveFocus();
+  });
+
   it("uses aria-disabled instead of disabled while saving so focused controls keep focus (F8)", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSave = vi.fn(

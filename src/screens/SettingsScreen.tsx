@@ -122,6 +122,7 @@ export function SettingsForm({
   const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const folderEditRef = useRef<{ draft: string } | null>(null);
 
   const current =
     localOverride !== null && localOverride.base === settings
@@ -133,10 +134,19 @@ export function SettingsForm({
   const folderDirty = folderDraft.trim() !== savedFolder;
   const isSaving = saveStatus.kind === "saving";
 
+  const updateFolderEdit = (next: { draft: string } | null) => {
+    folderEditRef.current = next;
+    setFolderEdit(next);
+  };
+
+  const isSubmittedDraftUnchanged = (submitted: string) =>
+    folderEditRef.current !== null &&
+    folderEditRef.current.draft.trim() === submitted;
+
   const clearSubmittedDraftIfUnchanged = (submitted: string) => {
-    setFolderEdit((prev) =>
-      prev !== null && prev.draft.trim() === submitted ? null : prev,
-    );
+    if (isSubmittedDraftUnchanged(submitted)) {
+      updateFolderEdit(null);
+    }
   };
 
   const applyPatch = async (patch: SettingsPatch): Promise<void> => {
@@ -162,10 +172,12 @@ export function SettingsForm({
             detail: String(caught),
           };
       if (submittedFolder !== null) {
-        clearSubmittedDraftIfUnchanged(submittedFolder);
-        setFolderError(error);
+        if (isSubmittedDraftUnchanged(submittedFolder)) {
+          updateFolderEdit(null);
+          setFolderError(error);
+          folderInputRef.current?.focus();
+        }
         setSaveStatus({ kind: "idle" });
-        folderInputRef.current?.focus();
       } else {
         setSaveStatus({ kind: "failed", error });
       }
@@ -183,7 +195,7 @@ export function SettingsForm({
   const handleFolderKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
-      setFolderEdit(null);
+      updateFolderEdit(null);
       setFolderError(null);
     }
   };
@@ -262,7 +274,7 @@ export function SettingsForm({
                     value={folderDraft}
                     placeholder="Not set"
                     onChange={(event) => {
-                      setFolderEdit({ draft: event.target.value });
+                      updateFolderEdit({ draft: event.target.value });
                       setFolderError(null);
                     }}
                     onKeyDown={handleFolderKeyDown}
