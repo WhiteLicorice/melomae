@@ -23,7 +23,7 @@ Do this before step 2 if you want proof that nobody changed the file.
 
 ## Linux
 
-Melomae needs a 64-bit Linux system with glibc 2.35 or newer. The Linux walks ran on Ubuntu 22.04 and on Ubuntu 24.04.
+Melomae needs a 64-bit Linux system with glibc 2.35 or newer. The Linux walks ran on Ubuntu 22.04 and on Ubuntu 24.04. The `.deb` file is for Ubuntu and Debian. The AppImage file is for other Linux distributions.
 
 Two files exist. Use the `.deb` file for a normal install. Use the AppImage file to run Melomae with no install.
 
