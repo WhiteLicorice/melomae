@@ -467,6 +467,31 @@
   color: var(--color-ink);
 }
 
+.restore-row-detail-popup-end {
+  left: auto;
+  right: 0;
+}
+
+.restore-cell-reason-span {
+  grid-column: 4 / 6;
+  position: relative;
+  min-width: 0;
+  align-items: center;
+}
+
+.restore-cell-reason-span .restore-row-reason-line {
+  width: 100%;
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+}
+
+.restore-cell-reason-span .restore-row-reason {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 14px;
+}
+
 .restore-row-detail-popup .detail-pre {
   margin: 0;
   white-space: pre-wrap;

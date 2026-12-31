@@ -1218,9 +1218,55 @@ export function RestoreScreenView({
                         const reasonInfo = rawReason
                           ? humanizeRowReason(rawReason)
                           : null;
+                        const isUnreadable = row.verdict === "unreadable";
                         const detailOpen =
                           reasonInfo?.detail != null &&
                           openDetailPath === row.path;
+                        const reasonNode = reasonInfo ? (
+                          <span className="restore-row-reason-line">
+                            <span
+                              className={
+                                isUnreadable || outcome?.result === "failed"
+                                  ? "restore-row-reason"
+                                  : "restore-row-reason restore-row-reason-warn"
+                              }
+                              title={reasonInfo.summary}
+                            >
+                              {reasonInfo.summary}
+                            </span>
+                            {reasonInfo.detail ? (
+                              <button
+                                type="button"
+                                className="restore-row-details-btn"
+                                aria-expanded={detailOpen}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setOpenDetailPath((prev) =>
+                                    prev === row.path ? null : row.path,
+                                  );
+                                }}
+                              >
+                                Details
+                              </button>
+                            ) : null}
+                            {detailOpen && reasonInfo.detail ? (
+                              <div
+                                className={
+                                  isUnreadable
+                                    ? "restore-row-detail-popup restore-row-detail-popup-end"
+                                    : "restore-row-detail-popup"
+                                }
+                                role="region"
+                                aria-label={`Details for ${name}`}
+                                onClick={(event) => event.stopPropagation()}
+                              >
+                                <pre className="detail-pre mono">
+                                  {reasonInfo.detail}
+                                </pre>
+                              </div>
+                            ) : null}
+                          </span>
+                        ) : null;
                         const durationLabel = formatDuration(row.durationSeconds);
                         const isTabTarget = index === safeFocusedIndex;
 
@@ -1296,48 +1342,7 @@ export function RestoreScreenView({
                                   {folderLabel}
                                 </span>
                               ) : null}
-                              {reasonInfo ? (
-                                <span className="restore-row-reason-line">
-                                  <span
-                                    className={
-                                      row.verdict === "unreadable" ||
-                                      outcome?.result === "failed"
-                                        ? "restore-row-reason"
-                                        : "restore-row-reason restore-row-reason-warn"
-                                    }
-                                    title={reasonInfo.summary}
-                                  >
-                                    {reasonInfo.summary}
-                                  </span>
-                                  {reasonInfo.detail ? (
-                                    <button
-                                      type="button"
-                                      className="restore-row-details-btn"
-                                      aria-expanded={detailOpen}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        setOpenDetailPath((prev) =>
-                                          prev === row.path ? null : row.path,
-                                        );
-                                      }}
-                                    >
-                                      Details
-                                    </button>
-                                  ) : null}
-                                  {detailOpen && reasonInfo.detail ? (
-                                    <div
-                                      className="restore-row-detail-popup"
-                                      role="region"
-                                      aria-label={`Details for ${name}`}
-                                      onClick={(event) => event.stopPropagation()}
-                                    >
-                                      <pre className="detail-pre mono">
-                                        {reasonInfo.detail}
-                                      </pre>
-                                    </div>
-                                  ) : null}
-                                </span>
-                              ) : null}
+                              {!isUnreadable ? reasonNode : null}
                             </div>
                             <div
                               role="gridcell"
@@ -1359,18 +1364,30 @@ export function RestoreScreenView({
                                 </span>
                               )}
                             </div>
-                            <div
-                              role="gridcell"
-                              className="restore-cell restore-cell-format"
-                            >
-                              {formatAudioFormat(row)}
-                            </div>
-                            <div
-                              role="gridcell"
-                              className="restore-cell restore-cell-cutoff"
-                            >
-                              <CutoffMeter cutoffHz={row.spectralCutoffHz} />
-                            </div>
+                            {isUnreadable ? (
+                              <div
+                                role="gridcell"
+                                aria-colspan={2}
+                                className="restore-cell restore-cell-reason-span"
+                              >
+                                {reasonNode}
+                              </div>
+                            ) : (
+                              <>
+                                <div
+                                  role="gridcell"
+                                  className="restore-cell restore-cell-format"
+                                >
+                                  {formatAudioFormat(row)}
+                                </div>
+                                <div
+                                  role="gridcell"
+                                  className="restore-cell restore-cell-cutoff"
+                                >
+                                  <CutoffMeter cutoffHz={row.spectralCutoffHz} />
+                                </div>
+                              </>
+                            )}
                             <div
                               role="gridcell"
                               className="restore-cell restore-cell-duration"

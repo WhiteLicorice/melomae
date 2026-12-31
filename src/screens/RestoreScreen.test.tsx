@@ -722,6 +722,18 @@ describe("RestoreScreen", () => {
       screen.queryByText(/unsupported feature: core \(probe\)/i),
     ).not.toBeInTheDocument();
 
+    // F7: unreadable reason spans Format and Cutoff columns instead of sitting under Name.
+    const row = screen.getByRole("checkbox", {
+      name: /Select broken\.mp3/,
+    }).closest("[role='row']") as HTMLElement;
+    expect(row.querySelector(".restore-cell-name .restore-row-reason-line")).toBeNull();
+    const spanCell = row.querySelector(".restore-cell-reason-span");
+    expect(spanCell).not.toBeNull();
+    expect(spanCell).toHaveTextContent("Unsupported or corrupt file");
+    expect(spanCell).toHaveTextContent("Details");
+    expect(row.querySelector(".restore-cell-format")).toBeNull();
+    expect(row.querySelector(".restore-cell-cutoff")).toBeNull();
+
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(
       screen.getByText("unsupported feature: core (probe): no suitable format reader found"),
