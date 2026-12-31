@@ -671,14 +671,27 @@ pub fn download_dir(cache_dir: &Path, tag: &str) -> PathBuf {
 
 /// The free bytes on the volume that holds `path`, when the volume list
 /// names it. The path need not exist. The nearest existing ancestor
-/// decides the volume.
+/// decides the volume. A relative path resolves against the process
+/// folder. A verbatim Windows path matches its plain mount.
 pub fn free_space(path: &Path) -> Option<u64> {
-    let mut probe = path.to_path_buf();
+    let mut probe = absolutize(path);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     while !probe.exists() {
+        match probe.file_name().map(|name| name.to_os_string()) {
+            Some(name) => suffix.push(name),
+            None => break,
+        }
         if !probe.pop() {
             break;
         }
     }
+    if let Ok(canonical) = probe.canonicalize() {
+        probe = canonical;
+    }
+    for part in suffix.iter().rev() {
+        probe.push(part);
+    }
+    let probe = mount_match_path(&probe);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best: Option<(usize, u64)> = None;
     for disk in disks.list() {
@@ -691,6 +704,48 @@ pub fn free_space(path: &Path) -> Option<u64> {
         }
     }
     best.map(|(_, free)| free)
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(dir) => dir.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The same path in the plain form the volume list uses. A verbatim
+/// Windows prefix (`\\?\C:\...` or `\\?\UNC\server\share\...`) becomes
+/// the plain drive or UNC form. Other paths pass through unchanged.
+#[cfg(windows)]
+fn mount_match_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                let text = prefix.as_os_str().to_string_lossy();
+                if let Some(rest) = text.strip_prefix(r"\\?\") {
+                    if let Some(unc) = rest.strip_prefix("UNC\\") {
+                        plain.push(format!(r"\\{}\", unc));
+                    } else {
+                        plain.push(format!(r"{}\", rest));
+                    }
+                } else {
+                    plain.push(prefix.as_os_str());
+                }
+            }
+            _ => plain.push(component.as_os_str()),
+        }
+    }
+    plain
+}
+
+#[cfg(not(windows))]
+fn mount_match_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 /// Fail with [`CudaDownloadError::OutOfDiskSpace`] when `free` bytes do
