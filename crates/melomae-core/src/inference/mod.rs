@@ -18,6 +18,7 @@ mod device;
 mod onnx;
 pub mod opener;
 pub mod resume;
+mod system_runtime;
 
 #[cfg(test)]
 mod chunk_tests;
@@ -38,6 +39,11 @@ pub use opener::{
     CHUNK_PAD_SECONDS, OVERLAP_SECONDS,
 };
 pub use resume::{ResumeContext, ResumeParts, ResumeRequest};
+pub use system_runtime::{
+    check_system_runtime, check_system_runtime_with, RuntimeFileState, RuntimeVersion,
+    SystemRuntimeCheck, SystemRuntimeState, VC_REDIST_URL, VC_RUNTIME_FILES,
+    VC_RUNTIME_MIN_VERSION,
+};
 
 /// The production restore backend: the chunked engine over the ONNX model.
 ///
@@ -161,6 +167,8 @@ pub enum InferenceError {
     Io(String),
     /// The ONNX Runtime shared library failed to load.
     Runtime(String),
+    /// The Microsoft Visual C++ runtime that ONNX Runtime needs is missing or too old.
+    SystemRuntimeMissing(String),
     /// The requested execution provider is not present or failed to start.
     ProviderStart(String),
     /// A run ran out of memory.
@@ -205,6 +213,12 @@ impl std::fmt::Display for InferenceError {
             Self::Runtime(reason) => {
                 write!(f, "the ONNX Runtime library failed to load: {reason}")
             }
+            Self::SystemRuntimeMissing(reason) => {
+                write!(
+                    f,
+                    "the Microsoft Visual C++ runtime is missing or too old: {reason}"
+                )
+            }
             Self::ProviderStart(reason) => {
                 write!(f, "the GPU execution provider failed to start: {reason}")
             }
@@ -246,6 +260,18 @@ impl InferenceError {
                 | Self::NonFinite { .. }
                 | Self::InsufficientMemory { .. }
         )
+    }
+
+    /// Whether this error, or either side of a both-failed error, means the
+    /// Microsoft Visual C++ runtime is missing or too old.
+    pub fn is_system_runtime_missing(&self) -> bool {
+        match self {
+            Self::SystemRuntimeMissing(_) => true,
+            Self::BothFailed { gpu, cpu } => {
+                gpu.is_system_runtime_missing() || cpu.is_system_runtime_missing()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -831,11 +857,15 @@ enum RuntimeState {
 /// [`InferenceError::Runtime`] and names the loaded path and the requested path.
 ///
 /// A path that is not a file returns [`InferenceError::Runtime`] before ONNX
-/// Runtime is touched, so the caller can correct it. After ONNX Runtime itself
-/// fails, the failure is remembered for the rest of the process so later calls
-/// return the same [`InferenceError::Runtime`] deterministically without
-/// re-entering dynamic library or environment initialization. Restart the
-/// process to retry the load after a failure.
+/// Runtime is touched, so the caller can correct it. When the Microsoft Visual
+/// C++ runtime check fails, the call returns
+/// [`InferenceError::SystemRuntimeMissing`] before ONNX Runtime is touched and
+/// keeps the process state untouched, so a later call in the same process can
+/// load after the runtime is installed. After ONNX Runtime itself fails, the
+/// failure is remembered for the rest of the process so later calls return the
+/// same [`InferenceError::Runtime`] deterministically without re-entering
+/// dynamic library or environment initialization. Restart the process to retry
+/// the load after a load failure.
 pub fn init_runtime(library: &Path) -> Result<(), InferenceError> {
     runtime_environment(library).map(|_| ())
 }
@@ -880,6 +910,13 @@ fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, 
             library.display()
         ))
     })?;
+    // Check the Microsoft Visual C++ runtime before ONNX Runtime is touched.
+    // The process state stays NotTried on this failure, so a later Try again
+    // after the runtime install runs the check again and can load for real.
+    let system_runtime = check_system_runtime();
+    if !system_runtime.is_present() {
+        return Err(InferenceError::SystemRuntimeMissing(system_runtime.detail));
+    }
     match ort::init_from(&resolved)
         .map_err(|error| error.to_string())
         .and_then(|builder| builder.build().map_err(|error| error.to_string()))
