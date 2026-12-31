@@ -654,6 +654,10 @@ pub struct CudaView {
     pub installed: bool,
     /// The library folder text, when a finished set is installed.
     pub lib_dir: Option<String>,
+    /// Sum of the pinned archive sizes not installed yet, in bytes.
+    pub download_bytes: Option<u64>,
+    /// Free bytes on the drive that holds the CUDA cache folder.
+    pub free_disk_bytes: Option<u64>,
 }
 
 /// What startup recovery did. The page shows counts, never temp paths as actions.
