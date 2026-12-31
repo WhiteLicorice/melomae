@@ -107,7 +107,12 @@ function microsoftSignerAccepted(status, subject) {
 }
 
 function verifyRedistSignature() {
-  const ps = join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe");
+  // PowerShell 7 reads the signature. Windows PowerShell 5.1
+  // can fail to load its security module in this spawn context.
+  const pwsh7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+  const ps = existsSync(pwsh7)
+    ? pwsh7
+    : join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe");
   const run = spawnSync(
     ps,
     [
