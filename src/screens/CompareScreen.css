@@ -389,6 +389,12 @@
   gap: var(--space-sm);
 }
 
+.compare-blind-header .btn[aria-disabled="true"],
+.compare-blind-answer-buttons .btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .compare-blind-result {
   display: flex;
   flex-direction: column;

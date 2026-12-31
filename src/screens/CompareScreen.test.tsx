@@ -1407,7 +1407,55 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
 });
 
 describe("Blind listening test (ticket 32, lane BP)", () => {
+  const originalClientHeight = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientHeight",
+  );
+  const originalClientWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientWidth",
+  );
+  const originalOffsetHeight = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "offsetHeight",
+  );
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+    window.sessionStorage.clear();
+
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("queue-list-viewport") ? 480 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("queue-list-viewport") ? 800 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("queue-list-slot") ? 52 : 0;
+      },
+    });
+  });
+
   afterEach(() => {
+    if (originalOffsetHeight) {
+      Object.defineProperty(HTMLElement.prototype, "offsetHeight", originalOffsetHeight);
+    }
+    if (originalClientHeight) {
+      Object.defineProperty(HTMLElement.prototype, "clientHeight", originalClientHeight);
+    }
+    if (originalClientWidth) {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+    }
     cleanup();
     invokeMock.mockReset();
     createdChannels.length = 0;
@@ -1526,8 +1574,19 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     expect(onSelectVersion).not.toHaveBeenCalled();
 
     fireEvent.keyDown(window, { key: "1" });
-    fireEvent.keyDown(window, { key: "2" });
     expect(onBlindAnswer).toHaveBeenNthCalledWith(1, "a");
+    rerender(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(2, "x")}
+        onSelectVersion={onSelectVersion}
+        onBlindStart={onBlindStart}
+        onBlindSelect={onBlindSelect}
+        onBlindAnswer={onBlindAnswer}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "2" });
     expect(onBlindAnswer).toHaveBeenNthCalledWith(2, "b");
 
     // Pressing M inside an active session does not restart it.
@@ -1717,7 +1776,7 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
     );
 
     expect(screen.getByText("9 of 10 correct")).toBeInTheDocument();
-    expect(screen.getByText("p = 0.0107")).toBeInTheDocument();
+    expect(screen.getByText("p = 0.01074")).toBeInTheDocument();
     expect(screen.getByText(/by guessing alone is unlikely/i)).toBeInTheDocument();
     expect(screen.getByText("A was Source")).toBeInTheDocument();
   });
@@ -1758,9 +1817,322 @@ describe("Blind listening test (ticket 32, lane BP)", () => {
   });
 
   it("formats blind p-values matching BL contract examples", () => {
-    expect(formatBlindPValue(0.0107421875)).toBe("0.0107");
+    expect(formatBlindPValue(0.0107421875)).toBe("0.01074");
     expect(formatBlindPValue(0.623046875)).toBe("0.623");
     expect(formatBlindPValue(1)).toBe("1");
     expect(formatBlindPValue(0.00001)).toBe("< 0.0001");
+  });
+
+  it("R76 F3: never contradicts the displayed p-value and the sentence near 0.05", async () => {
+    const { formatBlindResultSummary } = await import("./compare/compareModel");
+    // 272 of 506 gives p around 0.04995: must display 0.04995 and unlikely.
+    const under = formatBlindResultSummary(0.04995);
+    expect(under.pText).toBe("0.04995");
+    expect(under.unlikely).toBe(true);
+    expect(under.sentence).toMatch(/unlikely/i);
+
+    // A raw value that rounds to 0.05 at 4 significant figures must say consistent with guessing.
+    const roundsToThreshold = formatBlindResultSummary(0.049999);
+    expect(roundsToThreshold.pText).toBe("0.05");
+    expect(roundsToThreshold.unlikely).toBe(false);
+    expect(roundsToThreshold.sentence).toMatch(/consistent with guessing/i);
+  });
+
+  it("R76 F4: guards double clicks and double keys for answers and End test using aria-disabled", async () => {
+    let answerCalls = 0;
+    let endCalls = 0;
+    let resolveAnswer!: (s: CompareStateView) => void;
+    let rejectAnswer!: (err: unknown) => void;
+    let resolveEnd!: (r: unknown) => void;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 80 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "compare_pause") {
+        return Promise.resolve(makeBlindState(1, "x", { sessionId: 80, revision: 90, playing: false }));
+      }
+      if (command === "compare_blind_start") {
+        return Promise.resolve(makeBlindState(1, "x", { sessionId: 80, revision: 2 }));
+      }
+      if (command === "compare_blind_answer") {
+        answerCalls += 1;
+        return new Promise<CompareStateView>((resolve, reject) => {
+          resolveAnswer = resolve;
+          rejectAnswer = reject;
+        });
+      }
+      if (command === "compare_blind_end") {
+        endCalls += 1;
+        return new Promise((resolve) => {
+          resolveEnd = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/queue";
+    render(<App setupClient={completedSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 80, revision: 1 }),
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Blind test" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+
+    const answerABtn = screen.getByRole("button", { name: "Answer A" });
+    const answerBBtn = screen.getByRole("button", { name: "Answer B" });
+    const endBtn = screen.getByRole("button", { name: "End test" });
+
+    answerABtn.focus();
+    fireEvent.click(answerABtn);
+    fireEvent.click(answerABtn);
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "2" });
+    fireEvent.click(endBtn);
+
+    expect(answerCalls).toBe(1);
+    expect(endCalls).toBe(0);
+    // Focus stays on Answer A (aria-disabled, not native disabled).
+    expect(answerABtn).toHaveAttribute("aria-disabled", "true");
+    expect(answerBBtn).toHaveAttribute("aria-disabled", "true");
+    expect(endBtn).toHaveAttribute("aria-disabled", "true");
+    expect(answerABtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(answerABtn);
+
+    // Reject first answer: guard clears and user can retry.
+    await act(async () => {
+      rejectAnswer({ code: "compare_no_session", message: "No session", detail: "d" });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(answerABtn).not.toHaveAttribute("aria-disabled");
+    });
+
+    // Retry succeeds and advances to Trial 2.
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "1" });
+    expect(answerCalls).toBe(2);
+    await act(async () => {
+      resolveAnswer(makeBlindState(2, "x", { sessionId: 80, revision: 3 }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Trial 2")).toBeInTheDocument();
+
+    // Double click End test sends only one command.
+    fireEvent.click(endBtn);
+    fireEvent.click(endBtn);
+    await waitFor(() => expect(endCalls).toBe(1));
+    await act(async () => {
+      resolveEnd({
+        correct: 1,
+        trials: 1,
+        pValue: 0.5,
+        outcomes: [true],
+        a: "a",
+      });
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("1 of 1 correct")).toBeInTheDocument();
+  });
+
+  it("R76 F5: shows recorded chip and announces only after the bridge confirms the next trial", async () => {
+    let rejectAnswer!: (err: unknown) => void;
+    let resolveAnswer!: (s: CompareStateView) => void;
+    let callCount = 0;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 81 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "compare_blind_start") {
+        return Promise.resolve(makeBlindState(1, "x", { sessionId: 81, revision: 2 }));
+      }
+      if (command === "compare_blind_answer") {
+        callCount += 1;
+        return new Promise<CompareStateView>((resolve, reject) => {
+          resolveAnswer = resolve;
+          rejectAnswer = reject;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/queue";
+    render(<App setupClient={completedSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 81, revision: 1 }),
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Blind test" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Answer A" }));
+    // Before bridge responds, no recorded chip or announcement exists.
+    expect(screen.queryByText(/Trial 1 recorded/)).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectAnswer({ code: "compare_not_blind", message: "No blind test is running.", detail: "d" });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Trial 1 recorded/)).not.toBeInTheDocument();
+    expect(await screen.findByText(/No blind test is running/)).toBeInTheDocument();
+
+    // Retry succeeds -> now chip and live announcement appear.
+    fireEvent.click(screen.getByRole("button", { name: "Answer B" }));
+    expect(callCount).toBe(2);
+    expect(screen.queryByText(/Trial 1 recorded/)).not.toBeInTheDocument();
+    await act(async () => {
+      resolveAnswer(makeBlindState(2, "x", { sessionId: 81, revision: 3 }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Trial 1 recorded")).toBeInTheDocument();
+    const statusRegion = screen.getByRole("status");
+    expect(statusRegion.textContent).toContain("Trial 1 recorded.");
+  });
+
+  it("R76 F6: blocks Space and arrows from driving the hidden player on the result screen and pauses at End test", async () => {
+    const onPlay = vi.fn();
+    const onPause = vi.fn();
+    const onSeekBy = vi.fn();
+    const onSelectVersion = vi.fn();
+    const onBlindSelect = vi.fn();
+    const onBlindAnswer = vi.fn();
+    const onBlindStart = vi.fn();
+
+    render(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeCompareState({ playing: false, version: "a" })}
+        blindResult={{
+          correct: 2,
+          trials: 3,
+          pValue: 0.5,
+          outcomes: [true, false, true],
+          a: "a",
+        }}
+        onPlay={onPlay}
+        onPause={onPause}
+        onSeekBy={onSeekBy}
+        onSelectVersion={onSelectVersion}
+        onBlindSelect={onBlindSelect}
+        onBlindAnswer={onBlindAnswer}
+        onBlindStart={onBlindStart}
+        onBlindCloseResult={vi.fn()}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    fireEvent.keyDown(window, { key: "ArrowLeft" });
+    fireEvent.keyDown(window, { key: "a" });
+    fireEvent.keyDown(window, { key: "b" });
+    fireEvent.keyDown(window, { key: "x" });
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "2" });
+    fireEvent.keyDown(window, { key: "m" });
+
+    expect(onPlay).not.toHaveBeenCalled();
+    expect(onPause).not.toHaveBeenCalled();
+    expect(onSeekBy).not.toHaveBeenCalled();
+    expect(onSelectVersion).not.toHaveBeenCalled();
+    expect(onBlindSelect).not.toHaveBeenCalled();
+    expect(onBlindAnswer).not.toHaveBeenCalled();
+    expect(onBlindStart).not.toHaveBeenCalled();
+
+    // Space on a focused button is NOT prevented so the button activates natively.
+    const testAgainBtn = screen.getByRole("button", { name: "Test again" });
+    testAgainBtn.focus();
+    const spaceEvt = new KeyboardEvent("keydown", {
+      key: " ",
+      code: "Space",
+      bubbles: true,
+      cancelable: true,
+    });
+    testAgainBtn.dispatchEvent(spaceEvt);
+    expect(spaceEvt.defaultPrevented).toBe(false);
+  });
+
+  it("R76 F6/F7: pauses playback on End test, defers blind:null event until result arrives, and focuses the result heading", async () => {
+    const calls: string[] = [];
+    let resolveEnd!: (r: unknown) => void;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 82 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "compare_pause") {
+        calls.push("pause");
+        return Promise.resolve(makeBlindState(1, "x", { sessionId: 82, revision: 3, playing: false }));
+      }
+      if (command === "compare_blind_start") {
+        return Promise.resolve(makeBlindState(1, "x", { sessionId: 82, revision: 2, playing: true }));
+      }
+      if (command === "compare_blind_end") {
+        calls.push("end");
+        return new Promise((resolve) => {
+          resolveEnd = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/queue";
+    render(<App setupClient={completedSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const ch = createdChannels[createdChannels.length - 1];
+    act(() => {
+      ch.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 82, revision: 1, playing: true }),
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Blind test" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+
+    const endBtn = screen.getByRole("button", { name: "End test" });
+    endBtn.focus();
+    fireEvent.click(endBtn);
+    await waitFor(() => expect(calls).toEqual(["pause", "end"]));
+
+    // Bridge emits blind: null state event BEFORE compare_blind_end resolves.
+    act(() => {
+      ch.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 82, revision: 4, playing: false, version: "a" }),
+      });
+    });
+    // Must NOT flash normal player heading focus before result arrives.
+    expect(document.activeElement?.id).not.toBe("heading-compare");
+
+    await act(async () => {
+      resolveEnd({
+        correct: 0,
+        trials: 0,
+        pValue: null,
+        outcomes: [],
+        a: "a",
+      });
+      await Promise.resolve();
+    });
+
+    const resultHeading = await screen.findByRole("heading", { name: "Blind test result" });
+    expect(resultHeading.id).toBe("compare-blind-result-heading");
+    expect(document.activeElement).toBe(resultHeading);
   });
 });

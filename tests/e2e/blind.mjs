@@ -465,15 +465,34 @@ async function run() {
     // Leak scan during trial 1.
     await scanBlindLeaks(browser, "trial-1");
 
-    // Answer five trials mixing keyboard (1, 2) and buttons (Answer A, Answer B).
-    await browser.keys("1");
+    // Trial 1: synchronous double click on Answer A must advance exactly one trial (R76 F4).
+    await browser.execute(() => {
+      const btn = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === "Answer A",
+      );
+      if (!btn) throw new Error("Answer A button missing");
+      btn.focus();
+      btn.click();
+      btn.click();
+    });
     await browser.waitUntil(
       async () => {
         const text = await browser.execute(() => document.body.textContent ?? "");
         return text.includes("Trial 2") && text.includes("Trial 1 recorded");
       },
-      { timeout: 5000, timeoutMsg: "Trial 1 answer (key 1) did not advance to Trial 2" },
+      { timeout: 5000, timeoutMsg: "Double click on Answer A did not advance to Trial 2" },
     );
+    await sleep(300);
+    const afterDoubleClick = await browser.execute(() => ({
+      text: document.body.textContent ?? "",
+      activeText: document.activeElement?.textContent?.trim() ?? null,
+    }));
+    if (!afterDoubleClick.text.includes("Trial 2") || afterDoubleClick.text.includes("Trial 3")) {
+      throw new Error(`R76 F4 failed: double click on Answer A did not stay at Trial 2`);
+    }
+    if (afterDoubleClick.activeText !== "Answer A") {
+      throw new Error(`R76 F4 focus failed: expected Answer A, got '${afterDoubleClick.activeText}'`);
+    }
     await waitForSlotChecked(browser, "X");
 
     // Capture real-app active blind screenshots (light & dark).
@@ -491,11 +510,20 @@ async function run() {
 
     await scanBlindLeaks(browser, "trial-2-after-first-answer");
 
-    await browser.keys("2");
+    // Trial 2: synchronous double key '1' must advance exactly one trial (R76 F4).
+    await browser.execute(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", bubbles: true, cancelable: true }));
+    });
     await browser.waitUntil(
       async () => (await browser.execute(() => document.body.textContent ?? "")).includes("Trial 3"),
-      { timeout: 5000, timeoutMsg: "Trial 2 answer (key 2) did not advance" },
+      { timeout: 5000, timeoutMsg: "Double key 1 did not advance to Trial 3" },
     );
+    await sleep(300);
+    const afterDoubleKey = await browser.execute(() => document.body.textContent ?? "");
+    if (!afterDoubleKey.includes("Trial 3") || afterDoubleKey.includes("Trial 4")) {
+      throw new Error("R76 F4 failed: double key 1 did not stay at Trial 3");
+    }
     await waitForSlotChecked(browser, "X");
 
     await (await browser.$("//button[normalize-space(.)='Answer A']")).click();
@@ -529,12 +557,31 @@ async function run() {
     await waitForSlotChecked(browser, "X");
     await scanBlindLeaks(browser, "trial-6-after-reload");
 
-    // End test and verify 5-trial result.
+    // Start playback so End test proves it stops playback (R76 F6).
+    await browser.execute(() => {
+      const btn = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === "Play",
+      );
+      if (btn) btn.click();
+    });
+    await browser.waitUntil(
+      async () =>
+        browser.execute(() =>
+          [...document.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Pause"),
+        ),
+      { timeout: 5000, timeoutMsg: "Playback did not start before End test" },
+    );
+
+    // End test and verify focus lands on result heading (R76 F7).
     await (await browser.$("//button[normalize-space(.)='End test']")).click();
     await browser.waitUntil(
       async () => (await browser.execute(() => document.body.textContent ?? "")).includes("Blind test result"),
       { timeout: 5000, timeoutMsg: "End test did not show Blind test result" },
     );
+    const activeAfterEnd = await browser.execute(() => document.activeElement?.id ?? null);
+    if (activeAfterEnd !== "compare-blind-result-heading") {
+      throw new Error(`R76 F7 failed: expected focus on compare-blind-result-heading, got '${activeAfterEnd}'`);
+    }
 
     const resultCheck = await browser.execute(() => {
       const text = document.body.textContent ?? "";
@@ -563,17 +610,50 @@ async function run() {
 
     await setColorScheme(browser, DRIVER_PORT, "light");
 
-    // Zero-trial session via Test again -> End test.
-    await (await browser.$("//button[normalize-space(.)='Test again']")).click();
+    // Keys on result screen must NOT drive the hidden player (R76 F6).
+    await browser.execute(() => {
+      document.getElementById("compare-blind-result-heading")?.focus();
+    });
+    await browser.keys([" ", "ArrowRight", "a", "b", "x", "1", "2", "m"]);
+    await sleep(250);
+    await (await browser.$("//button[normalize-space(.)='Back to compare']")).click();
+    await browser.waitUntil(
+      async () =>
+        (await browser.$("[role='radiogroup'][aria-label='Version']")).isDisplayed(),
+      { timeout: 5000, timeoutMsg: "Back to compare did not restore normal player" },
+    );
+    const afterResultKeys = await browser.execute(() => {
+      const slider = document.querySelector("#compare-position-slider");
+      const hasPause = [...document.querySelectorAll("button")].some(
+        (b) => b.textContent?.trim() === "Pause",
+      );
+      return {
+        hasPause,
+        posMs: Number(slider?.getAttribute("aria-valuenow") ?? "-1"),
+      };
+    });
+    if (afterResultKeys.hasPause) {
+      throw new Error("R76 F6 failed: playback was running behind or after the result screen");
+    }
+    if (afterResultKeys.posMs >= 5000) {
+      throw new Error(`R76 F6 failed: ArrowRight seeked hidden player to ${afterResultKeys.posMs} ms`);
+    }
+
+    // Zero-trial session via Blind test -> End test, then Space on focused Test again.
+    await (await browser.$("//button[normalize-space(.)='Blind test']")).click();
     await browser.waitUntil(
       async () => (await browser.execute(() => document.body.textContent ?? "")).includes("Trial 1"),
-      { timeout: 5000, timeoutMsg: "Test again did not start Trial 1" },
+      { timeout: 5000, timeoutMsg: "Blind test did not start Trial 1" },
     );
     await (await browser.$("//button[normalize-space(.)='End test']")).click();
     await browser.waitUntil(
       async () => (await browser.execute(() => document.body.textContent ?? "")).includes("No trials completed"),
       { timeout: 5000, timeoutMsg: "Zero-trial end did not show No trials completed" },
     );
+    const zeroFocus = await browser.execute(() => document.activeElement?.id ?? null);
+    if (zeroFocus !== "compare-blind-result-heading") {
+      throw new Error(`R76 F7 failed on zero-trial result: focus was '${zeroFocus}'`);
+    }
     const zeroCheck = await browser.execute(() => {
       const text = document.body.textContent ?? "";
       return {
@@ -590,11 +670,13 @@ async function run() {
     await browser.saveScreenshot(zeroPath);
     screenshots.push({ name: "zero-light", path: zeroPath });
 
-    // Start blind test again, leave to Queue, and return to confirm blind session dropped.
-    await (await browser.$("//button[normalize-space(.)='Test again']")).click();
+    // Space on focused Test again button activates it natively (R76 F6).
+    const testAgainBtn = await browser.$("//button[normalize-space(.)='Test again']");
+    await browser.execute((el) => el.focus(), testAgainBtn);
+    await browser.keys(" ");
     await browser.waitUntil(
       async () => (await browser.execute(() => document.body.textContent ?? "")).includes("Trial 1"),
-      { timeout: 5000 },
+      { timeout: 5000, timeoutMsg: "Space on focused Test again did not start Trial 1" },
     );
     await (await browser.$("//button[normalize-space(.)='Back to Queue']")).click();
     await browser.waitUntil(

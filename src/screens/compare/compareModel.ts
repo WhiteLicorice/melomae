@@ -126,20 +126,44 @@ export function formatVolumeOffset(state: CompareStateView): string | null {
   return null;
 }
 
-export function formatBlindPValue(pValue: number): string {
+export interface BlindResultSummary {
+  pText: string;
+  unlikely: boolean;
+  sentence: string;
+}
+
+export function formatBlindResultSummary(pValue: number): BlindResultSummary {
   if (!Number.isFinite(pValue) || pValue >= 1) {
-    return "1";
+    return {
+      pText: "1",
+      unlikely: false,
+      sentence: "This result is consistent with guessing.",
+    };
   }
   if (pValue < 0.0001) {
-    return "< 0.0001";
+    return {
+      pText: "< 0.0001",
+      unlikely: true,
+      sentence: "A result this good by guessing alone is unlikely.",
+    };
   }
-  return Number(pValue.toPrecision(3)).toString();
+  const rounded = Number(pValue.toPrecision(4));
+  const unlikely = rounded < 0.05;
+  return {
+    pText: rounded.toString(),
+    unlikely,
+    sentence: unlikely
+      ? "A result this good by guessing alone is unlikely."
+      : "This result is consistent with guessing.",
+  };
+}
+
+export function formatBlindPValue(pValue: number): string {
+  return formatBlindResultSummary(pValue).pText;
 }
 
 export function formatBlindResultSentence(pValue: number): string {
-  return pValue < 0.05
-    ? "A result this good by guessing alone is unlikely."
-    : "This result is consistent with guessing.";
+  return formatBlindResultSummary(pValue).sentence;
 }
 
 export function formatBlindVersionLabel(version: CompareVersion): string {

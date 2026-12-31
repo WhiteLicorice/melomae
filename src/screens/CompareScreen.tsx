@@ -35,8 +35,7 @@ import {
   SEEK_THROTTLE_MS,
   VOLUME_MATCHING_HELP,
   canRetryCompareError,
-  formatBlindPValue,
-  formatBlindResultSentence,
+  formatBlindResultSummary,
   formatBlindVersionLabel,
   formatCompareDate,
   formatSliderValueText,
@@ -69,6 +68,8 @@ export interface CompareScreenViewProps {
   commandError: CommandError | null;
   canRetry: boolean;
   blindResult?: CompareBlindResult | null;
+  blindPending?: boolean;
+  blindRecordedTrial?: number | null;
   onBack: () => void;
   onRetry: () => void;
   onPlay: () => void;
@@ -163,6 +164,8 @@ export function CompareScreenView({
   commandError,
   canRetry,
   blindResult = null,
+  blindPending = false,
+  blindRecordedTrial = null,
   onBack,
   onRetry,
   onPlay,
@@ -180,15 +183,22 @@ export function CompareScreenView({
   const blind = status === "ready" && state !== null ? (state.blind ?? null) : null;
   const isBlind = blind !== null;
   const showBlindResult = !isBlind && blindResult !== null;
-  const [recordedTrial, setRecordedTrial] = useState<number | null>(null);
-  const [prevBlindTrial, setPrevBlindTrial] = useState<number | null>(blind?.trial ?? null);
-  if ((blind?.trial ?? null) !== prevBlindTrial) {
-    const cur = blind?.trial ?? null;
-    if (cur === null || (prevBlindTrial !== null && cur <= 1)) {
-      setRecordedTrial(null);
+  const localBlindLockRef = useRef(false);
+  const [localBlindLocked, setLocalBlindLocked] = useState(false);
+  const blindResetKey = `${blindPending}:${blind?.trial ?? "none"}:${isBlind}:${commandError?.code ?? ""}:${commandError?.message ?? ""}`;
+  const [prevBlindResetKey, setPrevBlindResetKey] = useState(blindResetKey);
+  if (blindResetKey !== prevBlindResetKey) {
+    setPrevBlindResetKey(blindResetKey);
+    if (!blindPending) {
+      setLocalBlindLocked(false);
     }
-    setPrevBlindTrial(cur);
   }
+  const isBlindBusy = blindPending || localBlindLocked;
+  useEffect(() => {
+    if (!blindPending) {
+      localBlindLockRef.current = false;
+    }
+  }, [blindPending, blind?.trial, isBlind, commandError]);
   const [dragMs, setDragMs] = useState<number | null>(null);
   const [hold, setHold] = useState<{
     ms: number;
@@ -204,6 +214,13 @@ export function CompareScreenView({
     setHold(null);
   }
   const [liveStatus, setLiveStatus] = useState("");
+  const [prevRecordedTrial, setPrevRecordedTrial] = useState<number | null>(blindRecordedTrial);
+  if (blindRecordedTrial !== prevRecordedTrial) {
+    setPrevRecordedTrial(blindRecordedTrial);
+    if (blindRecordedTrial !== null) {
+      setLiveStatus(`Trial ${blindRecordedTrial} recorded.`);
+    }
+  }
   const [prevTrack, setPrevTrack] = useState<{
     status: CompareStatus;
     stage: CompareLoadStage | null;
@@ -258,14 +275,16 @@ export function CompareScreenView({
       : "normal";
   const prevBlindModeRef = useRef<"normal" | "blind" | "result">(blindMode);
   useEffect(() => {
-    if (prevBlindModeRef.current === blindMode) {
+    const prevMode = prevBlindModeRef.current;
+    if (prevMode === blindMode) {
       return;
     }
     prevBlindModeRef.current = blindMode;
-    restoreFocusIfLost(
-      null,
-      blindMode === "result" ? "#compare-blind-result-heading" : "#heading-compare",
-    );
+    if (blindMode === "result") {
+      document.getElementById("compare-blind-result-heading")?.focus();
+      return;
+    }
+    restoreFocusIfLost(null, "#heading-compare");
   }, [blindMode]);
   const sliderRef = useRef<HTMLInputElement | null>(null);
   const dragRef = useRef<{
@@ -300,6 +319,24 @@ export function CompareScreenView({
     cancel: ((e: PointerEvent) => void) | null;
   }>({ up: null, cancel: null });
 
+  const triggerBlindAnswer = (slot: "a" | "b") => {
+    if (blind === null || !onBlindAnswer || blindPending || localBlindLockRef.current) {
+      return;
+    }
+    localBlindLockRef.current = true;
+    setLocalBlindLocked(true);
+    onBlindAnswer(slot);
+  };
+
+  const triggerBlindEnd = () => {
+    if (!onBlindEnd || blindPending || localBlindLockRef.current) {
+      return;
+    }
+    localBlindLockRef.current = true;
+    setLocalBlindLocked(true);
+    onBlindEnd();
+  };
+
   const actionsRef = useRef({
     status,
     state,
@@ -312,13 +349,7 @@ export function CompareScreenView({
     onSelectVersion,
     onBlindStart,
     onBlindSelect,
-    onBlindAnswer: (slot: "a" | "b") => {
-      if (blind !== null && onBlindAnswer) {
-        setRecordedTrial(blind.trial);
-        setLiveStatus(`Trial ${blind.trial} recorded.`);
-        onBlindAnswer(slot);
-      }
-    },
+    onBlindAnswer: triggerBlindAnswer,
   });
 
   useEffect(() => {
@@ -334,29 +365,9 @@ export function CompareScreenView({
       onSelectVersion,
       onBlindStart,
       onBlindSelect,
-      onBlindAnswer: (slot: "a" | "b") => {
-        if (blind !== null && onBlindAnswer) {
-          setRecordedTrial(blind.trial);
-          setLiveStatus(`Trial ${blind.trial} recorded.`);
-          onBlindAnswer(slot);
-        }
-      },
+      onBlindAnswer: triggerBlindAnswer,
     };
-  }, [
-    status,
-    state,
-    isBlind,
-    showBlindResult,
-    blind,
-    onPlay,
-    onPause,
-    onSeekTo,
-    onSeekBy,
-    onSelectVersion,
-    onBlindStart,
-    onBlindSelect,
-    onBlindAnswer,
-  ]);
+  });
 
   const removeWindowDragListeners = () => {
     if (windowListenersRef.current.up) {
@@ -402,6 +413,16 @@ export function CompareScreenView({
         return;
       }
 
+      if (actionsRef.current.showBlindResult) {
+        if (event.code === "Space" || event.key === " ") {
+          if (isSpaceNativeControl(target)) {
+            return;
+          }
+          event.preventDefault();
+        }
+        return;
+      }
+
       if (event.code === "Space" || event.key === " ") {
         if (isSpaceNativeControl(target)) {
           return;
@@ -438,10 +459,6 @@ export function CompareScreenView({
           event.preventDefault();
           actionsRef.current.onBlindAnswer("b");
         }
-        return;
-      }
-
-      if (actionsRef.current.showBlindResult) {
         return;
       }
 
@@ -922,16 +939,19 @@ export function CompareScreenView({
                         </span>
                       ))}
                     </div>
-                    {blindResult.pValue != null ? (
-                      <>
-                        <p className="body-text">
-                          {formatBlindResultSentence(blindResult.pValue)}
-                        </p>
-                        <p className="muted-text mono tabular">
-                          {`p = ${formatBlindPValue(blindResult.pValue)}`}
-                        </p>
-                      </>
-                    ) : null}
+                    {blindResult.pValue != null
+                      ? (() => {
+                          const summary = formatBlindResultSummary(blindResult.pValue);
+                          return (
+                            <>
+                              <p className="body-text">{summary.sentence}</p>
+                              <p className="muted-text mono tabular">
+                                {`p = ${summary.pText}`}
+                              </p>
+                            </>
+                          );
+                        })()
+                      : null}
                   </>
                 )}
                 <p className="body-text">
@@ -963,18 +983,19 @@ export function CompareScreenView({
                 <div className="compare-blind-header">
                   <div className="compare-blind-title-group">
                     <span className="section-title tabular">{`Trial ${blind.trial}`}</span>
-                    {recordedTrial !== null ? (
+                    {blindRecordedTrial !== null ? (
                       <StatusChip
                         tone="muted"
                         shape="open-dot"
-                        label={`Trial ${recordedTrial} recorded`}
+                        label={`Trial ${blindRecordedTrial} recorded`}
                       />
                     ) : null}
                   </div>
                   <button
                     type="button"
                     className="btn"
-                    onClick={() => onBlindEnd?.()}
+                    aria-disabled={isBlindBusy ? "true" : undefined}
+                    onClick={triggerBlindEnd}
                   >
                     End test
                   </button>
@@ -996,22 +1017,16 @@ export function CompareScreenView({
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => {
-                        setRecordedTrial(blind.trial);
-                        setLiveStatus(`Trial ${blind.trial} recorded.`);
-                        onBlindAnswer?.("a");
-                      }}
+                      aria-disabled={isBlindBusy ? "true" : undefined}
+                      onClick={() => triggerBlindAnswer("a")}
                     >
                       Answer A
                     </button>
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => {
-                        setRecordedTrial(blind.trial);
-                        setLiveStatus(`Trial ${blind.trial} recorded.`);
-                        onBlindAnswer?.("b");
-                      }}
+                      aria-disabled={isBlindBusy ? "true" : undefined}
+                      onClick={() => triggerBlindAnswer("b")}
                     >
                       Answer B
                     </button>
@@ -1228,6 +1243,8 @@ export function CompareScreen() {
       commandError={compare.commandError}
       canRetry={canRetry}
       blindResult={compare.blindResult}
+      blindPending={compare.blindPending}
+      blindRecordedTrial={compare.blindRecordedTrial}
       onBack={closeCompareAndBack}
       onRetry={() => void retryCompare()}
       onPlay={() => void comparePlay()}
