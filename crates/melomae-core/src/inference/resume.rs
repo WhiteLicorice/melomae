@@ -885,6 +885,45 @@ mod tests {
     }
 
     #[test]
+    fn open_truncates_a_torn_tail() {
+        let folder = TempFolder::new("truncate");
+        let file = folder.path.join("job-1.bin");
+        let context = test_context(file.clone());
+        let sizes = ChunkSizes {
+            chunk: 11_025,
+            overlap: 4_410,
+            pad: 0,
+        };
+        {
+            let mut store = ChunkStore::open(&context, sizes, 0).expect("the store opens");
+            store.append(0, 0, &[1.0, 2.0, 3.0]);
+            store.append(0, 1, &[4.0, 5.0]);
+        }
+        let good_len = fs::metadata(&file).expect("read the file metadata").len();
+        // A torn tail longer than every record the resume appends. Without the
+        // truncate at open the file keeps this length, because the next append
+        // rewrites only the first torn record in place (R50 finding 8).
+        {
+            let mut tail = OpenOptions::new().append(true).open(&file).expect("open to append");
+            tail.write_all(&vec![0xABu8; 4096]).expect("write the torn tail");
+        }
+        assert_eq!(
+            fs::metadata(&file).expect("read the length").len(),
+            good_len + 4096
+        );
+        let reopened = ChunkStore::open(&context, sizes, 0).expect("the store reopens");
+        drop(reopened);
+        assert_eq!(
+            fs::metadata(&file).expect("read the length after open").len(),
+            good_len,
+            "open truncates the torn tail to the last good record"
+        );
+        let mut again = ChunkStore::open(&context, sizes, 0).expect("the store reopens again");
+        assert_eq!(again.stored(0, 0, 3), Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(again.stored(0, 1, 2), Some(vec![4.0, 5.0]));
+    }
+
+    #[test]
     fn nonfinite_record_drops_itself_and_the_tail() {
         let folder = TempFolder::new("nonfinite");
         let file = folder.path.join("job-1.bin");
