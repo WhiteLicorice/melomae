@@ -8,15 +8,24 @@
 //! device.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 use super::chunk_budget::{
     file_reserve_bytes, predicted_gpu_host_peak_bytes, predicted_gpu_peak_bytes,
     predicted_peak_bytes, ChunkBudget, FileShape, MAX_CHUNK_SECONDS, MIN_CHUNK_SECONDS,
 };
+use super::resume::ResumeParts;
 use super::{
     cuda_device_info, gpu_provider_available, load_onnx_backend, load_onnx_backend_on_device,
-    BackendOpener, Device, InferenceError, RestoreBackend, RestoreSettings,
+    runtime_version, BackendOpener, Device, InferenceError, RestoreBackend, RestoreSettings,
 };
+
+/// The execution provider option facts a resume key records (ticket 71). The loader
+/// builds sessions with the memory arena and pattern off, and TF32 on only for the
+/// tested GPU generation (task 65). Change this word list when the loader changes
+/// either fact, because stored chunks from another configuration must not replay.
+const EP_OPTIONS: &str = "arena-off,pattern-off,tf32=gpu-generation-rule,cudnn-default";
 
 /// Opens the CPU restore backend, and the CUDA one when a provider is available.
 ///
@@ -30,9 +39,36 @@ pub struct OnnxOpener {
     pub runtime: PathBuf,
     /// The Apollo ONNX model.
     pub model: PathBuf,
+    /// The model file hash, read once and kept for every job of the batch.
+    model_hash: Mutex<Option<String>>,
 }
 
 impl OnnxOpener {
+    /// An opener for one runtime library and one model file.
+    pub fn new(runtime: PathBuf, model: PathBuf) -> Self {
+        Self {
+            runtime,
+            model,
+            model_hash: Mutex::new(None),
+        }
+    }
+
+    /// The SHA-256 of the model file, computed on first use and then kept. A hash
+    /// read that fails gives an empty string, because the model load that follows
+    /// fails on its own and no chunk gets stored under a wrong key.
+    fn model_sha256(&self) -> String {
+        let mut held = self
+            .model_hash
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.is_none() {
+            *held = Some(
+                crate::decode::hash_file(&self.model, &AtomicBool::new(false)).unwrap_or_default(),
+            );
+        }
+        held.clone().expect("the hash slot was just filled")
+    }
+
     /// The folder that holds the CUDA and cuDNN libraries, or `None` when the library has no
     /// parent directory.
     ///
@@ -47,6 +83,14 @@ impl OnnxOpener {
 impl BackendOpener for OnnxOpener {
     fn gpu_vram_bytes(&self) -> Option<u64> {
         vram_bytes(self.cuda_folder())
+    }
+
+    fn resume_parts(&self) -> ResumeParts {
+        ResumeParts {
+            model_sha256: self.model_sha256(),
+            ort_version: runtime_version(&self.runtime).unwrap_or_default(),
+            ep_options: EP_OPTIONS.to_string(),
+        }
     }
 
     fn gpu_available(&self) -> bool {
