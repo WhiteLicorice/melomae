@@ -1951,7 +1951,7 @@ describe("RestoreScreen", () => {
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
 
-  it("keeps the format select focusable with aria-disabled while saving", async () => {
+  it("keeps the format select focusable without aria-disabled while saving", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(
       () =>
@@ -1968,7 +1968,7 @@ describe("RestoreScreen", () => {
     fireEvent.change(select, { target: { value: "wav" } });
 
     expect(select).not.toBeDisabled();
-    expect(select).toHaveAttribute("aria-disabled", "true");
+    expect(select).not.toHaveAttribute("aria-disabled");
     expect(document.activeElement).toBe(select);
 
     await act(async () => {
@@ -1976,5 +1976,58 @@ describe("RestoreScreen", () => {
     });
     expect(select).not.toHaveAttribute("aria-disabled");
     expect(document.activeElement).toBe(select);
+  });
+
+  it("queues a quick second format change, shows the newest choice, and saves it next (F4/F5)", async () => {
+    const deferred: Array<(value: SettingsView) => void> = [];
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          deferred.push(resolve);
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    select.focus();
+    fireEvent.change(select, { target: { value: "wav" } });
+    fireEvent.change(select, { target: { value: "opus" } });
+
+    expect(select).not.toBeDisabled();
+    expect(select).not.toHaveAttribute("aria-disabled");
+    expect(select).toHaveValue("opus");
+    expect(onSaveSettings).toHaveBeenCalledTimes(1);
+    expect(onSaveSettings).toHaveBeenNthCalledWith(1, { outputFormat: "wav" });
+
+    await act(async () => {
+      deferred[0](makeSettings({ outputFormat: "wav" }));
+    });
+    expect(onSaveSettings).toHaveBeenCalledTimes(2);
+    expect(onSaveSettings).toHaveBeenNthCalledWith(2, { outputFormat: "opus" });
+    expect(select).toHaveValue("opus");
+
+    await act(async () => {
+      deferred[1](makeSettings({ outputFormat: "opus" }));
+    });
+    expect(document.activeElement).toBe(select);
+  });
+
+  it("reverts the format select and shows an error when saving fails (F4)", async () => {
+    const onSaveSettings = vi.fn().mockRejectedValue({
+      code: "io_error",
+      message: "Disk full",
+      detail: "ENOSPC",
+    });
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    fireEvent.change(select, { target: { value: "opus" } });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
+    expect(select).toHaveValue("flac");
   });
 });
