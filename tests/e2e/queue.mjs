@@ -483,8 +483,10 @@ async function run() {
     const cancelAllBtn = await browser.$("//button[normalize-space(.)='Cancel all']");
     await cancelAllBtn.waitForEnabled({ timeout: 10000 });
     await cancelAllBtn.click();
-    const confirmDialog = await browser.$("[role='dialog']");
+    const confirmDialog = await browser.$("dialog[open]");
     await confirmDialog.waitForDisplayed({ timeout: 5000 });
+    await sleep(150);
+    await browser.saveScreenshot(join(SHOT_DIR, "queue-confirm-dialog-light-1100x720.png"));
     const confirmBtn = await confirmDialog.$(".//button[normalize-space(.)='Cancel all']");
     await confirmBtn.click();
     await browser.waitUntil(
