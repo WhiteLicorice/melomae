@@ -13,6 +13,7 @@ import {
   toSetupError,
   type SetupCommandError,
 } from "../bridge/setupClient";
+import { restoreFocus } from "../components/focus";
 import { ProgressBar } from "../components/ProgressBar";
 import { StatusChip, type StatusTone } from "../components/StatusChip";
 import "./NvidiaSetupScreen.css";
@@ -131,6 +132,7 @@ export function NvidiaSetupView({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const acceptBtnRef = useRef<HTMLButtonElement | null>(null);
   const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const wasProgressOpenRef = useRef(false);
   const wasResultOpenRef = useRef(false);
@@ -151,14 +153,16 @@ export function NvidiaSetupView({
 
   useEffect(() => {
     if (isProgressOpen && !wasProgressOpenRef.current) {
-      cancelBtnRef.current?.focus();
+      restoreFocus(cancelBtnRef.current);
+    } else if (!isProgressOpen && wasProgressOpenRef.current && finished === null) {
+      restoreFocus(acceptBtnRef.current);
     }
     wasProgressOpenRef.current = isProgressOpen;
-  }, [isProgressOpen]);
+  }, [isProgressOpen, finished]);
 
   useEffect(() => {
     if (isResultOpen && !wasResultOpenRef.current) {
-      resultHeadingRef.current?.focus();
+      restoreFocus(resultHeadingRef.current);
     }
     wasResultOpenRef.current = isResultOpen;
   }, [isResultOpen]);
@@ -437,6 +441,7 @@ export function NvidiaSetupView({
       {progress === null && !noNvidiaGpu ? (
         <div className="nvidia-actions">
           <button
+            ref={acceptBtnRef}
             type="button"
             className="btn"
             disabled={busy || cuda.installed || cuda.agreements.length === 0}

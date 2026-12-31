@@ -408,6 +408,42 @@ describe("FirstRunScreen", () => {
     expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
   });
 
+  it("moves focus to Retry when the speed test ends by Cancel (R58 F2)", async () => {
+    const runBenchmark = vi.fn(() => new Promise<BenchmarkView>(() => {}));
+    render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    fireEvent.click(cancelBtn);
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(document.activeElement).toBe(retryBtn);
+  });
+
+  it("moves focus to Retry when the speed test fails (R58 F2)", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
+    );
+    render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
+
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+
+    rejectBench({
+      code: "internal",
+      message: "The speed test failed. Retry or continue.",
+      detail: "model crashed",
+    });
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The speed test failed. Retry or continue.",
+    );
+    expect(document.activeElement).toBe(retryBtn);
+  });
+
   it("announces benchmark stage changes in one polite live region without elapsed ticks and manages focus (F4, F5)", async () => {
     vi.useFakeTimers();
     let emitStage!: (stage: BenchmarkStage) => void;

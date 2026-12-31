@@ -16,6 +16,7 @@ import {
   type SetupView,
 } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { restoreFocus } from "../components/focus";
 import { StatusChip } from "../components/StatusChip";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./FirstRunScreen.css";
@@ -251,6 +252,7 @@ export function FirstRunScreen({
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBenchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const retryBenchBtnRef = useRef<HTMLButtonElement | null>(null);
   const benchResultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const hasTransitionedRef = useRef(false);
   const wasBenchRunningRef = useRef(false);
@@ -371,14 +373,21 @@ export function FirstRunScreen({
 
   useEffect(() => {
     if (isBenchRunning && !wasBenchRunningRef.current) {
-      cancelBenchBtnRef.current?.focus();
+      restoreFocus(cancelBenchBtnRef.current);
+    } else if (
+      !isBenchRunning &&
+      wasBenchRunningRef.current &&
+      step === "benchmark" &&
+      benchResult === null
+    ) {
+      restoreFocus(retryBenchBtnRef.current);
     }
     wasBenchRunningRef.current = isBenchRunning;
-  }, [isBenchRunning]);
+  }, [isBenchRunning, step, benchResult]);
 
   useEffect(() => {
     if (isBenchResultOpen && !wasBenchResultOpenRef.current) {
-      benchResultHeadingRef.current?.focus();
+      restoreFocus(benchResultHeadingRef.current);
     }
     wasBenchResultOpenRef.current = isBenchResultOpen;
   }, [isBenchResultOpen]);
@@ -772,6 +781,7 @@ export function FirstRunScreen({
                   ) : null}
                   {!benchRunning && (benchError !== null || benchCancelled) ? (
                     <button
+                      ref={retryBenchBtnRef}
                       type="button"
                       className="btn"
                       disabled={submitting}

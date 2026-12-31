@@ -366,6 +366,58 @@ describe("NvidiaSetupView", () => {
     expect(live).toHaveTextContent("Using CPU");
   });
 
+  it("moves focus to Accept and download when download ends by failure or cancel (R58 F2)", () => {
+    const props = makeProps({ cuda: { ...baseCuda, consent: "accepted" } });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 1,
+          stage: "downloading",
+          payload: {
+            kind: "cudaProgress",
+            progress: {
+              stage: "downloading",
+              archiveIndex: 1,
+              archiveCount: 6,
+              bytesDone: 1024,
+              bytesTotal: 4096,
+            },
+          },
+        }}
+      />,
+    );
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 2,
+          stage: "failed",
+          payload: {
+            kind: "failed",
+            error: {
+              code: "cancelled",
+              message: "Download cancelled.",
+              detail: "Cancelled by user.",
+            },
+          },
+        }}
+      />,
+    );
+    const acceptBtn = screen.getByRole("button", { name: "Accept and download" });
+    expect(document.activeElement).toBe(acceptBtn);
+  });
+
   it("disables Accept and download when no agreements exist for the platform", () => {
     const props = makeProps({
       cuda: { ...baseCuda, agreements: [] },
