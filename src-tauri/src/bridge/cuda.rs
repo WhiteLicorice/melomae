@@ -185,7 +185,7 @@ impl BridgeService {
     /// the installer still fetches: kept archive bytes in the
     /// downloads folder count as present.
     pub fn get_cuda_state(&self) -> Result<CudaView, CommandError> {
-        let consent = self.store_retry(consent_from_store)?;
+        let consent = self.store_read_retry(consent_from_store)?;
         let plan = default_plan();
         let tag_dir = self.cache_dir.join(&plan.tag);
         let installed = core_installed(&tag_dir, &plan);

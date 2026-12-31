@@ -38,7 +38,7 @@ impl BridgeService {
             SETTING_DEVICE,
             SETTING_VOLUME_MATCHING,
         ];
-        self.store_retry(|store| {
+        self.store_read_retry(|store| {
             let mut values = Vec::with_capacity(keys.len());
             for key in keys {
                 values.push(store.setting(key)?);

@@ -1092,7 +1092,7 @@ fn resolve_compare_source(
 ) -> Result<ResolvedCompare, CommandError> {
     match source {
         CompareSource::Job { job_id } => {
-            let job = service.store_retry(|store| store.job(job_id))?;
+            let job = service.store_read_retry(|store| store.job(job_id))?;
             if job.state != JobState::Done {
                 return Err(CommandError::new(
                     ErrorCode::CompareNotFinished,
@@ -1124,7 +1124,7 @@ fn resolve_compare_source(
         }
         CompareSource::History { history_id } => {
             let entry = service
-                .store_retry(|store| store.history_entry(history_id))?
+                .store_read_retry(|store| store.history_entry(history_id))?
                 .ok_or_else(|| {
                     CommandError::new(
                         ErrorCode::HistoryNotFound,
