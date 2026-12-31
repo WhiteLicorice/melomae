@@ -642,7 +642,7 @@ export function FirstRunScreen({
                 </div>
               </div>
 
-              <div className="setup-tree" aria-label="Folder structure preview">
+              <div className="setup-tree">
                 <div className="setup-tree-col">
                   <span className="label-text">Input</span>
                   <span className="setup-tree-path mono">Music\Artist\Song.mp3</span>

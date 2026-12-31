@@ -557,4 +557,13 @@ describe("FirstRunScreen", () => {
     );
     expect(input).not.toHaveAttribute("aria-invalid");
   });
+
+  it("does not put aria-label on the plain folder preview div", () => {
+    const { container } = render(
+      <FirstRunScreen {...makeProps({ initialStep: "outputFolder" })} />,
+    );
+    const preview = container.querySelector(".setup-tree");
+    expect(preview).not.toBeNull();
+    expect(preview).not.toHaveAttribute("aria-label");
+  });
 });
