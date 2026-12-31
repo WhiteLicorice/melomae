@@ -364,6 +364,8 @@ export type ErrorCode =
 "job_not_found" | 
 /**  The job is not in a state a retry can run from. */
 "job_not_retryable" | 
+/**  The job exists but does not run now. */
+"job_not_running" | 
 /**  The job has no output path in the store. */
 "job_no_output" | 
 /**  The output path of the job names no existing file. */
@@ -528,6 +530,21 @@ export type JobView = {
 	settings?: string | null,
 	/**  The provenance value stamped into the output, when recorded. */
 	provenance?: string | null,
+	/**
+	 *  Why the job skipped, when it skipped. The store holds no skip
+	 *  reason. A restarted app reads none here.
+	 */
+	skipReason?: string | null,
+	/**
+	 *  Tag fields the output format could not hold. The store holds no
+	 *  unsupported field list. A restarted app reads none here.
+	 */
+	unsupportedFields: string[],
+	/**
+	 *  Samples the integer format clamped. The store holds no clamp
+	 *  count. A restarted app reads zero here.
+	 */
+	clamped: number,
 };
 
 /**  The model file state: ready, missing, or wrong hash. */
@@ -580,6 +597,12 @@ export type PipelineEventView = {
 	chunks?: number | null,
 	/**  The zero-based channel index, on restore reports only. */
 	channel?: number | null,
+	/**
+	 *  The total channel count of the decoded audio, on restoring
+	 *  reports after the decode. The screen needs it to compute the
+	 *  whole file from one channel report.
+	 */
+	channels?: number | null,
 	/**  The measured ETA in seconds, when a measurement exists. */
 	etaSeconds?: number | null,
 	/**  A short message for the user, on stage changes and endings. */
@@ -693,11 +716,11 @@ export type SettingsPatch = {
 	/**  The default output folder as text. */
 	outputFolder?: string | null,
 	/**  One of flac, wav, or opus. */
-	outputFormat?: string | null,
+	outputFormat?: OutputFormatView | null,
 	/**  Whether a new batch restores by default. */
 	restoreDefault?: boolean | null,
 	/**  One of auto, cpu, or gpu. */
-	device?: string | null,
+	device?: DeviceSetting | null,
 	/**  Whether the compare player matches volume by default. */
 	volumeMatching?: boolean | null,
 } & { [key in string]: Value };
@@ -766,13 +789,16 @@ export type Value = null | boolean | number | string | Value[] | { [key in strin
 
 /**  The triage verdict word. Task 24 maps each word to a plain label. */
 export type VerdictView = 
-/**  Below the cutoff. Restore gains nothing. */
+/**  Below the high-bitrate cutoff. Restore gains the most. */
 "restore" | 
-/**  Near the cutoff. Restore gains little. */
+/**  At or above the high-bitrate cutoff. Restore gains little. */
 "low-benefit" | 
-/**  Above the cutoff. The source may already hold restored audio. */
+/**
+ *  Below the suspect cutoff in a lossless file. The source may
+ *  already hold restored audio.
+ */
 "suspect-lossless" | 
-/**  At the ceiling. Nothing to restore. */
+/**  At or above the suspect cutoff in a lossless file. Nothing to restore. */
 "lossless" | 
 /**  The probe could not read the file. */
 "unreadable";

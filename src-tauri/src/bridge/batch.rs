@@ -22,6 +22,17 @@ use super::{
     EventSink, RunningBatch,
 };
 
+/// An empty selection starts no batch and previews nothing.
+fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
+    if items.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "at least one file is needed",
+        ));
+    }
+    Ok(())
+}
+
 fn stage_view(stage: Stage) -> EventStage {
     match stage {
         Stage::Decoding => EventStage::Decoding,
@@ -50,6 +61,7 @@ fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
         chunk: event.progress.map(|p| p.chunk),
         chunks: event.progress.map(|p| p.chunks),
         channel: event.progress.map(|p| p.channel),
+        channels: event.channels,
         eta_seconds: event.eta.map(|d| d.as_secs_f64()),
         message: event.message,
     }
@@ -169,6 +181,7 @@ impl BridgeService {
         &self,
         items: &[BatchItemInput],
     ) -> Result<BatchPreviewView, CommandError> {
+        require_batch_items(items)?;
         let mut errors: Vec<CommandError> = Vec::new();
         let (prepared_all, missing_errors) = match self.prepare_batch_items(items) {
             Ok(pair) => pair,
@@ -289,6 +302,9 @@ impl BridgeService {
         resume: bool,
         retry: Option<i64>,
     ) -> Result<i64, CommandError> {
+        if !resume && retry.is_none() {
+            require_batch_items(&items)?;
+        }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
@@ -331,7 +347,7 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner()) = Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
-        if let Err(error) = spawn_named("melomae-batch", move || {
+        if let Err(error) = spawn_named("melomae-batch", RunKind::Batch, move || {
             run_batch_worker(
                 service, hub_worker, handle, kind, config, opener, attempt_id,
             );
@@ -349,8 +365,25 @@ impl BridgeService {
             .any(|job| job.state == JobState::Queued && job.restore_enabled))
     }
 
-    fn retried_job_needs_restore(&self, job_id: i64) -> Result<bool, CommandError> {
+    /// The retry gate. The job must be failed or cancelled and must
+    /// hold an output path. Returns whether the retried job restores.
+    /// The worker repeats the check as a backstop.
+    fn check_retryable(&self, job_id: i64) -> Result<bool, CommandError> {
         let job = self.store_retry(|store| store.job(job_id))?;
+        if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
+            return Err(CommandError::from_pipeline(
+                melomae_core::pipeline::PipelineError::JobNotRetryable {
+                    job_id,
+                    state: job.state,
+                },
+            ));
+        }
+        if job.output_path.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::JobNoOutput,
+                format!("job {job_id} has no output path to retry"),
+            ));
+        }
         Ok(job.restore_enabled)
     }
 
@@ -410,7 +443,7 @@ impl BridgeService {
         job_id: i64,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
-        if self.retried_job_needs_restore(job_id)? {
+        if self.check_retryable(job_id)? {
             self.check_batch_files()?;
         }
         let opener = self.production_opener();
@@ -428,6 +461,7 @@ impl BridgeService {
         opener: Arc<dyn BackendOpener + Send + Sync>,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
+        let _ = self.check_retryable(job_id)?;
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
         Ok(RetryAck {
             attempt_id,
@@ -435,7 +469,10 @@ impl BridgeService {
         })
     }
 
-    /// Cancel one running job. It stops within one chunk.
+    /// Cancel one job of the running batch. A job the worker has not
+    /// reached yet cancels too: the recorded flag stops it at its turn.
+    /// A queued job outside this batch keeps its queued state. The flag
+    /// lands in this batch handle and does nothing there.
     pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
         self.store_retry(|store| store.job(job_id).map(|_| ()))?;
         let handle = {
@@ -445,7 +482,7 @@ impl BridgeService {
         match handle {
             Some(handle) if handle.cancel_job(job_id) => Ok(()),
             _ => Err(CommandError::new(
-                ErrorCode::JobNotFound,
+                ErrorCode::JobNotRunning,
                 format!("job {job_id} is not running in the current batch"),
             )),
         }
@@ -578,7 +615,7 @@ fn run_batch_worker(
             (
                 EventStage::Failed,
                 BridgeEventPayload::Failed {
-                    error: worker_failed_error(panic),
+                    error: worker_failed_error(panic, RunKind::Batch),
                 },
             )
         }

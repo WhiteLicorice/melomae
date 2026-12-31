@@ -92,7 +92,7 @@ impl BridgeService {
             Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
-        if let Err(error) = spawn_named("melomae-scan", move || {
+        if let Err(error) = spawn_named("melomae-scan", RunKind::Scan, move || {
             run_scan_worker(service, hub_worker, cancel, roots, attempt_id);
         }) {
             self.clear_scan_slot(attempt_id);
@@ -202,7 +202,7 @@ fn run_scan_worker(
         Err(panic) => (
             EventStage::Failed,
             BridgeEventPayload::Failed {
-                error: worker_failed_error(panic),
+                error: worker_failed_error(panic, RunKind::Scan),
             },
         ),
     };
