@@ -15,10 +15,11 @@ use std::sync::Arc;
 use melomae_core::inference::chunk_budget::{
     choose_chunk, file_reserve_bytes, predicted_peak_bytes, FileShape,
 };
+use melomae_core::inference::resume::reusable_sizes;
 use melomae_core::inference::{
-    chunk_offsets, restore_on_device_with_resume, BackendOpener, ChunkedInference, Device,
-    InferenceError, Model, RestoreBackend, RestoreOutcome, RestoreProgress, RestoreSettings,
-    ResumeContext, ResumeParts, ResumeRequest,
+    chunk_offsets, restore_on_device_with_resume, BackendOpener, ChunkChoice, ChunkedInference,
+    Device, InferenceError, Model, RestoreBackend, RestoreOutcome, RestoreProgress,
+    RestoreSettings, ResumeContext, ResumeParts, ResumeRequest,
 };
 
 use setup::TempDir;
@@ -64,13 +65,22 @@ fn run_with(
         cancel_at,
     });
     let mut progress = Vec::new();
+    let stamped: Option<ResumeContext> = context.map(|given| {
+        let mut copy = given.clone();
+        copy.channels = channels.len() as u32;
+        copy.frames = channels
+            .iter()
+            .map(|channel| channel.len() as u64)
+            .collect();
+        copy
+    });
     let outcome = backend
         .restore_with_resume(
             channels,
             settings,
             &mut |report| progress.push(report),
             &flag,
-            context,
+            stamped.as_ref(),
         )
         .expect("the restore must run");
     let channels = match outcome {
@@ -84,7 +94,9 @@ fn run_with(
     }
 }
 
-/// The base resume context for `file`. Tests mutate one field per case.
+/// The base resume context for `file`. Tests mutate one field per case. The channel
+/// count and frame counts stay placeholders here, because `run_with` stamps the true
+/// dimensions of the channels it passes, as the production engine does.
 fn context(file: &Path) -> ResumeContext {
     ResumeContext {
         file: file.to_path_buf(),
@@ -93,10 +105,31 @@ fn context(file: &Path) -> ResumeContext {
             model_sha256: "model-hash".to_string(),
             ort_version: "1.31.1".to_string(),
             ep_options: "cpu-default".to_string(),
+            gpu_name: "Test GPU".to_string(),
+            driver_version: "55.10".to_string(),
+            cudnn_version: "91000".to_string(),
+            tf32: "off".to_string(),
         },
         device: Device::Cpu,
         threads: 8,
         sample_rate: 44_100,
+        channels: 0,
+        frames: Vec::new(),
+        app_version: "0.0.0-test".to_string(),
+    }
+}
+
+/// The resume request that goes with a context, for the settings-step peek.
+fn request_of(context: &ResumeContext) -> ResumeRequest {
+    ResumeRequest {
+        file: context.file.clone(),
+        input_sha256: context.input_sha256.clone(),
+        parts: context.parts.clone(),
+        threads: context.threads,
+        sample_rate: context.sample_rate,
+        channels: context.channels,
+        frames: context.frames.clone(),
+        app_version: context.app_version.clone(),
     }
 }
 
@@ -179,8 +212,8 @@ fn resume_continues_after_the_third_chunk_and_matches_the_uninterrupted_output()
     let reported: Vec<usize> = resumed.progress.iter().map(|report| report.chunk).collect();
     assert_eq!(
         reported,
-        vec![2, 3, 4],
-        "progress starts at the first unstored chunk"
+        vec![2, 2, 3, 4],
+        "one report carries the stored position, then the live reports follow"
     );
 }
 
@@ -250,9 +283,15 @@ fn resume_after_the_last_chunk_needs_no_model_call() {
         &resumed.channels.expect("the resumed run completes"),
         &expected,
     );
-    assert!(
-        resumed.progress.is_empty(),
-        "no unstored chunk means no progress report"
+    assert_eq!(
+        resumed.progress.len(),
+        1,
+        "a fully stored channel sends one replay report"
+    );
+    assert_eq!(
+        (resumed.progress[0].channel, resumed.progress[0].chunk),
+        (0, 4),
+        "the replay report carries the stored position at the last chunk"
     );
 }
 
@@ -301,7 +340,19 @@ fn each_header_change_starts_from_zero() {
         changed.parts.ort_version = "1.30.0".to_string();
     });
     case("changed-ep", &|changed, _| {
-        changed.parts.ep_options = "tf32-on".to_string();
+        changed.parts.ep_options = "arena-on".to_string();
+    });
+    case("changed-gpu-name", &|changed, _| {
+        changed.parts.gpu_name = "Other GPU".to_string();
+    });
+    case("changed-driver", &|changed, _| {
+        changed.parts.driver_version = "55.20".to_string();
+    });
+    case("changed-cudnn", &|changed, _| {
+        changed.parts.cudnn_version = "92000".to_string();
+    });
+    case("changed-tf32", &|changed, _| {
+        changed.parts.tf32 = "on".to_string();
     });
     case("changed-device", &|changed, _| {
         changed.device = Device::Gpu;
@@ -501,9 +552,16 @@ fn gpu_failure_then_cpu_chunks_restart_cleanly_and_never_mix() {
             model_sha256: "model-hash".to_string(),
             ort_version: "1.31.1".to_string(),
             ep_options: "cuda".to_string(),
+            gpu_name: "Test GPU".to_string(),
+            driver_version: "55.10".to_string(),
+            cudnn_version: "91000".to_string(),
+            tf32: "off".to_string(),
         },
         threads: 8,
         sample_rate: 44_100,
+        channels: 1,
+        frames: vec![80_000],
+        app_version: "0.0.0-test".to_string(),
     };
 
     // Run 1: the GPU fails, the CPU stores chunks 0 and 1, then the stop lands.
@@ -586,7 +644,7 @@ fn gpu_failure_then_cpu_chunks_restart_cleanly_and_never_mix() {
 }
 
 #[test]
-fn little_memory_change_keeps_the_recorded_chunk_until_the_choice_drops() {
+fn little_memory_change_keeps_the_recorded_chunk_through_one_step_of_noise() {
     let dir = TempDir::new("melomae-resume-little-memory");
     // One channel of 600 000 samples. A 12 second chunk with a 1 second overlap
     // makes two chunks, so a stop in the second call stores the first chunk.
@@ -604,47 +662,124 @@ fn little_memory_change_keeps_the_recorded_chunk_until_the_choice_drops() {
     // The available memory whose half budget exactly fits the recorded 12 seconds.
     let exact = 2 * (reserve + predicted_peak_bytes(12));
 
+    // The request the settings step peeks with: true dimensions, as the pipeline
+    // builds it from the decoded audio.
+    let request_for = |file: &Path| {
+        let mut with_dims = context(file);
+        with_dims.channels = 1;
+        with_dims.frames = vec![600_000];
+        with_dims.app_version = melomae_core::VERSION.to_string();
+        request_of(&with_dims)
+    };
+    // One settings step the way the pipeline runs it: fresh choice first, then the
+    // recorded sizes when the reuse rule keeps them.
+    let step = |file: &Path, available: u64| {
+        let budget = choose_chunk(available, shape).expect("the case fits");
+        let fresh = settings(budget.chunk_seconds as usize * 44_100, 44_100, 44_100);
+        let fresh_sizes = fresh.chunk_sizes().expect("one sizes").expect("chunked");
+        let reused = reusable_sizes(
+            &request_for(file),
+            Device::Cpu,
+            fresh_sizes,
+            &ChunkChoice::Chosen(budget),
+        );
+        (budget.chunk_seconds, reused.map(|sizes| sizes.chunk), fresh)
+    };
+
     // A little more free memory (1 KiB) leaves the choice at 12 seconds. The
     // recorded chunk stands, and the restart replays the stored chunk.
-    let kept_choice = choose_chunk(exact + 1024, shape).expect("the kept case fits");
-    assert_eq!(
-        kept_choice.chunk_seconds, 12,
-        "the choice holds at a little more"
-    );
     let kept_file = dir.join("kept.bin");
     fs::write(&kept_file, &saved).expect("copy the saved resume file");
-    let kept_settings = settings(kept_choice.chunk_seconds as usize * 44_100, 44_100, 44_100);
-    let kept = run_with(&channels, &kept_settings, Some(&context(&kept_file)), None);
+    let (kept_secs, kept_reused, _) = step(&kept_file, exact + 1024);
+    assert_eq!(kept_secs, 12, "the choice holds at a little more");
+    assert_eq!(kept_reused, Some(12 * 44_100), "the recorded chunk stands");
+    let kept = run_with(&channels, &recorded, Some(&context(&kept_file)), None);
     assert_eq!(kept.calls, 1, "only the second chunk calls the model");
 
-    // One byte less free memory drops the half budget below the 12 second peak, so
-    // the choice falls to 11 seconds. The recorded chunk no longer fits, and the
-    // restart starts the file again (ticket scope 4). Both chunks call the model.
-    let dropped_choice = choose_chunk(exact - 1, shape).expect("the dropped case fits");
+    // One byte less free memory drops the fresh choice to 11 seconds. That is one
+    // step of noise, so the recorded 12 second chunk still stands: its total peak
+    // (reserve plus predicted peak) exceeds the half-available budget by less than
+    // one step of predicted peak, 541 471 232 bytes, and stays far below the free
+    // memory itself. The restart replays the stored chunk.
+    let noisy_file = dir.join("noisy.bin");
+    fs::write(&noisy_file, &saved).expect("copy the saved resume file");
+    let (noisy_secs, noisy_reused, _) = step(&noisy_file, exact - 1);
+    assert_eq!(noisy_secs, 11, "one byte drops the fresh choice a second");
     assert_eq!(
-        dropped_choice.chunk_seconds, 11,
-        "one byte drops the choice a second"
+        noisy_reused,
+        Some(12 * 44_100),
+        "one step of noise keeps the recorded chunk"
     );
+    let noisy = run_with(&channels, &recorded, Some(&context(&noisy_file)), None);
+    assert_eq!(
+        noisy.calls, 1,
+        "the stored chunk survives one step of noise"
+    );
+
+    // Two steps under the recorded fit drops the fresh choice to 10 seconds. The
+    // tolerance is spent, so the restart takes the fresh choice and the header
+    // check starts the file again. Both chunks of the new chunking call the model.
     let dropped_file = dir.join("dropped.bin");
     fs::write(&dropped_file, &saved).expect("copy the saved resume file");
-    let dropped_settings = settings(
-        dropped_choice.chunk_seconds as usize * 44_100,
-        44_100,
-        44_100,
+    let (dropped_secs, dropped_reused, dropped_fresh) =
+        step(&dropped_file, 2 * (reserve + predicted_peak_bytes(10)));
+    assert_eq!(dropped_secs, 10, "two steps under drops the choice to ten");
+    assert_eq!(
+        dropped_reused, None,
+        "two steps of noise lose the recorded chunk"
     );
     let dropped = run_with(
         &channels,
-        &dropped_settings,
+        &dropped_fresh,
         Some(&context(&dropped_file)),
         None,
     );
+    let expected_calls = chunk_offsets(600_000, 10 * 44_100, 44_100).len();
     assert_eq!(
-        dropped.calls, 2,
+        dropped.calls, expected_calls,
         "the smaller choice restarts the file at zero"
     );
-    let expected = reference(&channels, &dropped_settings);
+    let expected = reference(&channels, &dropped_fresh);
     assert_bits_eq(
         &dropped.channels.expect("the dropped run completes"),
         &expected,
+    );
+}
+
+#[test]
+fn different_channel_count_or_frame_count_starts_from_zero() {
+    let dir = TempDir::new("melomae-resume-dims");
+    let channels = stereo();
+    let settings = settings(22_050, 4_410, 2_205);
+    let (_, saved) = partial_file(&dir, "dims", &channels[..1], &settings, 2);
+
+    // The same file bytes under a two channel run: the channel count and frame
+    // list in the key differ, so every chunk calls the model.
+    let two_file = dir.join("two.bin");
+    fs::write(&two_file, &saved).expect("copy the saved resume file");
+    let two = run_with(&channels, &settings, Some(&context(&two_file)), None);
+    assert_eq!(two.calls, 10, "a channel count change starts from zero");
+    assert_bits_eq(
+        &two.channels.expect("the two channel run completes"),
+        &reference(&channels, &settings),
+    );
+
+    // The same channel count at a shorter length: the frame count differs, so the
+    // run starts from zero under its own chunking.
+    let short: Vec<Vec<f32>> = channels[..1]
+        .iter()
+        .map(|channel| channel[..60_000].to_vec())
+        .collect();
+    let short_file = dir.join("short.bin");
+    fs::write(&short_file, &saved).expect("copy the saved resume file");
+    let short_run = run_with(&short, &settings, Some(&context(&short_file)), None);
+    let expected_calls = chunk_offsets(60_000, 22_050, 4_410).len();
+    assert_eq!(
+        short_run.calls, expected_calls,
+        "a frame count change starts from zero"
+    );
+    assert_bits_eq(
+        &short_run.channels.expect("the short run completes"),
+        &reference(&short, &settings),
     );
 }
