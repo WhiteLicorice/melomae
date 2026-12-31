@@ -29,6 +29,7 @@ melomae-core = { path = "../crates/melomae-core" }
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "=2.9.0"
+fastrand = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Ticket 18 generator. All three pins stay exact. The rc risk is recorded

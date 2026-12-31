@@ -124,6 +124,17 @@ export const commands = {
 	 */
 	compareSetVolumeMatching: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_set_volume_matching", { on }, options),
 	/**
+	 * Start a blind listening session on the open compare. The slot
+	 * starts at X. The position and the play state stay.
+	 */
+	compareBlindStart: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_start", undefined, options),
+	/** Play one blind slot at the current position. */
+	compareBlindSelect: (slot: CompareBlindSlot, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_select", { slot }, options),
+	/** Answer the current blind trial with slot A or slot B. */
+	compareBlindAnswer: (slot: CompareBlindSlot, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_blind_answer", { slot }, options),
+	/** End the blind session and read its result. */
+	compareBlindEnd: (options?: InvokeOptions) => __TAURI_INVOKE<CompareBlindResult>("compare_blind_end", undefined, options),
+	/**
 	 * One newest-first history page by cursor, with an optional name
 	 * filter. The old offset page stays in `list_history`.
 	 */
@@ -315,6 +326,47 @@ export type CompareAttachView = {
 	source: CompareSource,
 };
 
+/**
+ *  The result of one blind session, from `compareBlindEnd` only.
+ *  Nothing before the end tells the page any outcome or mapping.
+ */
+export type CompareBlindResult = {
+	/**  The number of trials whose answer matched the slot that held X. */
+	correct: number,
+	/**  The trials answered. An unanswered trial does not count. */
+	trials: number,
+	/**
+	 *  The one-sided p-value, `P(X >= correct)` for `trials` trials
+	 *  at one half. Null with no answered trial.
+	 */
+	pValue?: number | null,
+	/**  One outcome per answered trial, in order. True is correct. */
+	outcomes: boolean[],
+	/**  What slot A was in this session. */
+	a: CompareVersion,
+};
+
+/**
+ *  One slot of a blind session. A and B are the two versions behind
+ *  the slots. X is the slot that plays until the listener picks A
+ *  or B to hear. The page never learns which version a slot holds.
+ */
+export type CompareBlindSlot = 
+/**  Slot A. */
+"a" | 
+/**  Slot B. */
+"b" | 
+/**  The slot that plays now. One random draw per trial picks it. */
+"x";
+
+/**  The blind session state in one answer or event. */
+export type CompareBlindView = {
+	/**  The current trial. The first trial is 1. */
+	trial: number,
+	/**  The slot that plays now. */
+	slot: CompareBlindSlot,
+};
+
 /**  Why a compare session ended. */
 export type CompareClosedReason = 
 /**  A new open replaced the session. */
@@ -430,24 +482,39 @@ export type CompareStateView = {
 	positionMs: number,
 	/**  The session length, in milliseconds. It is the longer version. */
 	lengthMs: number,
-	/**  The selected version. */
-	version: CompareVersion,
-	/**  Whether volume matching is on. */
+	/**
+	 *  The selected version. Null in a blind session. The bridge
+	 *  keeps the secret: no blind answer names a version.
+	 */
+	version?: CompareVersion | null,
+	/**  Whether volume matching is on. True in a blind session. */
 	volumeMatching: boolean,
 	/**
 	 *  The gain the player applies to version A, in decibels. The
 	 *  louder version carries the negative offset while matching is
-	 *  on. Both values are zero while matching is off.
+	 *  on. Both values are zero while matching is off. Null in a
+	 *  blind session.
 	 */
-	gainADb: number | null,
-	/**  The gain the player applies to version B, in decibels. */
-	gainBDb: number | null,
-	/**  The integrated loudness of version A in LUFS, when measured. */
+	gainADb?: number | null,
+	/**
+	 *  The gain the player applies to version B, in decibels. Null
+	 *  in a blind session.
+	 */
+	gainBDb?: number | null,
+	/**
+	 *  The integrated loudness of version A in LUFS, when measured.
+	 *  Null in a blind session.
+	 */
 	loudnessADb?: number | null,
-	/**  The integrated loudness of version B in LUFS, when measured. */
+	/**
+	 *  The integrated loudness of version B in LUFS, when measured.
+	 *  Null in a blind session.
+	 */
 	loudnessBDb?: number | null,
 	/**  The output sound device state. */
 	device: CompareDeviceView,
+	/**  The blind session state. Null outside a blind session. */
+	blind?: CompareBlindView | null,
 };
 
 /**
@@ -691,6 +758,13 @@ export type ErrorCode =
 "compare_no_device" | 
 /**  No compare session is open. */
 "compare_no_session" | 
+/**
+ *  A blind listening session is running. The normal version
+ *  select and the volume matching switch stay off until it ends.
+ */
+"compare_blind_active" | 
+/**  No blind listening session is running. */
+"compare_not_blind" | 
 /**  No history row has the requested ID. */
 "history_not_found";
 
