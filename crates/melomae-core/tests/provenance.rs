@@ -28,10 +28,11 @@ use crate::common::sine;
 use crate::setup::TempDir;
 
 /// The output formats of SRS §7, with a file-name extension.
-const OUTPUTS: [(OutputFormat, &str); 4] = [
+const OUTPUTS: [(OutputFormat, &str); 5] = [
     (OutputFormat::Flac, "flac"),
     (OutputFormat::Wav, "wav"),
     (OutputFormat::Mp3, "mp3"),
+    (OutputFormat::Vorbis, "ogg"),
     (OutputFormat::Opus, "opus"),
 ];
 

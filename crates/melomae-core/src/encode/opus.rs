@@ -27,6 +27,14 @@ const SERIAL: u32 = 0x4d45_4c4f;
 /// The output buffer for one packet, with margin over the largest useful 20 ms stereo packet.
 const MAX_PACKET: usize = 8_192;
 
+/// The page data size at which the Opus writer closes an Ogg page and starts the next one.
+/// Grouping packets on a page keeps the Ogg framing overhead below one percent of the stream.
+const MAX_PAGE_BYTES: usize = 4_096;
+
+/// The packet count at which the Opus writer closes an Ogg page. Fifty 20 ms packets make one
+/// second of audio, under the 255-segment page limit.
+const MAX_PAGE_PACKETS: usize = 50;
+
 pub(super) fn write(
     writer: &mut dyn Write,
     source: &AudioBuffer,
@@ -93,6 +101,8 @@ pub(super) fn write(
 
     let mut interleaved = vec![0f32; FRAME_SAMPLES * channels];
     let mut packet = vec![0u8; MAX_PACKET];
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut pending_bytes = 0usize;
     for index in 0..packet_count {
         if cancel.load(Ordering::Relaxed) {
             return Err(EncodeFailure::Cancelled);
@@ -112,12 +122,16 @@ pub(super) fn write(
                 EncodeFailure::Message(format!("encode an Opus frame: {}", error.message()))
             })?;
         let granule = (((index + 1) * FRAME_SAMPLES) as u64).min(final_granule);
-        let flags = if index + 1 == packet_count {
-            FLAG_END_OF_STREAM
-        } else {
-            0
-        };
-        pages.write_packet(&packet[..length], granule, flags)?;
+        pending.push(packet[..length].to_vec());
+        pending_bytes += length;
+        let is_last = index + 1 == packet_count;
+        if is_last || pending_bytes >= MAX_PAGE_BYTES || pending.len() >= MAX_PAGE_PACKETS {
+            let refs: Vec<&[u8]> = pending.iter().map(Vec::as_slice).collect();
+            let flags = if is_last { FLAG_END_OF_STREAM } else { 0 };
+            pages.write_packets(&refs, granule, flags)?;
+            pending.clear();
+            pending_bytes = 0;
+        }
     }
     Ok(EncodeOutcome { clamped: 0 })
 }

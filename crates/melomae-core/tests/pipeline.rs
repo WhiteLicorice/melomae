@@ -254,6 +254,22 @@ fn write_tone_flac(path: &Path) {
     ));
 }
 
+/// Write a one second stereo sine MP3 at `path`, with the real encoder.
+fn write_tone_mp3(path: &Path) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create the input folder");
+    }
+    let left = sine(44_100, 440.0, 0.4, 44_100);
+    let right = sine(44_100, 660.0, 0.4, 44_100);
+    let audio = AudioBuffer::new(44_100, vec![left, right]);
+    let (result, _) =
+        encode(&audio, path, OutputFormat::Mp3, None, None).expect("encode the MP3 fixture");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
 /// One pipeline item under `root` with restore on.
 fn item(root: &Path, path: PathBuf) -> PipelineItem {
     PipelineItem {
@@ -2770,6 +2786,194 @@ fn ticket76_a_batch_with_500_for_mp3_is_refused_before_any_job() {
     assert!(error.to_string().contains("MP3"), "{error}");
     assert!(store.jobs().unwrap().is_empty());
     assert!(store.history().unwrap().is_empty());
+}
+
+#[test]
+fn ticket76_no_format_plans_the_input_file_as_its_own_output() {
+    let dir = TempDir::new("melomae-pipeline-safe-output");
+    let folder = dir.join("music");
+    fs::create_dir_all(&folder).expect("create the folder");
+    for (format, extension) in [
+        (OutputFormat::Wav, "wav"),
+        (OutputFormat::Flac, "flac"),
+        (OutputFormat::Mp3, "mp3"),
+        (OutputFormat::Vorbis, "ogg"),
+        (OutputFormat::Opus, "opus"),
+    ] {
+        let input = folder.join(format!("song.{extension}"));
+        fs::write(&input, b"input bytes").expect("write the input placeholder");
+
+        // A single-file input root with the output folder as its parent would mirror onto the
+        // input itself. The plan refuses it with the existing text.
+        let error = plan_output_path(&input, &folder, &input, format)
+            .expect_err("the planned output equals the input");
+        assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("is the input file")
+                && error.to_string().contains("never writes to an input file"),
+            "{extension}: {error}"
+        );
+
+        // The same folder on both sides is refused for every format with the existing text.
+        let error = validate_roots(&folder, &folder).expect_err("equal roots fail");
+        assert!(
+            error.to_string().contains("is the input folder")
+                && error.to_string().contains("outside the input folder"),
+            "{extension}: {error}"
+        );
+        assert_eq!(fs::read(&input).expect("input stays"), b"input bytes");
+    }
+
+    // On Windows the extension change keeps the same casefolded name: Song.mp3 is Song.MP3.
+    #[cfg(windows)]
+    {
+        let upper = folder.join("Song.MP3");
+        fs::write(&upper, b"upper input").expect("write the upper-case input");
+        let error = plan_output_path(&upper, &folder, &upper, OutputFormat::Mp3)
+            .expect_err("Song.MP3 must not become Song.mp3 when that is the input");
+        assert!(error.to_string().contains("is the input file"), "{error}");
+        assert_eq!(fs::read(&upper).expect("input stays"), b"upper input");
+    }
+}
+
+#[test]
+fn ticket76_a_hard_link_at_the_output_path_is_skipped_and_the_input_stays() {
+    let dir = TempDir::new("melomae-pipeline-hardlink");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.mp3");
+    write_tone_mp3(&input);
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let linked = output_root.join("song.mp3");
+    fs::hard_link(&input, &linked).expect("create a hard link at the output path");
+    let before = fs::read(&input).expect("read the input before");
+
+    let db = TempDb::new("hardlink");
+    let store = db.open();
+    let mut off = item(&input_root, input.clone());
+    off.restore_enabled = false;
+    let mut cfg = config(output_root);
+    cfg.format = OutputFormat::Mp3;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps192);
+    let report = run_batch(
+        &store,
+        &cfg,
+        &[off],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the batch");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(
+        report.outcomes[0].skip_reason.as_deref(),
+        Some("exists already")
+    );
+    assert_eq!(fs::read(&input).expect("input stays"), before);
+    assert_eq!(fs::read(&linked).expect("hard link stays"), before);
+}
+
+#[test]
+fn ticket76_a_folder_reached_by_two_paths_is_refused_as_the_input_folder() {
+    let dir = TempDir::new("melomae-pipeline-two-paths");
+    let real = dir.join("real");
+    fs::create_dir_all(&real).expect("create the real folder");
+    let link = dir.join("link");
+    make_link(&link, &real);
+    let error = validate_roots(&real, &link).expect_err("the two paths name one folder");
+    assert!(error.to_string().contains("is the input folder"), "{error}");
+    let input = real.join("song.mp3");
+    fs::write(&input, b"input bytes").expect("write the input");
+    let error = plan_output_path(&real, &link, &input, OutputFormat::Mp3)
+        .expect_err("the two paths name one folder");
+    assert!(error.to_string().contains("is the input folder"), "{error}");
+}
+
+#[test]
+fn ticket76_a_same_named_mp3_and_flac_both_plan_to_mp3_and_the_second_skips() {
+    let dir = TempDir::new("melomae-pipeline-same-output");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let flac = input_root.join("a.flac");
+    let mp3 = input_root.join("a.mp3");
+    write_tone_flac(&flac);
+    write_tone_mp3(&mp3);
+    let mp3_before = fs::read(&mp3).expect("read the mp3 input");
+
+    let db = TempDb::new("same-output");
+    let store = db.open();
+    let mut first = item(&input_root, flac.clone());
+    first.restore_enabled = false;
+    let mut second = item(&input_root, mp3.clone());
+    second.restore_enabled = false;
+    let mut cfg = config(output_root.clone());
+    cfg.format = OutputFormat::Mp3;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps192);
+    let report = run_batch(
+        &store,
+        &cfg,
+        &[second, first],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the batch");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    let skipped = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Skipped)
+        .expect("one skipped outcome");
+    assert!(
+        skipped
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("same output name as")),
+        "{:?}",
+        skipped.skip_reason
+    );
+    assert_eq!(fs::read(&mp3).expect("the mp3 input stays"), mp3_before);
+    let output = output_root.join("a.mp3");
+    let decoded = melomae_core::decode::decode_file(&output).expect("the output is an MP3");
+    assert_eq!(decoded.frames(), 44_100);
+    let history = store.history().expect("read history");
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|row| row.bitrate_kbps == Some(192)));
+}
+
+#[test]
+fn ticket76_restore_off_encodes_ogg_vorbis_at_500() {
+    let dir = TempDir::new("melomae-pipeline-ogg-off");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let db = TempDb::new("ogg-off");
+    let store = db.open();
+    let mut off = item(&input_root, input.clone());
+    off.restore_enabled = false;
+    let mut cfg = config(output_root.clone());
+    cfg.format = OutputFormat::Vorbis;
+    cfg.bitrate = Some(melomae_core::encode::Bitrate::Kbps500);
+    let report = run_batch(
+        &store,
+        &cfg,
+        &[off],
+        &FakeOpener::new(),
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the batch");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let output = output_root.join("song.ogg");
+    let decoded = melomae_core::decode::decode_file(&output).expect("decode the Ogg output");
+    assert_eq!(decoded.frames(), 44_100);
+    let history = store.history().expect("read history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].bitrate_kbps, Some(500));
+    assert_eq!(history[0].restore_ran, Some(false));
 }
 
 #[test]

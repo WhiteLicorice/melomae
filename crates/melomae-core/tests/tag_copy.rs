@@ -38,10 +38,11 @@ use crate::tag_fixtures::{
 };
 
 /// The output formats, with the native tag kind and a file-name extension.
-const OUTPUTS: [(OutputFormat, NativeKind, &str); 4] = [
+const OUTPUTS: [(OutputFormat, NativeKind, &str); 5] = [
     (OutputFormat::Flac, NativeKind::Flac, "flac"),
     (OutputFormat::Wav, NativeKind::Wav, "wav"),
     (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+    (OutputFormat::Vorbis, NativeKind::Vorbis, "ogg"),
     (OutputFormat::Opus, NativeKind::Opus, "opus"),
 ];
 

@@ -47,15 +47,34 @@ impl<W: Write> PageWriter<W> {
         granule: u64,
         flags: u8,
     ) -> Result<(), EncodeFailure> {
-        let segments = lacing(packet.len());
+        self.write_packets(&[packet], granule, flags)
+    }
+
+    /// Write one page that holds one or more complete packets.
+    ///
+    /// `granule` is the granule position of the last completed packet on the page, and `flags` is
+    /// the page header flag byte. Every packet is complete on the page. The lacing values of all
+    /// packets join into the one segment table.
+    pub(super) fn write_packets(
+        &mut self,
+        packets: &[&[u8]],
+        granule: u64,
+        flags: u8,
+    ) -> Result<(), EncodeFailure> {
+        let mut segments: Vec<u8> = Vec::new();
+        let mut body_len = 0usize;
+        for packet in packets {
+            segments.extend_from_slice(&lacing(packet.len()));
+            body_len += packet.len();
+        }
         if segments.len() > MAX_SEGMENTS {
             return Err(EncodeFailure::Message(format!(
-                "an Ogg page cannot hold a packet of {} bytes",
-                packet.len()
+                "an Ogg page cannot hold {} segments",
+                segments.len()
             )));
         }
 
-        let mut page = Vec::with_capacity(27 + segments.len() + packet.len());
+        let mut page = Vec::with_capacity(27 + segments.len() + body_len);
         page.extend_from_slice(b"OggS");
         page.push(0); // stream structure version
         page.push(flags);
@@ -65,7 +84,9 @@ impl<W: Write> PageWriter<W> {
         page.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
         page.push(segments.len() as u8);
         page.extend_from_slice(&segments);
-        page.extend_from_slice(packet);
+        for packet in packets {
+            page.extend_from_slice(packet);
+        }
 
         let crc = crc32(&page);
         page[22..26].copy_from_slice(&crc.to_le_bytes());

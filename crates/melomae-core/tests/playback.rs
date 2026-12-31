@@ -524,6 +524,7 @@ fn each_output_format_lines_up_at_sample_zero_by_correlation() {
         OutputFormat::Wav,
         OutputFormat::Flac,
         OutputFormat::Mp3,
+        OutputFormat::Vorbis,
         OutputFormat::Opus,
     ] {
         let target = dir.join(&format!("out.{}", format.extension()));
