@@ -55,4 +55,32 @@ describe("ConfirmDialog", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(2);
   });
+
+  it("uses a native dialog element and traps Tab and Shift+Tab inside (F7)", () => {
+    render(
+      <div>
+        <button type="button">Behind modal</button>
+        <ConfirmDialog
+          open
+          title="Cancel batch?"
+          description="Running work stops."
+          confirmLabel="Stop batch"
+          onConfirm={vi.fn()}
+          onCancel={vi.fn()}
+        />
+      </div>,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Cancel batch?" });
+    expect(dialog.tagName).toBe("DIALOG");
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    const confirmBtn = screen.getByRole("button", { name: "Stop batch" });
+
+    cancelBtn.focus();
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirmBtn);
+
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(document.activeElement).toBe(cancelBtn);
+  });
 });

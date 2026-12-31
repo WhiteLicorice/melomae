@@ -183,23 +183,27 @@ describe("App", () => {
   });
 
   it("opens Queue first when jobs are waiting and no batch is running", async () => {
+    const pendingJobs = [
+      {
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        restoreEnabled: true,
+        state: "queued",
+        createdAt: 1,
+      },
+    ];
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {
         return Promise.resolve({
           ...readyState,
-          pendingJobs: [
-            {
-              id: 1,
-              inputPath: "D:\\Music\\a.mp3",
-              restoreEnabled: true,
-              state: "queued",
-              createdAt: 1,
-            },
-          ],
+          pendingJobs,
           running: [],
         });
       }
-      if (command === "list_jobs" || command === "list_triage_items") {
+      if (command === "list_jobs") {
+        return Promise.resolve(pendingJobs);
+      }
+      if (command === "list_triage_items") {
         return Promise.resolve([]);
       }
       return Promise.reject(new Error(`Unexpected command: ${command}`));

@@ -23,14 +23,24 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const titleId = useId();
   const descId = useId();
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const confirmRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    if (!open) {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) {
       return;
     }
     previousFocusRef.current = document.activeElement as HTMLElement | null;
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else {
+      dialog.setAttribute("open", "");
+    }
     cancelRef.current?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -42,6 +52,13 @@ export function ConfirmDialog({
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
+      if (typeof dialog.close === "function") {
+        if (dialog.open) {
+          dialog.close();
+        }
+      } else {
+        dialog.removeAttribute("open");
+      }
       previousFocusRef.current?.focus();
     };
   }, [open, onCancel]);
@@ -50,48 +67,68 @@ export function ConfirmDialog({
     return null;
   }
 
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDialogElement>) => {
+    if (event.key !== "Tab") {
+      return;
+    }
+    const first = cancelRef.current;
+    const last = confirmRef.current;
+    if (!first || !last) {
+      return;
+    }
+    if (event.shiftKey) {
+      if (document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   return (
-    <div
-      className="confirm-backdrop"
+    <dialog
+      ref={dialogRef}
+      aria-modal="true"
+      aria-labelledby={titleId}
+      aria-describedby={descId}
+      className="confirm-dialog"
+      onCancel={(event) => {
+        event.preventDefault();
+        onCancel();
+      }}
+      onKeyDown={handleDialogKeyDown}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onCancel();
         }
       }}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={descId}
-        className="confirm-dialog"
-      >
-        <h2 id={titleId} className="section-title">
-          {title}
-        </h2>
-        <p id={descId} className="body-text">
-          {description}
-        </p>
-        <div className="confirm-actions">
-          <button
-            ref={cancelRef}
-            type="button"
-            className="btn"
-            onClick={onCancel}
-          >
-            {cancelLabel}
-          </button>
-          <button
-            type="button"
-            className={
-              tone === "danger" ? "btn btn-danger" : "btn btn-primary"
-            }
-            onClick={onConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </div>
+      <h2 id={titleId} className="section-title">
+        {title}
+      </h2>
+      <p id={descId} className="body-text">
+        {description}
+      </p>
+      <div className="confirm-actions">
+        <button
+          ref={cancelRef}
+          type="button"
+          className="btn"
+          onClick={onCancel}
+        >
+          {cancelLabel}
+        </button>
+        <button
+          ref={confirmRef}
+          type="button"
+          className={tone === "danger" ? "btn btn-danger" : "btn btn-primary"}
+          onClick={onConfirm}
+        >
+          {confirmLabel}
+        </button>
       </div>
-    </div>
+    </dialog>
   );
 }

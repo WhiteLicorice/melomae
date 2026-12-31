@@ -51,6 +51,11 @@ export const commands = {
 	retryJob: (jobId: number, onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<RetryAck>("retry_job", { jobId, onEvent }, options),
 	/** Cancel one running job. */
 	cancelJob: (jobId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_job", { jobId }, options),
+	/**
+	 * Show the output file of one job in the file manager. The page sends
+	 * only the job ID. The bridge reads the path from the store.
+	 */
+	revealJobOutput: (jobId: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("reveal_job_output", { jobId }, options),
 	/** Cancel the whole running batch. */
 	cancelBatch: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_batch", undefined, options),
 	/** Attach a new Channel to the running batch after a page reload. */
@@ -359,6 +364,10 @@ export type ErrorCode =
 "job_not_found" | 
 /**  The job is not in a state a retry can run from. */
 "job_not_retryable" | 
+/**  The job has no output path in the store. */
+"job_no_output" | 
+/**  The output path of the job names no existing file. */
+"job_output_gone" | 
 /**  The batch plan breaks a folder rule from the core. */
 "plan_invalid" | 
 /**  A store call failed. The raw text is in the detail field only. */
