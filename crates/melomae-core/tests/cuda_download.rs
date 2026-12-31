@@ -779,6 +779,74 @@ fn cancel_at_verify_leaves_no_library_set() {
 
 #[test]
 #[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
+fn cancel_before_the_installed_shortcut_returns_cancelled() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let cache = TempCache::new("cancel-shortcut");
+    let cancel = AtomicBool::new(false);
+    ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect("the first run must install");
+    let hits_after_first = server.hits();
+
+    cancel.store(true, Ordering::SeqCst);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |_| {},
+    )
+    .expect_err("a cancel before the shortcut must fail");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    assert_eq!(
+        server.hits(),
+        hits_after_first,
+        "no request may follow the cancel"
+    );
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
+fn cancel_at_the_last_extract_report_installs_nothing() {
+    let archives = synthetic_archives();
+    let server = full_server(&archives);
+    let plan = plan_for(&server.base_url, &archives);
+    let last = plan.archives.len();
+    let cache = TempCache::new("cancel-last-extract");
+    let cancel = AtomicBool::new(false);
+    let error = ensure_cuda_libraries_with_plan(
+        cache.path(),
+        CudaConsent::Accepted,
+        &gpu_present(),
+        &plan,
+        &cancel,
+        &mut |progress| {
+            if progress.stage == ProgressStage::Extracting && progress.archive_index == last {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    )
+    .expect_err("a cancel at the last extract must fail");
+    assert!(matches!(error, CudaDownloadError::Cancelled), "{error}");
+    assert_no_partial_set(cache.path());
+    assert_eq!(
+        server.hits(),
+        last,
+        "each archive downloaded once, nothing after the cancel"
+    );
+}
+
+#[test]
+#[cfg_attr(not(windows), ignore = "the CUDA download is Windows-only until B-071")]
 fn cancel_at_extract_leaves_no_library_set() {
     let archives = synthetic_archives();
     let server = full_server(&archives);

@@ -1032,6 +1032,7 @@ pub fn ensure_cuda_libraries_with_plan(
     }
     let tag_dir = cache_dir.join(&plan.tag);
     if is_installed(&tag_dir, plan) {
+        check_cancel(cancel)?;
         return Ok(EnsureOutcome::Ready {
             lib_dir: tag_dir.join("lib"),
         });
@@ -1046,6 +1047,7 @@ pub fn ensure_cuda_libraries_with_plan(
     let staging = StagingFolder::new(&downloads, &plan.tag);
     let result = install_into_staging(&staging.path, &downloads, plan, cancel, progress);
     if result.is_ok() {
+        check_cancel(cancel)?;
         let content = staging.path.join("content");
         replace_installed(&tag_dir, &content, cache_dir, &plan.tag)?;
         // Best effort. A kept folder only wastes space. The next run
