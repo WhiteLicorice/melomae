@@ -177,6 +177,31 @@ describe("FirstRunScreen", () => {
     expect(props.saveOutputFolder).not.toHaveBeenCalled();
   });
 
+  it("treats a typed ok: false response from validateOutputFolder as a failure and never calls saveOutputFolder", async () => {
+    const bridgeMsg =
+      "Melomae cannot write in the output folder C:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
+    const validateOutputFolder = vi.fn(async () => ({
+      path: "C:\\ReadOnly",
+      ok: false,
+      reason: "no_write_access" as const,
+      message: bridgeMsg,
+    }));
+    const props = makeProps({
+      initialStep: "outputFolder",
+      validateOutputFolder,
+    });
+    render(<FirstRunScreen {...props} />);
+
+    fireEvent.change(screen.getByLabelText("Output folder"), {
+      target: { value: "C:\\ReadOnly" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(bridgeMsg);
+    expect(props.saveOutputFolder).not.toHaveBeenCalled();
+    expect(props.completeStep).not.toHaveBeenCalled();
+  });
+
   it("shows stage-only progress bar without false percent, elapsed time, and large CPU/GPU values", async () => {
     vi.useFakeTimers();
     let resolveBench!: (value: BenchmarkView) => void;

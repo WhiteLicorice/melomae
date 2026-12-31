@@ -29,6 +29,12 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import {
+  isOutputFolderError,
+  isOutputFolderView,
+  normalizeOutputFolderError,
+  outputFolderViewToError,
+} from "../components/outputFolder";
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
 import { StatusChip } from "../components/StatusChip";
@@ -285,6 +291,10 @@ export interface RestoreScreenViewProps {
   startError?: CommandError | null;
   onReportStartError?: (error: CommandError) => void;
   onClearStartError?: () => void;
+  outputFolderError?: CommandError | null;
+  outputFolderCheckVisible?: boolean;
+  onReportOutputFolderError?: (error: CommandError) => void;
+  onClearOutputFolderError?: () => void;
 }
 
 export function RestoreScreenView({
@@ -304,6 +314,10 @@ export function RestoreScreenView({
   startError = null,
   onReportStartError,
   onClearStartError,
+  outputFolderError = null,
+  outputFolderCheckVisible = false,
+  onReportOutputFolderError,
+  onClearOutputFolderError,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
@@ -971,7 +985,6 @@ export function RestoreScreenView({
     }
     pickerOpenRef.current = true;
     setPickerOpen(true);
-    setFolderError(null);
     setActionError(null);
     try {
       const picked = await pickOutputFolder(appState?.settings.outputFolder);
@@ -979,12 +992,23 @@ export function RestoreScreenView({
         return;
       }
       try {
-        await onValidateOutputFolder(picked);
+        const check = await onValidateOutputFolder(picked);
+        if (isOutputFolderView(check) && !check.ok) {
+          throw outputFolderViewToError(check);
+        }
         await onSaveSettings({ outputFolder: picked });
+        setFolderError(null);
+        onClearOutputFolderError?.();
       } catch (caught: unknown) {
-        setFolderError(
+        const normalized = normalizeOutputFolderError(
           toCommandError(caught, "Melomae cannot write to this folder."),
         );
+        if (onReportOutputFolderError) {
+          setFolderError(null);
+          onReportOutputFolderError(normalized);
+        } else {
+          setFolderError(normalized);
+        }
       }
     } catch (caught: unknown) {
       setActionError(
@@ -994,7 +1018,13 @@ export function RestoreScreenView({
       pickerOpenRef.current = false;
       setPickerOpen(false);
     }
-  }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
+  }, [
+    appState?.settings.outputFolder,
+    onClearOutputFolderError,
+    onReportOutputFolderError,
+    onSaveSettings,
+    onValidateOutputFolder,
+  ]);
 
   const handleFormatChange = useCallback(
     (format: OutputFormatView): Promise<CommandError | null> => {
@@ -1061,6 +1091,7 @@ export function RestoreScreenView({
     }
   }, [onCancelScan]);
 
+  const activeFolderError = folderError ?? outputFolderError;
   const outputFolder = appState?.settings.outputFolder ?? null;
   const outputFolderLabel = outputFolder
     ? `Output: ${fileNameOf(outputFolder)}`
@@ -1082,7 +1113,7 @@ export function RestoreScreenView({
     if (!outputFolder) {
       return "No output folder";
     }
-    if (folderError !== null) {
+    if (activeFolderError !== null) {
       return "Output folder invalid";
     }
     if (selectedTotalCount === 0) {
@@ -1100,7 +1131,7 @@ export function RestoreScreenView({
     startingBatch,
     batchStartAccepted,
     outputFolder,
-    folderError,
+    activeFolderError,
     selectedTotalCount,
     restoreEnabled,
     modelState,
@@ -1141,7 +1172,15 @@ export function RestoreScreenView({
         caught,
         "Melomae could not start the batch.",
       );
-      if (mountedRef.current) {
+      if (isOutputFolderError(startError)) {
+        const normalized = normalizeOutputFolderError(startError);
+        if (onReportOutputFolderError) {
+          setFolderError(null);
+          onReportOutputFolderError(normalized);
+        } else {
+          setFolderError(normalized);
+        }
+      } else if (mountedRef.current) {
         setActionError(startError);
       } else {
         onReportStartError?.(startError);
@@ -1160,6 +1199,7 @@ export function RestoreScreenView({
     onNavigateQueue,
     onClearStartError,
     onReportStartError,
+    onReportOutputFolderError,
   ]);
 
   useEffect(() => {
@@ -1358,7 +1398,7 @@ export function RestoreScreenView({
 
       {actionError !== null ||
       startError !== null ||
-      folderError !== null ||
+      activeFolderError !== null ||
       scanState.error !== null ||
       batchState.report?.storeFailure ||
       triageError !== null ? (
@@ -1370,7 +1410,13 @@ export function RestoreScreenView({
         >
           {actionError !== null ? <ErrorAlert error={actionError} /> : null}
           {startError !== null ? <ErrorAlert error={startError} /> : null}
-          {folderError !== null ? <ErrorAlert error={folderError} /> : null}
+          {activeFolderError !== null ? (
+            <ErrorAlert
+              error={activeFolderError}
+              retryLabel="Choose folder"
+              onRetry={() => void handlePickOutputFolder()}
+            />
+          ) : null}
           {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
           {batchState.report?.storeFailure ? (
             <ErrorAlert error={batchState.report.storeFailure} />
@@ -1921,6 +1967,9 @@ export function RestoreScreenView({
                   {outputFolderLabel}
                 </span>
               </button>
+              {outputFolderCheckVisible && activeFolderError === null ? (
+                <StatusChip tone="muted" shape="open-dot" label="Checking" />
+              ) : null}
             </div>
 
             <div className="restore-start-group">
@@ -1964,6 +2013,10 @@ export function RestoreScreen() {
     restoreStartError,
     reportRestoreStartError,
     clearRestoreStartError,
+    outputFolderError,
+    outputFolderCheckVisible,
+    reportOutputFolderError,
+    clearOutputFolderError,
     startScan,
     startBatch,
     saveSettings,
@@ -1999,6 +2052,10 @@ export function RestoreScreen() {
       startError={restoreStartError}
       onReportStartError={reportRestoreStartError}
       onClearStartError={clearRestoreStartError}
+      outputFolderError={outputFolderError}
+      outputFolderCheckVisible={outputFolderCheckVisible}
+      onReportOutputFolderError={reportOutputFolderError}
+      onClearOutputFolderError={clearOutputFolderError}
     />
   );
 }

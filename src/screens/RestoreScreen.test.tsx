@@ -2612,4 +2612,110 @@ describe("RestoreScreen", () => {
     });
     expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
+
+  it("shows one output folder error with Choose folder on launch problem and on refused startBatch", async () => {
+    const bridgeMsg =
+      "The output folder D:\\Missing does not exist. Create the folder, or pick an existing folder.";
+    const onStartBatch = vi.fn(async () => {
+      throw {
+        code: "output_folder_invalid",
+        message: "That output folder is not usable. Pick a different folder.",
+        detail: bridgeMsg,
+      };
+    });
+    const onValidateOutputFolder = vi.fn(async (path: string) => ({
+      path,
+      ok: path !== "D:\\Bad",
+      reason: path === "D:\\Bad" ? ("missing" as const) : null,
+      message:
+        path === "D:\\Bad"
+          ? "The output folder D:\\Bad does not exist. Create the folder, or pick an existing folder."
+          : `Melomae can write in ${path}.`,
+    }));
+    const onSaveSettings = vi.fn(async (patch) =>
+      makeSettings({ outputFolder: patch.outputFolder ?? "D:\\Good" }),
+    );
+
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      appState: makeAppState({
+        settings: makeSettings({ outputFolder: "D:\\Missing" }),
+      }),
+      onStartBatch,
+      onValidateOutputFolder,
+      onSaveSettings,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(bridgeMsg);
+    const chooseBtn = screen.getByRole("button", { name: "Choose folder" });
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+
+    // Picking a folder that returns ok: false does NOT call onSaveSettings.
+    mockOpenDialog.mockResolvedValueOnce("D:\\Bad");
+    fireEvent.click(chooseBtn);
+    await waitFor(() => expect(onValidateOutputFolder).toHaveBeenCalledWith("D:\\Bad"));
+    expect(onSaveSettings).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("D:\\Bad");
+
+    // Picking a valid folder saves and clears the error.
+    mockOpenDialog.mockResolvedValueOnce("D:\\Good");
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+    await waitFor(() => expect(onSaveSettings).toHaveBeenCalledWith({ outputFolder: "D:\\Good" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("uses shared outputFolderError when wired so a passing recheck clears a refused startBatch error", async () => {
+    const bridgeMsg =
+      "The output folder D:\\Missing does not exist. Create the folder, or pick an existing folder.";
+    const onReportOutputFolderError = vi.fn();
+    const onStartBatch = vi.fn(async () => {
+      throw {
+        code: "output_folder_invalid",
+        message: "That output folder is not usable.",
+        detail: bridgeMsg,
+      };
+    });
+    const baseProps = {
+      appState: makeAppState({
+        settings: makeSettings({ outputFolder: "D:\\Missing" }),
+      }),
+      bridge: createBridgeState(),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch,
+      onSaveSettings: vi.fn().mockResolvedValue(makeSettings()),
+      onValidateOutputFolder: vi.fn().mockResolvedValue({
+        path: "D:\\Missing",
+        ok: true,
+        reason: null,
+        message: "Melomae can write in D:\\Missing.",
+      }),
+      onNavigateQueue: vi.fn(),
+      onNavigateSettings: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue([]),
+      initialRoots: ["D:\\Music"],
+      onReportOutputFolderError,
+    };
+
+    const { rerender } = render(
+      <RestoreScreenView {...baseProps} outputFolderError={null} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    await waitFor(() => expect(onReportOutputFolderError).toHaveBeenCalledOnce());
+    const reported = onReportOutputFolderError.mock.calls[0][0];
+    expect(reported.message).toBe(bridgeMsg);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    rerender(<RestoreScreenView {...baseProps} outputFolderError={reported} />);
+    expect(screen.getByRole("alert")).toHaveTextContent(bridgeMsg);
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+
+    rerender(<RestoreScreenView {...baseProps} outputFolderError={null} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+  });
 });

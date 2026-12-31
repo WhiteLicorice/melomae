@@ -666,16 +666,14 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith(
-        "validate_output_folder",
-        { path: "D:\\Music\\Out" },
-        undefined,
-      );
-      expect(invokeMock).toHaveBeenCalledWith(
         "set_settings",
         { patch: { outputFolder: "D:\\Music\\Out" } },
         undefined,
       );
     });
+    expect(
+      invokeMock.mock.calls.filter(([cmd]) => cmd === "validate_output_folder"),
+    ).toHaveLength(0);
   });
 
   it("does not flash Restore before get_app_state resolves", async () => {

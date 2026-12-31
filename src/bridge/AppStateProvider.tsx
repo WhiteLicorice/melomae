@@ -19,6 +19,7 @@ import type {
   CudaView,
   Envelope,
   JobView,
+  OutputFolderView,
   RetryAck,
   RunKind,
   RunningView,
@@ -29,6 +30,10 @@ import type {
 } from "../bindings";
 import { commands, loadAppState, makeEventChannel } from "./client";
 import { toCommandError } from "./errors";
+import {
+  normalizeOutputFolderError,
+  outputFolderViewToError,
+} from "../components/outputFolder";
 import {
   applyEnvelope,
   applySnapshot,
@@ -103,6 +108,12 @@ export interface AppContextValue {
   restoreStartError: CommandError | null;
   reportRestoreStartError: (error: CommandError) => void;
   clearRestoreStartError: () => void;
+  outputFolderStatus: OutputFolderView | null;
+  outputFolderError: CommandError | null;
+  outputFolderCheckVisible: boolean;
+  checkOutputFolderStatus: () => Promise<OutputFolderView | null>;
+  reportOutputFolderError: (error: CommandError) => void;
+  clearOutputFolderError: () => void;
   historyVersion: number;
   refresh: () => Promise<void>;
   refreshJobs: () => Promise<JobView[]>;
@@ -158,9 +169,23 @@ export function AppStateProvider({
   const [triageError, setTriageError] = useState<CommandError | null>(null);
   const [restoreStartError, setRestoreStartError] =
     useState<CommandError | null>(null);
+  const [outputFolderStatus, setOutputFolderStatus] =
+    useState<OutputFolderView | null>(null);
+  const [outputFolderError, setOutputFolderError] =
+    useState<CommandError | null>(null);
+  const [outputFolderCheckVisible, setOutputFolderCheckVisible] =
+    useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
+  const outputFolderSeqRef = useRef(0);
+  const outputFolderInFlightRef = useRef<Promise<OutputFolderView | null> | null>(
+    null,
+  );
+  const outputFolderLaunchCheckedRef = useRef(false);
+  const outputFolderTimerRef = useRef<number | null>(null);
+  const outputFolderRouteRef = useRef<RouteId | null>(null);
+  const appStateRef = useRef<AppStateView | null>(null);
   const defaultSetupClientRef = useRef<SetupClient | null>(null);
   const getSetupClient = useCallback((): SetupClient => {
     if (setupClientProp) {
@@ -179,6 +204,120 @@ export function AppStateProvider({
   const triageSeqRef = useRef(0);
   const appStateSeqRef = useRef(0);
   const hasAutoRoutedQueueRef = useRef(false);
+
+  useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
+
+  const clearOutputFolderTimer = useCallback(() => {
+    if (outputFolderTimerRef.current !== null) {
+      window.clearTimeout(outputFolderTimerRef.current);
+      outputFolderTimerRef.current = null;
+    }
+    setOutputFolderCheckVisible(false);
+  }, []);
+
+  const reportOutputFolderError = useCallback(
+    (caught: CommandError) => {
+      outputFolderSeqRef.current += 1;
+      clearOutputFolderTimer();
+      setOutputFolderError(normalizeOutputFolderError(caught));
+    },
+    [clearOutputFolderTimer],
+  );
+
+  const clearOutputFolderError = useCallback(() => {
+    setOutputFolderError(null);
+  }, []);
+
+  const checkOutputFolderStatus = useCallback((): Promise<OutputFolderView | null> => {
+    if (outputFolderInFlightRef.current !== null) {
+      return outputFolderInFlightRef.current;
+    }
+    const seq = ++outputFolderSeqRef.current;
+    const expectedPath = appStateRef.current?.settings.outputFolder ?? null;
+    clearOutputFolderTimer();
+    outputFolderTimerRef.current = window.setTimeout(() => {
+      if (aliveRef.current && seq === outputFolderSeqRef.current) {
+        setOutputFolderCheckVisible(true);
+      }
+    }, 1000);
+
+    const task = commands
+      .getOutputFolderStatus()
+      .then((view) => {
+        if (!aliveRef.current || seq !== outputFolderSeqRef.current) {
+          return view;
+        }
+        const currentPath = appStateRef.current?.settings.outputFolder ?? null;
+        if (view !== null && currentPath !== null && view.path !== currentPath) {
+          return view;
+        }
+        if (expectedPath !== null && currentPath !== expectedPath) {
+          return view;
+        }
+        setOutputFolderStatus(view);
+        if (view === null || view.ok) {
+          setOutputFolderError(null);
+        } else {
+          setOutputFolderError(outputFolderViewToError(view));
+        }
+        return view;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (outputFolderInFlightRef.current === task) {
+          outputFolderInFlightRef.current = null;
+        }
+        if (seq === outputFolderSeqRef.current) {
+          clearOutputFolderTimer();
+        }
+      });
+
+    outputFolderInFlightRef.current = task;
+    return task;
+  }, [clearOutputFolderTimer]);
+
+  // Recheck output folder once at launch once appState is loaded.
+  useEffect(() => {
+    if (appState === null || outputFolderLaunchCheckedRef.current) {
+      return;
+    }
+    outputFolderLaunchCheckedRef.current = true;
+    outputFolderRouteRef.current = route;
+    void checkOutputFolderStatus();
+  }, [appState, checkOutputFolderStatus, route]);
+
+  // Recheck when opening Restore or Settings.
+  useEffect(() => {
+    if (!outputFolderLaunchCheckedRef.current) {
+      return;
+    }
+    if (
+      outputFolderRouteRef.current !== route &&
+      (route === "restore" || route === "settings")
+    ) {
+      void checkOutputFolderStatus();
+    }
+    outputFolderRouteRef.current = route;
+  }, [checkOutputFolderStatus, route]);
+
+  // Recheck when the window regains focus (at most one check at a time).
+  useEffect(() => {
+    const onFocus = () => {
+      if (appStateRef.current !== null) {
+        void checkOutputFolderStatus();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (outputFolderTimerRef.current !== null) {
+        window.clearTimeout(outputFolderTimerRef.current);
+        outputFolderTimerRef.current = null;
+      }
+    };
+  }, [checkOutputFolderStatus]);
 
   const cancelScheduledFlush = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -696,27 +835,43 @@ export function AppStateProvider({
 
   const saveSettings = useCallback(
     async (patch: SettingsPatch): Promise<SettingsView> => {
-      if (
-        typeof patch.outputFolder === "string" &&
-        patch.outputFolder.length > 0
-      ) {
-        await commands.validateOutputFolder(patch.outputFolder);
+      const isFolderPatch = "outputFolder" in patch;
+      if (isFolderPatch) {
+        outputFolderSeqRef.current += 1;
+        clearOutputFolderTimer();
       }
       const updated = await commands.setSettings(patch);
       if (aliveRef.current) {
-        setAppState((prev) =>
-          prev === null
-            ? prev
-            : {
-                ...prev,
-                settings: updated,
-                device: { ...prev.device, configured: updated.device },
-              },
-        );
+        if (isFolderPatch) {
+          outputFolderSeqRef.current += 1;
+          setOutputFolderError(null);
+          setOutputFolderStatus(
+            updated.outputFolder
+              ? {
+                  path: updated.outputFolder,
+                  ok: true,
+                  reason: null,
+                  message: `Melomae can write in ${updated.outputFolder}.`,
+                }
+              : null,
+          );
+        }
+        setAppState((prev) => {
+          const next =
+            prev === null
+              ? prev
+              : {
+                  ...prev,
+                  settings: updated,
+                  device: { ...prev.device, configured: updated.device },
+                };
+          appStateRef.current = next;
+          return next;
+        });
       }
       return updated;
     },
-    [],
+    [clearOutputFolderTimer],
   );
 
   const value = useMemo<AppContextValue>(
@@ -736,6 +891,12 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      outputFolderStatus,
+      outputFolderError,
+      outputFolderCheckVisible,
+      checkOutputFolderStatus,
+      reportOutputFolderError,
+      clearOutputFolderError,
       historyVersion,
       refresh,
       refreshJobs,
@@ -779,6 +940,12 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      outputFolderStatus,
+      outputFolderError,
+      outputFolderCheckVisible,
+      checkOutputFolderStatus,
+      reportOutputFolderError,
+      clearOutputFolderError,
       historyVersion,
       refresh,
       refreshJobs,

@@ -16,6 +16,11 @@ import {
   type SetupView,
 } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
+import {
+  isOutputFolderView,
+  normalizeOutputFolderError,
+  outputFolderViewToError,
+} from "../components/outputFolder";
 import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { StatusChip } from "../components/StatusChip";
 import { pickOutputFolder } from "./restore/triageModel";
@@ -510,7 +515,10 @@ export function FirstRunScreen({
     setStepError(null);
     let failedInFolder = true;
     try {
-      await validateOutputFolder(trimmed);
+      const check = await validateOutputFolder(trimmed);
+      if (isOutputFolderView(check) && !check.ok) {
+        throw outputFolderViewToError(check);
+      }
       await saveOutputFolder(trimmed);
       failedInFolder = false;
       await completeStep("outputFolder");
@@ -519,14 +527,13 @@ export function FirstRunScreen({
       if (failedInFolder) {
         setFolderInvalid(true);
       }
-      setStepError(
-        toSetupError(
-          caught,
-          failedInFolder
-            ? "Melomae cannot use this folder. Choose another folder."
-            : "Melomae could not save setup progress. Try again.",
-        ),
+      const err = toSetupError(
+        caught,
+        failedInFolder
+          ? "Melomae cannot use this folder. Choose another folder."
+          : "Melomae could not save setup progress. Try again.",
       );
+      setStepError(failedInFolder ? normalizeOutputFolderError(err) : err);
     } finally {
       setSubmitting(false);
     }
