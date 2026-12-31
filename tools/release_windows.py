@@ -191,7 +191,7 @@ def appdata_block_findings(nsi_dir: Path) -> list[str]:
     block: list[str] = []
     for line in lines[start:]:
         text = line.strip()
-        if text.startswith(";"):
+        if text.startswith(";") or text == "":
             continue
         block.append(text)
         if text == "${EndIf}":
