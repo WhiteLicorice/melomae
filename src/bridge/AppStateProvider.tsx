@@ -888,6 +888,9 @@ export function AppStateProvider({
         }
         const updated = await commands.setSettings(patch);
         if (aliveRef.current) {
+          if ("outputFormat" in patch) {
+            setRestoreStartError(null);
+          }
           if (isFolderPatch) {
             outputFolderSeqRef.current += 1;
             setOutputFolderError(null);

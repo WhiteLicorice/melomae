@@ -1250,4 +1250,43 @@ describe("App", () => {
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
+
+  it("clears a stale start error when a format save succeeds in Settings", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    await act(async () => {
+      settingsCalls[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches).toHaveLength(1);
+    });
+
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches).toHaveLength(0);
+    });
+  });
 });
