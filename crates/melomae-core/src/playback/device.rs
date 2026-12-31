@@ -369,7 +369,12 @@ impl Session {
         self.shared.device_error.store(false, Ordering::Relaxed);
         if self.shared.control_word() & super::engine::CONTROL_PLAYING != 0 {
             if let Some(attached) = &self.device {
-                attached.start_if_needed()?;
+                if let Err(error) = attached.start_if_needed() {
+                    // Flag the failure like `play` does. The stream stays attached but
+                    // marked dead, so the next attach drops it and builds a fresh one.
+                    self.shared.device_error.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
             }
         }
         Ok(info)
@@ -480,6 +485,7 @@ mod tests {
     struct FakeStream {
         info: DeviceInfo,
         started: AtomicBool,
+        fail_start: bool,
         error_callback: Mutex<Option<ErrorCallback>>,
     }
 
@@ -493,6 +499,9 @@ mod tests {
 
     impl OutputStreamHandle for FakeStream {
         fn start(&self) -> Result<(), DeviceError> {
+            if self.fail_start {
+                return Err(DeviceError::StartFailed("fake start failure".to_string()));
+            }
             self.started.store(true, Ordering::Relaxed);
             Ok(())
         }
@@ -505,6 +514,7 @@ mod tests {
     struct FakeBackend {
         offers: Mutex<Vec<StreamConfigOffer>>,
         streams: Mutex<Vec<Arc<FakeStream>>>,
+        fail_start: AtomicBool,
     }
 
     fn offer(rate: u32) -> StreamConfigOffer {
@@ -546,6 +556,7 @@ mod tests {
                     sample_format: format!("{:?}", chosen.format),
                 },
                 started: AtomicBool::new(false),
+                fail_start: self.fail_start.load(Ordering::Relaxed),
                 error_callback: Mutex::new(Some(error_callback)),
             });
             self.streams.lock().unwrap().push(stream.clone());
@@ -576,6 +587,7 @@ mod tests {
         let backend = FakeBackend {
             offers: Mutex::new(vec![offer(48_000)]),
             streams: Mutex::new(Vec::new()),
+            fail_start: AtomicBool::new(false),
         };
         let mut session = quiet_session();
         let first = session
@@ -619,5 +631,33 @@ mod tests {
             session.device_info().map(|info| info.sample_rate),
             Some(44_100)
         );
+    }
+
+    #[test]
+    fn a_failed_start_on_attach_sets_the_error_flag_and_the_next_attach_retries() {
+        let backend = FakeBackend {
+            offers: Mutex::new(vec![offer(48_000)]),
+            streams: Mutex::new(Vec::new()),
+            fail_start: AtomicBool::new(true),
+        };
+        let mut session = quiet_session();
+        session.play().expect("play with no device sets the render state");
+        let error = session
+            .attach_with_backend(&backend)
+            .expect_err("the start failure must surface");
+        assert!(matches!(error, DeviceError::StartFailed(_)), "{error}");
+        assert!(session.state().device_error, "the flag must show the failure");
+
+        backend.fail_start.store(false, Ordering::Relaxed);
+        let info = session
+            .attach_with_backend(&backend)
+            .expect("the next attach retries the build");
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(
+            backend.streams.lock().unwrap().len(),
+            2,
+            "a fresh stream was built"
+        );
+        assert!(!session.state().device_error);
     }
 }
