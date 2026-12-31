@@ -225,8 +225,11 @@ def test_forced_colors_distinguish_pressed_controls() -> None:
     css = STYLE.read_text(encoding="utf-8")
     assert "@media (forced-colors: active)" in css
     block = css.split("@media (forced-colors: active)", 1)[1]
-    assert '[aria-pressed="true"]' in block
-    assert "outline" in block
+    pressed_rule = block.split("}", 1)[0]
+    assert '[aria-pressed="true"]' in pressed_rule
+    assert "forced-color-adjust" in pressed_rule
+    assert "Highlight" in pressed_rule
+    assert "outline" not in pressed_rule
 
 
 def test_audio_context_failure_is_handled() -> None:

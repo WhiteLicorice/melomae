@@ -65,7 +65,9 @@ a:hover { text-decoration-thickness: 3px; }
 
 .hero-controls { max-width: 1180px; box-sizing: border-box; width: 100%; margin: 0 auto; padding: 0 28px; position: relative; padding-top: 44px; padding-bottom: 76px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 28px; }
 .controls-left { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; }
-.switch { display: inline-flex; border: 2px solid var(--cream); border-radius: 6px; overflow: hidden; }
+.switch { display: inline-flex; border: 2px solid var(--cream); border-radius: 6px; }
+.switch-btn:first-child { border-radius: 4px 0 0 4px; }
+.switch-btn:last-child { border-radius: 0 4px 4px 0; }
 .switch-btn { min-height: 48px; padding: 0 22px; border: 0; cursor: pointer; font: 700 18px/1 'Texturina', Georgia, serif; background: var(--green); color: var(--cream); }
 .switch-btn[aria-pressed="true"] { background: var(--cream); color: var(--green); }
 .cta-row { display: flex; flex-wrap: wrap; gap: 14px; }
@@ -144,7 +146,7 @@ a:hover { text-decoration-thickness: 3px; }
 }
 @media (forced-colors: active) {
   .switch-btn[aria-pressed="true"],
-  .song-btn[aria-pressed="true"] { outline: 3px solid CanvasText; outline-offset: -3px; text-decoration: underline; text-decoration-thickness: 2px; }
+  .song-btn[aria-pressed="true"] { forced-color-adjust: none; background: Highlight; color: HighlightText; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 2px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
