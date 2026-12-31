@@ -38,6 +38,16 @@ def test_remap_flags_do_not_duplicate():
     assert twice.count("--remap-path-prefix=C:\\work=/melomae") == 1
 
 
+def test_c_pathmap_flags_remap_and_quote():
+    tool = load_tool()
+    flags = tool.c_pathmap_flags(
+        [("C:\\Users\\x\\.cargo", "/cargo"), ("D:\\A B", "/melomae")]
+    )
+    assert "/experimental:deterministic" in flags
+    assert "/pathmap:C:\\Users\\x\\.cargo=/cargo" in flags
+    assert '"/pathmap:D:\\A B=/melomae"' in flags
+
+
 def test_vc_version_floor():
     tool = load_tool()
     assert tool.vc_version_ok("14.44.35211.0")

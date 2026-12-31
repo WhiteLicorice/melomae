@@ -58,7 +58,7 @@ RUNTIME_DIR = REPO_ROOT / ".cache" / "onnxruntime" / RUNTIME_TAG
 # the file version of the copies the release build ships, read from the DLL
 # files of the redistributable folder. The release tool checks the shipped
 # copies against the floor in that tool.
-VC_RUNTIME_VERSION = "14.44.35211.0"
+VC_RUNTIME_VERSION = "14.52.37025.0"
 
 # The components that no package manifest lists but the installer bundles
 # (Stack section J). The version of the model is the checkpoint revision.

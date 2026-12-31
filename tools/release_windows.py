@@ -44,22 +44,62 @@ TOOLS_DIR = Path(__file__).resolve().parent
 VC_REDIST_MINIMUM = "14.38.0.0"
 
 
-def compose_rustflags(existing: str, remaps: list[tuple[str, str]]) -> str:
-    """The existing flags plus each remap flag once.
+def rustflags_list(existing: str, remaps: list[tuple[str, str]]) -> list[str]:
+    """The existing flags plus each remap flag once, as a list.
 
     Existing flags stay in front. A remap flag that already stands
-    in the flags is not added a second time. A source path with a
-    space gets quotes, so the flag survives the shell split of
-    cargo.
+    in the flags is not added a second time.
     """
     parts = existing.split()
     present = set(parts)
     for source, target in remaps:
-        spelled_source = f'"{source}"' if " " in source else source
-        flag = f"--remap-path-prefix={spelled_source}={target}"
+        flag = f"--remap-path-prefix={source}={target}"
         if flag not in present:
             parts.append(flag)
             present.add(flag)
+    return parts
+
+
+def compose_rustflags(existing: str, remaps: list[tuple[str, str]]) -> str:
+    """The flags as one string. A source path with a space gets
+    quotes."""
+    parts = []
+    for flag in rustflags_list(existing, remaps):
+        if flag.startswith("--remap-path-prefix=") and " " in flag.split("=", 1)[1]:
+            head, tail = flag.split("=", 1)
+            source, _, target = tail.rpartition("=")
+            flag = f'{head}="{source}"={target}'
+        parts.append(flag)
+    return " ".join(parts)
+
+
+def compose_encoded_rustflags(
+    existing: str, remaps: list[tuple[str, str]]
+) -> str:
+    """The flags for CARGO_ENCODED_RUSTFLAGS.
+
+    Cargo splits the plain RUSTFLAGS value on spaces and breaks a
+    remap source that holds a space. The encoded form separates
+    the flags with the 0x1F character and needs no quoting.
+    """
+    return "\x1f".join(rustflags_list(existing, remaps))
+
+
+def c_pathmap_flags(remaps: list[tuple[str, str]]) -> str:
+    """The MSVC flags that remap source paths in C and C++ builds.
+
+    Rust remap flags do not reach build scripts that compile C
+    code. The vendored Opus library holds its source file paths in
+    assertion strings in the exe. MSVC rewrites those paths with
+    /pathmap, under /experimental:deterministic. A source path
+    with a space gets quotes.
+    """
+    parts = ["/experimental:deterministic"]
+    for source, target in remaps:
+        flag = f"/pathmap:{source}={target}"
+        if " " in flag:
+            flag = f'"{flag}"'
+        parts.append(flag)
     return " ".join(parts)
 
 
@@ -296,11 +336,23 @@ def main(argv: list[str] | None = None) -> int:
     import check_installer  # noqa: E402
 
     env = dict(os.environ)
-    env["RUSTFLAGS"] = compose_rustflags(
-        env.get("RUSTFLAGS", ""), remap_prefixes(root)
+    existing_flags = env.pop("RUSTFLAGS", "")
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    prefixes = remap_prefixes(root)
+    env["CARGO_ENCODED_RUSTFLAGS"] = compose_encoded_rustflags(
+        existing_flags, prefixes
     )
+    c_flags = c_pathmap_flags(prefixes)
+    for name in ("CFLAGS", "CXXFLAGS", "CL"):
+        # CL reaches every cl.exe call, also the CMake build of the
+        # vendored Opus library. The cmake crate sets its own
+        # CMAKE_C_FLAGS and never reads the CFLAGS environment.
+        current = env.get(name, "").strip()
+        env[name] = f"{current} {c_flags}".strip()
+    link_flags = env.get("LINK", "").strip()
+    env["LINK"] = f"{link_flags} /PDBALTPATH:%_PDB%".strip()
     env.setdefault("CARGO_TARGET_DIR", str(target_dir))
-    print(f"RUSTFLAGS: {env['RUSTFLAGS']}")
+    print(f"RUSTFLAGS: {compose_rustflags(existing_flags, remap_prefixes(root))}")
 
     if not args.skip_build:
         pnpm = locate_pnpm()
@@ -325,25 +377,31 @@ def main(argv: list[str] | None = None) -> int:
     shape = reinstall_shape_findings(nsi_dir)
     for finding in shape:
         print(finding)
-    env_shape = dict(env)
-    env_shape["MELOMAE_NSI_DIR"] = str(nsi_dir)
-    shape_test = run_step(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "tools/tests/test_check_installer.py::test_reinstall_page_shape",
-            "-q",
-        ],
-        root,
-        env_shape,
-    )
     if shape:
         print("reinstall page shape check failed")
         return 1
-    if shape_test != 0:
-        print("reinstall page shape test failed (pytest missing or red)")
-        return 1
+    probe = subprocess.run(
+        [sys.executable, "-c", "import pytest"], capture_output=True
+    )
+    if probe.returncode == 0:
+        env_shape = dict(env)
+        env_shape["MELOMAE_NSI_DIR"] = str(nsi_dir)
+        shape_test = run_step(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "tools/tests/test_check_installer.py::test_reinstall_page_shape",
+                "-q",
+            ],
+            root,
+            env_shape,
+        )
+        if shape_test != 0:
+            print("reinstall page shape test failed")
+            return 1
+    else:
+        print("note: pytest absent, inline shape check stands")
 
     ziptool = locate_7z()
     if ziptool is None:

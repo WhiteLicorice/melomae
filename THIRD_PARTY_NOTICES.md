@@ -617,7 +617,7 @@ full, below.
 | Component | Version | License | Note |
 | --- | --- | --- | --- |
 | Apollo model (apollo.onnx) | c68bd80f | CC-BY-SA-4.0 | The restoration model. See models/NOTICE.md. |
-| Microsoft Visual C++ Redistributable Runtime | 14.44.35211.0 | LicenseRef-Microsoft-VC-Redistributable | Windows only. The bundler copies the DLL files unmodified from the Microsoft.VC143.CRT folder of the Visual Studio redistributable folder into the installer. |
+| Microsoft Visual C++ Redistributable Runtime | 14.52.37025.0 | LicenseRef-Microsoft-VC-Redistributable | Windows only. The bundler copies the DLL files unmodified from the Microsoft.VC143.CRT folder of the Visual Studio redistributable folder into the installer. |
 | onnxruntime | 1.31.1 | MIT | The shared library the installer bundles (Stack section J). |
 
 ## License and notice texts
@@ -1654,7 +1654,7 @@ MIT OR Apache-2.0 OR Zlib
 
 Components covered by this text:
 
-- Microsoft Visual C++ Redistributable Runtime 14.44.35211.0 (`Microsoft.VC143.CRT (Visual Studio 2022 Redistribution)`)
+- Microsoft Visual C++ Redistributable Runtime 14.52.37025.0 (`Microsoft.VC143.CRT (Visual Studio 2022 Redistribution)`)
 
 ```
 Microsoft Visual C++ Redistributable Runtime (Windows)
