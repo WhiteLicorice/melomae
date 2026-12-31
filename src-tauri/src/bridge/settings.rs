@@ -1,8 +1,8 @@
 //! Settings read, write, and validation (ticket 18).
 
 use super::types::{
-    CommandError, DeviceSetting, ErrorCode, OutputFolderView, OutputFormatView, SettingsPatch,
-    SettingsView,
+    CommandError, DeviceSetting, ErrorCode, OutputFolderReason, OutputFolderView, OutputFormatView,
+    SettingsPatch, SettingsView,
 };
 use super::{check_output_folder, parse_bridge_path, BridgeService};
 
@@ -131,7 +131,9 @@ impl BridgeService {
 
     /// Write settings. Every key and value is validated before any write.
     /// An unknown key or a bad value fails with `invalid_settings` and
-    /// writes nothing. Valid writes commit per key through the store.
+    /// writes nothing. A non-empty output folder passes the folder
+    /// check of ticket 41, or nothing is written. Valid writes commit
+    /// per key through the store.
     /// A crash between two keys leaves the earlier keys applied and the
     /// rest at their old values. Keys are independent and defaults fill
     /// gaps, so the settings stay consistent.
@@ -150,7 +152,15 @@ impl BridgeService {
                         )
                     })?;
                     if !text.is_empty() {
-                        parse_bridge_path(text)?;
+                        let path = parse_bridge_path(text)?;
+                        let view = check_output_folder(&path);
+                        if !view.ok {
+                            let reason = view.reason.expect("a failed check carries its reason");
+                            return Err(CommandError::folder_refusal(
+                                reason.error_code(),
+                                view.message,
+                            ));
+                        }
                     }
                     writes.push((SETTING_OUTPUT_FOLDER, text.to_string()));
                 }
@@ -217,10 +227,37 @@ impl BridgeService {
     }
 
     /// Check one output folder text. The folder text round-trips unchanged.
+    /// A folder problem is a typed answer in the view. Only a bad path
+    /// text fails here. Ticket 41.
     pub fn validate_output_folder(&self, text: &str) -> Result<OutputFolderView, CommandError> {
         let path = parse_bridge_path(text)?;
-        let mut view = check_output_folder(&path)?;
+        let mut view = check_output_folder(&path);
         view.path = text.to_string();
         Ok(view)
+    }
+
+    /// Check the stored output folder again, with no save. Null means
+    /// no folder is stored. The page reads this at launch and on the
+    /// Restore and Settings screens. Ticket 41.
+    pub fn output_folder_status(&self) -> Result<Option<OutputFolderView>, CommandError> {
+        let settings = self.get_settings()?;
+        let Some(text) = settings.output_folder else {
+            return Ok(None);
+        };
+        match parse_bridge_path(&text) {
+            Ok(path) => {
+                let mut view = check_output_folder(&path);
+                view.path = text;
+                Ok(Some(view))
+            }
+            Err(_) => Ok(Some(OutputFolderView {
+                path: text.clone(),
+                ok: false,
+                reason: Some(OutputFolderReason::Missing),
+                message: format!(
+                    "The saved output folder {text} is not a valid folder path. Pick a new output folder in Settings."
+                ),
+            })),
+        }
     }
 }

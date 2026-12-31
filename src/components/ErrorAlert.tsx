@@ -1,4 +1,5 @@
 import type { CommandError } from "../bindings";
+import { hasExtraErrorDetail } from "../bridge/errors";
 import type { SetupCommandError } from "../bridge/setupClient";
 
 export interface ErrorAlertProps {
@@ -7,7 +8,7 @@ export interface ErrorAlertProps {
   titleId?: string;
   onRetry?: () => void;
   retryLabel?: string;
-  retryVariant?: "primary" | "link";
+  retryVariant?: "primary" | "secondary" | "link";
 }
 
 export function ErrorAlert({
@@ -18,6 +19,7 @@ export function ErrorAlert({
   retryLabel = "Try again",
   retryVariant = "primary",
 }: ErrorAlertProps) {
+  const showDetails = hasExtraErrorDetail(error);
   const body = (
     <>
       {title !== undefined ? (
@@ -32,17 +34,25 @@ export function ErrorAlert({
         <div className="error-actions">
           <button
             type="button"
-            className={retryVariant === "link" ? "link-btn" : "btn btn-primary"}
+            className={
+              retryVariant === "link"
+                ? "link-btn"
+                : retryVariant === "secondary"
+                  ? "btn"
+                  : "btn btn-primary"
+            }
             onClick={onRetry}
           >
             {retryLabel}
           </button>
         </div>
       ) : null}
-      <details className="disclosure">
-        <summary className="disclosure-summary">Details</summary>
-        <pre className="detail-pre mono">{error.detail}</pre>
-      </details>
+      {showDetails ? (
+        <details className="disclosure">
+          <summary className="disclosure-summary">Details</summary>
+          <pre className="detail-pre mono">{error.detail}</pre>
+        </details>
+      ) : null}
     </>
   );
 

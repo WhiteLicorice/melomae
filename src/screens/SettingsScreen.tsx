@@ -13,6 +13,7 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasExtraErrorDetail } from "../bridge/errors";
 import { NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { HelpTip } from "../components/HelpTip";
@@ -32,13 +33,25 @@ interface SettingsFormProps {
   onSave: (patch: SettingsPatch) => Promise<SettingsView>;
   onOpenNvidiaSetup?: () => void;
   onOpenAbout?: () => void;
+  outputFolderStatusError?: CommandError | null;
+  outputFolderCheckVisible?: boolean;
+  onClearOutputFolderError?: () => void;
 }
 
-type SaveStatus =
+type SettingsFieldKey =
+  | "outputFolder"
+  | "outputFormat"
+  | "restoreDefault"
+  | "device"
+  | "volumeMatching";
+
+type FieldSaveStatus =
   | { kind: "idle" }
   | { kind: "saving" }
   | { kind: "saved" }
-  | { kind: "failed"; error: CommandError };
+  | { kind: "failed"; error: CommandError; retryPatch: SettingsPatch };
+
+type PickerErrorState = CommandError | null;
 
 const INVALID_KEY_LABELS: Record<string, string> = {
   output_folder: "Default output folder",
@@ -114,6 +127,9 @@ export function SettingsForm({
   onSave,
   onOpenNvidiaSetup,
   onOpenAbout,
+  outputFolderStatusError = null,
+  outputFolderCheckVisible = false,
+  onClearOutputFolderError,
 }: SettingsFormProps) {
   const [localOverride, setLocalOverride] = useState<{
     base: SettingsView;
@@ -121,7 +137,10 @@ export function SettingsForm({
   } | null>(null);
   const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
   const [folderError, setFolderError] = useState<CommandError | null>(null);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: "idle" });
+  const [pickerError, setPickerError] = useState<PickerErrorState>(null);
+  const [fieldStatuses, setFieldStatuses] = useState<
+    Partial<Record<SettingsFieldKey, FieldSaveStatus>>
+  >({});
   const [pickingFolder, setPickingFolder] = useState(false);
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
@@ -136,7 +155,70 @@ export function SettingsForm({
     folderEdit !== null ? folderEdit.draft : (current.outputFolder ?? "");
   const savedFolder = (current.outputFolder ?? "").trim();
   const folderDirty = folderDraft.trim() !== savedFolder;
-  const isSaving = saveStatus.kind === "saving";
+  const isSaving = Object.values(fieldStatuses).some(
+    (entry) => entry?.kind === "saving",
+  );
+  const visibleFolderError =
+    folderError ?? (folderDirty ? null : outputFolderStatusError);
+
+  const setFieldStatus = (key: SettingsFieldKey, next: FieldSaveStatus) => {
+    setFieldStatuses((prev) => ({ ...prev, [key]: next }));
+  };
+
+  const renderFieldChip = (key: SettingsFieldKey) => {
+    const status = fieldStatuses[key];
+    if (status?.kind === "saving") {
+      return <StatusChip tone="muted" shape="open-dot" label="Saving" />;
+    }
+    if (status?.kind === "saved") {
+      return <StatusChip tone="ok" label="Saved" />;
+    }
+    if (status?.kind === "failed") {
+      return <StatusChip tone="danger" label="Failed" />;
+    }
+    if (
+      key === "outputFolder" &&
+      outputFolderCheckVisible &&
+      visibleFolderError === null
+    ) {
+      return <StatusChip tone="muted" shape="open-dot" label="Checking" />;
+    }
+    return null;
+  };
+
+  const renderFieldError = (key: SettingsFieldKey) => {
+    const status = fieldStatuses[key];
+    if (status?.kind !== "failed") {
+      return null;
+    }
+    return (
+      <div id={`error-${key}`} className="setting-field-error">
+        <div className="setting-field-error-row">
+          <p className="field-error-text" role="alert">
+            {status.error.message}
+          </p>
+          <button
+            type="button"
+            className="btn"
+            aria-disabled={isSaving ? "true" : undefined}
+            onClick={() => {
+              if (!isSaving) {
+                void applyPatch(status.retryPatch);
+              }
+            }}
+          >
+            Try again
+          </button>
+        </div>
+        {hasExtraErrorDetail(status.error) ? (
+          <details className="disclosure">
+            <summary className="disclosure-summary">Details</summary>
+            <pre className="detail-pre mono">{status.error.detail}</pre>
+          </details>
+        ) : null}
+      </div>
+    );
+  };
 
   const updateFolderEdit = (next: { draft: string } | null) => {
     folderEditRef.current = next;
@@ -153,20 +235,31 @@ export function SettingsForm({
     }
   };
 
+  const patchFieldKey = (patch: SettingsPatch): SettingsFieldKey => {
+    if ("outputFolder" in patch) return "outputFolder";
+    if ("outputFormat" in patch) return "outputFormat";
+    if ("restoreDefault" in patch) return "restoreDefault";
+    if ("device" in patch) return "device";
+    return "volumeMatching";
+  };
+
   const applyPatch = async (patch: SettingsPatch): Promise<void> => {
-    const isFolderPatch = "outputFolder" in patch;
+    const fieldKey = patchFieldKey(patch);
+    const isFolderPatch = fieldKey === "outputFolder";
     const submittedFolder = isFolderPatch ? (patch.outputFolder ?? "") : null;
+    setPickerError(null);
     if (isFolderPatch) {
       setFolderError(null);
     }
-    setSaveStatus({ kind: "saving" });
+    setFieldStatus(fieldKey, { kind: "saving" });
     try {
       const updated = await onSave(patch);
       setLocalOverride({ base: settings, value: updated });
       if (submittedFolder !== null) {
         clearSubmittedDraftIfUnchanged(submittedFolder);
+        onClearOutputFolderError?.();
       }
-      setSaveStatus({ kind: "saved" });
+      setFieldStatus(fieldKey, { kind: "saved" });
     } catch (caught: unknown) {
       const rawError: CommandError = isSaveError(caught)
         ? caught
@@ -185,9 +278,13 @@ export function SettingsForm({
           setFolderError(error);
           folderInputRef.current?.focus();
         }
-        setSaveStatus({ kind: "idle" });
+        setFieldStatus(fieldKey, { kind: "idle" });
       } else {
-        setSaveStatus({ kind: "failed", error });
+        setFieldStatus(fieldKey, {
+          kind: "failed",
+          error,
+          retryPatch: patch,
+        });
       }
     }
   };
@@ -198,6 +295,7 @@ export function SettingsForm({
     }
     pickerOpenRef.current = true;
     setPickingFolder(true);
+    setPickerError(null);
     const draftAtOpen = folderEditRef.current?.draft ?? null;
     try {
       const picked = await pickOutputFolder(folderDraft.trim() || null);
@@ -216,7 +314,7 @@ export function SettingsForm({
               message: "Melomae could not open the folder picker. Try again.",
               detail: String(caught),
             };
-        setSaveStatus({ kind: "failed", error });
+        setPickerError(error);
       }
     } finally {
       pickerOpenRef.current = false;
@@ -254,13 +352,6 @@ export function SettingsForm({
         <h1 id="heading-settings" className="screen-title" tabIndex={-1}>
           Settings
         </h1>
-        <div className="screen-header-status" aria-live="polite">
-          {saveStatus.kind === "saving" ? (
-            <StatusChip tone="muted" shape="open-dot" label="Saving" />
-          ) : saveStatus.kind === "saved" ? (
-            <StatusChip tone="ok" label="Saved" />
-          ) : null}
-        </div>
       </header>
 
       {current.invalidKeys.length > 0 ? (
@@ -274,8 +365,8 @@ export function SettingsForm({
         </div>
       ) : null}
 
-      {saveStatus.kind === "failed" ? (
-        <ErrorAlert error={saveStatus.error} />
+      {pickerError !== null ? (
+        <ErrorAlert error={pickerError} />
       ) : null}
 
       <section className="panel settings-panel" aria-labelledby="sec-output">
@@ -305,9 +396,9 @@ export function SettingsForm({
                     id="setting-output-folder"
                     type="text"
                     className="field-input setting-folder-input mono"
-                    aria-invalid={folderError !== null ? "true" : undefined}
+                    aria-invalid={visibleFolderError !== null ? "true" : undefined}
                     aria-describedby={
-                      folderError !== null
+                      visibleFolderError !== null
                         ? "tip-output-folder error-output-folder"
                         : "tip-output-folder"
                     }
@@ -336,39 +427,46 @@ export function SettingsForm({
                 >
                   Save folder
                 </button>
+                <span aria-live="polite">{renderFieldChip("outputFolder")}</span>
               </div>
             </form>
-            {folderError !== null ? (
+            {visibleFolderError !== null ? (
               <div id="error-output-folder" className="setting-field-error">
                 <p className="field-error-text" role="alert">
-                  {folderError.message}
+                  {visibleFolderError.message}
                 </p>
-                <details className="disclosure">
-                  <summary className="disclosure-summary">Details</summary>
-                  <pre className="detail-pre mono">{folderError.detail}</pre>
-                </details>
+                {hasExtraErrorDetail(visibleFolderError) ? (
+                  <details className="disclosure">
+                    <summary className="disclosure-summary">Details</summary>
+                    <pre className="detail-pre mono">{visibleFolderError.detail}</pre>
+                  </details>
+                ) : null}
               </div>
             ) : null}
           </div>
 
-          <div className="setting-row">
-            <span id="label-output-format" className="setting-label field-label">
-              Output format
-            </span>
-            <div className="setting-control">
-              <span id="meta-output-format" className="muted-text mono setting-meta">
-                {FORMAT_DETAILS[current.outputFormat]}
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <span id="label-output-format" className="setting-label field-label">
+                Output format
               </span>
-              <SegmentedControl
-                id="setting-output-format"
-                ariaLabelledBy="label-output-format"
-                ariaDescribedBy="meta-output-format"
-                options={FORMAT_OPTIONS}
-                value={current.outputFormat}
-                busy={isSaving}
-                onChange={(next) => void applyPatch({ outputFormat: next })}
-              />
+              <div className="setting-control">
+                <span id="meta-output-format" className="muted-text mono setting-meta">
+                  {FORMAT_DETAILS[current.outputFormat]}
+                </span>
+                <SegmentedControl
+                  id="setting-output-format"
+                  ariaLabelledBy="label-output-format"
+                  ariaDescribedBy="meta-output-format"
+                  options={FORMAT_OPTIONS}
+                  value={current.outputFormat}
+                  busy={isSaving}
+                  onChange={(next) => void applyPatch({ outputFormat: next })}
+                />
+                <span aria-live="polite">{renderFieldChip("outputFormat")}</span>
+              </div>
             </div>
+            {renderFieldError("outputFormat")}
           </div>
         </div>
       </section>
@@ -378,54 +476,62 @@ export function SettingsForm({
           Restore
         </h2>
         <div className="settings-rows">
-          <div className="setting-row">
-            <div className="setting-label label-with-tip">
-              <label htmlFor="setting-restore-default" className="field-label">
-                Restore by default
-              </label>
-              <HelpTip
-                id="tip-restore-default"
-                label="Restore by default"
-                text="When off, Melomae only converts the file."
-              />
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <div className="setting-label label-with-tip">
+                <label htmlFor="setting-restore-default" className="field-label">
+                  Restore by default
+                </label>
+                <HelpTip
+                  id="tip-restore-default"
+                  label="Restore by default"
+                  text="When off, Melomae only converts the file."
+                />
+              </div>
+              <div className="setting-control">
+                <span aria-live="polite">{renderFieldChip("restoreDefault")}</span>
+                <input
+                  id="setting-restore-default"
+                  type="checkbox"
+                  role="switch"
+                  className="switch-input"
+                  aria-describedby="tip-restore-default"
+                  checked={current.restoreDefault}
+                  aria-disabled={isSaving ? "true" : undefined}
+                  onChange={(event) => {
+                    if (!isSaving) {
+                      void applyPatch({ restoreDefault: event.target.checked });
+                    }
+                  }}
+                />
+              </div>
             </div>
-            <div className="setting-control">
-              <input
-                id="setting-restore-default"
-                type="checkbox"
-                role="switch"
-                className="switch-input"
-                aria-describedby="tip-restore-default"
-                checked={current.restoreDefault}
-                aria-disabled={isSaving ? "true" : undefined}
-                onChange={(event) => {
-                  if (!isSaving) {
-                    void applyPatch({ restoreDefault: event.target.checked });
-                  }
-                }}
-              />
-            </div>
+            {renderFieldError("restoreDefault")}
           </div>
 
-          <div className="setting-row">
-            <span id="label-device" className="setting-label field-label">
-              Device
-            </span>
-            <div className="setting-control">
-              {device.gpuAvailable ? (
-                <StatusChip tone="ok" label="GPU ready" />
-              ) : !device.nvidiaGpu ? (
-                <StatusChip tone="muted" label="No NVIDIA GPU" />
-              ) : null}
-              <SegmentedControl
-                id="setting-device"
-                ariaLabelledBy="label-device"
-                options={deviceOptions}
-                value={current.device}
-                busy={isSaving}
-                onChange={(next) => void applyPatch({ device: next })}
-              />
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <span id="label-device" className="setting-label field-label">
+                Device
+              </span>
+              <div className="setting-control">
+                {device.gpuAvailable ? (
+                  <StatusChip tone="ok" label="GPU ready" />
+                ) : !device.nvidiaGpu ? (
+                  <StatusChip tone="muted" label="No NVIDIA GPU" />
+                ) : null}
+                <SegmentedControl
+                  id="setting-device"
+                  ariaLabelledBy="label-device"
+                  options={deviceOptions}
+                  value={current.device}
+                  busy={isSaving}
+                  onChange={(next) => void applyPatch({ device: next })}
+                />
+                <span aria-live="polite">{renderFieldChip("device")}</span>
+              </div>
             </div>
+            {renderFieldError("device")}
           </div>
 
           <div className="setting-row-block">
@@ -495,25 +601,29 @@ export function SettingsForm({
           Playback
         </h2>
         <div className="settings-rows">
-          <div className="setting-row">
-            <label htmlFor="setting-volume-matching" className="setting-label field-label">
-              Equal loudness when comparing
-            </label>
-            <div className="setting-control">
-              <input
-                id="setting-volume-matching"
-                type="checkbox"
-                role="switch"
-                className="switch-input"
-                checked={current.volumeMatching}
-                aria-disabled={isSaving ? "true" : undefined}
-                onChange={(event) => {
-                  if (!isSaving) {
-                    void applyPatch({ volumeMatching: event.target.checked });
-                  }
-                }}
-              />
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <label htmlFor="setting-volume-matching" className="setting-label field-label">
+                Equal loudness when comparing
+              </label>
+              <div className="setting-control">
+                <span aria-live="polite">{renderFieldChip("volumeMatching")}</span>
+                <input
+                  id="setting-volume-matching"
+                  type="checkbox"
+                  role="switch"
+                  className="switch-input"
+                  checked={current.volumeMatching}
+                  aria-disabled={isSaving ? "true" : undefined}
+                  onChange={(event) => {
+                    if (!isSaving) {
+                      void applyPatch({ volumeMatching: event.target.checked });
+                    }
+                  }}
+                />
+              </div>
             </div>
+            {renderFieldError("volumeMatching")}
           </div>
         </div>
       </section>
@@ -547,7 +657,14 @@ export function SettingsForm({
 }
 
 export function SettingsScreen() {
-  const { appState, saveSettings, navigate } = useApp();
+  const {
+    appState,
+    saveSettings,
+    navigate,
+    outputFolderError,
+    outputFolderCheckVisible,
+    clearOutputFolderError,
+  } = useApp();
   if (appState === null) {
     return (
       <section className="screen" aria-labelledby="heading-settings">
@@ -569,6 +686,9 @@ export function SettingsScreen() {
       onSave={saveSettings}
       onOpenNvidiaSetup={() => navigate("nvidia-setup")}
       onOpenAbout={() => navigate("about")}
+      outputFolderStatusError={outputFolderError}
+      outputFolderCheckVisible={outputFolderCheckVisible}
+      onClearOutputFolderError={clearOutputFolderError}
     />
   );
 }

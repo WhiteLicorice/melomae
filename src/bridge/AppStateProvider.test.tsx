@@ -735,4 +735,97 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
     expect(screen.getByTestId("history-version")).toHaveTextContent("1");
   });
+
+  it("checks getOutputFolderStatus at launch and on focus, clears when drive returns, and drops late answers for an old folder", async () => {
+    let statusCalls = 0;
+    let resolveFirst!: (val: unknown) => void;
+    const savedState = {
+      ...readyState,
+      settings: { ...readyState.settings, outputFolder: "D:\\Old" },
+    };
+
+    invokeMock.mockImplementation((command: string, args?: { patch?: { outputFolder?: string } }) => {
+      if (command === "get_app_state") return Promise.resolve(savedState);
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
+      if (command === "get_output_folder_status") {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve({
+          path: "D:\\Old",
+          ok: true,
+          reason: null,
+          message: "Melomae can write in D:\\Old.",
+        });
+      }
+      if (command === "set_settings") {
+        return Promise.resolve({
+          ...savedState.settings,
+          outputFolder: args?.patch?.outputFolder ?? "D:\\New",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    function FolderProbe() {
+      const app = useApp();
+      return (
+        <div>
+          <span data-testid="folder-err">
+            {(app as unknown as { outputFolderError?: { message: string } | null }).outputFolderError?.message ?? ""}
+          </span>
+          <button
+            type="button"
+            onClick={() => void app.saveSettings({ outputFolder: "D:\\New" }).catch(() => {})}
+          >
+            Save New
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <AppStateProvider>
+        <FolderProbe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => expect(statusCalls).toBe(1));
+
+    // Save a newer folder while the first check is still in flight.
+    fireEvent.click(screen.getByRole("button", { name: "Save New" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "set_settings",
+        { patch: { outputFolder: "D:\\New" } },
+        undefined,
+      );
+    });
+
+    // Late failure for D:\Old must NOT overwrite D:\New.
+    await act(async () => {
+      resolveFirst({
+        path: "D:\\Old",
+        ok: false,
+        reason: "drive_missing",
+        message: "The drive for the output folder D:\\Old is not there. Connect the drive, or pick a folder on a drive that exists.",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("folder-err")).toHaveTextContent("");
+
+    // Focus triggers a fresh check (drive back -> stays clear).
+    fireEvent.focus(window);
+    await waitFor(() => expect(statusCalls).toBe(2));
+    expect(screen.getByTestId("folder-err")).toHaveTextContent("");
+  });
 });

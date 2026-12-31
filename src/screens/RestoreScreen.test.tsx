@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -16,11 +17,13 @@ import type {
   CommandError,
   Envelope,
   JobOutcomeView,
+  OutputFormatView,
   ScanAck,
   SettingsPatch,
   SettingsView,
   TriageView,
 } from "../bindings";
+import { toCommandError } from "../bridge/errors";
 import type { BridgeState } from "../bridge/reducer";
 import { createBridgeState } from "../bridge/reducer";
 import { RestoreScreenView } from "./RestoreScreen";
@@ -229,6 +232,11 @@ function renderScreen(overrides: {
   startError?: CommandError | null;
   onReportStartError?: (error: CommandError) => void;
   onClearStartError?: () => void;
+  pendingFormat?: OutputFormatView | null;
+  savingFormat?: boolean;
+  formatSaveError?: CommandError | null;
+  startPending?: boolean;
+  onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
 } = {}) {
   const onStartScan =
     overrides.onStartScan ?? vi.fn().mockResolvedValue({ attemptId: 1 });
@@ -253,26 +261,95 @@ function renderScreen(overrides: {
     overrides.onRefreshTriage ??
     vi.fn(async () => overrides.triageItems ?? []);
 
-  const result = render(
-    <RestoreScreenView
-      appState={overrides.appState === undefined ? makeAppState() : overrides.appState}
-      bridge={overrides.bridge ?? createBridgeState()}
-      triageItems={overrides.triageItems ?? []}
-      triageError={overrides.triageError ?? null}
-      onStartScan={onStartScan}
-      onCancelScan={onCancelScan}
-      onStartBatch={onStartBatch}
-      onSaveSettings={onSaveSettings}
-      onValidateOutputFolder={onValidateOutputFolder}
-      onNavigateQueue={onNavigateQueue}
-      onNavigateSettings={onNavigateSettings}
-      onRefreshTriage={onRefreshTriage}
-      initialRoots={overrides.initialRoots}
-      startError={overrides.startError ?? null}
-      onReportStartError={overrides.onReportStartError}
-      onClearStartError={overrides.onClearStartError}
-    />,
-  );
+  function Harness() {
+    const [pendingFormat, setPendingFormat] =
+      useState<OutputFormatView | null>(null);
+    const [savingFormat, setSavingFormat] = useState(false);
+    const [formatSaveError, setFormatSaveError] =
+      useState<CommandError | null>(null);
+    const [startPending, setStartPending] = useState(false);
+    const pendingChoiceRef = useRef<OutputFormatView | null>(null);
+    const loopRef = useRef<Promise<CommandError | null> | null>(null);
+    const saveOutputFormat = (
+      format: OutputFormatView,
+    ): Promise<CommandError | null> => {
+      pendingChoiceRef.current = format;
+      setPendingFormat(format);
+      setFormatSaveError(null);
+      if (loopRef.current !== null) {
+        return loopRef.current;
+      }
+      setSavingFormat(true);
+      const loop = (async (): Promise<CommandError | null> => {
+        let failed: CommandError | null = null;
+        try {
+          while (pendingChoiceRef.current !== null) {
+            const next = pendingChoiceRef.current;
+            pendingChoiceRef.current = null;
+            failed = null;
+            try {
+              await onSaveSettings({ outputFormat: next });
+              if (pendingChoiceRef.current === null) {
+                setPendingFormat(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingChoiceRef.current === null) {
+                failed = toCommandError(
+                  caught,
+                  "Melomae could not save the output format.",
+                );
+                setPendingFormat(null);
+                setFormatSaveError(failed);
+              }
+            }
+          }
+          return failed;
+        } finally {
+          setSavingFormat(false);
+          loopRef.current = null;
+        }
+      })();
+      loopRef.current = loop;
+      return loop;
+    };
+    const startBatchWithPending = async (
+      items: BatchItemInput[],
+    ): Promise<BatchAck> => {
+      setStartPending(true);
+      try {
+        return await onStartBatch(items);
+      } finally {
+        setStartPending(false);
+      }
+    };
+    return (
+      <RestoreScreenView
+        appState={overrides.appState === undefined ? makeAppState() : overrides.appState}
+        bridge={overrides.bridge ?? createBridgeState()}
+        triageItems={overrides.triageItems ?? []}
+        triageError={overrides.triageError ?? null}
+        onStartScan={onStartScan}
+        onCancelScan={onCancelScan}
+        onStartBatch={startBatchWithPending}
+        onSaveSettings={onSaveSettings}
+        onValidateOutputFolder={onValidateOutputFolder}
+        onNavigateQueue={onNavigateQueue}
+        onNavigateSettings={onNavigateSettings}
+        onRefreshTriage={onRefreshTriage}
+        initialRoots={overrides.initialRoots}
+        startError={overrides.startError ?? null}
+        onReportStartError={overrides.onReportStartError}
+        onClearStartError={overrides.onClearStartError}
+        pendingFormat={overrides.pendingFormat ?? pendingFormat}
+        savingFormat={overrides.savingFormat ?? savingFormat}
+        formatSaveError={overrides.formatSaveError ?? formatSaveError}
+        startPending={overrides.startPending ?? startPending}
+        onSaveOutputFormat={overrides.onSaveOutputFormat ?? saveOutputFormat}
+      />
+    );
+  }
+
+  const result = render(<Harness />);
 
   return {
     ...result,
@@ -2301,7 +2378,7 @@ describe("RestoreScreen", () => {
     expect(select).toHaveValue("flac");
   });
 
-  it("waits for a pending format save before starting the batch", async () => {
+  it("starts the batch from one press while the format save waits in the provider", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(
       () =>
@@ -2309,7 +2386,13 @@ describe("RestoreScreen", () => {
           resolveSave = resolve;
         }),
     );
-    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    let resolveStart!: (value: { attemptId: number }) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
     const onNavigateQueue = vi.fn();
     renderScreen({
       triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
@@ -2325,101 +2408,19 @@ describe("RestoreScreen", () => {
     const startBtn = screen.getByRole("button", { name: "Restore 1" });
     expect(startBtn).toBeEnabled();
     fireEvent.click(startBtn);
-    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onStartBatch).toHaveBeenCalledOnce();
     expect(startBtn).toBeDisabled();
     fireEvent.click(startBtn);
-    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onStartBatch).toHaveBeenCalledOnce();
 
     await act(async () => {
       resolveSave(makeSettings({ outputFormat: "wav" }));
     });
-    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
-    expect(onNavigateQueue).toHaveBeenCalledOnce();
-  });
-
-  it("does not start the batch when the pending format save fails and shows the error", async () => {
-    let rejectSave!: (err: unknown) => void;
-    const onSaveSettings = vi.fn(
-      () =>
-        new Promise<SettingsView>((_, reject) => {
-          rejectSave = reject;
-        }),
-    );
-    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
-    const onNavigateQueue = vi.fn();
-    renderScreen({
-      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
-      onSaveSettings,
-      onStartBatch,
-      onNavigateQueue,
-    });
-    const select = screen.getByRole("combobox", { name: "Output format" });
-    fireEvent.change(select, { target: { value: "wav" } });
-
-    const startBtn = screen.getByRole("button", { name: "Restore 1" });
-    fireEvent.click(startBtn);
-    expect(onStartBatch).not.toHaveBeenCalled();
-
+    expect(screen.getByText("Starting")).toBeInTheDocument();
     await act(async () => {
-      rejectSave({
-        code: "io_error",
-        message: "Disk full",
-        detail: "ENOSPC",
-      });
+      resolveStart({ attemptId: 3 });
     });
-    expect(await screen.findByRole("alert")).toHaveTextContent("Disk full");
-    expect(onStartBatch).not.toHaveBeenCalled();
-    expect(onNavigateQueue).not.toHaveBeenCalled();
-    expect(select).toHaveValue("flac");
-    expect(startBtn).toBeEnabled();
-
-    fireEvent.click(startBtn);
-    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
-    expect(onNavigateQueue).toHaveBeenCalledOnce();
-  });
-
-  it("starts after a queued newer format saves even when the first format save fails", async () => {
-    const deferred: Array<{
-      resolve: (value: SettingsView) => void;
-      reject: (err: unknown) => void;
-    }> = [];
-    const onSaveSettings = vi.fn(
-      () =>
-        new Promise<SettingsView>((resolve, reject) => {
-          deferred.push({ resolve, reject });
-        }),
-    );
-    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
-    const onNavigateQueue = vi.fn();
-    renderScreen({
-      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
-      onSaveSettings,
-      onStartBatch,
-      onNavigateQueue,
-    });
-    const select = screen.getByRole("combobox", { name: "Output format" });
-    fireEvent.change(select, { target: { value: "wav" } });
-    fireEvent.change(select, { target: { value: "opus" } });
-    expect(onSaveSettings).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
-    expect(onStartBatch).not.toHaveBeenCalled();
-
-    await act(async () => {
-      deferred[0].reject({
-        code: "io_error",
-        message: "Disk full",
-        detail: "ENOSPC",
-      });
-    });
-    expect(onSaveSettings).toHaveBeenCalledTimes(2);
-    expect(onStartBatch).not.toHaveBeenCalled();
-
-    await act(async () => {
-      deferred[1].resolve(makeSettings({ outputFormat: "opus" }));
-    });
-    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
-    expect(onNavigateQueue).toHaveBeenCalledOnce();
+    await waitFor(() => expect(onNavigateQueue).toHaveBeenCalledOnce());
   });
 
   it("starts the batch after the save when the user left Restore and does not navigate", async () => {
@@ -2430,7 +2431,13 @@ describe("RestoreScreen", () => {
           resolveSave = resolve;
         }),
     );
-    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    let resolveStart!: (value: { attemptId: number }) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
     const onNavigateQueue = vi.fn();
     const onReportStartError = vi.fn();
     const { unmount } = renderScreen({
@@ -2444,14 +2451,16 @@ describe("RestoreScreen", () => {
       target: { value: "wav" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
-    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onStartBatch).toHaveBeenCalledOnce();
 
     unmount();
     await act(async () => {
       resolveSave(makeSettings({ outputFormat: "wav" }));
     });
+    await act(async () => {
+      resolveStart({ attemptId: 3 });
+    });
 
-    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
     expect(onNavigateQueue).not.toHaveBeenCalled();
     expect(onReportStartError).not.toHaveBeenCalled();
   });
@@ -2464,7 +2473,13 @@ describe("RestoreScreen", () => {
           rejectSave = reject;
         }),
     );
-    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    let rejectStart!: (err: unknown) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((_, reject) => {
+          rejectStart = reject;
+        }),
+    );
     const onNavigateQueue = vi.fn();
     const onReportStartError = vi.fn();
     const { unmount } = renderScreen({
@@ -2478,10 +2493,18 @@ describe("RestoreScreen", () => {
       target: { value: "wav" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).toHaveBeenCalledOnce();
 
     unmount();
     await act(async () => {
       rejectSave({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    await act(async () => {
+      rejectStart({
         code: "io_error",
         message: "Disk full",
         detail: "ENOSPC",
@@ -2492,7 +2515,6 @@ describe("RestoreScreen", () => {
     expect(onReportStartError).toHaveBeenCalledWith(
       expect.objectContaining({ message: "Disk full" }),
     );
-    expect(onStartBatch).not.toHaveBeenCalled();
     expect(onNavigateQueue).not.toHaveBeenCalled();
   });
 
@@ -2611,5 +2633,113 @@ describe("RestoreScreen", () => {
       expect(screen.getByText("Batch running")).toBeInTheDocument();
     });
     expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("shows one output folder error with Choose folder on launch problem and on refused startBatch", async () => {
+    const bridgeMsg = "Cannot use folder D:\\Missing.";
+    const onStartBatch = vi.fn(async () => {
+      throw {
+        code: "output_folder_invalid",
+        message: bridgeMsg,
+        detail: "",
+      };
+    });
+    const onValidateOutputFolder = vi.fn(async (path: string) => ({
+      path,
+      ok: path !== "D:\\Bad",
+      reason: path === "D:\\Bad" ? ("missing" as const) : null,
+      message:
+        path === "D:\\Bad"
+          ? "The output folder D:\\Bad does not exist. Create the folder, or pick an existing folder."
+          : `Melomae can write in ${path}.`,
+    }));
+    const onSaveSettings = vi.fn(async (patch) =>
+      makeSettings({ outputFolder: patch.outputFolder ?? "D:\\Good" }),
+    );
+
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      appState: makeAppState({
+        settings: makeSettings({ outputFolder: "D:\\Missing" }),
+      }),
+      onStartBatch,
+      onValidateOutputFolder,
+      onSaveSettings,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent(bridgeMsg);
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+    const chooseBtn = screen.getByRole("button", { name: "Choose folder" });
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+
+    // Picking a folder that returns ok: false does NOT call onSaveSettings.
+    mockOpenDialog.mockResolvedValueOnce("D:\\Bad");
+    fireEvent.click(chooseBtn);
+    await waitFor(() => expect(onValidateOutputFolder).toHaveBeenCalledWith("D:\\Bad"));
+    expect(onSaveSettings).not.toHaveBeenCalled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("D:\\Bad");
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    // Picking a valid folder saves and clears the error.
+    mockOpenDialog.mockResolvedValueOnce("D:\\Good");
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" }));
+    await waitFor(() => expect(onSaveSettings).toHaveBeenCalledWith({ outputFolder: "D:\\Good" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("uses shared outputFolderError when wired so a passing recheck clears a refused startBatch error", async () => {
+    const bridgeMsg = "Custom text for D:\\Missing.";
+    const onReportOutputFolderError = vi.fn();
+    const onStartBatch = vi.fn(async () => {
+      throw {
+        code: "output_folder_invalid",
+        message: bridgeMsg,
+        detail: "",
+      };
+    });
+    const baseProps = {
+      appState: makeAppState({
+        settings: makeSettings({ outputFolder: "D:\\Missing" }),
+      }),
+      bridge: createBridgeState(),
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch,
+      onSaveSettings: vi.fn().mockResolvedValue(makeSettings()),
+      onValidateOutputFolder: vi.fn().mockResolvedValue({
+        path: "D:\\Missing",
+        ok: true,
+        reason: null,
+        message: "Melomae can write in D:\\Missing.",
+      }),
+      onNavigateQueue: vi.fn(),
+      onNavigateSettings: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue([]),
+      initialRoots: ["D:\\Music"],
+      onReportOutputFolderError,
+    };
+
+    const { rerender } = render(
+      <RestoreScreenView {...baseProps} outputFolderError={null} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    await waitFor(() => expect(onReportOutputFolderError).toHaveBeenCalledOnce());
+    const reported = onReportOutputFolderError.mock.calls[0][0];
+    expect(reported.message).toBe(bridgeMsg);
+    expect(reported.detail).toBe("");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    rerender(<RestoreScreenView {...baseProps} outputFolderError={reported} />);
+    expect(screen.getByRole("alert")).toHaveTextContent(bridgeMsg);
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
+
+    rerender(<RestoreScreenView {...baseProps} outputFolderError={null} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
 });

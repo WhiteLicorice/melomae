@@ -24,6 +24,8 @@ import type {
   CudaView,
   Envelope,
   JobView,
+  OutputFolderView,
+  OutputFormatView,
   RetryAck,
   RunKind,
   RunningView,
@@ -39,6 +41,7 @@ import {
   makeEventChannel,
 } from "./client";
 import { toCommandError } from "./errors";
+import { outputFolderViewToError } from "../components/outputFolder";
 import {
   clearCompareSession,
   compareMetaFromHistory,
@@ -171,6 +174,18 @@ export interface AppContextValue {
   restoreStartError: CommandError | null;
   reportRestoreStartError: (error: CommandError) => void;
   clearRestoreStartError: () => void;
+  pendingOutputFormat: OutputFormatView | null;
+  savingOutputFormat: boolean;
+  formatSaveError: CommandError | null;
+  saveOutputFormat: (format: OutputFormatView) => Promise<CommandError | null>;
+  restoreStartPending: boolean;
+  startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
+  outputFolderStatus: OutputFolderView | null;
+  outputFolderError: CommandError | null;
+  outputFolderCheckVisible: boolean;
+  checkOutputFolderStatus: () => Promise<OutputFolderView | null>;
+  reportOutputFolderError: (error: CommandError) => void;
+  clearOutputFolderError: () => void;
   historyVersion: number;
   refresh: () => Promise<void>;
   refreshJobs: () => Promise<JobView[]>;
@@ -243,9 +258,34 @@ export function AppStateProvider({
   const [triageError, setTriageError] = useState<CommandError | null>(null);
   const [restoreStartError, setRestoreStartError] =
     useState<CommandError | null>(null);
+  const [pendingOutputFormat, setPendingOutputFormat] =
+    useState<OutputFormatView | null>(null);
+  const [savingOutputFormat, setSavingOutputFormat] = useState(false);
+  const [formatSaveError, setFormatSaveError] = useState<CommandError | null>(
+    null,
+  );
+  const [restoreStartPending, setRestoreStartPending] = useState(false);
+  const pendingFormatChoiceRef = useRef<OutputFormatView | null>(null);
+  const formatSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
+  const pendingStartRef = useRef<Promise<BatchAck> | null>(null);
+  const saveSettingsChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const [outputFolderStatus, setOutputFolderStatus] =
+    useState<OutputFolderView | null>(null);
+  const [outputFolderError, setOutputFolderError] =
+    useState<CommandError | null>(null);
+  const [outputFolderCheckVisible, setOutputFolderCheckVisible] =
+    useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
+  const outputFolderSeqRef = useRef(0);
+  const outputFolderInFlightRef = useRef<Promise<OutputFolderView | null> | null>(
+    null,
+  );
+  const outputFolderLaunchCheckedRef = useRef(false);
+  const outputFolderTimerRef = useRef<number | null>(null);
+  const outputFolderRouteRef = useRef<RouteId | null>(null);
+  const appStateRef = useRef<AppStateView | null>(null);
   const defaultSetupClientRef = useRef<SetupClient | null>(null);
   const getSetupClient = useCallback((): SetupClient => {
     if (setupClientProp) {
@@ -289,6 +329,120 @@ export function AppStateProvider({
   useEffect(() => {
     compareRef.current = compare;
   }, [compare]);
+
+  useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
+
+  const clearOutputFolderTimer = useCallback(() => {
+    if (outputFolderTimerRef.current !== null) {
+      window.clearTimeout(outputFolderTimerRef.current);
+      outputFolderTimerRef.current = null;
+    }
+    setOutputFolderCheckVisible(false);
+  }, []);
+
+  const reportOutputFolderError = useCallback(
+    (caught: CommandError) => {
+      outputFolderSeqRef.current += 1;
+      clearOutputFolderTimer();
+      setOutputFolderError(caught);
+    },
+    [clearOutputFolderTimer],
+  );
+
+  const clearOutputFolderError = useCallback(() => {
+    setOutputFolderError(null);
+  }, []);
+
+  const checkOutputFolderStatus = useCallback((): Promise<OutputFolderView | null> => {
+    if (outputFolderInFlightRef.current !== null) {
+      return outputFolderInFlightRef.current;
+    }
+    const seq = ++outputFolderSeqRef.current;
+    const expectedPath = appStateRef.current?.settings.outputFolder ?? null;
+    clearOutputFolderTimer();
+    outputFolderTimerRef.current = window.setTimeout(() => {
+      if (aliveRef.current && seq === outputFolderSeqRef.current) {
+        setOutputFolderCheckVisible(true);
+      }
+    }, 1000);
+
+    const task = commands
+      .getOutputFolderStatus()
+      .then((view) => {
+        if (!aliveRef.current || seq !== outputFolderSeqRef.current) {
+          return view;
+        }
+        const currentPath = appStateRef.current?.settings.outputFolder ?? null;
+        if (view !== null && currentPath !== null && view.path !== currentPath) {
+          return view;
+        }
+        if (expectedPath !== null && currentPath !== expectedPath) {
+          return view;
+        }
+        setOutputFolderStatus(view);
+        if (view === null || view.ok) {
+          setOutputFolderError(null);
+        } else {
+          setOutputFolderError(outputFolderViewToError(view));
+        }
+        return view;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (outputFolderInFlightRef.current === task) {
+          outputFolderInFlightRef.current = null;
+        }
+        if (seq === outputFolderSeqRef.current) {
+          clearOutputFolderTimer();
+        }
+      });
+
+    outputFolderInFlightRef.current = task;
+    return task;
+  }, [clearOutputFolderTimer]);
+
+  // Recheck output folder once at launch once appState is loaded.
+  useEffect(() => {
+    if (appState === null || outputFolderLaunchCheckedRef.current) {
+      return;
+    }
+    outputFolderLaunchCheckedRef.current = true;
+    outputFolderRouteRef.current = route;
+    void checkOutputFolderStatus();
+  }, [appState, checkOutputFolderStatus, route]);
+
+  // Recheck when opening Restore or Settings.
+  useEffect(() => {
+    if (!outputFolderLaunchCheckedRef.current) {
+      return;
+    }
+    if (
+      outputFolderRouteRef.current !== route &&
+      (route === "restore" || route === "settings")
+    ) {
+      void checkOutputFolderStatus();
+    }
+    outputFolderRouteRef.current = route;
+  }, [checkOutputFolderStatus, route]);
+
+  // Recheck when the window regains focus (at most one check at a time).
+  useEffect(() => {
+    const onFocus = () => {
+      if (appStateRef.current !== null) {
+        void checkOutputFolderStatus();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (outputFolderTimerRef.current !== null) {
+        window.clearTimeout(outputFolderTimerRef.current);
+        outputFolderTimerRef.current = null;
+      }
+    };
+  }, [checkOutputFolderStatus]);
 
   const cancelScheduledFlush = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -1261,6 +1415,36 @@ export function AppStateProvider({
     [startRun],
   );
 
+  const startBatchAfterSave = useCallback(
+    (items: BatchItemInput[]): Promise<BatchAck> => {
+      if (pendingStartRef.current !== null) {
+        return pendingStartRef.current;
+      }
+      setRestoreStartPending(true);
+      setFormatSaveError(null);
+      const task = (async (): Promise<BatchAck> => {
+        const loop = formatSaveLoopRef.current;
+        if (loop !== null) {
+          const saveError = await loop;
+          if (saveError !== null) {
+            throw saveError;
+          }
+        }
+        return startBatch(items);
+      })();
+      pendingStartRef.current = task;
+      const clearPending = () => {
+        if (pendingStartRef.current === task) {
+          pendingStartRef.current = null;
+          setRestoreStartPending(false);
+        }
+      };
+      void task.then(clearPending, clearPending);
+      return task;
+    },
+    [startBatch],
+  );
+
   const resumeBatch = useCallback(
     (): Promise<BatchAck> =>
       startRun("batch", (channel) => commands.resumeBatch(channel)),
@@ -1347,28 +1531,100 @@ export function AppStateProvider({
   const attachCudaDownload = useCallback(() => attachRun("cuda"), [attachRun]);
 
   const saveSettings = useCallback(
-    async (patch: SettingsPatch): Promise<SettingsView> => {
-      if (
-        typeof patch.outputFolder === "string" &&
-        patch.outputFolder.length > 0
-      ) {
-        await commands.validateOutputFolder(patch.outputFolder);
-      }
-      const updated = await commands.setSettings(patch);
-      if (aliveRef.current) {
-        setAppState((prev) =>
-          prev === null
-            ? prev
-            : {
-                ...prev,
-                settings: updated,
-                device: { ...prev.device, configured: updated.device },
-              },
-        );
-      }
-      return updated;
+    (patch: SettingsPatch): Promise<SettingsView> => {
+      const run = async (): Promise<SettingsView> => {
+        const isFolderPatch = "outputFolder" in patch;
+        if (isFolderPatch) {
+          outputFolderSeqRef.current += 1;
+          clearOutputFolderTimer();
+        }
+        const updated = await commands.setSettings(patch);
+        if (aliveRef.current) {
+          if ("outputFormat" in patch) {
+            setRestoreStartError(null);
+          }
+          if (isFolderPatch) {
+            outputFolderSeqRef.current += 1;
+            setOutputFolderError(null);
+            setOutputFolderStatus(
+              updated.outputFolder
+                ? {
+                    path: updated.outputFolder,
+                    ok: true,
+                    reason: null,
+                    message: `Melomae can write in ${updated.outputFolder}.`,
+                  }
+                : null,
+            );
+          }
+          setAppState((prev) => {
+            const next =
+              prev === null
+                ? prev
+                : {
+                    ...prev,
+                    settings: updated,
+                    device: { ...prev.device, configured: updated.device },
+                  };
+            appStateRef.current = next;
+            return next;
+          });
+        }
+        return updated;
+      };
+      const result = saveSettingsChainRef.current
+        .catch(() => undefined)
+        .then(run);
+      saveSettingsChainRef.current = result.catch(() => undefined);
+      return result;
     },
-    [],
+    [clearOutputFolderTimer],
+  );
+
+  const saveOutputFormat = useCallback(
+    (format: OutputFormatView): Promise<CommandError | null> => {
+      pendingFormatChoiceRef.current = format;
+      setPendingOutputFormat(format);
+      setFormatSaveError(null);
+      if (formatSaveLoopRef.current !== null) {
+        return formatSaveLoopRef.current;
+      }
+      setSavingOutputFormat(true);
+      const loop = (async (): Promise<CommandError | null> => {
+        let failedError: CommandError | null = null;
+        try {
+          while (pendingFormatChoiceRef.current !== null) {
+            const nextFormat = pendingFormatChoiceRef.current;
+            pendingFormatChoiceRef.current = null;
+            failedError = null;
+            try {
+              await saveSettings({ outputFormat: nextFormat });
+              if (pendingFormatChoiceRef.current === null) {
+                setPendingOutputFormat(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingFormatChoiceRef.current === null) {
+                failedError = toCommandError(
+                  caught,
+                  "Melomae could not save the output format.",
+                );
+                setPendingOutputFormat(null);
+                if (pendingStartRef.current === null) {
+                  setFormatSaveError(failedError);
+                }
+              }
+            }
+          }
+          return failedError;
+        } finally {
+          setSavingOutputFormat(false);
+          formatSaveLoopRef.current = null;
+        }
+      })();
+      formatSaveLoopRef.current = loop;
+      return loop;
+    },
+    [saveSettings],
   );
 
   const value = useMemo<AppContextValue>(
@@ -1388,6 +1644,18 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      pendingOutputFormat,
+      savingOutputFormat,
+      formatSaveError,
+      saveOutputFormat,
+      restoreStartPending,
+      startBatchAfterSave,
+      outputFolderStatus,
+      outputFolderError,
+      outputFolderCheckVisible,
+      checkOutputFolderStatus,
+      reportOutputFolderError,
+      clearOutputFolderError,
       historyVersion,
       refresh,
       refreshJobs,
@@ -1443,6 +1711,18 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      pendingOutputFormat,
+      savingOutputFormat,
+      formatSaveError,
+      saveOutputFormat,
+      restoreStartPending,
+      startBatchAfterSave,
+      outputFolderStatus,
+      outputFolderError,
+      outputFolderCheckVisible,
+      checkOutputFolderStatus,
+      reportOutputFolderError,
+      clearOutputFolderError,
       historyVersion,
       refresh,
       refreshJobs,

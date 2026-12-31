@@ -142,8 +142,8 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFormat: "opus" });
     });
-    const header = screen.getByRole("heading", { level: 1, name: "Settings" }).closest("header")!;
-    expect(await within(header).findByText("Saved")).toBeInTheDocument();
+    const formatRow = formatGroup.closest(".setting-row-block") as HTMLElement;
+    expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
     expect(screen.getByText("Ogg, 48 kHz, 256 kb/s")).toBeInTheDocument();
 
     fireEvent.click(
@@ -751,5 +751,90 @@ describe("SettingsForm", () => {
       "true",
     );
     expect(input).toHaveValue("F:\\Typing");
+  });
+
+  it("shows per-field Saving, Saved, and Failed with Try again retry on other settings rows", async () => {
+    let rejectFormat!: (err: unknown) => void;
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<SettingsView>((_resolve, reject) => {
+            rejectFormat = reject;
+          }),
+      )
+      .mockResolvedValueOnce({ ...baseSettings, outputFormat: "wav" });
+
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const formatRow = screen
+      .getByRole("radiogroup", { name: "Output format" })
+      .closest(".setting-row-block") as HTMLElement;
+    fireEvent.click(within(formatRow).getByRole("radio", { name: "WAV" }));
+    expect(within(formatRow).getByText("Saving")).toBeInTheDocument();
+
+    rejectFormat({
+      code: "store_error",
+      message: "Melomae could not save your settings. Try again.",
+      detail: "locked",
+    });
+
+    const retryBtn = await within(formatRow).findByRole("button", { name: "Try again" });
+    expect(within(formatRow).getByText("Failed")).toBeInTheDocument();
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(2);
+      expect(onSave).toHaveBeenLastCalledWith({ outputFormat: "wav" });
+    });
+    expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("shows the bridge folder-naming message below the folder field and hides Details when detail is empty or duplicate", async () => {
+    const bridgeMsg =
+      "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: bridgeMsg,
+        detail: "",
+      })
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: bridgeMsg,
+        detail: "os error 5",
+      });
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Good" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    mockOpenDialog.mockResolvedValueOnce("D:\\ReadOnly");
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(bridgeMsg);
+    expect(input).toHaveValue("D:\\Good");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    mockOpenDialog.mockResolvedValueOnce("D:\\ReadOnly");
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    expect(await screen.findByText("os error 5")).toBeInTheDocument();
+    expect(screen.getByText("Details")).toBeInTheDocument();
   });
 });

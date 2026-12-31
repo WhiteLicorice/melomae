@@ -25,3 +25,11 @@ export function toCommandError(
     detail: String(caught),
   };
 }
+
+export function hasExtraErrorDetail(error: {
+  message: string;
+  detail: string;
+}): boolean {
+  const detail = error.detail.trim();
+  return detail.length > 0 && detail !== error.message.trim();
+}

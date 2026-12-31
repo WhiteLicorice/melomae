@@ -29,6 +29,11 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import {
+  isOutputFolderError,
+  isOutputFolderView,
+  outputFolderViewToError,
+} from "../components/outputFolder";
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
 import { StatusChip } from "../components/StatusChip";
@@ -285,6 +290,15 @@ export interface RestoreScreenViewProps {
   startError?: CommandError | null;
   onReportStartError?: (error: CommandError) => void;
   onClearStartError?: () => void;
+  outputFolderError?: CommandError | null;
+  outputFolderCheckVisible?: boolean;
+  onReportOutputFolderError?: (error: CommandError) => void;
+  onClearOutputFolderError?: () => void;
+  pendingFormat?: OutputFormatView | null;
+  savingFormat?: boolean;
+  formatSaveError?: CommandError | null;
+  startPending?: boolean;
+  onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
 }
 
 export function RestoreScreenView({
@@ -304,6 +318,15 @@ export function RestoreScreenView({
   startError = null,
   onReportStartError,
   onClearStartError,
+  outputFolderError = null,
+  outputFolderCheckVisible = false,
+  onReportOutputFolderError,
+  onClearOutputFolderError,
+  pendingFormat = null,
+  savingFormat = false,
+  formatSaveError = null,
+  startPending = false,
+  onSaveOutputFormat,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
@@ -326,12 +349,7 @@ export function RestoreScreenView({
     () => appState?.settings.restoreDefault ?? true,
   );
   const [restoreTouched, setRestoreTouched] = useState(false);
-  const [startingBatch, setStartingBatch] = useState(false);
   const [batchStartAccepted, setBatchStartAccepted] = useState(false);
-  const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
-    null,
-  );
-  const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -339,11 +357,6 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
-  const savingFormatRef = useRef<boolean>(false);
-  const pendingFormatRef = useRef<OutputFormatView | null>(null);
-  const formatSavePromiseRef = useRef<Promise<CommandError | null> | null>(
-    null,
-  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -971,7 +984,6 @@ export function RestoreScreenView({
     }
     pickerOpenRef.current = true;
     setPickerOpen(true);
-    setFolderError(null);
     setActionError(null);
     try {
       const picked = await pickOutputFolder(appState?.settings.outputFolder);
@@ -979,12 +991,24 @@ export function RestoreScreenView({
         return;
       }
       try {
-        await onValidateOutputFolder(picked);
+        const check = await onValidateOutputFolder(picked);
+        if (isOutputFolderView(check) && !check.ok) {
+          throw outputFolderViewToError(check);
+        }
         await onSaveSettings({ outputFolder: picked });
+        setFolderError(null);
+        onClearOutputFolderError?.();
       } catch (caught: unknown) {
-        setFolderError(
-          toCommandError(caught, "Melomae cannot write to this folder."),
+        const folderErr = toCommandError(
+          caught,
+          "Melomae cannot write to this folder.",
         );
+        if (onReportOutputFolderError) {
+          setFolderError(null);
+          onReportOutputFolderError(folderErr);
+        } else {
+          setFolderError(folderErr);
+        }
       }
     } catch (caught: unknown) {
       setActionError(
@@ -994,53 +1018,21 @@ export function RestoreScreenView({
       pickerOpenRef.current = false;
       setPickerOpen(false);
     }
-  }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
+  }, [
+    appState?.settings.outputFolder,
+    onClearOutputFolderError,
+    onReportOutputFolderError,
+    onSaveSettings,
+    onValidateOutputFolder,
+  ]);
 
   const handleFormatChange = useCallback(
     (format: OutputFormatView): Promise<CommandError | null> => {
-      pendingFormatRef.current = format;
-      setPendingFormat(format);
       setActionError(null);
       onClearStartError?.();
-      if (savingFormatRef.current && formatSavePromiseRef.current !== null) {
-        return formatSavePromiseRef.current;
-      }
-      savingFormatRef.current = true;
-      setSavingFormat(true);
-      const savePromise = (async (): Promise<CommandError | null> => {
-        let failedError: CommandError | null = null;
-        try {
-          while (pendingFormatRef.current !== null) {
-            const nextFormat = pendingFormatRef.current;
-            pendingFormatRef.current = null;
-            failedError = null;
-            try {
-              await onSaveSettings({ outputFormat: nextFormat });
-              if (pendingFormatRef.current === null) {
-                setPendingFormat(null);
-              }
-            } catch (caught: unknown) {
-              if (pendingFormatRef.current === null) {
-                failedError = toCommandError(
-                  caught,
-                  "Melomae could not save the output format.",
-                );
-                setPendingFormat(null);
-                setActionError(failedError);
-              }
-            }
-          }
-          return failedError;
-        } finally {
-          savingFormatRef.current = false;
-          setSavingFormat(false);
-          formatSavePromiseRef.current = null;
-        }
-      })();
-      formatSavePromiseRef.current = savePromise;
-      return savePromise;
+      return onSaveOutputFormat?.(format) ?? Promise.resolve(null);
     },
-    [onSaveSettings, onClearStartError],
+    [onSaveOutputFormat, onClearStartError],
   );
 
   const handleCancelScan = useCallback(async () => {
@@ -1061,6 +1053,7 @@ export function RestoreScreenView({
     }
   }, [onCancelScan]);
 
+  const activeFolderError = folderError ?? outputFolderError;
   const outputFolder = appState?.settings.outputFolder ?? null;
   const outputFolderLabel = outputFolder
     ? `Output: ${fileNameOf(outputFolder)}`
@@ -1073,7 +1066,7 @@ export function RestoreScreenView({
     if (batchState.running) {
       return "Batch running";
     }
-    if (startingBatch) {
+    if (startPending) {
       return "Starting";
     }
     if (batchStartAccepted) {
@@ -1082,7 +1075,7 @@ export function RestoreScreenView({
     if (!outputFolder) {
       return "No output folder";
     }
-    if (folderError !== null) {
+    if (activeFolderError !== null) {
       return "Output folder invalid";
     }
     if (selectedTotalCount === 0) {
@@ -1097,10 +1090,10 @@ export function RestoreScreenView({
     return null;
   }, [
     batchState.running,
-    startingBatch,
+    startPending,
     batchStartAccepted,
     outputFolder,
-    folderError,
+    activeFolderError,
     selectedTotalCount,
     restoreEnabled,
     modelState,
@@ -1111,20 +1104,9 @@ export function RestoreScreenView({
       return;
     }
     startingBatchRef.current = true;
-    setStartingBatch(true);
     setActionError(null);
     onClearStartError?.();
     try {
-      const savePromise = formatSavePromiseRef.current;
-      if (savePromise !== null) {
-        const saveError = await savePromise;
-        if (saveError !== null) {
-          if (!mountedRef.current) {
-            onReportStartError?.(saveError);
-          }
-          return;
-        }
-      }
       const items = buildBatchItems(
         triageItems,
         selectedPaths,
@@ -1141,14 +1123,20 @@ export function RestoreScreenView({
         caught,
         "Melomae could not start the batch.",
       );
-      if (mountedRef.current) {
+      if (isOutputFolderError(startError)) {
+        if (onReportOutputFolderError) {
+          setFolderError(null);
+          onReportOutputFolderError(startError);
+        } else {
+          setFolderError(startError);
+        }
+      } else if (mountedRef.current) {
         setActionError(startError);
       } else {
         onReportStartError?.(startError);
       }
     } finally {
       startingBatchRef.current = false;
-      setStartingBatch(false);
     }
   }, [
     disabledReason,
@@ -1160,6 +1148,7 @@ export function RestoreScreenView({
     onNavigateQueue,
     onClearStartError,
     onReportStartError,
+    onReportOutputFolderError,
   ]);
 
   useEffect(() => {
@@ -1358,7 +1347,8 @@ export function RestoreScreenView({
 
       {actionError !== null ||
       startError !== null ||
-      folderError !== null ||
+      formatSaveError !== null ||
+      activeFolderError !== null ||
       scanState.error !== null ||
       batchState.report?.storeFailure ||
       triageError !== null ? (
@@ -1370,7 +1360,16 @@ export function RestoreScreenView({
         >
           {actionError !== null ? <ErrorAlert error={actionError} /> : null}
           {startError !== null ? <ErrorAlert error={startError} /> : null}
-          {folderError !== null ? <ErrorAlert error={folderError} /> : null}
+          {formatSaveError !== null ? (
+            <ErrorAlert error={formatSaveError} />
+          ) : null}
+          {activeFolderError !== null ? (
+            <ErrorAlert
+              error={activeFolderError}
+              retryLabel="Choose folder"
+              onRetry={() => void handlePickOutputFolder()}
+            />
+          ) : null}
           {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
           {batchState.report?.storeFailure ? (
             <ErrorAlert error={batchState.report.storeFailure} />
@@ -1921,6 +1920,9 @@ export function RestoreScreenView({
                   {outputFolderLabel}
                 </span>
               </button>
+              {outputFolderCheckVisible && activeFolderError === null ? (
+                <StatusChip tone="muted" shape="open-dot" label="Checking" />
+              ) : null}
             </div>
 
             <div className="restore-start-group">
@@ -1964,8 +1966,17 @@ export function RestoreScreen() {
     restoreStartError,
     reportRestoreStartError,
     clearRestoreStartError,
+    outputFolderError,
+    outputFolderCheckVisible,
+    reportOutputFolderError,
+    clearOutputFolderError,
+    pendingOutputFormat,
+    savingOutputFormat,
+    formatSaveError,
+    saveOutputFormat,
+    restoreStartPending,
+    startBatchAfterSave,
     startScan,
-    startBatch,
     saveSettings,
     navigate,
     refreshTriage,
@@ -1990,8 +2001,13 @@ export function RestoreScreen() {
       triageError={triageError}
       onStartScan={startScan}
       onCancelScan={handleCancelScan}
-      onStartBatch={startBatch}
+      onStartBatch={startBatchAfterSave}
       onSaveSettings={saveSettings}
+      onSaveOutputFormat={saveOutputFormat}
+      pendingFormat={pendingOutputFormat}
+      savingFormat={savingOutputFormat}
+      formatSaveError={formatSaveError}
+      startPending={restoreStartPending}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
       onNavigateSettings={handleNavigateSettings}
@@ -1999,6 +2015,10 @@ export function RestoreScreen() {
       startError={restoreStartError}
       onReportStartError={reportRestoreStartError}
       onClearStartError={clearRestoreStartError}
+      outputFolderError={outputFolderError}
+      outputFolderCheckVisible={outputFolderCheckVisible}
+      onReportOutputFolderError={reportOutputFolderError}
+      onClearOutputFolderError={clearOutputFolderError}
     />
   );
 }

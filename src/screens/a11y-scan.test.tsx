@@ -1427,4 +1427,67 @@ describe("accessibility scans of all screens and states", () => {
     expect(screen.getByRole("progressbar", { name: "Preparing compare" })).toBeInTheDocument();
     await scanScreen(document.body);
   });
+
+  it("scans Restore and Settings output folder error states", async () => {
+    const bridgeMsg =
+      "The output folder D:\\Missing does not exist. Create the folder, or pick an existing folder.";
+    const { unmount } = render(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          appState={makeAppState({
+            settings: { ...makeAppState().settings, outputFolder: "D:\\Missing" },
+          })}
+          bridge={createBridgeState()}
+          triageItems={FIVE_VERDICT_ROWS.slice(0, 1)}
+          onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+          onCancelScan={vi.fn().mockResolvedValue(null)}
+          onStartBatch={vi.fn().mockRejectedValue({
+            code: "output_folder_invalid",
+            message: "That output folder is not usable.",
+            detail: bridgeMsg,
+          })}
+          onSaveSettings={vi.fn().mockResolvedValue(makeAppState().settings)}
+          onValidateOutputFolder={vi.fn().mockResolvedValue({ path: "D:\\Output", ok: true })}
+          onNavigateQueue={vi.fn()}
+          onNavigateSettings={vi.fn()}
+          onRefreshTriage={vi.fn().mockResolvedValue([])}
+          initialRoots={["D:\\Music"]}
+        />
+      </AppShell>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(await screen.findByRole("button", { name: "Choose folder" })).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount();
+
+    const readOnlyMsg =
+      "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            settings: { ...makeAppState().settings, outputFolder: "D:\\ReadOnly" },
+          }),
+        );
+      }
+      if (command === "get_output_folder_status") {
+        return Promise.resolve({
+          path: "D:\\ReadOnly",
+          ok: false,
+          reason: "no_write_access",
+          message: readOnlyMsg,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient()} />);
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    expect(await screen.findByRole("alert")).toHaveTextContent(readOnlyMsg);
+    await scanScreen(document.body);
+  });
 });

@@ -227,6 +227,18 @@ impl CommandError {
         }
     }
 
+    /// A refused output folder. The message holds the folder text
+    /// that names the folder and says what to do. The detail stays
+    /// empty. It adds nothing, so the page shows the message as it
+    /// stands and never searches it by its first words. Ticket 41.
+    pub fn folder_refusal(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: String::new(),
+        }
+    }
+
     /// A store failure. The raw store text goes only in the detail.
     pub fn from_store(error: StoreError) -> Self {
         match error {
@@ -541,14 +553,52 @@ pub struct SettingsView {
     pub invalid_keys: Vec<String>,
 }
 
-/// The result of one output folder check. A failed check is a command error.
+/// Why one output folder check failed. The page switches on this value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFolderReason {
+    /// The folder does not exist.
+    Missing,
+    /// The path is a file, not a folder.
+    NotAFolder,
+    /// Melomae cannot write in the folder.
+    NoWriteAccess,
+    /// The drive of the folder is not there.
+    DriveMissing,
+    /// The disk is full.
+    DiskFull,
+    /// The probe file could not be removed.
+    CleanupFailed,
+}
+
+impl OutputFolderReason {
+    /// The command error code for a refused save or batch start.
+    pub fn error_code(self) -> ErrorCode {
+        match self {
+            OutputFolderReason::Missing
+            | OutputFolderReason::NotAFolder
+            | OutputFolderReason::DriveMissing => ErrorCode::OutputFolderInvalid,
+            OutputFolderReason::NoWriteAccess
+            | OutputFolderReason::DiskFull
+            | OutputFolderReason::CleanupFailed => ErrorCode::OutputFolderUnusable,
+        }
+    }
+}
+
+/// The result of one output folder check. A folder problem is a typed
+/// answer in this view, not a command error. Ticket 41.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputFolderView {
-    /// The folder text the user picked.
+    /// The folder text the user picked, or the stored folder text.
     pub path: String,
-    /// True when Melomae can write in the folder. A failed check returns an error.
+    /// True when Melomae can write in the folder.
     pub ok: bool,
+    /// Why the check failed. Null exactly when `ok` is true.
+    pub reason: Option<OutputFolderReason>,
+    /// One short text that names the folder, says what happened, and
+    /// says what to do. The page shows it as the inline error.
+    pub message: String,
 }
 
 /// One job row as the queue screen reads it.

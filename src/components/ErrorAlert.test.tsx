@@ -60,4 +60,49 @@ describe("ErrorAlert", () => {
     expect(screen.getByRole("alert")).not.toHaveTextContent("raw error");
     expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
   });
+
+  it("hides Details when detail is empty, blank, or duplicates message", () => {
+    const message = "The output folder D:\\Missing does not exist.";
+    const { rerender } = render(
+      <ErrorAlert
+        error={{ code: "output_folder_invalid", message, detail: "" }}
+      />,
+    );
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    rerender(
+      <ErrorAlert
+        error={{ code: "output_folder_invalid", message, detail: "   " }}
+      />,
+    );
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    rerender(
+      <ErrorAlert
+        error={{
+          code: "output_folder_invalid",
+          message,
+          detail: `  ${message}  `,
+        }}
+      />,
+    );
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+  });
+
+  it("renders a plain outlined button when retryVariant is secondary", () => {
+    render(
+      <ErrorAlert
+        error={{
+          code: "output_folder_invalid",
+          message: "The output folder D:\\Missing does not exist.",
+          detail: "",
+        }}
+        onRetry={vi.fn()}
+        retryVariant="secondary"
+      />,
+    );
+    const btn = screen.getByRole("button", { name: "Try again" });
+    expect(btn).toHaveClass("btn");
+    expect(btn).not.toHaveClass("btn-primary");
+  });
 });
