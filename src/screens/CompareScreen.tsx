@@ -250,15 +250,6 @@ export function CompareScreenView({
     onSeekBy,
     onSelectVersion,
   });
-  actionsRef.current = {
-    status,
-    state,
-    onPlay,
-    onPause,
-    onSeekTo,
-    onSeekBy,
-    onSelectVersion,
-  };
 
   useEffect(() => {
     actionsRef.current = {

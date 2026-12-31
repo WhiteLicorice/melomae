@@ -788,7 +788,7 @@ export function AppStateProvider({
       const token = compareTokenRef.current;
       try {
         const nextState = await work();
-        if (!aliveRef.current || compareTokenRef.current !== token) {
+        if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
           return null;
         }
         if (acceptCompareRevision(nextState)) {
