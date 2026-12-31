@@ -161,10 +161,7 @@ pub fn check_system_runtime_with(
             missing.join(", ")
         );
         if !old.is_empty() {
-            detail.push_str(&format!(
-                " Older or unreadable files: {}.",
-                old.join("; ")
-            ));
+            detail.push_str(&format!(" Older or unreadable files: {}.", old.join("; ")));
         }
         detail.push_str(&format!(" Searched folders: {searched}."));
         return SystemRuntimeCheck {
@@ -200,10 +197,7 @@ fn real_search_folders() -> Vec<PathBuf> {
             return;
         }
         let key = path_key(&folder);
-        if !folders
-            .iter()
-            .any(|existing| path_key(existing) == key)
-        {
+        if !folders.iter().any(|existing| path_key(existing) == key) {
             folders.push(folder);
         }
     }
@@ -292,8 +286,12 @@ fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
     #[link(name = "version")]
     extern "system" {
         fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
-        fn GetFileVersionInfoW(filename: *const u16, handle: u32, length: u32, data: *mut u8)
-            -> i32;
+        fn GetFileVersionInfoW(
+            filename: *const u16,
+            handle: u32,
+            length: u32,
+            data: *mut u8,
+        ) -> i32;
         fn VerQueryValueW(
             block: *const u8,
             sub_block: *const u16,
