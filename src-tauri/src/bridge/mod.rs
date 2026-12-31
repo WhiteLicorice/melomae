@@ -1082,6 +1082,51 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_the_last_fallback_message_of_the_job() {
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
+        let sink = Arc::new(CollectSink::default());
+        hub.add_sink(sink.clone());
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(0, EventStage::Restoring),
+        );
+        let message_payload = match progress_payload(1, EventStage::Restoring) {
+            BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
+                event: PipelineEventView {
+                    message: Some("the GPU restore failed. Falling back to the CPU.".to_string()),
+                    ..event
+                },
+            },
+            other => other,
+        };
+        hub.emit(Some(9), EventStage::Restoring, message_payload);
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(2, EventStage::Restoring),
+        );
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed = late.events();
+        assert!(
+            replayed.iter().any(|event| matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+            )),
+            "the fallback message must survive a reload: {replayed:?}"
+        );
+        assert!(
+            replayed.iter().any(|event| matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.chunk == Some(2)
+            )),
+            "the latest progress must still replay: {replayed:?}"
+        );
+    }
+
+    #[test]
     fn every_error_message_is_fixed_text() {
         let codes = [
             ErrorCode::BatchAlreadyRunning,
