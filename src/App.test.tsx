@@ -885,6 +885,18 @@ describe("App", () => {
           );
         expect(matches, `scanError count on ${hash}`).toHaveLength(1);
       });
+      if (hash === "#/restore") {
+        expect(
+          screen.queryByRole("button", { name: "Open Restore" }),
+        ).not.toBeInTheDocument();
+      } else {
+        const openBtn = screen.getByRole("button", { name: "Open Restore" });
+        expect(openBtn).toHaveClass("link-btn");
+        fireEvent.click(openBtn);
+        expect(
+          await screen.findByRole("heading", { level: 1, name: "Restore" }),
+        ).toBeInTheDocument();
+      }
     }
   });
 });

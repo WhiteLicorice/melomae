@@ -7,6 +7,7 @@ export interface ErrorAlertProps {
   titleId?: string;
   onRetry?: () => void;
   retryLabel?: string;
+  retryVariant?: "primary" | "link";
 }
 
 export function ErrorAlert({
@@ -15,6 +16,7 @@ export function ErrorAlert({
   titleId = "heading-error",
   onRetry,
   retryLabel = "Try again",
+  retryVariant = "primary",
 }: ErrorAlertProps) {
   const body = (
     <>
@@ -30,7 +32,7 @@ export function ErrorAlert({
         <div className="error-actions">
           <button
             type="button"
-            className="btn btn-primary"
+            className={retryVariant === "link" ? "link-btn" : "btn btn-primary"}
             onClick={onRetry}
           >
             {retryLabel}

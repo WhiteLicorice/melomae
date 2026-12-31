@@ -144,7 +144,12 @@ function AppContent() {
             />
           ) : null}
           {route !== "restore" && scanError !== null ? (
-            <ErrorAlert error={scanError} />
+            <ErrorAlert
+              error={scanError}
+              retryLabel="Open Restore"
+              retryVariant="link"
+              onRetry={() => navigate("restore")}
+            />
           ) : null}
           {selectScreen(route)}
         </>
