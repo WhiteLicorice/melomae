@@ -60,6 +60,7 @@ def test_windows_config_uses_nsis_per_user_and_the_bootstrapper():
     assert bundle["targets"] == ["nsis"]
     assert bundle["windows"]["webviewInstallMode"]["type"] == "downloadBootstrapper"
     assert bundle["windows"]["nsis"]["installMode"] == "currentUser"
+    assert bundle["windows"]["nsis"]["installerHooks"] == "nsis/uninstall-hooks.nsh"
 
 
 def test_linux_config_targets_appimage_and_deb():
@@ -72,6 +73,57 @@ def test_linux_config_targets_appimage_and_deb():
     assert "LICENSE-EXCEPTIONS" in targets
     assert "LICENSE" in targets
     assert any(name.startswith("libonnxruntime.so") for name in targets)
+
+
+EXACT_UNINSTALL_PATHS = (
+    "$APPDATA\\io.github.whitelicorice.melomae\\resume",
+    "$LOCALAPPDATA\\io.github.whitelicorice.melomae\\v1.31.1-cuda12",
+    "$LOCALAPPDATA\\io.github.whitelicorice.melomae\\downloads\\v1.31.1-cuda12",
+    "$TEMP\\melomae-resume",
+)
+
+
+def repo_text(relative: str) -> str:
+    return (REPO_ROOT / relative).read_text(encoding="utf-8")
+
+
+def test_uninstall_hook_pins_exact_folder_paths():
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    for exact in EXACT_UNINSTALL_PATHS:
+        assert exact in hook
+    assert "$UpdateMode" in hook
+    for line in hook.splitlines():
+        text = line.strip()
+        if "RMDir /r" in text:
+            assert text == 'RMDir /r "${path}"', text
+    for line in hook.splitlines():
+        text = line.strip()
+        if text.startswith("${MelomaeRemoveExactFolder}"):
+            assert any(exact in text for exact in EXACT_UNINSTALL_PATHS), text
+
+
+def test_temp_resume_folder_name_matches_the_cli_code():
+    cli = repo_text("crates/melomae-cli/src/restore.rs")
+    assert 'join("melomae-resume")' in cli
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    assert "$TEMP\\melomae-resume" in hook
+
+
+def test_cuda_tag_matches_the_download_code():
+    core = repo_text("crates/melomae-core/src/cuda_download.rs")
+    assert '"v1.31.1-cuda12"' in core
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    assert "v1.31.1-cuda12" in hook
+
+
+def test_hook_folder_root_matches_the_app_identifier():
+    conf = json.loads(repo_text("src-tauri/tauri.conf.json"))
+    hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
+    for exact in EXACT_UNINSTALL_PATHS:
+        if exact.startswith("$TEMP"):
+            continue
+        assert conf["identifier"] in exact
+    assert conf["identifier"] in hook
 
 
 def test_no_listed_file_matches_the_nvidia_name_rule():
@@ -163,31 +215,34 @@ def test_execution_level_reads_utf16_and_utf8():
 
 def test_oversize_installer_fails(tmp_path: Path):
     checker = load_checker()
-    bodies = make_payload(tmp_path, checker)
-    pin_payload_hashes(tmp_path, checker, bodies)
+    payload = tmp_path / "payload"
+    bodies = make_payload(payload, checker)
+    pin_payload_hashes(payload, checker, bodies)
     installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
     installer.write_bytes(manifest_bytes("user", "utf-16le") + b"x" * 64)
-    findings = checker.installer_findings(installer, tmp_path, max_bytes=16)
+    findings = checker.installer_findings(installer, payload, max_bytes=16)
     assert any("size" in item for item in findings)
 
 
 def test_admin_manifest_fails(tmp_path: Path):
     checker = load_checker()
-    bodies = make_payload(tmp_path, checker)
-    pin_payload_hashes(tmp_path, checker, bodies)
+    payload = tmp_path / "payload"
+    bodies = make_payload(payload, checker)
+    pin_payload_hashes(payload, checker, bodies)
     installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
     installer.write_bytes(manifest_bytes("requireAdministrator", "utf-16le"))
-    findings = checker.installer_findings(installer, tmp_path)
+    findings = checker.installer_findings(installer, payload)
     assert any("requestedExecutionLevel" in item for item in findings)
 
 
 def test_user_manifest_and_size_pass(tmp_path: Path):
     checker = load_checker()
-    bodies = make_payload(tmp_path, checker)
-    pin_payload_hashes(tmp_path, checker, bodies)
+    payload = tmp_path / "payload"
+    bodies = make_payload(payload, checker)
+    pin_payload_hashes(payload, checker, bodies)
     installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
     installer.write_bytes(manifest_bytes("user", "utf-8"))
-    assert checker.installer_findings(installer, tmp_path) == []
+    assert checker.installer_findings(installer, payload) == []
 
 
 def test_checksum_file_holds_hash_and_name(tmp_path: Path):
