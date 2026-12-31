@@ -277,12 +277,23 @@ impl EngineCore {
     pub(crate) fn new(shared: Arc<Shared>, device_rate: u32, device_channels: u16) -> Self {
         let device_rate = device_rate.max(1);
         let step = f64::from(crate::decode::TARGET_SAMPLE_RATE) / f64::from(device_rate);
-        let word = shared.control_word();
+        // Snapshot loop: generations first, then the state, then the generations again.
+        // A request that lands during the reads changes a generation, and the retry reads
+        // the state it published. Without the retry the new core could mark that request
+        // seen without ever applying it.
+        let (word, pos, seen_gen, seen_seek_gen) = loop {
+            let gen_before = shared.request_gen.load(Ordering::Acquire);
+            let seek_before = shared.seek_gen.load(Ordering::Relaxed);
+            let word = shared.control_word();
+            let pos = shared.position_frames.load(Ordering::Relaxed) as f64;
+            let gen_after = shared.request_gen.load(Ordering::Acquire);
+            let seek_after = shared.seek_gen.load(Ordering::Relaxed);
+            if gen_before == gen_after && seek_before == seek_after {
+                break (word, pos, gen_after, seek_after);
+            }
+        };
         let version = version_from_bit(word);
         let gain = shared.gain_for(version, word & CONTROL_MATCHING != 0);
-        let pos = shared.position_frames.load(Ordering::Relaxed) as f64;
-        let seen_gen = shared.request_gen.load(Ordering::Relaxed);
-        let seen_seek_gen = shared.seek_gen.load(Ordering::Relaxed);
         Self {
             shared,
             kernel: build_kernel(step),
