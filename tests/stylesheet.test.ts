@@ -311,6 +311,12 @@ describe("stylesheet contract", () => {
     expect(cleaned).toMatch(/\.rail-item-active::before\s*\{[^}]*width\s*:\s*2px\s*;/);
   });
 
+  it("hides the browser search cancel control on every search field", () => {
+    expect(cleaned).toMatch(
+      /input\[type="search"\]::-webkit-search-cancel-button\s*\{[^}]*display\s*:\s*none\s*;/,
+    );
+  });
+
   it("reflows the rail into one row below 640 px effective width", () => {
     const blocks = extractMediaBlocks(
       cleaned,
