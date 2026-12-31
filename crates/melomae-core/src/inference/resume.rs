@@ -671,9 +671,11 @@ impl ChunkStore {
 /// when every key field but the chunk length matches. A recorded chunk at or below
 /// the fresh one fits the budget behind the fresh choice, because the peak model
 /// grows with the chunk length. A recorded chunk larger than the fresh one also
-/// stands under the tolerance rule of R50 check 4, per pool: the total (whole-file
-/// reserve plus predicted peak) may exceed the pool budget by at most one step of
-/// predicted peak at the recorded length, and it must keep a spare floor under the
+/// stands under the tolerance rule of R50 check 4, per pool: the host total
+/// (whole-file reserve plus host peak) faces the host budget, and the video
+/// peak alone faces the video budget. Each may exceed its budget by at most
+/// one step of predicted peak at the recorded length, and it must keep a
+/// spare floor under the
 /// real free memory (1 GiB on the host pool, 256 MiB on the video pool). One step
 /// of free memory noise at a restart therefore keeps the stored work. For the 60 s
 /// stereo proof file the recorded 16 s total of 10 016 732 117 bytes exceeds a
@@ -721,7 +723,7 @@ pub fn reusable_sizes(
         let video_step =
             predicted_gpu_peak_bytes(recorded_secs) - predicted_gpu_peak_bytes(recorded_secs - 1);
         let video_peak = predicted_gpu_peak_bytes(recorded_secs);
-        if reserve + video_peak > budget.budget_bytes + video_step
+        if video_peak > budget.budget_bytes + video_step
             || video_peak > budget.available_bytes.saturating_sub(268_435_456)
         {
             return None;
@@ -1075,5 +1077,60 @@ mod tests {
         sweep_stale_cli_files(&folder.path);
         assert!(fresh.exists(), "a fresh CLI file stays");
         assert!(locked.exists(), "an unlocked fresh file also stays");
+    }
+
+    #[test]
+    fn video_tolerance_keeps_the_recorded_chunk_without_the_host_reserve() {
+        // R53 Finding 3 numbers. A 60 minute stereo reserve of 3 810 240 000
+        // bytes lives in host memory. The fresh GPU chooser charges it to the
+        // host budget only, so the tolerance rule must not charge it to the
+        // video budget either.
+        let folder = TempFolder::new("video-tolerance");
+        let file = folder.path.join("job-1.bin");
+        let frames_60min = 60 * 60 * 44_100u64;
+        let mut context = test_context(file.clone());
+        context.device = Device::Gpu;
+        context.channels = 2;
+        context.frames = vec![frames_60min, frames_60min];
+        let recorded = ChunkSizes {
+            chunk: 7 * 44_100,
+            overlap: 44_100,
+            pad: 44_100,
+        };
+        {
+            let store = ChunkStore::open(&context, recorded, 0).expect("the store opens");
+            drop(store);
+        }
+        let request = ResumeRequest {
+            file: file.clone(),
+            input_sha256: context.input_sha256.clone(),
+            parts: context.parts.clone(),
+            threads: context.threads,
+            sample_rate: context.sample_rate,
+            channels: context.channels,
+            frames: context.frames.clone(),
+            app_version: context.app_version.clone(),
+        };
+        let shape = FileShape {
+            frames: frames_60min,
+            channels: 2,
+        };
+        let budget = crate::inference::chunk_budget::choose_gpu_chunk(
+            Some(5_990_000_000),
+            20_000_000_000,
+            shape,
+        )
+        .expect("the GPU chooser picks a chunk");
+        assert_eq!(budget.chunk_seconds, 6, "the fresh choice drops to 6 s");
+        assert_eq!(budget.reserve_bytes, 3_810_240_000);
+        let fresh = ChunkSizes {
+            chunk: 6 * 44_100,
+            ..recorded
+        };
+        assert_eq!(
+            reusable_sizes(&request, Device::Gpu, fresh, &ChunkChoice::Chosen(budget)),
+            Some(recorded),
+            "the recorded 7 s chunk stands inside the tolerance rule"
+        );
     }
 }
