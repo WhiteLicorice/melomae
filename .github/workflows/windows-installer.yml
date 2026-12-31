@@ -314,11 +314,19 @@ jobs:
         run: |
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
-          $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
-          Write-Host "uninstall exit: $($p.ExitCode)"
-          if (Test-Path $installDir) { throw 'install folder still there after the uninstall' }
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
+          $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
+          Write-Host "uninstall parent exit: $($p.ExitCode)"
+          # The parent exits after it starts its temp copy. Poll
+          # for the temp copy to finish its work.
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $gpuMarker) -or (Test-Path $resumeMarker)) {
+            if ((Get-Date) -gt $deadline) { break }
+            Start-Sleep -Seconds 2
+          }
+          Write-Host "gpu marker present: $(Test-Path $gpuMarker), resume marker present: $(Test-Path $resumeMarker), install dir present: $(Test-Path $installDir)"
+          if (Test-Path $installDir) { throw 'install folder still there after the uninstall' }
           $db = Join-Path $env:APPDATA "$appId\melomae.db"
           if (Test-Path $gpuMarker) { throw 'gpu marker still there after the normal uninstall' }
           if (Test-Path $resumeMarker) { throw 'resume marker still there after the normal uninstall' }
@@ -348,9 +356,14 @@ jobs:
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
           $p = Start-Process (Join-Path $installDir 'uninstall.exe') -ArgumentList '/S', '/DELETEAPPDATA' -Wait -PassThru
-          Write-Host "switch uninstall exit: $($p.ExitCode)"
+          Write-Host "switch uninstall parent exit: $($p.ExitCode)"
           $appData = Join-Path $env:APPDATA $appId
           $localApp = Join-Path $env:LOCALAPPDATA $appId
+          $deadline = (Get-Date).AddSeconds(60)
+          while ((Test-Path $appData) -or (Test-Path $localApp)) {
+            if ((Get-Date) -gt $deadline) { break }
+            Start-Sleep -Seconds 2
+          }
           if (Test-Path $appData) { throw 'app data folder still there after the switch uninstall' }
           if (Test-Path $localApp) { throw 'local app folder still there after the switch uninstall' }
           if (Test-Path $installDir) { throw 'install folder still there after the switch uninstall' }
