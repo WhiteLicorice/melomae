@@ -24,6 +24,77 @@
 Var MelomaeKeepFiles
 Var MelomaeWorkDepth
 Var MelomaeRmdirDepth
+Var MelomaeLowerOut
+
+Function un.MelomaeLower
+  ; $R0 in and out. ASCII letters A to Z become a to z. Other
+  ; characters stay. The System plugin string calls crashed the
+  ; uninstaller in probes, so this stays pure NSIS logic.
+  StrCpy $MelomaeLowerOut ""
+  StrCpy $R3 "0"
+  ${Do}
+    StrCpy $R2 $R0 1 $R3
+    ${If} $R2 == ""
+      ${Break}
+    ${EndIf}
+    ${If} $R2 == "A"
+      StrCpy $R2 "a"
+    ${ElseIf} $R2 == "B"
+      StrCpy $R2 "b"
+    ${ElseIf} $R2 == "C"
+      StrCpy $R2 "c"
+    ${ElseIf} $R2 == "D"
+      StrCpy $R2 "d"
+    ${ElseIf} $R2 == "E"
+      StrCpy $R2 "e"
+    ${ElseIf} $R2 == "F"
+      StrCpy $R2 "f"
+    ${ElseIf} $R2 == "G"
+      StrCpy $R2 "g"
+    ${ElseIf} $R2 == "H"
+      StrCpy $R2 "h"
+    ${ElseIf} $R2 == "I"
+      StrCpy $R2 "i"
+    ${ElseIf} $R2 == "J"
+      StrCpy $R2 "j"
+    ${ElseIf} $R2 == "K"
+      StrCpy $R2 "k"
+    ${ElseIf} $R2 == "L"
+      StrCpy $R2 "l"
+    ${ElseIf} $R2 == "M"
+      StrCpy $R2 "m"
+    ${ElseIf} $R2 == "N"
+      StrCpy $R2 "n"
+    ${ElseIf} $R2 == "O"
+      StrCpy $R2 "o"
+    ${ElseIf} $R2 == "P"
+      StrCpy $R2 "p"
+    ${ElseIf} $R2 == "Q"
+      StrCpy $R2 "q"
+    ${ElseIf} $R2 == "R"
+      StrCpy $R2 "r"
+    ${ElseIf} $R2 == "S"
+      StrCpy $R2 "s"
+    ${ElseIf} $R2 == "T"
+      StrCpy $R2 "t"
+    ${ElseIf} $R2 == "U"
+      StrCpy $R2 "u"
+    ${ElseIf} $R2 == "V"
+      StrCpy $R2 "v"
+    ${ElseIf} $R2 == "W"
+      StrCpy $R2 "w"
+    ${ElseIf} $R2 == "X"
+      StrCpy $R2 "x"
+    ${ElseIf} $R2 == "Y"
+      StrCpy $R2 "y"
+    ${ElseIf} $R2 == "Z"
+      StrCpy $R2 "z"
+    ${EndIf}
+    StrCpy $MelomaeLowerOut "$MelomaeLowerOut$R2"
+    IntOp $R3 $R3 + 1
+  ${Loop}
+  StrCpy $R0 $MelomaeLowerOut
+FunctionEnd
 
 Function un.MelomaeTrimSlash
   ; $R0 in and out. Removes trailing backslashes. Keeps one char.
@@ -116,16 +187,14 @@ FunctionEnd
       StrCpy $R1 $R0
       StrCpy $R0 $R5
       ${If} $R0 != $R1
-        System::Call 'user32::CharLowerBuffW(w $R0, i -1) w .r2'
-        ${If} $R2 != ""
-          StrCpy $R0 $R2
-          System::Call 'user32::CharLowerBuffW(w $R1, i -1) w .r2'
-          ${If} $R2 != ""
-            StrCpy $R1 $R2
-            ${If} $R0 != $R1
-              StrCpy $MelomaeKeepFiles "0"
-            ${EndIf}
-          ${EndIf}
+        Call un.MelomaeLower
+        StrCpy $R5 $R0
+        StrCpy $R0 $R1
+        Call un.MelomaeLower
+        StrCpy $R1 $R0
+        StrCpy $R0 $R5
+        ${If} $R0 != $R1
+          StrCpy $MelomaeKeepFiles "0"
         ${EndIf}
       ${EndIf}
     ${EndIf}
