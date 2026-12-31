@@ -113,6 +113,31 @@ describe("App", () => {
     );
   });
 
+  it("does not flash Restore before getSetup finishes loading", async () => {
+    invokeMock.mockResolvedValue(readyState);
+    let resolveSetup!: (value: SetupView) => void;
+    const setupClient: SetupClient = {
+      ...makeSetupClient({ completedSteps: ["caveat"], benchmark: null }),
+      getSetup: vi.fn(
+        () =>
+          new Promise<SetupView>((resolve) => {
+            resolveSetup = resolve;
+          }),
+      ),
+    };
+
+    render(<App setupClient={setupClient} />);
+    await waitFor(() => {
+      expect(setupClient.getSetup).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole("heading", { level: 1, name: "Restore" })).not.toBeInTheDocument();
+
+    resolveSetup({ completedSteps: ["caveat"], benchmark: null });
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+  });
+
   it("opens FirstRun without the sidebar on a fresh profile and resumes on step 2 after restart", async () => {
     invokeMock.mockResolvedValue(readyState);
     const setupClient = makeSetupClient({ completedSteps: [], benchmark: null });

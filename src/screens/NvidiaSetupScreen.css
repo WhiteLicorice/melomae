@@ -46,6 +46,13 @@
   flex: 0 0 auto;
 }
 
+.nvidia-size-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-md);
+  flex-wrap: wrap;
+}
+
 .nvidia-end-row {
   display: flex;
   align-items: center;

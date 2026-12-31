@@ -514,6 +514,21 @@ export function AppStateProvider({
     [attachRun],
   );
 
+  const loadSetup = useCallback(async (): Promise<void> => {
+    try {
+      const loaded = await getSetupClient().getSetup();
+      if (aliveRef.current) {
+        setSetup(loaded);
+        setSetupLoaded(true);
+      }
+    } catch {
+      if (aliveRef.current) {
+        setSetup({ completedSteps: [], benchmark: null });
+        setSetupLoaded(true);
+      }
+    }
+  }, [getSetupClient]);
+
   const refresh = useCallback(async (): Promise<void> => {
     setError(null);
     try {
@@ -521,6 +536,7 @@ export function AppStateProvider({
       if (!aliveRef.current) {
         return;
       }
+      void loadSetup();
       void refreshJobs().catch(() => {});
       void refreshTriage().catch(() => {});
       if (state.running.length > 0) {
@@ -533,7 +549,7 @@ export function AppStateProvider({
         setAppStateError(err);
       }
     }
-  }, [attachRunning, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
+  }, [attachRunning, loadSetup, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
 
   useEffect(() => {
     let active = true;
@@ -558,20 +574,7 @@ export function AppStateProvider({
           setRoute("queue");
           window.location.hash = "#/queue";
         }
-        void getSetupClient()
-          .getSetup()
-          .then((loaded) => {
-            if (active) {
-              setSetup(loaded);
-              setSetupLoaded(true);
-            }
-          })
-          .catch(() => {
-            if (active) {
-              setSetup({ completedSteps: [], benchmark: null });
-              setSetupLoaded(true);
-            }
-          });
+        void loadSetup();
         void refreshJobs().catch(() => {});
         void refreshTriage().catch(() => {});
         if (state.running.length > 0) {
@@ -588,7 +591,7 @@ export function AppStateProvider({
     return () => {
       active = false;
     };
-  }, [attachRunning, getSetupClient, refreshJobs, refreshTriage]);
+  }, [attachRunning, loadSetup, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
     (roots: string[]): Promise<ScanAck> =>

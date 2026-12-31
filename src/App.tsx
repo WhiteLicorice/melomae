@@ -48,7 +48,11 @@ function AppContent() {
     cancelBenchmark,
   } = useApp();
 
-  if (appState !== null && setupLoaded && !isSetupComplete(setup)) {
+  if (appState !== null && !setupLoaded) {
+    return null;
+  }
+
+  if (appState !== null && !isSetupComplete(setup)) {
     const initialStep = firstIncompleteStep(setup?.completedSteps ?? []) ?? "caveat";
     return (
       <FirstRunScreen

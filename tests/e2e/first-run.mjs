@@ -445,7 +445,7 @@ async function run() {
     );
     await opusBtn.click();
     await browser.waitUntil(
-      async () => (await browser.$$("//header//span[normalize-space(.)='Saved']")).length > 0,
+      async () => (await browser.$$("//header//span[contains(normalize-space(.),'Saved')]")).length > 0,
       { timeout: 10000, timeoutMsg: "Saved chip did not appear after selecting Opus" },
     );
     const activeAfterOpus = await browser.execute(() => ({
@@ -465,7 +465,7 @@ async function run() {
       { timeout: 10000, timeoutMsg: "Volume switch did not toggle off" },
     );
     await browser.waitUntil(
-      async () => (await browser.$$("//header//span[normalize-space(.)='Saved']")).length > 0,
+      async () => (await browser.$$("//header//span[contains(normalize-space(.),'Saved')]")).length > 0,
       { timeout: 10000, timeoutMsg: "Saved chip did not appear after toggling switch" },
     );
     const activeAfterSwitch = await browser.execute(() => ({
@@ -601,6 +601,11 @@ async function run() {
     if (groupedRowCount !== 3) {
       throw new Error(`Expected 3 grouped NVIDIA agreement rows, found ${groupedRowCount}`);
     }
+    measurements.nvidiaSizeMeta = await browser.execute(() =>
+      [...document.querySelectorAll(".nvidia-size-meta span")].map((el) =>
+        (el.textContent ?? "").trim(),
+      ),
+    );
     await measureAndCapture(browser, "nvidia-setup", "light", measurements);
     await setColorScheme(browser, ports.driverPort, "dark");
     await measureAndCapture(browser, "nvidia-setup", "dark", measurements);
