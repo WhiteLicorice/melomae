@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -174,6 +174,68 @@ async function invoke(cmd, args) {
   );
 }
 
+const PROBE = process.env.E2E_PROBE === "1";
+
+function probeSample() {
+  try {
+    const pidOut = spawnSync("pgrep", ["-x", "melomae"], { encoding: "utf8" });
+    const pid = (pidOut.stdout ?? "").trim().split("\n")[0];
+    if (!pid) return null;
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rest = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const cpuJiffies = Number(rest[11]) + Number(rest[12]);
+    const status = readFileSync(`/proc/${pid}/status`, "utf8");
+    const threads = Number(status.match(/^Threads:\s+(\d+)/m)?.[1] ?? 0);
+    return { cpuJiffies, threads };
+  } catch {
+    return null;
+  }
+}
+
+function startBenchmarkProbe() {
+  if (!PROBE) return null;
+  const samples = [];
+  const timer = setInterval(() => {
+    const sample = probeSample();
+    if (sample) samples.push({ ...sample, at: Date.now() });
+  }, 1000);
+  return { timer, samples };
+}
+
+function stopBenchmarkProbe(probe) {
+  if (!probe) return;
+  clearInterval(probe.timer);
+  const usable = probe.samples;
+  if (usable.length < 2) {
+    measurements.steps.benchmarkProbe = { samples: usable.length };
+    return;
+  }
+  const first = usable[0];
+  const last = usable[usable.length - 1];
+  let nproc = null;
+  let cpuModel = null;
+  try {
+    nproc = Number(spawnSync("nproc", [], { encoding: "utf8" }).stdout.trim());
+  } catch {
+    nproc = null;
+  }
+  try {
+    cpuModel =
+      readFileSync("/proc/cpuinfo", "utf8").match(/model name\s*:\s*(.+)/)?.[1] ??
+      null;
+  } catch {
+    cpuModel = null;
+  }
+  measurements.steps.benchmarkProbe = {
+    samples: usable.length,
+    maxThreads: Math.max(...usable.map((sample) => sample.threads)),
+    cpuSeconds: (last.cpuJiffies - first.cpuJiffies) / 100,
+    wallSeconds: (last.at - first.at) / 1000,
+    nproc,
+    cpuModel,
+  };
+}
+
 async function runSetup() {
   await headingIs("What it does");
   measurements.steps.firstRunStep1 = "What it does";
@@ -190,15 +252,21 @@ async function runSetup() {
   measurements.steps.benchmarkPage =
     await browser.execute(() => document.body.innerText.slice(0, 400));
   await shot("02-benchmark");
-  await browser.waitUntil(
-    async () =>
-      browser.execute(() => {
-        const text = document.body.innerText ?? "";
-        const alertShown = document.querySelectorAll("[role='alert']").length > 0;
-        return /4-minute track/.test(text) || alertShown;
-      }),
-    { timeout: 240000, timeoutMsg: "Benchmark gave no result and no alert" },
-  );
+  const probe = startBenchmarkProbe();
+  try {
+    await browser.waitUntil(
+      async () =>
+        browser.execute(() => {
+          const text = document.body.innerText ?? "";
+          const alertShown =
+            document.querySelectorAll("[role='alert']").length > 0;
+          return /4-minute track/.test(text) || alertShown;
+        }),
+      { timeout: 240000, timeoutMsg: "Benchmark gave no result and no alert" },
+    );
+  } finally {
+    stopBenchmarkProbe(probe);
+  }
   measurements.steps.benchmarkText = await browser.execute(() =>
     document.body.innerText.slice(0, 600),
   );
