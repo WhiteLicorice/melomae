@@ -23,7 +23,7 @@ Do this before step 2 if you want proof that nobody changed the file.
 
 ## Linux
 
-Melomae needs a 64-bit Linux system with glibc 2.35 or newer. Ubuntu 22.04 meets this base.
+Melomae needs a 64-bit Linux system with glibc 2.35 or newer. The Linux walks ran on Ubuntu 22.04 and on Ubuntu 24.04.
 
 Two files exist. Use the `.deb` file for a normal install. Use the AppImage file to run Melomae with no install.
 
@@ -31,19 +31,22 @@ Two files exist. Use the `.deb` file for a normal install. Use the AppImage file
 
 1. Download the `.deb` file and its `.sha256` file.
 2. Check the download. The steps stand below.
-3. Run `sudo apt install ./<name of the .deb file>`. Apt installs the libraries that Melomae needs.
+3. Run `sudo apt install ./<name of the .deb file>`. Apt installs the libraries that Melomae needs. You install no library by hand. On Ubuntu 24.04 apt takes the t64 library names. The package lists both names.
 4. Start Melomae from the applications menu. Or run `melomae` in a terminal.
 
 To remove Melomae, run `sudo apt remove melomae`.
 
 ### The AppImage file
 
+The AppImage file needs FUSE. FUSE mounts the file at run time. Most desktop installs have FUSE. A server install may not have it.
+
 1. Download the AppImage file and its `.sha256` file.
 2. Check the download. The steps stand below.
-3. Run `chmod +x <name of the AppImage file>`.
-4. Run `./<name of the AppImage file>`.
+3. Install FUSE if your system has no FUSE. On Ubuntu 22.04 run `sudo apt install libfuse2`. On Ubuntu 24.04 run `sudo apt install libfuse2t64`.
+4. Run `chmod +x <name of the AppImage file>`.
+5. Run `./<name of the AppImage file>`.
 
-Some systems have no FUSE. FUSE mounts the AppImage at run time. If the file does not start, run `./<name of the AppImage file> --appimage-extract-and-run` instead. This form needs no FUSE.
+If the file does not start and no FUSE mount works, run `./<name of the AppImage file> --appimage-extract-and-run` instead. This form needs no FUSE. It writes the file contents to a temp folder at each start.
 
 To remove Melomae, delete the AppImage file.
 
