@@ -580,8 +580,23 @@ pub fn run() {
                 .ok()
                 .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
                 .unwrap_or_default();
+            // Bundle resources sit in the platform resource folder.
+            // That folder is the exe folder on Windows. A Linux
+            // package puts the resources in its library folder, so
+            // the service reads the model, the runtime library, and
+            // the notices from the resource folder when it holds
+            // the model. The exe folder stays the fallback.
+            let resource_dir = app
+                .path()
+                .resource_dir()
+                .unwrap_or_else(|_| exe_dir.clone());
+            let bundle_dir = if resource_dir.join("apollo.onnx").is_file() {
+                resource_dir
+            } else {
+                exe_dir
+            };
             let service = Arc::new(
-                BridgeService::new(data_dir.join("melomae.db"), exe_dir, cache_dir)
+                BridgeService::new(data_dir.join("melomae.db"), bundle_dir, cache_dir)
                     .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
             );
             service.set_link_opener(Arc::new(TauriLinkOpener {

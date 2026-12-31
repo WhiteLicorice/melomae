@@ -28,6 +28,17 @@ No release is published yet. Melomae runs on Windows 10 and 11 and on Linux with
 
 Melomae, after the French mélomane, a lover of music.
 
+## Install on Windows
+
+The Windows installer has no code signature. Windows shows a warning for an unsigned app. You can check the download before you run it.
+
+1. Download `Melomae_0.1.0_x64-setup.exe` and `Melomae_0.1.0_x64-setup.exe.sha256` from the release page. Put both files in one folder.
+2. Open a command window in that folder. Run `certutil -hashfile Melomae_0.1.0_x64-setup.exe SHA256`.
+3. Open the `.sha256` file in a text editor. The value in the file must match the value from step 2. Stop when the values differ.
+4. Double-click the installer. Click Install. The installer needs no administrator rights.
+5. Windows may show a blue window. It says that Windows protected your PC. Click "More info". Click "Run anyway".
+6. Wait for the install to finish. Click Finish. Start Melomae from the Start menu.
+
 ## License
 
 Melomae is licensed under the GNU General Public License, version 3 only.
