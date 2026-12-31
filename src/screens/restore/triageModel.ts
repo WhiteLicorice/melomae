@@ -221,7 +221,7 @@ export function parentDirOf(filePath: string): string {
   return filePath.slice(0, index);
 }
 
-function isWindowsPath(filePath: string): boolean {
+export function isWindowsPath(filePath: string): boolean {
   return filePath.includes("\\") || /^[a-zA-Z]:/.test(filePath);
 }
 

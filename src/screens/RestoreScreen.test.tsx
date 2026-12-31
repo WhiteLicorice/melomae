@@ -1623,4 +1623,103 @@ describe("RestoreScreen", () => {
       screen.getByText("Could not copy embedded cover art frame from source header"),
     ).toBeInTheDocument();
   });
+
+  it("replaces folder line with outcome reason and keeps folder inline for duplicate names with reasons (F8)", () => {
+    const singleSub = makeRow({
+      path: "D:\\Music\\Album\\solo.mp3",
+      verdict: "restore",
+    });
+    const dupA = makeRow({
+      path: "D:\\Music\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const dupB = makeRow({
+      path: "D:\\Music\\Jazz\\01.mp3",
+      verdict: "restore",
+    });
+    const outcomes: JobOutcomeView[] = [
+      {
+        jobId: 1,
+        inputPath: singleSub.path,
+        outputPath: "D:\\Output\\Album\\solo.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "cuda",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 2,
+        inputPath: dupA.path,
+        outputPath: "D:\\Output\\Rock\\01.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "cuda",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 3,
+        inputPath: dupB.path,
+        outputPath: "D:\\Output\\Jazz\\01.flac",
+        result: "skipped",
+        error: null,
+        skipReason: "Output already exists",
+        unsupportedFields: [],
+        clamped: 0,
+        device: null,
+        fallbackReason: null,
+        tagWarning: null,
+      },
+    ];
+
+    renderScreen({
+      initialRoots: ["D:\\Music"],
+      triageItems: [singleSub, dupA, dupB],
+      bridge: makeBatchFinishedBridge(outcomes),
+    });
+
+    // Solo subfolder row with reason: never 3 lines; folder stays in title and checkbox name.
+    const soloCheckbox = screen.getByRole("checkbox", {
+      name: "Select solo.mp3 in Album",
+    });
+    const soloRow = soloCheckbox.closest("[role='row']") as HTMLElement;
+    const soloNameCell = soloRow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(soloNameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(soloNameCell.querySelector(".restore-file-name")).toHaveAttribute(
+      "title",
+      singleSub.path,
+    );
+    expect(soloNameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Dropped tags: ISRC",
+    );
+    expect(soloNameCell.querySelector(".restore-row-reason-folder")).toBeNull();
+
+    // Duplicate-name rows both with reasons: still 2 lines, short folder shown before reason on same line.
+    const dupACheckbox = screen.getByRole("checkbox", {
+      name: "Select 01.mp3 in Rock",
+    });
+    const dupARow = dupACheckbox.closest("[role='row']") as HTMLElement;
+    const dupANameCell = dupARow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(dupANameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(dupANameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Rock · Dropped tags: ISRC",
+    );
+
+    const dupBCheckbox = screen.getByRole("checkbox", {
+      name: "Select 01.mp3 in Jazz",
+    });
+    const dupBRow = dupBCheckbox.closest("[role='row']") as HTMLElement;
+    const dupBNameCell = dupBRow.querySelector(".restore-cell-name") as HTMLElement;
+    expect(dupBNameCell.querySelector(".restore-file-folder")).toBeNull();
+    expect(dupBNameCell.querySelector(".restore-row-reason-line")).toHaveTextContent(
+      "Jazz · Output already exists",
+    );
+  });
 });

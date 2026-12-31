@@ -427,6 +427,18 @@
   min-width: 0;
 }
 
+.restore-row-reason-folder {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label-size);
+  line-height: 14px;
+  color: var(--color-ink-muted);
+}
+
 .restore-row-reason {
   min-width: 0;
   overflow: hidden;

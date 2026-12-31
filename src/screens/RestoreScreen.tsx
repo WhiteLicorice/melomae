@@ -47,6 +47,7 @@ import {
   formatDuration,
   humanizeRowReason,
   isSelectable,
+  isWindowsPath,
   pickAudioFiles,
   pickFolders,
   pickOutputFolder,
@@ -548,6 +549,30 @@ export function RestoreScreenView({
     () => buildFolderLabels(triageItems, knownRoots),
     [triageItems, knownRoots],
   );
+
+  // When two rows share a file name and both have an outcome reason, keep the
+  // short folder prefix inline on the reason line so the rows stay distinguishable.
+  const duplicateReasonNameKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of triageItems) {
+      if (row.verdict === "unreadable") {
+        continue;
+      }
+      if (!rowReasonInfo(row, outcomesByPath.get(row.path))) {
+        continue;
+      }
+      const name = fileNameOf(row.path);
+      const key = isWindowsPath(row.path) ? name.toLowerCase() : name;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const dups = new Set<string>();
+    for (const [key, count] of counts) {
+      if (count >= 2) {
+        dups.add(key);
+      }
+    }
+    return dups;
+  }, [triageItems, outcomesByPath]);
 
   const visibleSelectable = useMemo(
     () => visibleRows.filter(isSelectable),
@@ -1463,18 +1488,40 @@ export function RestoreScreenView({
                           : null;
                         const reasonInfo = rowReasonInfo(row, outcome);
                         const isUnreadable = row.verdict === "unreadable";
+                        const hasOutcomeReason = !isUnreadable && reasonInfo !== null;
+                        const nameKey = isWindowsPath(row.path)
+                          ? name.toLowerCase()
+                          : name;
+                        const showReasonFolder =
+                          hasOutcomeReason &&
+                          folderLabel !== null &&
+                          duplicateReasonNameKeys.has(nameKey);
                         const detailOpen =
                           reasonInfo?.detail != null &&
                           openDetailPath === row.path;
                         const reasonNode = reasonInfo ? (
                           <span className="restore-row-reason-line">
+                            {showReasonFolder ? (
+                              <>
+                                <span
+                                  className="restore-row-reason-folder"
+                                  title={folderLabel}
+                                >
+                                  {`${folderLabel} ·`}
+                                </span>{" "}
+                              </>
+                            ) : null}
                             <span
                               className={
                                 isUnreadable || outcome?.result === "failed"
                                   ? "restore-row-reason"
                                   : "restore-row-reason restore-row-reason-warn"
                               }
-                              title={reasonInfo.summary}
+                              title={
+                                showReasonFolder
+                                  ? `${folderLabel} · ${reasonInfo.summary}`
+                                  : reasonInfo.summary
+                              }
                             >
                               {reasonInfo.summary}
                             </span>
@@ -1598,7 +1645,7 @@ export function RestoreScreenView({
                                   </span>
                                 ) : null}
                               </span>
-                              {folderLabel ? (
+                              {folderLabel && !hasOutcomeReason ? (
                                 <span
                                   className="restore-file-folder"
                                   title={folderLabel}
@@ -1606,7 +1653,7 @@ export function RestoreScreenView({
                                   {folderLabel}
                                 </span>
                               ) : null}
-                              {!isUnreadable ? reasonNode : null}
+                              {hasOutcomeReason ? reasonNode : null}
                             </div>
                             <div
                               role="gridcell"
