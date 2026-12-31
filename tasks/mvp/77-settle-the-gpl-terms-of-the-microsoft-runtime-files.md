@@ -20,19 +20,21 @@ The Windows installer keeps the GNU GPL and the terms of Microsoft at the same t
 - The FAQ of the GNU GPL (entry `WindowsRuntimeAndGPL`) states: "You may not distribute these libraries in compiled DLL form with the program." The System Library exception ends when the files ship with the program. Source, a copy of the FAQ change of 2011-12-12: https://lists.nongnu.org/archive/html/www-commits/2011-12/msg00118.html. The live page did not answer on 2026-12-31. Read it before this ticket closes.
 - `LICENSE-EXCEPTIONS` grants an additional permission under section 7 for named NVIDIA libraries only (ticket 66).
 
-## Decision for the owner
+## Owner decision
 
-1. Add the Microsoft Visual C++ runtime files to `LICENSE-EXCEPTIONS`. This is the recommendation. It uses the way of ticket 66, and the app works on each computer.
-2. Ship no Microsoft file. The app detects the missing runtime and opens the download page of Microsoft. That installer asks for administrator rights.
+The owner decided on 2026-12-31: "Just do 2 which is what FOSS stuff do when Microsoft Redist are needed." Option 2 was: ship no Microsoft file, and let the app detect the missing runtime and open the download of Microsoft. The rejected option was an additional permission for the Microsoft files in `LICENSE-EXCEPTIONS`.
 
 ## Scope
 
-1. Record the decision here.
-2. For option 1, name each file and its version range in `LICENSE-EXCEPTIONS`. State that the permission covers only code for which the licensor holds the rights.
-3. Correct the notices, the installer checks, and `INSTALLING.md` to match.
+1. The Windows installer ships no file of the Visual C++ runtime. The installer check fails when one is in the payload. The notices do not list it.
+2. The app detects a missing or too old Visual C++ runtime before it loads ONNX Runtime. It shows one message with a button that opens `https://aka.ms/vc14/vc_redist.x64.exe`, and `Try again`. No restart of the app is needed when Windows allows that.
+3. The command line tool names the same cause and the same address.
+4. `INSTALLING.md`, `README.md`, and the SRS name the requirement.
+5. The app never starts the Microsoft installer itself.
 
 ## Acceptance criteria
 
-- [ ] The owner's decision stands in this record.
-- [ ] The live FAQ entry was read, and this record quotes it.
-- [ ] The installer, the notices, and `LICENSE-EXCEPTIONS` agree.
+- [ ] The payload holds no file of the Visual C++ runtime, and a test proves the refusal.
+- [ ] On a Windows runner without the runtime, the app starts and shows the message. After the runtime is installed, one restore ends.
+- [ ] A computer with the runtime never sees the message.
+- [ ] The documents and the SRS match.

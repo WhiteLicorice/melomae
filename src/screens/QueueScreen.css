@@ -233,7 +233,7 @@
 
 .queue-row {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) 96px 132px 96px 76px 140px;
+  grid-template-columns: minmax(110px, 1fr) 104px 164px 140px 60px 216px;
   grid-template-areas: "name status device verdict format actions";
   grid-template-rows: auto;
   align-items: center;
@@ -319,17 +319,16 @@
 }
 
 .queue-verdict-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   min-width: 0;
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: var(--text-label-line);
 }
 
 .queue-verdict-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
   min-width: 0;
+  white-space: normal;
 }
 
 .queue-row-message {
@@ -377,7 +376,7 @@
   overflow-wrap: anywhere;
 }
 
-@media (max-width: 980px) {
+@media (max-width: 1080px) {
   .queue-header-left {
     display: contents;
   }
@@ -394,7 +393,9 @@
     order: 3;
     flex: 1 0 100%;
   }
+}
 
+@media (max-width: 1249px) {
   .queue-row {
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas:
@@ -402,6 +403,7 @@
       "meta meta";
     grid-template-rows: auto auto;
     min-height: 0;
+    height: 75px;
   }
 
   .queue-row-multiline {
@@ -411,6 +413,7 @@
       "message message"
       "details details";
     grid-template-rows: auto auto auto auto;
+    height: auto;
   }
 
   .queue-row-meta-group {
