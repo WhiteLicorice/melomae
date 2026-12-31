@@ -180,9 +180,35 @@ pub fn default_budget_for_available(available_bytes: u64) -> u64 {
 
 /// The default memory budget from the free memory of this machine now.
 pub fn default_memory_budget_bytes() -> u64 {
+    default_budget_for_available(available_memory_bytes())
+}
+
+/// The free memory of this machine now, in bytes.
+pub fn available_memory_bytes() -> u64 {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
-    default_budget_for_available(system.available_memory())
+    system.available_memory()
+}
+
+/// The largest compare budget beside a running batch, in bytes: 1 GiB.
+pub const MAX_BESIDE_BATCH_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The compare budget for one free-memory reading while a batch
+/// runs. The budget is one eighth of the free memory, clamped
+/// between [`MIN_MEMORY_BUDGET_BYTES`] and
+/// [`MAX_BESIDE_BATCH_BUDGET_BYTES`], and never above the present
+/// default rule. The batch keeps its own chunk reservation, so the
+/// pair takes the smaller share.
+pub fn budget_beside_batch_for_available(available_bytes: u64) -> u64 {
+    let eighth =
+        (available_bytes / 8).clamp(MIN_MEMORY_BUDGET_BYTES, MAX_BESIDE_BATCH_BUDGET_BYTES);
+    default_budget_for_available(available_bytes).min(eighth)
+}
+
+/// The compare budget beside a running batch, from the free memory
+/// of this machine now.
+pub fn default_budget_beside_batch() -> u64 {
+    budget_beside_batch_for_available(available_memory_bytes())
 }
 
 /// The f32 bytes one decoded buffer holds.
@@ -858,6 +884,38 @@ fn probe_header(path: &Path) -> Option<HeaderProbe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_beside_batch_budget_is_one_eighth_capped_at_one_gib() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            budget_beside_batch_for_available(32 * gib),
+            gib,
+            "the cap wins on a large machine"
+        );
+        assert_eq!(
+            budget_beside_batch_for_available(8 * gib),
+            gib,
+            "one eighth of 8 GiB is the cap"
+        );
+        assert_eq!(
+            budget_beside_batch_for_available(4 * gib),
+            512 * 1024 * 1024,
+            "one eighth of 4 GiB"
+        );
+        assert_eq!(
+            budget_beside_batch_for_available(0),
+            MIN_MEMORY_BUDGET_BYTES,
+            "the floor wins on a tiny reading"
+        );
+        for available in [0, gib / 2, 2 * gib, 16 * gib, 64 * gib] {
+            assert!(
+                budget_beside_batch_for_available(available)
+                    <= default_budget_for_available(available),
+                "beside batch never passes the present rule at {available}"
+            );
+        }
+    }
 
     #[test]
     fn the_budget_clamps_to_its_whole_range() {

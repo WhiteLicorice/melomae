@@ -977,13 +977,22 @@ impl BridgeService {
     ) -> Result<CompareOpenAck, CommandError> {
         let resolved = resolve_compare_source(self, source)?;
         let volume_matching = self.get_settings()?.volume_matching;
+        // Beside a running batch the pair takes the smaller share.
+        // With no batch the core default rule stays in charge.
+        let batch_runs = self
+            .batch_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        let memory_budget_bytes =
+            batch_runs.then(melomae_core::playback::default_budget_beside_batch);
         let request = LoadRequest {
             input_path: resolved.input_path,
             output_path: resolved.output_path,
             expected_input_sha256: resolved.expected_input_sha256,
             expected_output_sha256: None,
             volume_matching,
-            memory_budget_bytes: None,
+            memory_budget_bytes,
             label_a: None,
             label_b: None,
             x_version: None,
@@ -2652,38 +2661,219 @@ mod tests {
         assert_eq!(error.code, ErrorCode::CompareNoSession);
     }
 
-    #[test]
-    fn compare_open_during_a_batch_leaves_the_batch_slot_alone() {
-        let work = TestWorkspace::new("during-batch");
-        let service = test_service(&work);
-        service.set_compare_attach_seam(Some(null_attach_seam()));
+    /// The gate of the fake batch backend. The first restore holds
+    /// the batch worker until the test releases it. Peaks record the
+    /// restore calls in order, so the test proves job order.
+    struct BatchGate {
+        entered: AtomicBool,
+        release: AtomicBool,
+        peaks: Mutex<Vec<f32>>,
+    }
+
+    struct BatchGateBackend {
+        gate: Arc<BatchGate>,
+    }
+
+    impl melomae_core::inference::RestoreBackend for BatchGateBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &melomae_core::inference::RestoreSettings,
+            progress: &mut dyn FnMut(melomae_core::inference::RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<melomae_core::inference::RestoreOutcome, melomae_core::inference::InferenceError>
         {
-            let hub = Arc::new(crate::bridge::EventHub::new(
-                7,
-                crate::bridge::RunKind::Batch,
-            ));
-            let mut slot = service.batch_slot.lock().expect("batch slot lock");
-            *slot = Some(crate::bridge::RunningBatch {
-                hub,
-                handle: melomae_core::pipeline::BatchHandle::new(),
-                attempt_id: 7,
+            progress(melomae_core::inference::RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
             });
+            let peak = channels
+                .iter()
+                .flat_map(|channel| channel.iter())
+                .fold(0.0f32, |loudest, sample| loudest.max(sample.abs()));
+            self.gate.peaks.lock().expect("peak list").push(peak);
+            self.gate.entered.store(true, Ordering::SeqCst);
+            while !self.gate.release.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(melomae_core::inference::RestoreOutcome::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(melomae_core::inference::RestoreOutcome::Complete(
+                channels.to_vec(),
+            ))
         }
+    }
+
+    struct BatchGateOpener {
+        gate: Arc<BatchGate>,
+    }
+
+    impl melomae_core::inference::BackendOpener for BatchGateOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+
+        fn open(
+            &self,
+            _device: melomae_core::inference::Device,
+        ) -> Result<
+            Box<dyn melomae_core::inference::RestoreBackend>,
+            melomae_core::inference::InferenceError,
+        > {
+            Ok(Box::new(BatchGateBackend {
+                gate: self.gate.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn compare_open_beside_a_running_batch_worker_completes_both_in_order() {
+        let work = TestWorkspace::new("during-batch-worker");
+        let service = test_service(&work);
+        service.set_test_chunk_seconds(4.0);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let batch_dir = work.dir("batch-in");
+        let output_dir = work.dir("batch-out");
+        let batch1 = batch_dir.join("batch1.wav");
+        let batch2 = batch_dir.join("batch2.wav");
+        write_stereo_wav(&batch1, 2.0, 0.8);
+        write_stereo_wav(&batch2, 2.0, 0.2);
+        let patch =
+            serde_json::json!({ "output_folder": output_dir.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+        let batch_item = |path: &std::path::Path| {
+            let text = path.to_string_lossy().into_owned();
+            let meta = std::fs::metadata(path).expect("batch input metadata");
+            let modified_at = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|span| i64::try_from(span.as_secs()).unwrap_or(0))
+                .unwrap_or(0);
+            service
+                .store_retry(|store| {
+                    store.upsert_triage_item(&melomae_core::store::TriageItem {
+                        path: text.clone(),
+                        size_bytes: i64::try_from(meta.len()).unwrap_or(0),
+                        modified_at,
+                        analysis_version: 1,
+                        container: None,
+                        codec: None,
+                        bitrate_kbps: None,
+                        sample_rate_hz: None,
+                        bit_depth: None,
+                        duration_seconds: None,
+                        spectral_cutoff_hz: None,
+                        verdict: melomae_core::store::Verdict::Restore,
+                        reason: None,
+                        scanned_at: 0,
+                    })
+                })
+                .expect("triage row seeds");
+            crate::bridge::BatchItemInput {
+                input_root: batch_dir.to_string_lossy().into_owned(),
+                input_path: text,
+                restore_enabled: true,
+            }
+        };
+        let gate = Arc::new(BatchGate {
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            peaks: Mutex::new(Vec::new()),
+        });
+        let batch_sink = Arc::new(crate::bridge::CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&batch1), batch_item(&batch2)],
+                Arc::new(BatchGateOpener { gate: gate.clone() }),
+                batch_sink.clone(),
+            )
+            .expect("batch starts");
+        wait_until("the batch worker entered the restore", || {
+            gate.entered.load(Ordering::Relaxed)
+        });
+
+        let recorded_budget = Arc::new(Mutex::new(None::<u64>));
+        let recorded_available = Arc::new(Mutex::new(0u64));
+        let seam_budget = recorded_budget.clone();
+        let seam_available = recorded_available.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                let mut system = sysinfo::System::new();
+                system.refresh_memory();
+                *seam_available.lock().expect("available slot") = system.available_memory();
+                *seam_budget.lock().expect("budget slot") = request.memory_budget_bytes;
+                Session::load(request, cancel, on_stage)
+            },
+        )));
         let (input, output) = pair_files(&work, "pair", 0.5);
         let (job_id, _history_id) =
             seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
-            .expect("open during a batch");
+            .expect("open beside the batch");
         wait_for_state(&sink, ack.session_id);
+
+        let budget = recorded_budget
+            .lock()
+            .expect("budget slot")
+            .expect("beside a batch the bridge passes a budget");
+        let available = *recorded_available.lock().expect("available slot");
+        assert!(
+            budget <= 1024 * 1024 * 1024,
+            "budget {budget} passes 1 GiB beside a batch"
+        );
+        let default_now = melomae_core::playback::default_budget_for_available(available);
+        let bound = (default_now / 2).max(melomae_core::playback::MIN_MEMORY_BUDGET_BYTES)
+            + 64 * 1024 * 1024;
+        assert!(
+            budget <= bound,
+            "budget {budget} beside a default of {default_now} at {available} free bytes"
+        );
         {
             let slot = service.batch_slot.lock().expect("batch slot lock");
-            assert_eq!(slot.as_ref().expect("batch stays").attempt_id, 7);
+            assert!(slot.is_some(), "the batch worker still runs");
         }
+        assert_eq!(
+            gate.peaks.lock().expect("peak list").len(),
+            1,
+            "the second batch job waits for the first"
+        );
+
+        gate.release.store(true, Ordering::Relaxed);
+        wait_until("the batch finished event", || {
+            batch_sink.events().iter().any(|event| {
+                matches!(
+                    event.payload,
+                    crate::bridge::BridgeEventPayload::BatchFinished { .. }
+                )
+            })
+        });
+        let peaks = gate.peaks.lock().expect("peak list").clone();
+        assert_eq!(peaks.len(), 2, "both batch jobs ran a restore");
+        assert!(peaks[0] > 0.7, "first job peak {}", peaks[0]);
+        assert!(peaks[1] < 0.3, "second job peak {}", peaks[1]);
+        let jobs = service
+            .store_retry(|store| store.jobs())
+            .expect("jobs list");
+        for name in ["batch1.wav", "batch2.wav"] {
+            let job = jobs
+                .iter()
+                .find(|job| job.input_path.ends_with(name))
+                .expect("the batch job row");
+            assert_eq!(job.state, melomae_core::store::JobState::Done, "{name}");
+        }
+        let current = service
+            .get_compare_state()
+            .expect("the compare stays open beside the batch");
+        assert_eq!(current.session_id, ack.session_id);
+        assert!(current.length_ms > 0);
         service.close_compare().expect("close");
-        let slot = service.batch_slot.lock().expect("batch slot lock");
-        assert!(slot.is_some());
     }
 
     #[test]
