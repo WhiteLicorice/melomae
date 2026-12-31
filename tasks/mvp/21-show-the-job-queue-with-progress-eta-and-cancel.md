@@ -48,6 +48,7 @@ On CPU, a 4-minute song restores in about 12.5 min on the dev machine (Stack §K
 4. A component test with a recorded 500-job stream renders only the visible rows.
 5. A component test finds the progress bar by its role and reads its value.
 6. An E2E test cancels a batch of three jobs and sees three "Cancelled" results and no output file.
+7. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 
 Run the tests. They fail because the screen does not exist.
 

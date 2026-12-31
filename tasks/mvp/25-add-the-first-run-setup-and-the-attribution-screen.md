@@ -49,6 +49,7 @@ Take a new user from install to a working app, and credit Apollo as its license 
 4. A copy test reads every string of the flow and the About screen. It fails on "lossless", "original quality", or "recovered" as a claim, and on the name of a download tool or a streaming service (scope items 3 and 4).
 5. A component test completes the flow from the keyboard and checks the focus after each step change.
 6. A test completes step 1, restarts the flow, and lands on step 2.
+7. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 
 Run the tests. They fail because the flow does not exist.
 

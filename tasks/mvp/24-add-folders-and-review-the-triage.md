@@ -47,6 +47,7 @@ Give the user the main screen: add files or folders, review the triage verdicts,
 4. Component tests cover the empty state, the running scan with its cancel, and a corrupt fixture with its reason.
 5. A copy test checks the five visible labels and finds no internal verdict name.
 6. A component test with a 5,000-row fixture renders only the visible rows, and covers Space and the range selection.
+7. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 
 Run the tests. They fail because the screen does not exist.
 
