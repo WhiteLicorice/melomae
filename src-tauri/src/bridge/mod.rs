@@ -4328,6 +4328,166 @@ mod tests {
         }
     }
 
+    /// Real GPU job through the app path: `kill` starts a 60 s batch
+    /// and exits the process once stored chunks exist. `resume`
+    /// opens the same app folders, recovers the job row, and resumes
+    /// the batch. `reference` runs the same input to the end on a
+    /// fresh app folder. Ignored by default. Run the three phases in
+    /// heavy slots with `MELOMAE_MERGE_PROOF_PHASE` set.
+    #[test]
+    #[ignore = "needs the real model and the CUDA runtime; three phases via an env var"]
+    fn real_gpu_job_killed_and_started_again_through_the_app_path() {
+        let phase =
+            std::env::var("MELOMAE_MERGE_PROOF_PHASE").unwrap_or_else(|_| "kill".to_string());
+        let proof_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("rep")
+            .join("18-merge-proof");
+        let lib_dir = std::env::var_os("MELOMAE_CUDA_LIB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    r"D:\Creative Corner\Projects\Software\melomae\.cache\cuda\v1.31.1-cuda12\lib",
+                )
+            });
+        let runtime = lib_dir.join(runtime_library_name());
+        let model = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("models")
+            .join("apollo.onnx");
+        let input_dir = proof_root.join("in");
+        let input = input_dir.join("in60.wav");
+        if !runtime.is_file() || !model.is_file() || !input.is_file() {
+            eprintln!(
+                "skipping merge proof: runtime {} model {} input {}",
+                runtime.display(),
+                model.display(),
+                input.display()
+            );
+            return;
+        }
+        let (app_dir, out_dir) = if phase == "reference" {
+            (proof_root.join("ref"), proof_root.join("out-ref"))
+        } else {
+            (proof_root.join("app"), proof_root.join("out-kill"))
+        };
+        let exe_dir = app_dir.join("exe");
+        fs::create_dir_all(&exe_dir).expect("exe dir creates");
+        if let Ok(entries) = fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                let source = entry.path();
+                if source.extension().is_some_and(|ext| ext == "dll") {
+                    let _ = fs::hard_link(&source, exe_dir.join(entry.file_name()));
+                }
+            }
+        }
+        let _ = fs::hard_link(&model, exe_dir.join("apollo.onnx"));
+        let service = Arc::new(
+            BridgeService::new(app_dir.join("melomae.db"), exe_dir, app_dir.join("cache"))
+                .expect("service opens"),
+        );
+        set_output_folder(&service, &out_dir);
+        let patch = serde_json::json!({ "output_format": "wav" });
+        service
+            .set_settings(patch.as_object().expect("settings object"))
+            .expect("wav output records");
+
+        let wait_finished = |sink: &CollectSink| {
+            let deadline = Instant::now() + Duration::from_secs(240);
+            while Instant::now() < deadline {
+                if finished_batch(sink).is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            panic!("the batch never finished");
+        };
+
+        match phase.as_str() {
+            "kill" => {
+                let sink = Arc::new(CollectSink::default());
+                service
+                    .start_batch(vec![batch_item(&service, &input_dir, &input)], sink.clone())
+                    .expect("batch starts");
+                let deadline = Instant::now() + Duration::from_secs(180);
+                loop {
+                    if finished_batch(&sink).is_some() {
+                        panic!("the batch ended before the kill point: {:?}", sink.events());
+                    }
+                    let jobs = service.list_jobs().expect("jobs list");
+                    if let Some(job) = jobs.first() {
+                        let file = app_dir.join("resume").join(format!("job-{}.bin", job.id));
+                        let bytes = fs::metadata(&file).map_or(0, |meta| meta.len());
+                        if bytes > 10_000_000 {
+                            eprintln!(
+                                "MERGEPROOF KILL-ME job={} state={:?} resume_bytes={bytes}",
+                                job.id, job.state
+                            );
+                            std::process::exit(0);
+                        }
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "stored chunks never reached the kill point"
+                    );
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            "resume" => {
+                let _ = service.get_app_state().expect("app state answers");
+                let jobs = service.list_jobs().expect("jobs list");
+                let job = jobs.first().expect("the killed job row remains");
+                let file = app_dir.join("resume").join(format!("job-{}.bin", job.id));
+                let bytes = fs::metadata(&file)
+                    .expect("the resume file survived the kill")
+                    .len();
+                eprintln!(
+                    "MERGEPROOF RESUME-START job={} state={:?} resume_bytes={bytes}",
+                    job.id, job.state
+                );
+                assert!(bytes > 10_000_000);
+                let sink = Arc::new(CollectSink::default());
+                service.resume_batch(sink.clone()).expect("batch resumes");
+                wait_finished(&sink);
+                let report = finished_batch(&sink).expect("finished report");
+                assert_eq!(report.outcomes.len(), 1);
+                assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+                assert!(!file.exists(), "the restored ending deletes the file");
+                assert!(
+                    out_dir.join("in60.wav").is_file(),
+                    "the resumed output exists"
+                );
+                let first_progress = sink.events().iter().find_map(|event| match &event.payload {
+                    BridgeEventPayload::BatchProgress { event } => {
+                        match (event.channel, event.chunk) {
+                            (Some(channel), Some(chunk)) => Some((channel, chunk)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                eprintln!("MERGEPROOF FIRST-PROGRESS {first_progress:?}");
+                let (channel, chunk) = first_progress.expect("the resumed run reports progress");
+                assert!(
+                    channel > 0 || chunk > 0,
+                    "the resumed run opens past the stored chunks"
+                );
+            }
+            "reference" => {
+                let sink = Arc::new(CollectSink::default());
+                service
+                    .start_batch(vec![batch_item(&service, &input_dir, &input)], sink.clone())
+                    .expect("batch starts");
+                wait_finished(&sink);
+                let report = finished_batch(&sink).expect("finished report");
+                assert_eq!(report.outcomes.len(), 1);
+                assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+                eprintln!("MERGEPROOF REFERENCE DONE");
+            }
+            other => panic!("unknown merge proof phase {other}"),
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn agreement_versions_match_the_download_plan() {
