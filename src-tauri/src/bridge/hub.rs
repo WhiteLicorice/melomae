@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::types::{BridgeEventPayload, CommandError, Envelope, EventStage, RecoveryView, RunKind};
+use super::types::{
+    BridgeEventPayload, CommandError, Envelope, ErrorCode, EventStage, RecoveryView, RunKind,
+};
 
 /// Receives bridge events. Production wraps a Tauri Channel. Tests collect.
 pub trait EventSink: Send + Sync {
@@ -417,6 +419,11 @@ impl RecoveryGate {
 
     /// Run `run` once per stale period and share its result with every
     /// caller. A caller that finds a fresh result does not run again.
+    ///
+    /// A panic in `run` does not leave the gate running. The runner
+    /// returns an `internal` error the page can show, the state goes
+    /// back to pending, and every waiter wakes: one of them retries
+    /// the run, and a later call retries it too.
     pub fn ensure(
         &self,
         run: impl FnOnce() -> Result<RecoveryView, CommandError>,
@@ -430,7 +437,23 @@ impl RecoveryGate {
                     *state = RecoveryGateState::Running { stale_after: false };
                     drop(state);
                     let runner = run.take().expect("one caller runs recovery");
-                    let result = runner();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(runner));
+                    let result = match outcome {
+                        Ok(result) => result,
+                        Err(payload) => {
+                            let error = CommandError::new(
+                                ErrorCode::Internal,
+                                super::panic_detail(payload),
+                            );
+                            {
+                                let mut pending =
+                                    self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+                                *pending = RecoveryGateState::Pending;
+                            }
+                            self.inner.settled.notify_all();
+                            return Err(error);
+                        }
+                    };
                     {
                         let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                         let stale_after =

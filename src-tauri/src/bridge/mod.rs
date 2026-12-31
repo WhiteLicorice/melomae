@@ -2417,6 +2417,71 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_in_recovery_gives_an_error_and_the_next_call_retries() {
+        let gate = RecoveryGate::new();
+        let view = RecoveryView {
+            requeued: 1,
+            repaired: 0,
+            removed_temporaries: Vec::new(),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+        let panicker_gate = gate.clone_gate();
+        let panicker_tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                panicker_gate.ensure(|| {
+                    let _ = entered_tx.send(());
+                    std::thread::sleep(Duration::from_millis(200));
+                    panic!("fake recovery panic");
+                })
+            }));
+            let text = match result {
+                Ok(Ok(_)) => "panicker ok".to_string(),
+                Ok(Err(error)) => format!("panicker {:?}", error.code),
+                Err(_) => "panicker panicked".to_string(),
+            };
+            let _ = panicker_tx.send(text);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the panicking recovery starts");
+
+        let waiter_gate = gate.clone_gate();
+        let waiter_tx = done_tx.clone();
+        let waiter_view = view.clone();
+        let retries = Arc::new(AtomicUsize::new(0));
+        let retries_in = retries.clone();
+        std::thread::spawn(move || {
+            let result = waiter_gate.ensure(|| {
+                retries_in.fetch_add(1, Ordering::Relaxed);
+                Ok(waiter_view)
+            });
+            let text = match result {
+                Ok(_) => "waiter ok".to_string(),
+                Err(error) => format!("waiter {:?}", error.code),
+            };
+            let _ = waiter_tx.send(text);
+        });
+
+        let first = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the panicking call answers");
+        assert_eq!(
+            first, "panicker Internal",
+            "the panicking call gives the page an error"
+        );
+        let second = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no waiter waits forever after the panic");
+        assert_eq!(second, "waiter ok", "a waiting call retries recovery");
+        assert_eq!(retries.load(Ordering::Relaxed), 1);
+
+        let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
+        assert_eq!(cached.expect("the cached recovery answers"), view);
+    }
+
+    #[test]
     fn runtime_pick_prefers_a_finished_cuda_install() {
         let work = TempWorkspace::new("runtime-pick");
         let exe_runtime = work.root.join("exe").join(runtime_library_name());
