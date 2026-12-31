@@ -250,8 +250,10 @@ export function AppStateProvider({
   }, []);
 
   const openCompare = useCallback(
-    (_source: CompareSource, _origin: "queue" | "history") => {
+    (source: CompareSource, origin: "queue" | "history") => {
       // Stub replaced by lane PC (compare player) on merge.
+      void source;
+      void origin;
     },
     [],
   );
