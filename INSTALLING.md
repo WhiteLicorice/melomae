@@ -20,3 +20,49 @@ Do this before step 2 if you want proof that nobody changed the file.
 1. Open a command window in the download folder.
 2. Run `certutil -hashfile <name of the setup.exe file> SHA256`.
 3. Open the `.sha256` file in a text editor. Both values must match. Delete the download if they differ.
+
+## Linux
+
+Melomae needs a 64-bit Linux system with glibc 2.35 or newer. Ubuntu 22.04 meets this base.
+
+Two files exist. Use the `.deb` file for a normal install. Use the AppImage file to run Melomae with no install.
+
+### The .deb file
+
+1. Download the `.deb` file and its `.sha256` file.
+2. Check the download. The steps stand below.
+3. Run `sudo apt install ./<name of the .deb file>`. Apt installs the libraries that Melomae needs.
+4. Start Melomae from the applications menu. Or run `melomae` in a terminal.
+
+To remove Melomae, run `sudo apt remove melomae`.
+
+### The AppImage file
+
+1. Download the AppImage file and its `.sha256` file.
+2. Check the download. The steps stand below.
+3. Run `chmod +x <name of the AppImage file>`.
+4. Run `./<name of the AppImage file>`.
+
+Some systems have no FUSE. FUSE mounts the AppImage at run time. If the file does not start, run `./<name of the AppImage file> --appimage-extract-and-run` instead. This form needs no FUSE.
+
+To remove Melomae, delete the AppImage file.
+
+### Check the download
+
+Do this before you install or run a file.
+
+1. Open a terminal in the download folder.
+2. Run `sha256sum -c <name of the .sha256 file>`.
+3. The command must print `OK` for the file. Delete the download if it prints a different result.
+
+### What an uninstall leaves
+
+An uninstall removes the program files. It does not remove your data.
+
+Melomae keeps its database in `~/.local/share/io.github.whitelicorice.melomae/`. The folder holds `melomae.db` and the web view data of the app. The folder stays after an uninstall. Delete the folder if you want no trace of the app data.
+
+Melomae can keep download files in `~/.cache/io.github.whitelicorice.melomae/`. The app creates this folder at the first start. It stays empty until the optional CUDA download writes files there. The folder stays after an uninstall. Delete the folder if you want no trace of it.
+
+Melomae writes no files to `~/.config/`.
+
+Your restored files stay in the output folder that you chose. An uninstall does not touch them.
