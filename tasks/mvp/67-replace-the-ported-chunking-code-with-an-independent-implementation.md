@@ -1,13 +1,13 @@
 # 67 — Replace the ported chunking code with an independent implementation
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 1 — Restoration engine
 **Depends on:** 04, 36, 48
 **SRS:** §11
 **Stack:** §C
 **Assigned to:** Agent
 **Started:** 2026-12-30
-**Outcome:** The code is replaced. Three agents did the work, and each one had its own session.
+**Outcome:** The code is replaced. Three agents did the work, and each one had its own session. The full local gate passed on 2026-12-31 at `e83cb71` with 27 steps and no failure.
 
 - `melomae-spec67` wrote the specification `docs/chunked-inference.md` and the tests in `crates/melomae-core/src/inference/chunk_tests.rs` from the behavior. That agent read the old functions. It passed the new tests on the old code first.
 - `melomae-impl67` wrote the new code. It worked in a separate folder with its own Git repository. The folder held the specification, the tests, and the rest of the crate. It held no old function and no history. The agent lists every file that it opened, and reports that it did not know the upstream file.
@@ -53,7 +53,7 @@ Replace the four ported functions in `crates/melomae-core/src/inference/mod.rs` 
 - [x] The implementing agent read none of the old functions, their Git history, the upstream repository, or `C:\Lab\Apollo`. The record names the agent and the session.
 - [x] The parity and golden tests stay unchanged and pass. The unit tests keep their expected values. They call the new names, and they reach the engine through the public restore entry.
 - [x] SRS §11.11 states what changed, and when. The header of `mod.rs` describes the present code only.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Most likely wrong
 

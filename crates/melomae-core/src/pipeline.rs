@@ -909,27 +909,27 @@ fn history_row(
     }
 }
 
-/// Ends a job through `finish` and settles its recorded temporary path (R46 F5).
+/// Ends a job through `finish` and settles its recorded temporary path (R46 F5, R51 F1).
 ///
-/// The temporary sweep runs first, behind the form check. `finish_job` then
-/// clears the column in its transaction. When the temporary still exists
-/// and could not be removed, the path is recorded again after the finish,
+/// The temporary sweep runs first, behind the form check. The finish then
+/// writes the settle in its own transaction: it clears the column when the
+/// temporary is gone, and keeps the path when the temporary still exists,
 /// so the row keeps naming that one file and the next start sweeps and
-/// reports it. Every other terminal row stops naming a path, and no later
-/// start stats a finished row again.
+/// reports it. No second write can split the ending from the record.
+/// Every other terminal row stops naming a path, and no later start stats
+/// a finished row again.
 fn finish_and_sweep_temp(
     store: &Store,
     job_id: JobId,
-    finish: impl FnOnce() -> Result<(), crate::store::StoreError>,
+    finish: impl FnOnce(Option<&str>) -> Result<(), crate::store::StoreError>,
 ) -> Result<(), crate::store::StoreError> {
     let before = store.job(job_id)?;
     let gone = sweep_recorded_temp(&before, &mut Vec::new(), &mut Vec::new());
-    finish()?;
-    if gone {
-        Ok(())
+    finish(if gone {
+        None
     } else {
-        store.set_job_temp_path(job_id, before.temp_path.as_deref())
-    }
+        before.temp_path.as_deref()
+    })
 }
 
 /// Ends a job failed in one transaction and builds its outcome.
@@ -946,8 +946,14 @@ fn finish_failed(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, hash, settings, None, HistoryResult::Failed);
-    finish_and_sweep_temp(store, spec.job_id, || {
-        store.finish_job(spec.job_id, Some(&row), JobState::Failed, Some(&reason))
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(
+            spec.job_id,
+            Some(&row),
+            JobState::Failed,
+            Some(&reason),
+            keep,
+        )
     })
     .map_err(|error| stop(spec, error))?;
     emit(
@@ -975,8 +981,8 @@ fn finish_cancelled(
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    finish_and_sweep_temp(store, spec.job_id, || {
-        store.finish_job(spec.job_id, None, JobState::Cancelled, None)
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
     })
     .map_err(|error| stop(spec, error))?;
     emit(events, spec.job_id, Stage::Cancelled, None, None, None);
@@ -998,8 +1004,8 @@ fn finish_skipped(
     base: &JobOutcome,
 ) -> JobEnd {
     let row = history_row(spec, Some(hash), None, None, HistoryResult::Skipped);
-    finish_and_sweep_temp(store, spec.job_id, || {
-        store.finish_job(spec.job_id, Some(&row), JobState::Done, None)
+    finish_and_sweep_temp(store, spec.job_id, |keep| {
+        store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
     })
     .map_err(|error| stop(spec, error))?;
     emit(
@@ -1425,8 +1431,8 @@ fn run_restored(
                 Some(value),
                 HistoryResult::Restored,
             );
-            match finish_and_sweep_temp(store, spec.job_id, || {
-                store.finish_job(spec.job_id, Some(&row), JobState::Done, None)
+            match finish_and_sweep_temp(store, spec.job_id, |keep| {
+                store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
             }) {
                 Ok(()) => {
                     emit(events, spec.job_id, Stage::Done, None, None, None);
@@ -1729,7 +1735,7 @@ fn sweep_recorded_temp(
 /// before the encode ends as restored, with the verdict and settings from
 /// its row. At most one job repairs per resolved output path. A refused
 /// repair write stops recovery at once: the job stays in its state with its
-/// recorded values and its files, and the next start tries again. Every
+/// recorded values and its output file, and the next start tries again. Every
 /// other active job returns to `queued` through
 /// [`Store::recover_interrupted_jobs`]. Recovery removes the recorded
 /// temporary file of repaired and requeued jobs alike, but only when the
@@ -1809,21 +1815,23 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
         };
-        // A refused repair write stops recovery here. The job keeps its
-        // state, its recorded values, and its files for the next start.
+        // Sweep first, then settle in the finish transaction (R51 F1). A
+        // later refusal must not strand this repaired temporary (R46 F4).
+        // A refused finish writes nothing: the job keeps its state and its
+        // recorded values, and its output file stays for the next start.
+        // Its recorded path names a swept temporary at worst.
+        let gone = sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
         store
-            .finish_job(job.id, Some(&row), JobState::Done, None)
+            .finish_job(
+                job.id,
+                Some(&row),
+                JobState::Done,
+                None,
+                if gone { None } else { job.temp_path.as_deref() },
+            )
             .map_err(PipelineError::Store)?;
         repaired_outputs.insert(resolved);
         repaired_ids.insert(job.id);
-        // Sweep now, not after the loop. A later refusal must not strand
-        // this repaired temporary (R46 F4). The finish cleared the column.
-        // A temporary that stays gets its path recorded again, so the next
-        // start still knows it (R46 F5).
-        let gone = sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
-        if !gone {
-            store.set_job_temp_path(job.id, job.temp_path.as_deref())?;
-        }
         swept.insert(job.id);
     }
     let repaired = repaired_ids.len();
