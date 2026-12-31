@@ -1443,4 +1443,26 @@ describe("QueueScreen", () => {
       `[PROFILE-500] mount=${mountMs.toFixed(1)}ms renderedRows=${renderedRows.length}/499 burst500=${streamMs.toFixed(1)}ms`,
     );
   });
+
+  it("moves focus to the Queue heading when Continue disappears after resuming", async () => {
+    setupInvoke({
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\waiting.mp3" })],
+      resumeBatch: async () => ({ attemptId: 77 }),
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const cont = await screen.findByRole("button", { name: "Continue" });
+    cont.focus();
+    fireEvent.click(cont);
+
+    const heading = screen.getByRole("heading", { level: 1, name: "Queue" });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
+      expect(document.activeElement).toBe(heading);
+    });
+  });
+
 });
