@@ -50,6 +50,12 @@ def test_shebang_stays_first():
     assert out == b"#!/usr/bin/env rustx\n" + HEADER + b"fn main() {}\n"
 
 
+def test_shebang_without_line_end_gets_one():
+    module = load_module()
+    out = module.insert_header(b"#!/usr/bin/env rustx")
+    assert out == b"#!/usr/bin/env rustx\n" + HEADER
+
+
 def test_inner_attribute_is_not_a_shebang():
     module = load_module()
     source = b"#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]\n"

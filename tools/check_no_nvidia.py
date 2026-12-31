@@ -9,7 +9,8 @@ or a .deb contents folder. It also accepts a single file.
 
 A file fails when either test hits:
 
-- the file name matches an NVIDIA library name pattern, or
+- the file name matches an NVIDIA library name pattern (text file
+  suffixes stay out of this rule), or
 - the file is a PE or ELF binary and its company name names NVIDIA.
 
 The company test reads the VERSIONINFO `CompanyName` value of a PE
@@ -55,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
 import re
 import struct
 import sys
@@ -91,8 +93,33 @@ COMPANY_UTF16 = "NVIDIA Corporation".encode("utf-16le")
 COMPANY_KEY_UTF16 = "CompanyName".encode("utf-16le")
 
 
+# Text suffixes stay out of the name rule. A clean note file with an
+# NVIDIA word in its name is not a library. The content rules still
+# apply to text files. A library name with a version suffix, as in
+# `libcudart.so.12`, stands outside this set and still fails.
+TEXT_SUFFIXES = (
+    ".txt",
+    ".md",
+    ".rst",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".css",
+    ".js",
+    ".ts",
+    ".map",
+    ".svg",
+    ".png",
+    ".ico",
+)
+
+
 def name_hit(path: Path) -> bool:
     """True when the file name matches an NVIDIA library pattern."""
+    if path.suffix.lower() in TEXT_SUFFIXES:
+        return False
     lower = path.name.lower()
     if any(fragment in lower for fragment in NAME_FRAGMENTS):
         return True
@@ -213,7 +240,16 @@ def closed_kind(data: bytes) -> str | None:
 
 
 def is_zip_data(data: bytes) -> bool:
-    return data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+    """True for zip bytes, by first bytes or by the end record.
+
+    A prefix or a PE program in front of the zip hides the first
+    bytes. `zipfile.is_zipfile` finds the end-of-central-directory
+    record in both forms. A broken zip keeps its first bytes and
+    then fails to open. That path fails closed in the caller.
+    """
+    if data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        return True
+    return zipfile.is_zipfile(io.BytesIO(data))
 
 
 MAX_ZIP_DEPTH = 4
@@ -270,6 +306,14 @@ def check_file(path: Path) -> list[str]:
     return findings
 
 
+def is_link(path: Path) -> bool:
+    """True for a symbolic link or a junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction and is_junction())
+
+
 def find_nvidia_files(root: Path) -> list[str]:
     """Every NVIDIA finding under a folder, or for one file."""
     if not root.exists():
@@ -277,12 +321,23 @@ def find_nvidia_files(root: Path) -> list[str]:
     if root.is_file():
         return check_file(root)
     findings: list[str] = []
+    if is_link(root):
+        findings.append(f"{root}: symbolic link or junction. Extract it first")
+        return findings
     saw_file = False
-    for path in sorted(root.rglob("*")):
-        if path.is_file():
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept = []
+        for name in dirnames:
+            entry = Path(dirpath) / name
+            if is_link(entry):
+                findings.append(f"{entry}: symbolic link or junction. Extract it first")
+            else:
+                kept.append(name)
+        dirnames[:] = kept
+        for name in sorted(filenames):
             saw_file = True
-            findings.extend(check_file(path))
-    if not saw_file:
+            findings.extend(check_file(Path(dirpath) / name))
+    if not saw_file and not findings:
         return [f"{root}: empty folder. Nothing was checked"]
     return findings
 

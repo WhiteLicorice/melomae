@@ -253,6 +253,95 @@ def test_an_nsis_uninstaller_with_a_data_block_fails(tmp_path: Path):
     assert any("Extract it first" in f for f in findings), findings
 
 
+def zip_bytes_with_cudart() -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("cudart64_12.dll", b"planted")
+    return buffer.getvalue()
+
+
+def test_a_prefixed_zip_is_opened(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "setup.dat").write_bytes(b"PREFIXDATA" + zip_bytes_with_cudart())
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("cudart64_12.dll" in f for f in findings), findings
+
+
+def test_a_zip_appended_to_a_pe_is_opened(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "fake.exe").write_bytes(b"MZ" + b"\x00" * 64 + zip_bytes_with_cudart())
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("cudart64_12.dll" in f for f in findings), findings
+
+
+def test_a_broken_zip_fails_closed(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "broken.zip").write_bytes(b"PK\x03\x04" + b"\x00" * 32)
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("broken.zip" in f and "Extract it first" in f for f in findings), findings
+    assert module.main([str(tmp_path), "--quiet"]) == 1
+
+
+def test_a_password_flagged_zip_fails_closed(tmp_path: Path):
+    import io
+    import zipfile
+
+    module = load_module()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as handle:
+        handle.writestr("readme.txt", "text")
+    data = bytearray(buffer.getvalue())
+    assert data[:4] == b"PK\x03\x04"
+    data[6] |= 1
+    central = data.find(b"PK\x01\x02")
+    assert central > 0
+    data[central + 8] |= 1
+    (tmp_path / "locked.zip").write_bytes(bytes(data))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("locked.zip" in f and "Extract it first" in f for f in findings), findings
+
+
+def test_clean_text_names_pass(tmp_path: Path):
+    module = load_module()
+    (tmp_path / "NVIDIA-README.txt").write_text("This is a clean text file.\n")
+    (tmp_path / "cudnn-notes.txt").write_text("This is a clean text file.\n")
+    assert module.find_nvidia_files(tmp_path) == []
+
+
+def test_library_names_still_fail(tmp_path: Path):
+    module = load_module()
+    for name in ["cudart64_12.dll", "libcudart.so.12"]:
+        (tmp_path / name).write_bytes(b"planted")
+    findings = module.find_nvidia_files(tmp_path)
+    joined = " ".join(findings)
+    assert "cudart64_12.dll" in joined, findings
+    assert "libcudart.so.12" in joined, findings
+
+
+def test_a_directory_symlink_fails(tmp_path: Path):
+    import pytest
+
+    module = load_module()
+    target = tmp_path / "real-lib"
+    target.mkdir()
+    (target / "cudart64_12.dll").write_bytes(b"planted")
+    payload = tmp_path / "payload"
+    payload.mkdir()
+    (payload / "readme.txt").write_text("clean text\n")
+    try:
+        (payload / "lib").symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation is not permitted here")
+    findings = module.find_nvidia_files(payload)
+    assert any(
+        "lib" in f and ("symbolic link" in f.lower() or "junction" in f.lower())
+        for f in findings
+    ), findings
+
+
 def test_cli_reports_a_planted_file(tmp_path: Path):
     module = load_module()
     (tmp_path / "cublas64_12.dll").write_bytes(b"planted")

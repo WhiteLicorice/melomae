@@ -80,7 +80,7 @@ def insert_header(raw: bytes) -> bytes:
         newline = rest.find(b"\n")
         if newline >= 0:
             return prefix + rest[: newline + 1] + header_bytes + rest[newline + 1 :]
-        return prefix + rest + header_bytes
+        return prefix + rest + b"\n" + header_bytes
     return prefix + header_bytes + rest
 
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LICENSE = REPO_ROOT / "LICENSE"
 EXCEPTIONS = REPO_ROOT / "LICENSE-EXCEPTIONS"
@@ -34,6 +36,10 @@ RUNTIME_LOAD_NAMES = [
     # frontend loads the tensor IR library by name at run time.
     "cudnn_engines_tensor_ir64_9.dll",
     "cudnn_ext64_9.dll",
+    # Downloaded and extracted by the pinned archives. No code path
+    # loads them by name. The permission lists them anyway (R37 F7).
+    "cufftw64_11.dll",
+    "nvblas64_12.dll",
 ]
 
 
@@ -106,6 +112,24 @@ def test_exceptions_file_covers_each_cudnn_name():
     assert names, "the CUDNN_DYLIBS lists must stay parseable"
     for name in names:
         assert name in text, f"cuDNN name {name} missing from LICENSE-EXCEPTIONS"
+
+
+def test_exceptions_file_covers_each_extracted_archive_member():
+    """Each NVIDIA DLL of the pinned extraction stands in the file.
+
+    The download extracts every DLL of the pinned archives into one
+    folder. A new file in that folder without an entry turns this
+    test red. The ONNX Runtime files are Microsoft files and stay
+    out. The folder stands in the cache only after the fetch step.
+    """
+    lib_dir = REPO_ROOT / ".cache/cuda/v1.31.1-cuda12/lib"
+    if not lib_dir.is_dir():
+        pytest.skip("the pinned CUDA cache is not fetched here")
+    text = EXCEPTIONS.read_text(encoding="utf-8")
+    members = [p for p in sorted(lib_dir.glob("*.dll")) if not p.name.startswith("onnxruntime")]
+    assert members, "the extracted library folder must hold files"
+    for member in members:
+        assert member.name in text, f"extracted file {member.name} missing from LICENSE-EXCEPTIONS"
 
 
 def test_exceptions_file_covers_each_runtime_load_name():
