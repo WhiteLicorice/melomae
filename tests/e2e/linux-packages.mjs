@@ -3,7 +3,6 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -41,6 +40,7 @@ const REPORT_FILE = join(WORK_DIR, "linux-packages-measurements.json");
 const INPUT_DIR = join(WORK_DIR, "input");
 const OUTPUT_DIR = join(WORK_DIR, "output");
 const FIXTURE = join(INPUT_DIR, "silent.wav");
+const FIXTURE_SAMPLES = 44100 * 3;
 
 const measurements = {
   label: LABEL,
@@ -375,17 +375,78 @@ async function runRestore() {
   if (!job || job.state !== "done") {
     throw new Error(`Restore did not finish: ${JSON.stringify(job)}`);
   }
-  const head = readFileSync(job.outputPath).subarray(0, 4).toString("ascii");
+  const outputBytes = readFileSync(job.outputPath);
+  const head = outputBytes.subarray(0, 4).toString("ascii");
+  if (head !== "fLaC") {
+    throw new Error(`Output is not FLAC (head ${head})`);
+  }
+  if (outputBytes.length <= 42) {
+    throw new Error(`Output holds no complete FLAC stream (${outputBytes.length} bytes)`);
+  }
+  // The STREAMINFO data stands at byte 18. It holds the sample
+  // rate and the total sample count of the whole stream.
+  const streamInfo = {
+    sampleRate:
+      (outputBytes[18] << 12) | (outputBytes[19] << 4) | (outputBytes[20] >> 4),
+    totalSamples:
+      (outputBytes[21] & 0x0f) * 2 ** 32 +
+      outputBytes[22] * 2 ** 24 +
+      outputBytes[23] * 65536 +
+      outputBytes[24] * 256 +
+      outputBytes[25],
+  };
+  if (streamInfo.sampleRate !== 44100) {
+    throw new Error(`Output sample rate is ${streamInfo.sampleRate}, not 44100`);
+  }
+  if (streamInfo.totalSamples !== FIXTURE_SAMPLES) {
+    throw new Error(
+      `Output holds ${streamInfo.totalSamples} samples, the input holds ${FIXTURE_SAMPLES}`,
+    );
+  }
+  const provenance = job.provenance ?? "";
+  if (!provenance.includes("device=cpu") || !provenance.includes("model=apollo")) {
+    throw new Error(`Provenance does not name the CPU run: ${provenance}`);
+  }
   measurements.steps.restore = {
     jobId: job.id,
     state: job.state,
     outputPath: job.outputPath,
-    outputSize: statSync(job.outputPath).size,
+    outputSize: outputBytes.length,
     outputHead: head,
-    provenance: job.provenance ?? null,
+    streamInfo,
+    provenance,
   };
-  if (head !== "fLaC") {
-    throw new Error(`Output is not FLAC (head ${head})`);
+  const ffmpeg = process.env.E2E_FFMPEG ?? "";
+  if (ffmpeg) {
+    // Decode the whole output. A header plus corrupt audio
+    // fails here. The decoded length must equal the input.
+    const decodedPath = join(WORK_DIR, "decoded.wav");
+    const decoded = spawnSync(
+      ffmpeg,
+      ["-v", "error", "-y", "-i", job.outputPath, "-c:a", "pcm_s16le", decodedPath],
+      { encoding: "utf8" },
+    );
+    if (decoded.status !== 0) {
+      throw new Error(`ffmpeg could not decode the output: ${decoded.stderr}`);
+    }
+    const wav = readFileSync(decodedPath);
+    let samples = null;
+    let offset = 12;
+    while (offset + 8 <= wav.length) {
+      const chunkId = wav.toString("ascii", offset, offset + 4);
+      const chunkSize = wav.readUInt32LE(offset + 4);
+      if (chunkId === "data") {
+        samples = chunkSize / 2;
+        break;
+      }
+      offset += 8 + chunkSize + (chunkSize % 2);
+    }
+    if (samples !== FIXTURE_SAMPLES) {
+      throw new Error(
+        `Decoded output holds ${samples} samples, the input holds ${FIXTURE_SAMPLES}`,
+      );
+    }
+    measurements.steps.restore.decodedSamples = samples;
   }
   await shot("04-queue-done");
   return job;

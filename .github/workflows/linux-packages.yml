@@ -22,13 +22,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -43,14 +43,14 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The model is in Git LFS. The steps match verify.yml.
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
 
       - name: Cache the Git LFS objects
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .git/lfs
           key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
@@ -59,7 +59,7 @@ jobs:
         run: git lfs pull
 
       - name: Cache the pinned ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/onnxruntime
           key: onnxruntime-${{ runner.os }}-v1.31.1
@@ -75,27 +75,29 @@ jobs:
             patchelf \
             libssl-dev
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
 
       # The cache key names the path remap of the build step. A
       # cache entry from a build without the remap must not serve
       # this build.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: remap-home-v1
+          key: remap-home-v1-1.95.0
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -132,7 +134,7 @@ jobs:
           cp "$deb" "$deb.sha256" "$appimage" "$appimage.sha256" dist-packages/
 
       - name: Upload the packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-packages
           path: dist-packages/
@@ -143,13 +145,13 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
 
       - name: Cache the Git LFS objects
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .git/lfs
           key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
@@ -158,16 +160,16 @@ jobs:
         run: git lfs pull
 
       - name: Cache the pinned ONNX Runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/onnxruntime
           key: onnxruntime-${{ runner.os }}-v1.31.1
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
 
@@ -175,7 +177,7 @@ jobs:
         run: python tools/fetch_onnxruntime.py
 
       - name: Download the packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-packages
           path: dist-packages
@@ -229,14 +231,18 @@ jobs:
             --source-root . \
             --forbid-path "$GITHUB_WORKSPACE/"
 
-      - name: Run the NVIDIA check on both resource folders
+      # The AppImage whole folder stays out of this step. It
+      # holds symlinks and the allowlisted WebKitGTK library.
+      # The payload check above covers the whole AppImage. The
+      # .deb folder has neither problem.
+      - name: Run the NVIDIA check on the resource folders and the .deb
         run: |
           set -eu
           deb_res=$(find deb-payload -name apollo.onnx -type f | head -n 1)
           app_res=$(find appimage-payload -name apollo.onnx -type f | head -n 1)
           test -n "$deb_res"
           test -n "$app_res"
-          python tools/check_no_nvidia.py "$(dirname "$deb_res")" "$(dirname "$app_res")"
+          python tools/check_no_nvidia.py "$(dirname "$deb_res")" "$(dirname "$app_res")" deb-payload
 
       - name: Show the library needs of the app binary
         run: |
@@ -261,7 +267,7 @@ jobs:
         ubuntu: ["22.04", "24.04"]
         form: [deb, appimage]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Newer Ubuntu lines renamed some libraries with a t64
       # suffix. install_any tries the new name, then the old.
@@ -284,17 +290,19 @@ jobs:
           install_any libgdk-pixbuf-2.0-0t64 libgdk-pixbuf-2.0-0
           install_any libsoup-3.0-0t64 libsoup-3.0-0
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
 
       - name: Cache tauri-driver 2.2.0
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/tauri-driver-install
           key: tauri-driver-2.2.0-linux
@@ -311,10 +319,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Download the packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-packages
           path: dist-packages
+
+      - name: Cache the pinned ffmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/ffmpeg
+          key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
+
+      - name: Fetch the pinned ffmpeg
+        run: |
+          bin=$(python3 tools/fetch_ffmpeg.py | sed -n 's/^ffmpeg ready: //p' | head -n 1)
+          test -n "$bin"
+          test -x "$bin"
+          echo "E2E_FFMPEG=$bin" >> "$GITHUB_ENV"
 
       - name: Prepare the ${{ matrix.form }} binary
         run: |
@@ -389,7 +410,7 @@ jobs:
 
       - name: Upload the E2E evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-e2e-${{ matrix.form }}-${{ matrix.ubuntu }}
           path: |
@@ -410,7 +431,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install the E2E system packages
         run: |
@@ -424,17 +445,19 @@ jobs:
             librsvg2-2 \
             libasound2
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
 
       - name: Cache tauri-driver 2.2.0
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/tauri-driver-install
           key: tauri-driver-2.2.0-linux
@@ -450,10 +473,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Download the packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-packages
           path: dist-packages
+
+      - name: Cache the pinned ffmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/ffmpeg
+          key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
+
+      - name: Fetch the pinned ffmpeg
+        run: |
+          bin=$(python3 tools/fetch_ffmpeg.py | sed -n 's/^ffmpeg ready: //p' | head -n 1)
+          test -n "$bin"
+          test -x "$bin"
+          echo "E2E_FFMPEG=$bin" >> "$GITHUB_ENV"
 
       - name: Prepare the native driver path
         run: |
@@ -551,7 +587,7 @@ jobs:
 
       - name: Upload the benchmark evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-benchmark-compare
           path: |
