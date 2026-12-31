@@ -9,12 +9,18 @@
 //! the latest request. Positions live on the 44.1 kHz timeline of the buffers. The step to
 //! device frames is `44100 / device_rate`.
 //!
-//! A switch, a seek, and a volume-matching change all become one crossfade between two
-//! sources. Each source is a version, a position, and a gain. The fade runs over 5 ms of
-//! device frames. A pause fades one envelope to zero and freezes the position. Playback
-//! stops at the end of the longer version. The shorter version reads as silence past its end.
+//! A switch, a seek, and a volume-matching change all become one crossfade. Each source is
+//! a version, a position, and a gain. A new request inside a running crossfade starts from
+//! the blend that sounds at that moment, so the output stays continuous. The fade runs over
+//! 5 ms of device frames. A pause fades one envelope to zero without moving the position.
+//! Playback stops at the end of the longer version. The shorter version reads as silence
+//! past its end.
+//!
+//! Version, matching, and playing live in the bits of one atomic control word. The gains
+//! never change after the load, so the render side derives the gain for a version from the
+//! word and the fixed matched gains. No reader can see a torn version and matching pair.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::playback::VersionId;
@@ -31,6 +37,16 @@ const RAMP_MS: u32 = 5;
 /// The channel values one frame renders at most. Extra source channels read as the first ones.
 const MAX_CHANNELS: usize = 64;
 
+/// The sources one crossfade blend holds at most.
+const MAX_BLEND_SOURCES: usize = 4;
+
+/// Control word bit: the selected version is B.
+pub(crate) const CONTROL_VERSION_B: u32 = 1;
+/// Control word bit: volume matching is on.
+pub(crate) const CONTROL_MATCHING: u32 = 2;
+/// Control word bit: playback is running.
+pub(crate) const CONTROL_PLAYING: u32 = 4;
+
 /// State shared between the control side and the render side. Loads store atomics only.
 pub(crate) struct Shared {
     pub(crate) version_a: Arc<Vec<Vec<f32>>>,
@@ -43,15 +59,11 @@ pub(crate) struct Shared {
     pub(crate) matched_gain_a: f32,
     pub(crate) matched_gain_b: f32,
     pub(crate) offset_db: f64,
-    pub(crate) playing: AtomicBool,
     pub(crate) ended: AtomicBool,
     pub(crate) device_error: AtomicBool,
-    pub(crate) selected: AtomicU8,
-    pub(crate) matching: AtomicBool,
-    pub(crate) gain_a_bits: AtomicU32,
-    pub(crate) gain_b_bits: AtomicU32,
+    pub(crate) control: AtomicU32,
     pub(crate) seek_pos_bits: AtomicU64,
-    pub(crate) seek_pending: AtomicBool,
+    pub(crate) seek_gen: AtomicU64,
     pub(crate) request_gen: AtomicU64,
     pub(crate) position_frames: AtomicU64,
     pub(crate) callback_count: AtomicU64,
@@ -66,26 +78,35 @@ impl Shared {
         }
     }
 
-    /// The gain the render side applies to one version now.
-    pub(crate) fn gain_for(&self, version: VersionId) -> f32 {
-        let bits = match version {
-            VersionId::A => self.gain_a_bits.load(Ordering::Relaxed),
-            VersionId::B => self.gain_b_bits.load(Ordering::Relaxed),
-        };
-        f32::from_bits(bits)
+    /// The control word: version, matching, and playing in one atomic read.
+    pub(crate) fn control_word(&self) -> u32 {
+        self.control.load(Ordering::Relaxed)
     }
 
-    /// Store the gains that match the switch, and wake the render side.
-    pub(crate) fn apply_matching(&self, on: bool) {
-        self.matching.store(on, Ordering::Relaxed);
-        let (gain_a, gain_b) = if on {
-            (self.matched_gain_a, self.matched_gain_b)
-        } else {
-            (1.0, 1.0)
-        };
-        self.gain_a_bits.store(gain_a.to_bits(), Ordering::Relaxed);
-        self.gain_b_bits.store(gain_b.to_bits(), Ordering::Relaxed);
+    /// Set or clear one control bit and wake the render side.
+    pub(crate) fn set_control_bit(&self, bit: u32, on: bool) {
+        self.control
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |word| {
+                Some(if on { word | bit } else { word & !bit })
+            })
+            .ok();
         self.bump_request();
+    }
+
+    /// The gain for one version under one matching state. The matched gains never change.
+    pub(crate) fn gain_for(&self, version: VersionId, matching: bool) -> f32 {
+        if !matching {
+            return 1.0;
+        }
+        match version {
+            VersionId::A => self.matched_gain_a,
+            VersionId::B => self.matched_gain_b,
+        }
+    }
+
+    /// Store the matching switch and wake the render side.
+    pub(crate) fn apply_matching(&self, on: bool) {
+        self.set_control_bit(CONTROL_MATCHING, on);
     }
 
     /// Publish one control request to the render side.
@@ -107,9 +128,59 @@ struct Source {
     gain: f32,
 }
 
+/// A weighted set of sources that together sound as one signal now.
+#[derive(Clone, Copy)]
+struct Blend {
+    sources: [Source; MAX_BLEND_SOURCES],
+    weights: [f32; MAX_BLEND_SOURCES],
+    count: u8,
+}
+
+impl Blend {
+    /// One source at full weight.
+    fn single(source: Source) -> Self {
+        Self {
+            sources: [source; MAX_BLEND_SOURCES],
+            weights: [1.0, 0.0, 0.0, 0.0],
+            count: 1,
+        }
+    }
+
+    /// Add one source with a weight. A full blend drops its smallest weight and
+    /// renormalizes, so the weights keep the sum one.
+    fn add(&mut self, source: Source, weight: f32) {
+        if weight <= 0.0 {
+            return;
+        }
+        if (self.count as usize) < MAX_BLEND_SOURCES {
+            let slot = self.count as usize;
+            self.sources[slot] = source;
+            self.weights[slot] = weight;
+            self.count += 1;
+        } else {
+            let mut smallest = 0usize;
+            for index in 1..MAX_BLEND_SOURCES {
+                if self.weights[index] < self.weights[smallest] {
+                    smallest = index;
+                }
+            }
+            if weight > self.weights[smallest] {
+                self.sources[smallest] = source;
+                self.weights[smallest] = weight;
+            }
+        }
+        let sum: f32 = self.weights[..self.count as usize].iter().sum();
+        if sum > 0.0 {
+            for slot in 0..self.count as usize {
+                self.weights[slot] /= sum;
+            }
+        }
+    }
+}
+
 /// The crossfade the render side is inside, if any.
 struct Fade {
-    from: Source,
+    from: Blend,
     to: Source,
     done: u32,
     total: u32,
@@ -128,6 +199,8 @@ pub struct EngineCore {
     envelope: f32,
     fade: Option<Fade>,
     seen_gen: u64,
+    seen_seek_gen: u64,
+    playing_cached: bool,
     ended_local: bool,
 }
 
@@ -137,9 +210,12 @@ impl EngineCore {
     pub(crate) fn new(shared: Arc<Shared>, device_rate: u32, device_channels: u16) -> Self {
         let device_rate = device_rate.max(1);
         let step = f64::from(crate::decode::TARGET_SAMPLE_RATE) / f64::from(device_rate);
-        let version = version_from_u8(shared.selected.load(Ordering::Relaxed));
-        let gain = shared.gain_for(version);
+        let word = shared.control_word();
+        let version = version_from_bit(word);
+        let gain = shared.gain_for(version, word & CONTROL_MATCHING != 0);
         let pos = shared.position_frames.load(Ordering::Relaxed) as f64;
+        let seen_gen = shared.request_gen.load(Ordering::Relaxed);
+        let seen_seek_gen = shared.seek_gen.load(Ordering::Relaxed);
         Self {
             shared,
             kernel: build_kernel(step),
@@ -151,7 +227,9 @@ impl EngineCore {
             gain,
             envelope: 0.0,
             fade: None,
-            seen_gen: 0,
+            seen_gen,
+            seen_seek_gen,
+            playing_cached: word & CONTROL_PLAYING != 0,
             ended_local: false,
         }
     }
@@ -171,8 +249,9 @@ impl EngineCore {
         }
         self.sync_requests();
         let length = self.shared.length_frames as f64;
+        let mut ended_now = false;
         for frame in 0..frames {
-            let playing = self.shared.playing.load(Ordering::Relaxed) && !self.ended_local;
+            let playing = self.playing_cached && !self.ended_local;
             let target = if playing { 1.0 } else { 0.0 };
             let ramp_step = 1.0 / self.ramp_frames as f32;
             if self.envelope < target {
@@ -191,26 +270,49 @@ impl EngineCore {
                 continue;
             }
             self.render_frame(&mut out[base..base + self.device_channels]);
+            if !playing {
+                // The pause ramp reads on at a frozen position and a frozen fade phase.
+                continue;
+            }
             // Advance every live source by one device step.
             self.pos += self.step;
+            let mut completed: Option<Source> = None;
             if let Some(fade) = &mut self.fade {
-                fade.from.pos += self.step;
+                for slot in 0..fade.from.count as usize {
+                    fade.from.sources[slot].pos += self.step;
+                }
                 fade.to.pos += self.step;
+                fade.done += 1;
+                if fade.done >= fade.total {
+                    completed = Some(fade.to);
+                }
+            }
+            if let Some(to) = completed {
+                self.fade = None;
+                self.pos = to.pos;
+                self.version = to.version;
+                self.gain = to.gain;
             }
             let at_end = match &self.fade {
-                Some(fade) => fade.to.pos >= length && fade.from.pos >= length,
+                Some(fade) => fade.to.pos >= length,
                 None => self.pos >= length,
             };
             if at_end && !self.ended_local {
                 self.ended_local = true;
+                ended_now = true;
                 self.shared.ended.store(true, Ordering::Relaxed);
-                self.shared.playing.store(false, Ordering::Relaxed);
                 self.pos = self.pos.min(length);
                 if let Some(fade) = &mut self.fade {
-                    fade.from.pos = fade.from.pos.min(length);
+                    for slot in 0..fade.from.count as usize {
+                        fade.from.sources[slot].pos = fade.from.sources[slot].pos.min(length);
+                    }
                     fade.to.pos = fade.to.pos.min(length);
                 }
             }
+        }
+        if ended_now {
+            self.playing_cached = false;
+            self.shared.set_control_bit(CONTROL_PLAYING, false);
         }
         let audible = match &self.fade {
             Some(fade) => fade.to.pos,
@@ -222,6 +324,26 @@ impl EngineCore {
             .store(position, Ordering::Relaxed);
     }
 
+    /// The blend that sounds right now: the live fade mix, or the settled source.
+    fn current_blend(&self) -> Blend {
+        match &self.fade {
+            Some(fade) => {
+                let t = fade.done as f32 / fade.total.max(1) as f32;
+                let mut blend = fade.from;
+                for slot in 0..blend.count as usize {
+                    blend.weights[slot] *= 1.0 - t;
+                }
+                blend.add(fade.to, t);
+                blend
+            }
+            None => Blend::single(Source {
+                version: self.version,
+                pos: self.pos,
+                gain: self.gain,
+            }),
+        }
+    }
+
     /// Fold the latest control request into the local sources, once per block.
     fn sync_requests(&mut self) {
         let gen = self.shared.request_gen.load(Ordering::Acquire);
@@ -229,45 +351,57 @@ impl EngineCore {
             return;
         }
         self.seen_gen = gen;
+        let word = self.shared.control_word();
+        self.playing_cached = word & CONTROL_PLAYING != 0;
         let length = self.shared.length_frames as f64;
-        let target_version = version_from_u8(self.shared.selected.load(Ordering::Relaxed));
-        let seek_pending = self.shared.seek_pending.swap(false, Ordering::Relaxed);
-        let current = match &self.fade {
-            Some(fade) => fade.to,
-            None => Source {
-                version: self.version,
-                pos: self.pos,
-                gain: self.gain,
-            },
+        let target_version = version_from_bit(word);
+        let matching = word & CONTROL_MATCHING != 0;
+        let seek_gen = self.shared.seek_gen.load(Ordering::Relaxed);
+        let seek_changed = seek_gen != self.seen_seek_gen;
+        self.seen_seek_gen = seek_gen;
+        let current_pos = match &self.fade {
+            Some(fade) => fade.to.pos,
+            None => self.pos,
         };
         let target = Source {
             version: target_version,
-            pos: if seek_pending {
+            pos: if seek_changed {
                 f64::from_bits(self.shared.seek_pos_bits.load(Ordering::Relaxed)).clamp(0.0, length)
             } else {
-                current.pos
+                current_pos
             },
-            gain: self.shared.gain_for(target_version),
+            gain: self.shared.gain_for(target_version, matching),
         };
         if target.pos < length {
             self.ended_local = false;
         }
-        let silent = self.envelope == 0.0 && !self.shared.playing.load(Ordering::Relaxed);
+        let silent = self.envelope == 0.0 && !self.playing_cached;
         if silent {
             self.pos = target.pos;
             self.version = target.version;
             self.gain = target.gain;
             self.fade = None;
+            self.ended_local = target.pos >= length;
             return;
         }
-        let unchanged = !seek_pending
-            && current.version == target.version
-            && current.gain.to_bits() == target.gain.to_bits();
+        let unchanged = match &self.fade {
+            Some(fade) => {
+                !seek_changed
+                    && fade.to.version == target.version
+                    && fade.to.gain.to_bits() == target.gain.to_bits()
+                    && fade.to.pos == target.pos
+            }
+            None => {
+                !seek_changed
+                    && self.version == target.version
+                    && self.gain.to_bits() == target.gain.to_bits()
+            }
+        };
         if unchanged {
             return;
         }
         self.fade = Some(Fade {
-            from: current,
+            from: self.current_blend(),
             to: target,
             done: 0,
             total: self.ramp_frames.max(1),
@@ -276,25 +410,29 @@ impl EngineCore {
 
     /// Render one device frame into `frame`, which holds exactly the device channels.
     fn render_frame(&mut self, frame: &mut [f32]) {
-        if let Some(mut fade) = self.fade.take() {
+        if let Some(fade) = &self.fade {
             let t = ((fade.done + 1) as f32 / fade.total as f32).min(1.0);
-            let mut from = [0f32; MAX_CHANNELS];
-            let mut to = [0f32; MAX_CHANNELS];
-            let from_count = self.sample_at(fade.from.version, fade.from.pos, &mut from);
-            let to_count = self.sample_at(fade.to.version, fade.to.pos, &mut to);
-            for (index, slot) in frame.iter_mut().enumerate() {
-                let a =
-                    channel_value(&from, from_count, index, self.device_channels) * fade.from.gain;
-                let b = channel_value(&to, to_count, index, self.device_channels) * fade.to.gain;
-                *slot = (a * (1.0 - t) + b * t) * self.envelope;
+            let mut mixed = [0f32; MAX_CHANNELS];
+            for slot in 0..fade.from.count as usize {
+                let source = fade.from.sources[slot];
+                let mut values = [0f32; MAX_CHANNELS];
+                let count = self.sample_at(source.version, source.pos, &mut values);
+                let weight = fade.from.weights[slot] * source.gain * (1.0 - t);
+                for (index, value) in mixed.iter_mut().enumerate() {
+                    *value += weight * channel_value(&values, count, index, self.device_channels);
+                }
             }
-            fade.done += 1;
-            if fade.done >= fade.total {
-                self.pos = fade.to.pos;
-                self.version = fade.to.version;
-                self.gain = fade.to.gain;
-            } else {
-                self.fade = Some(fade);
+            let mut to_values = [0f32; MAX_CHANNELS];
+            let to_count = self.sample_at(fade.to.version, fade.to.pos, &mut to_values);
+            for (index, slot) in frame.iter_mut().enumerate() {
+                let b =
+                    channel_value(&to_values, to_count, index, self.device_channels) * fade.to.gain;
+                let from_value = if index < MAX_CHANNELS {
+                    mixed[index]
+                } else {
+                    0.0
+                };
+                *slot = (from_value + b * t) * self.envelope;
             }
             return;
         }
@@ -340,9 +478,9 @@ impl EngineCore {
     }
 }
 
-/// The version an atomic byte names. Anything else reads as A.
-fn version_from_u8(value: u8) -> VersionId {
-    if value == 1 {
+/// The version a control word names.
+fn version_from_bit(word: u32) -> VersionId {
+    if word & CONTROL_VERSION_B != 0 {
         VersionId::B
     } else {
         VersionId::A

@@ -174,11 +174,17 @@ fn a_seek_ramps_instead_of_jumping() {
     let sink = NullSink::default();
     let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
     session.play().expect("play");
-    render_frames(&mut engine, &sink, 2_000, 2);
+    let before_seek = render_frames(&mut engine, &sink, 2_000, 2);
+    let last_before_seek = before_seek[before_seek.len() - 2];
 
     session.seek_to(60_000);
     let after = render_frames(&mut engine, &sink, 2_000, 2);
     eprintln!("seek largest step: {}", max_step(&after));
+    assert!(
+        (after[0] - last_before_seek).abs() < 0.05,
+        "the first sample after a seek must stay near the last sample before it: {last_before_seek} then {}",
+        after[0]
+    );
     assert!(
         max_step(&after) < 0.05,
         "a seek must ramp, largest step was {}",
@@ -206,14 +212,41 @@ fn a_pause_ramps_to_silence_and_resume_keeps_the_position() {
     let sink = NullSink::default();
     let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
     session.play().expect("play");
-    render_frames(&mut engine, &sink, 2_000, 2);
+    let before_pause = render_frames(&mut engine, &sink, 2_000, 2);
+    let last_before_pause = before_pause[before_pause.len() - 2];
+    let position_at_pause = session.state().position_frames;
 
     session.pause().expect("pause");
+    assert_eq!(
+        session.state().position_frames,
+        position_at_pause,
+        "the state position at the pause call"
+    );
     let fading = render_frames(&mut engine, &sink, 2_000, 2);
     eprintln!("pause largest step: {}", max_step(&fading));
+    assert!(
+        (fading[0] - last_before_pause).abs() < 0.05,
+        "the first sample after a pause must stay near the last sample before it"
+    );
     assert!(max_step(&fading) < 0.05, "a pause must ramp down");
     assert_eq!(fading[fading.len() - 1], 0.0, "a pause must reach silence");
+    let nonzero = fading.iter().filter(|sample| **sample != 0.0).count();
+    assert!(
+        (400..=460).contains(&nonzero),
+        "a 5 ms pause ramp at 44.1 kHz stereo holds about 440 nonzero samples, got {nonzero}"
+    );
+    let left_samples: Vec<f32> = fading.iter().step_by(2).copied().collect();
+    assert!(
+        left_samples
+            .windows(2)
+            .all(|pair| pair[1] <= pair[0] + 1e-6),
+        "the pause envelope must fall without a rise"
+    );
     let at_pause = session.state().position_frames;
+    assert_eq!(
+        at_pause, position_at_pause,
+        "the ramp must not move the position"
+    );
     assert!(!session.state().playing);
 
     let silent = render_frames(&mut engine, &sink, 1_024, 2);
@@ -564,8 +597,16 @@ fn load_refuses_a_file_past_the_budget_from_its_header_before_decode() {
     let mut request = LoadRequest::new(input, output);
     request.memory_budget_bytes = Some(1_000_000);
     let cancel = AtomicBool::new(false);
-    let error =
-        Session::load(&request, &cancel, &|_| {}).expect_err("the header alone is over budget");
+    let stages: Mutex<Vec<LoadStage>> = Mutex::new(Vec::new());
+    let error = Session::load(&request, &cancel, &|stage| {
+        stages.lock().unwrap().push(stage)
+    })
+    .expect_err("the header alone is over budget");
+    assert_eq!(
+        stages.lock().unwrap().as_slice(),
+        &[LoadStage::CheckingFiles],
+        "a stated-length refusal must land before any decode stage"
+    );
     match &error {
         LoadError::TooLong {
             estimated_bytes,
@@ -734,4 +775,304 @@ fn real_device_smoke_with_silent_buffers() {
     );
     session.pause().expect("pause");
     session.detach_device();
+}
+
+#[test]
+fn two_switches_inside_one_crossfade_stay_continuous() {
+    let session = Session::from_buffers(
+        dc_stereo(0.8, 0.8, 44_100),
+        dc_stereo(-0.8, -0.8, 44_100),
+        BufferOptions::default(),
+    )
+    .expect("build the session");
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    render_frames(&mut engine, &sink, 2_000, 2);
+
+    session.switch_to(VersionId::B);
+    let first_leg = render_frames(&mut engine, &sink, 100, 2);
+    let last_first = first_leg[first_leg.len() - 2];
+    session.switch_to(VersionId::A);
+    let second_leg = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!(
+        (second_leg[0] - last_first).abs() < 0.05,
+        "the second switch must start from the sounding mix {last_first}, got {}",
+        second_leg[0]
+    );
+    assert!(
+        max_step(&second_leg) < 0.05,
+        "no click inside the restarted fade"
+    );
+    assert!(
+        (second_leg[second_leg.len() - 1] - 0.8).abs() < 1e-4,
+        "version A must win the restarted fade"
+    );
+}
+
+#[test]
+fn three_switches_inside_one_crossfade_stay_continuous() {
+    let session = Session::from_buffers(
+        dc_stereo(0.8, 0.8, 44_100),
+        dc_stereo(-0.8, -0.8, 44_100),
+        BufferOptions::default(),
+    )
+    .expect("build the session");
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    render_frames(&mut engine, &sink, 2_000, 2);
+
+    let mut previous_last = 0.8f32;
+    for version in [VersionId::B, VersionId::A, VersionId::B] {
+        session.switch_to(version);
+        let leg = render_frames(&mut engine, &sink, 50, 2);
+        assert!(
+            (leg[0] - previous_last).abs() < 0.05,
+            "switch to {version:?} jumped from {previous_last} to {}",
+            leg[0]
+        );
+        assert!(max_step(&leg) < 0.05, "no click in leg to {version:?}");
+        previous_last = leg[leg.len() - 2];
+    }
+    let settled = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!(
+        (settled[settled.len() - 1] + 0.8).abs() < 1e-4,
+        "the last switch must win"
+    );
+}
+
+#[test]
+fn a_seek_inside_a_switch_crossfade_stays_continuous() {
+    let mut plane = vec![0.9f32; 44_100];
+    plane.extend(vec![-0.9f32; 44_100]);
+    let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
+    let session =
+        Session::from_buffers(signal.clone(), signal, BufferOptions::default()).expect("build");
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    render_frames(&mut engine, &sink, 2_000, 2);
+
+    session.switch_to(VersionId::B);
+    let leg = render_frames(&mut engine, &sink, 100, 2);
+    let last_leg = leg[leg.len() - 2];
+    session.seek_to(60_000);
+    let after = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!(
+        (after[0] - last_leg).abs() < 0.05,
+        "a seek inside a fade must start from the sounding mix {last_leg}, got {}",
+        after[0]
+    );
+    assert!(max_step(&after) < 0.05);
+    assert!(
+        (after[after.len() - 1] + 0.9).abs() < 1e-4,
+        "the seek target segment must take over"
+    );
+}
+
+#[test]
+fn switch_toggles_between_the_versions() {
+    let session = Session::from_buffers(
+        dc_stereo(0.8, 0.8, 44_100),
+        dc_stereo(-0.8, -0.8, 44_100),
+        BufferOptions::default(),
+    )
+    .expect("build the session");
+    assert_eq!(session.state().active_version, VersionId::A);
+    session.switch();
+    assert_eq!(session.state().active_version, VersionId::B);
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    let settled = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!((settled[settled.len() - 1] + 0.8).abs() < 1e-4);
+    session.switch();
+    assert_eq!(session.state().active_version, VersionId::A);
+    let back = render_frames(&mut engine, &sink, 2_000, 2);
+    assert!((back[back.len() - 1] - 0.8).abs() < 1e-4);
+}
+
+#[test]
+fn play_after_a_seek_to_the_end_while_paused_restarts_at_zero() {
+    let mut plane = vec![0.9f32; 44_100];
+    plane.extend(vec![-0.9f32; 44_100]);
+    let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
+    let session =
+        Session::from_buffers(signal.clone(), signal, BufferOptions::default()).expect("build");
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+
+    session.seek_to(88_200);
+    assert!(session.state().ended, "a seek to the length is the end");
+    session.play().expect("play");
+    let first = render_frames(&mut engine, &sink, 1_000, 2);
+    assert!(
+        (first[first.len() - 1] - 0.9).abs() < 1e-4,
+        "play must restart at frame zero with the first segment"
+    );
+    let state = session.state();
+    assert!(state.playing && !state.ended);
+    assert!(
+        state.position_frames < 2_000,
+        "restarted near zero: {}",
+        state.position_frames
+    );
+}
+
+#[test]
+fn concurrent_switch_and_matching_never_tears_the_settled_pair() {
+    use std::sync::Arc;
+    let frames = TARGET_SAMPLE_RATE as usize * 3;
+    let session = Arc::new(
+        Session::from_buffers(
+            sine_stereo(440.0, 0.5, frames),
+            sine_stereo(440.0, 0.25, frames),
+            BufferOptions::default(),
+        )
+        .expect("build the session"),
+    );
+    let toggler = {
+        let shared = session.clone();
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                shared.switch();
+                shared.set_volume_matching(false);
+                shared.switch();
+                shared.set_volume_matching(true);
+            }
+        })
+    };
+    let sink = NullSink::default();
+    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+    session.play().expect("play");
+    while !toggler.is_finished() {
+        render_frames(&mut engine, &sink, 512, 2);
+    }
+    toggler.join().expect("toggler");
+    let _ = render_frames(&mut engine, &sink, 4_000, 2);
+    let state = session.state();
+    let settled = render_frames(&mut engine, &sink, 4_000, 2);
+    let left: Vec<f32> = settled.iter().step_by(2).copied().collect();
+    let level = rms(&left);
+    let expected_rms = if state.volume_matching {
+        0.25 / std::f64::consts::SQRT_2
+    } else if state.active_version == VersionId::A {
+        0.5 / std::f64::consts::SQRT_2
+    } else {
+        0.25 / std::f64::consts::SQRT_2
+    };
+    assert!(
+        (level - expected_rms).abs() / expected_rms < 0.05,
+        "settled level {level} does not match state version {:?} matching {} (want {expected_rms})",
+        state.active_version,
+        state.volume_matching
+    );
+}
+
+#[test]
+fn a_file_swapped_after_the_hash_check_is_input_changed() {
+    let dir = TempDir::new("melomae-playback-toctou");
+    let (input, output) = wav_pair(&dir);
+    let expected = sha256_of(&input);
+    let swapped = dir.join("swapped.wav");
+    write_wav_f32(
+        &swapped,
+        TARGET_SAMPLE_RATE,
+        &sine_stereo(440.0, 0.95, 44_100 * 2).into_channels(),
+    );
+    let did_swap = AtomicBool::new(false);
+    let mut request = LoadRequest::new(input.clone(), output.clone());
+    request.expected_input_sha256 = Some(expected);
+    let cancel = AtomicBool::new(false);
+    let error = Session::load(&request, &cancel, &|stage| {
+        if stage == LoadStage::DecodingInput && !did_swap.swap(true, Ordering::Relaxed) {
+            fs::copy(&swapped, &input).expect("swap the input file");
+        }
+    })
+    .expect_err("the decoded bytes are not the hashed bytes");
+    match &error {
+        LoadError::InputChanged { path, .. } => assert_eq!(path, &input),
+        other => panic!("expected InputChanged, got {other}"),
+    }
+}
+
+#[test]
+fn cancel_at_the_loudness_stage_stops_a_short_load() {
+    let dir = TempDir::new("melomae-playback-cancel-short");
+    let input = dir.join("short-in.wav");
+    let output = dir.join("short-out.wav");
+    write_wav_f32(
+        &input,
+        TARGET_SAMPLE_RATE,
+        &dc_stereo(0.5, 0.5, 100).into_channels(),
+    );
+    write_wav_f32(
+        &output,
+        TARGET_SAMPLE_RATE,
+        &dc_stereo(0.5, 0.5, 100).into_channels(),
+    );
+    let request = LoadRequest::new(input, output);
+    let cancel = AtomicBool::new(false);
+    let error = Session::load(&request, &cancel, &|stage| {
+        if stage == LoadStage::MeasuringLoudness {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    })
+    .expect_err("a cancel at the last stage must stop the load");
+    assert!(
+        matches!(
+            error,
+            LoadError::Cancelled {
+                stage: LoadStage::MeasuringLoudness
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_headerless_pair_that_fits_loads_and_a_tiny_budget_stops_in_decode() {
+    let dir = TempDir::new("melomae-playback-headerless");
+    let source = dir.join("source.wav");
+    write_wav_f32(
+        &source,
+        TARGET_SAMPLE_RATE,
+        &sine_stereo(440.0, 0.4, 44_100 * 10).into_channels(),
+    );
+    let input = dir.join("live.webm");
+    let run = Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(&source)
+        .args(["-c:a", "libopus", "-live", "1"])
+        .arg(&input)
+        .output()
+        .expect("encode the live webm");
+    assert!(
+        run.status.success(),
+        "ffmpeg: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let cancel = AtomicBool::new(false);
+    let mut roomy = LoadRequest::new(input.clone(), input.clone());
+    roomy.memory_budget_bytes = Some(8_000_000);
+    let session = Session::load(&roomy, &cancel, &|_| {}).expect("the decoded pair fits 8 MB");
+    assert!(
+        session.lengths().0 > 44_100 * 9,
+        "about ten seconds decoded: {:?}",
+        session.lengths()
+    );
+
+    let stages: Mutex<Vec<LoadStage>> = Mutex::new(Vec::new());
+    let mut tiny = LoadRequest::new(input.clone(), input);
+    tiny.memory_budget_bytes = Some(1_000_000);
+    let error = Session::load(&tiny, &cancel, &|stage| stages.lock().unwrap().push(stage))
+        .expect_err("a 1 MB budget must stop the decode itself");
+    assert!(matches!(error, LoadError::TooLong { .. }), "{error}");
+    assert!(
+        stages.lock().unwrap().contains(&LoadStage::DecodingInput),
+        "the cap must land inside the decode, stages: {:?}",
+        stages.lock().unwrap()
+    );
 }

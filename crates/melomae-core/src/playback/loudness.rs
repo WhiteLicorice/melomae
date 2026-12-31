@@ -47,6 +47,9 @@ pub(crate) fn integrated_loudness_with_cancel(
     buffer: &AudioBuffer,
     cancel: &AtomicBool,
 ) -> Result<Option<f64>, ()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(());
+    }
     if buffer.frames() < MIN_LOUDNESS_FRAMES || buffer.channel_count() == 0 {
         return Ok(None);
     }
@@ -133,6 +136,19 @@ mod tests {
         );
         assert!((matched.gain_a - 0.5).abs() < 0.02);
         assert_eq!(matched.gain_b, 1.0);
+    }
+
+    #[test]
+    fn a_set_cancel_flag_wins_over_the_short_file_return() {
+        let short = tone(0.5, 100);
+        assert_eq!(
+            integrated_loudness_with_cancel(&short, &AtomicBool::new(true)),
+            Err(())
+        );
+        assert_eq!(
+            integrated_loudness_with_cancel(&short, &AtomicBool::new(false)),
+            Ok(None)
+        );
     }
 
     #[test]

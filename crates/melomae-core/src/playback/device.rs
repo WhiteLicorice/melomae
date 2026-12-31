@@ -8,9 +8,13 @@
 //! Supported sample formats are F32, F64, I8, I16, I32, I64, U8, U16, U32, and U64. A default
 //! device in another format (I24 or U24) falls back to the first supported configuration the
 //! device lists. When none exists, attach returns [`DeviceError::NoSupportedConfig`].
+//!
+//! The backend sits behind a small seam ([`OutputBackend`]) so tests can drive attach,
+//! reconnect, and the error flag with a fake. Production uses [`CpalBackend`].
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -63,32 +67,58 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {}
 
-/// One open cpal stream and its parameters.
-pub(crate) struct AttachedDevice {
-    stream: cpal::platform::Stream,
-    info: DeviceInfo,
-    started: AtomicBool,
+/// One stream configuration a backend offers.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamConfigOffer {
+    pub(crate) format: cpal::SampleFormat,
+    pub(crate) channels: u16,
+    /// The preferred rate. For a range offer this is a placeholder inside the range.
+    pub(crate) rate: u32,
+    pub(crate) min_rate: u32,
+    pub(crate) max_rate: u32,
+    pub(crate) buffer_min: Option<u32>,
+    pub(crate) buffer_max: Option<u32>,
 }
 
-impl AttachedDevice {
-    /// The parameters this stream opened with.
-    pub(crate) fn info(&self) -> &DeviceInfo {
-        &self.info
-    }
+/// The configuration attach picked, ready to build.
+#[derive(Debug, Clone)]
+pub(crate) struct ChosenConfig {
+    pub(crate) format: cpal::SampleFormat,
+    pub(crate) channels: u16,
+    pub(crate) rate: u32,
+    /// The fixed buffer in frames. `None` asks the backend for its default.
+    pub(crate) buffer_frames: Option<u32>,
+}
 
-    /// Start the stream once. Later calls are no-ops until the next attach.
-    pub(crate) fn start_if_needed(&self) -> Result<(), DeviceError> {
-        if self.started.swap(true, Ordering::Relaxed) {
-            return Ok(());
-        }
-        match self.stream.play() {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                self.started.store(false, Ordering::Relaxed);
-                Err(DeviceError::StartFailed(error.to_string()))
-            }
-        }
-    }
+/// The data callback of one stream attempt.
+pub(crate) type DataCallback =
+    Box<dyn FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static>;
+/// The error callback of one stream attempt. It carries no payload. The backend reports
+/// failure through the shared flag this callback sets.
+pub(crate) type ErrorCallback = Box<dyn FnMut() + Send + 'static>;
+
+/// One open output stream behind the seam.
+pub(crate) trait OutputStreamHandle: Send + Sync {
+    /// Start the stream.
+    fn start(&self) -> Result<(), DeviceError>;
+    /// The parameters this stream opened with.
+    fn info(&self) -> &DeviceInfo;
+}
+
+/// The seam between attach and one platform backend.
+pub(crate) trait OutputBackend: Send {
+    /// The current default configuration offer.
+    fn default_offer(&self) -> Result<StreamConfigOffer, DeviceError>;
+    /// Every configuration offer the device lists, default first when present.
+    fn offers(&self) -> Vec<StreamConfigOffer>;
+    /// Build one stream for a chosen configuration.
+    ///
+    /// `make_callbacks` runs once per build attempt and returns fresh callbacks.
+    fn build(
+        &self,
+        chosen: &ChosenConfig,
+        make_callbacks: &(dyn Fn() -> (DataCallback, ErrorCallback) + Sync),
+    ) -> Result<Box<dyn OutputStreamHandle>, DeviceError>;
 }
 
 /// Whether the render core can convert into one cpal sample format.
@@ -121,12 +151,204 @@ fn fill<T: Copy>(
     }
 }
 
+/// The cpal backend on the host default output device.
+pub(crate) struct CpalBackend {
+    device: cpal::platform::Device,
+}
+
+impl CpalBackend {
+    /// The backend on the current default device, when one exists.
+    fn new() -> Result<Self, DeviceError> {
+        let host = cpal::default_host();
+        let device = host.default_output_device().ok_or(DeviceError::NoDevice)?;
+        Ok(Self { device })
+    }
+}
+
+impl OutputBackend for CpalBackend {
+    fn default_offer(&self) -> Result<StreamConfigOffer, DeviceError> {
+        let config = self
+            .device
+            .default_output_config()
+            .map_err(|error| DeviceError::NoSupportedConfig(error.to_string()))?;
+        Ok(offer_from_supported(&config))
+    }
+
+    fn offers(&self) -> Vec<StreamConfigOffer> {
+        let Ok(ranges) = self.device.supported_output_configs() else {
+            return Vec::new();
+        };
+        ranges
+            .map(|range| StreamConfigOffer {
+                format: range.sample_format(),
+                channels: range.channels(),
+                rate: range.min_sample_rate(),
+                min_rate: range.min_sample_rate(),
+                max_rate: range.max_sample_rate(),
+                buffer_min: None,
+                buffer_max: None,
+            })
+            .collect()
+    }
+
+    fn build(
+        &self,
+        chosen: &ChosenConfig,
+        make_callbacks: &(dyn Fn() -> (DataCallback, ErrorCallback) + Sync),
+    ) -> Result<Box<dyn OutputStreamHandle>, DeviceError> {
+        let mut attempts = vec![chosen.buffer_frames];
+        if chosen.buffer_frames.is_some() {
+            attempts.push(None);
+        }
+        let mut last_error = None;
+        for buffer_frames in attempts {
+            let (callback, mut error_callback) = make_callbacks();
+            let config = cpal::StreamConfig {
+                channels: chosen.channels,
+                sample_rate: chosen.rate,
+                buffer_size: match buffer_frames {
+                    Some(frames) => cpal::BufferSize::Fixed(frames),
+                    None => cpal::BufferSize::Default,
+                },
+            };
+            match self.device.build_output_stream_raw(
+                config,
+                chosen.format,
+                callback,
+                move |_error: cpal::Error| error_callback(),
+                None,
+            ) {
+                Ok(stream) => {
+                    return Ok(Box::new(CpalStream {
+                        stream,
+                        info: DeviceInfo {
+                            sample_rate: chosen.rate,
+                            channels: chosen.channels,
+                            sample_format: format!("{:?}", chosen.format),
+                        },
+                    }));
+                }
+                Err(error) => last_error = Some(error.to_string()),
+            }
+        }
+        Err(DeviceError::BuildStreamFailed(
+            last_error.unwrap_or_else(|| "unknown backend failure".to_string()),
+        ))
+    }
+}
+
+/// One cpal stream behind the seam.
+struct CpalStream {
+    stream: cpal::platform::Stream,
+    info: DeviceInfo,
+}
+
+impl OutputStreamHandle for CpalStream {
+    fn start(&self) -> Result<(), DeviceError> {
+        self.stream
+            .play()
+            .map_err(|error| DeviceError::StartFailed(error.to_string()))
+    }
+
+    fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+}
+
+/// One offer from a supported stream configuration.
+fn offer_from_supported(config: &cpal::SupportedStreamConfig) -> StreamConfigOffer {
+    let (buffer_min, buffer_max) = match config.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => (Some(*min), Some(*max)),
+        cpal::SupportedBufferSize::Unknown => (None, None),
+    };
+    StreamConfigOffer {
+        format: config.sample_format(),
+        channels: config.channels(),
+        rate: config.sample_rate(),
+        min_rate: config.sample_rate(),
+        max_rate: config.sample_rate(),
+        buffer_min,
+        buffer_max,
+    }
+}
+
+/// Pick the configuration to build: the default when its format converts, else the first
+/// listed supported offer at 44.1 kHz when its range allows.
+fn pick_config(backend: &dyn OutputBackend) -> Result<ChosenConfig, DeviceError> {
+    let default = backend.default_offer()?;
+    if format_supported(default.format) {
+        return Ok(chosen_from_offer(&default, default.rate));
+    }
+    for offer in backend.offers() {
+        if !format_supported(offer.format) {
+            continue;
+        }
+        let rate = crate::decode::TARGET_SAMPLE_RATE.clamp(offer.min_rate, offer.max_rate);
+        return Ok(chosen_from_offer(&offer, rate));
+    }
+    Err(DeviceError::NoSupportedConfig(format!(
+        "the default format {:?} has no supported alternative",
+        default.format
+    )))
+}
+
+/// One chosen configuration from one offer at one rate.
+fn chosen_from_offer(offer: &StreamConfigOffer, rate: u32) -> ChosenConfig {
+    let buffer_frames = match (offer.buffer_min, offer.buffer_max) {
+        (None, None) => Some(512),
+        (Some(min), Some(max)) if 512 >= min && 512 <= max => Some(512),
+        _ => None,
+    };
+    ChosenConfig {
+        format: offer.format,
+        channels: offer.channels,
+        rate,
+        buffer_frames,
+    }
+}
+
+/// One attached stream and its start state.
+pub(crate) struct AttachedDevice {
+    handle: Box<dyn OutputStreamHandle>,
+    started: AtomicBool,
+}
+
+impl AttachedDevice {
+    /// The parameters this stream opened with.
+    pub(crate) fn info(&self) -> &DeviceInfo {
+        self.handle.info()
+    }
+
+    /// Start the stream once. Later calls are no-ops until the next attach.
+    pub(crate) fn start_if_needed(&self) -> Result<(), DeviceError> {
+        if self.started.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        match self.handle.start() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.started.store(false, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+}
+
 impl Session {
     /// Open the current default output device and run one stream on the render core.
     ///
     /// A call with a healthy stream attached returns its parameters again. A call after a
     /// device error drops the dead stream and opens the new default device.
     pub fn attach_device(&mut self) -> Result<DeviceInfo, DeviceError> {
+        let backend = CpalBackend::new()?;
+        self.attach_with_backend(&backend)
+    }
+
+    /// Attach through one backend. Production passes the cpal backend. Tests pass a fake.
+    pub(crate) fn attach_with_backend(
+        &mut self,
+        backend: &dyn OutputBackend,
+    ) -> Result<DeviceInfo, DeviceError> {
         if let Some(attached) = &self.device {
             if !self.shared.device_error.load(Ordering::Relaxed) {
                 return Ok(attached.info().clone());
@@ -134,71 +356,18 @@ impl Session {
         }
         self.device = None;
 
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or(DeviceError::NoDevice)?;
-        let default_config = device
-            .default_output_config()
-            .map_err(|error| DeviceError::NoSupportedConfig(error.to_string()))?;
-        let chosen = if format_supported(default_config.sample_format()) {
-            default_config
-        } else {
-            pick_supported_config(&device).ok_or_else(|| {
-                DeviceError::NoSupportedConfig(format!(
-                    "the default format {:?} has no supported alternative",
-                    default_config.sample_format()
-                ))
-            })?
-        };
-
-        let rate = chosen.sample_rate();
-        let channels = chosen.channels();
-        let format = chosen.sample_format();
-        let mut config = chosen.config();
-        if buffer_size_fits(chosen.buffer_size(), 512) {
-            config.buffer_size = cpal::BufferSize::Fixed(512);
-        }
-
-        let (callback, error_callback) =
-            make_callbacks(self.shared.clone(), rate, channels, format);
-
-        let stream = device
-            .build_output_stream_raw(config, format, callback, error_callback, None)
-            .or_else(|first_error| {
-                if config.buffer_size == cpal::BufferSize::Default {
-                    Err(first_error)
-                } else {
-                    // A fixed 512-frame buffer bounds the switch latency. A device that
-                    // rejects it gets the platform default instead of a refusal.
-                    let (callback, error_callback) =
-                        make_callbacks(self.shared.clone(), rate, channels, format);
-                    let retry_config = cpal::StreamConfig {
-                        buffer_size: cpal::BufferSize::Default,
-                        ..config
-                    };
-                    device.build_output_stream_raw(
-                        retry_config,
-                        format,
-                        callback,
-                        error_callback,
-                        None,
-                    )
-                }
-            })
-            .map_err(|error| DeviceError::BuildStreamFailed(error.to_string()))?;
-
-        let info = DeviceInfo {
-            sample_rate: rate,
-            channels,
-            sample_format: format!("{format:?}"),
-        };
-        let attached = AttachedDevice {
-            stream,
-            info: info.clone(),
+        let chosen = pick_config(backend)?;
+        let shared = self.shared.clone();
+        let (rate, channels, format) = (chosen.rate, chosen.channels, chosen.format);
+        let make_callbacks = move || make_callbacks(shared.clone(), rate, channels, format);
+        let handle = backend.build(&chosen, &make_callbacks)?;
+        let info = handle.info().clone();
+        self.device = Some(AttachedDevice {
+            handle,
             started: AtomicBool::new(false),
-        };
-        self.device = Some(attached);
+        });
         self.shared.device_error.store(false, Ordering::Relaxed);
-        if self.shared.playing.load(Ordering::Relaxed) {
+        if self.shared.control_word() & super::engine::CONTROL_PLAYING != 0 {
             if let Some(attached) = &self.device {
                 attached.start_if_needed()?;
             }
@@ -226,103 +395,229 @@ impl Session {
 
 /// Build the data and error callbacks for one stream attempt.
 fn make_callbacks(
-    shared: std::sync::Arc<super::engine::Shared>,
+    shared: Arc<super::engine::Shared>,
     rate: u32,
     channels: u16,
     format: cpal::SampleFormat,
-) -> (
-    impl FnMut(&mut cpal::Data, &cpal::OutputCallbackInfo) + Send + 'static,
-    impl FnMut(cpal::Error) + Send + 'static,
-) {
+) -> (DataCallback, ErrorCallback) {
     let mut engine = EngineCore::new(shared.clone(), rate, channels);
     let mut scratch = vec![0f32; SCRATCH_FRAMES * usize::from(channels.max(1))];
-    let error_shared = shared;
-    let callback = move |data: &mut cpal::Data, _info: &cpal::OutputCallbackInfo| {
-        engine.shared().bump_callbacks();
-        match format {
-            cpal::SampleFormat::F32 => {
-                if let Some(out) = data.as_slice_mut::<f32>() {
-                    fill(&mut engine, &mut scratch, out, |sample| sample);
+    let callback: DataCallback = Box::new(
+        move |data: &mut cpal::Data, _info: &cpal::OutputCallbackInfo| {
+            engine.shared().bump_callbacks();
+            match format {
+                cpal::SampleFormat::F32 => {
+                    if let Some(out) = data.as_slice_mut::<f32>() {
+                        fill(&mut engine, &mut scratch, out, |sample| sample);
+                    }
+                }
+                cpal::SampleFormat::F64 => {
+                    if let Some(out) = data.as_slice_mut::<f64>() {
+                        fill(&mut engine, &mut scratch, out, f64::from);
+                    }
+                }
+                cpal::SampleFormat::I16 => {
+                    if let Some(out) = data.as_slice_mut::<i16>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_i16);
+                    }
+                }
+                cpal::SampleFormat::I32 => {
+                    if let Some(out) = data.as_slice_mut::<i32>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_i32);
+                    }
+                }
+                cpal::SampleFormat::I64 => {
+                    if let Some(out) = data.as_slice_mut::<i64>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_i64);
+                    }
+                }
+                cpal::SampleFormat::U16 => {
+                    if let Some(out) = data.as_slice_mut::<u16>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_u16);
+                    }
+                }
+                cpal::SampleFormat::U32 => {
+                    if let Some(out) = data.as_slice_mut::<u32>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_u32);
+                    }
+                }
+                cpal::SampleFormat::U64 => {
+                    if let Some(out) = data.as_slice_mut::<u64>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_u64);
+                    }
+                }
+                cpal::SampleFormat::I8 => {
+                    if let Some(out) = data.as_slice_mut::<i8>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_i8);
+                    }
+                }
+                cpal::SampleFormat::U8 => {
+                    if let Some(out) = data.as_slice_mut::<u8>() {
+                        fill(&mut engine, &mut scratch, out, f32_to_u8);
+                    }
+                }
+                _ => {
+                    if let Some(out) = data.as_slice_mut::<f32>() {
+                        out.fill(0.0);
+                    }
                 }
             }
-            cpal::SampleFormat::F64 => {
-                if let Some(out) = data.as_slice_mut::<f64>() {
-                    fill(&mut engine, &mut scratch, out, f64::from);
-                }
-            }
-            cpal::SampleFormat::I16 => {
-                if let Some(out) = data.as_slice_mut::<i16>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_i16);
-                }
-            }
-            cpal::SampleFormat::I32 => {
-                if let Some(out) = data.as_slice_mut::<i32>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_i32);
-                }
-            }
-            cpal::SampleFormat::I64 => {
-                if let Some(out) = data.as_slice_mut::<i64>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_i64);
-                }
-            }
-            cpal::SampleFormat::U16 => {
-                if let Some(out) = data.as_slice_mut::<u16>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_u16);
-                }
-            }
-            cpal::SampleFormat::U32 => {
-                if let Some(out) = data.as_slice_mut::<u32>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_u32);
-                }
-            }
-            cpal::SampleFormat::U64 => {
-                if let Some(out) = data.as_slice_mut::<u64>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_u64);
-                }
-            }
-            cpal::SampleFormat::I8 => {
-                if let Some(out) = data.as_slice_mut::<i8>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_i8);
-                }
-            }
-            cpal::SampleFormat::U8 => {
-                if let Some(out) = data.as_slice_mut::<u8>() {
-                    fill(&mut engine, &mut scratch, out, f32_to_u8);
-                }
-            }
-            _ => {
-                if let Some(out) = data.as_slice_mut::<f32>() {
-                    out.fill(0.0);
-                }
-            }
-        }
-    };
-    let error_callback = move |_error: cpal::Error| {
-        error_shared.device_error.store(true, Ordering::Relaxed);
-    };
+        },
+    );
+    let error_callback: ErrorCallback = Box::new(move || {
+        shared.device_error.store(true, Ordering::Relaxed);
+    });
     (callback, error_callback)
 }
 
-/// The first listed configuration in a supported format, at 44.1 kHz when the range allows.
-fn pick_supported_config(device: &cpal::platform::Device) -> Option<cpal::SupportedStreamConfig> {
-    let ranges = device.supported_output_configs().ok()?;
-    for range in ranges {
-        if !format_supported(range.sample_format()) {
-            continue;
-        }
-        let rate = crate::decode::TARGET_SAMPLE_RATE
-            .clamp(range.min_sample_rate(), range.max_sample_rate());
-        if let Some(config) = range.try_with_sample_rate(rate) {
-            return Some(config);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::AudioBuffer;
+    use crate::playback::{BufferOptions, VersionId};
+    use std::sync::Mutex;
+
+    struct FakeStream {
+        info: DeviceInfo,
+        started: AtomicBool,
+        error_callback: Mutex<Option<ErrorCallback>>,
+    }
+
+    impl FakeStream {
+        fn simulate_error(&self) {
+            if let Some(mut callback) = self.error_callback.lock().unwrap().take() {
+                callback();
+            }
         }
     }
-    None
-}
 
-/// Whether a fixed frame count sits inside one supported buffer size range.
-fn buffer_size_fits(size: &cpal::SupportedBufferSize, frames: u32) -> bool {
-    match size {
-        cpal::SupportedBufferSize::Range { min, max } => frames >= *min && frames <= *max,
-        cpal::SupportedBufferSize::Unknown => true,
+    impl OutputStreamHandle for FakeStream {
+        fn start(&self) -> Result<(), DeviceError> {
+            self.started.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn info(&self) -> &DeviceInfo {
+            &self.info
+        }
+    }
+
+    struct FakeBackend {
+        offers: Mutex<Vec<StreamConfigOffer>>,
+        streams: Mutex<Vec<Arc<FakeStream>>>,
+    }
+
+    fn offer(rate: u32) -> StreamConfigOffer {
+        StreamConfigOffer {
+            format: cpal::SampleFormat::F32,
+            channels: 2,
+            rate,
+            min_rate: rate,
+            max_rate: rate,
+            buffer_min: None,
+            buffer_max: None,
+        }
+    }
+
+    impl OutputBackend for FakeBackend {
+        fn default_offer(&self) -> Result<StreamConfigOffer, DeviceError> {
+            self.offers
+                .lock()
+                .unwrap()
+                .first()
+                .cloned()
+                .ok_or(DeviceError::NoDevice)
+        }
+
+        fn offers(&self) -> Vec<StreamConfigOffer> {
+            self.offers.lock().unwrap().clone()
+        }
+
+        fn build(
+            &self,
+            chosen: &ChosenConfig,
+            make_callbacks: &(dyn Fn() -> (DataCallback, ErrorCallback) + Sync),
+        ) -> Result<Box<dyn OutputStreamHandle>, DeviceError> {
+            let (_data, error_callback) = make_callbacks();
+            let stream = Arc::new(FakeStream {
+                info: DeviceInfo {
+                    sample_rate: chosen.rate,
+                    channels: chosen.channels,
+                    sample_format: format!("{:?}", chosen.format),
+                },
+                started: AtomicBool::new(false),
+                error_callback: Mutex::new(Some(error_callback)),
+            });
+            self.streams.lock().unwrap().push(stream.clone());
+            Ok(Box::new(FakeHandle(stream)))
+        }
+    }
+
+    struct FakeHandle(Arc<FakeStream>);
+
+    impl OutputStreamHandle for FakeHandle {
+        fn start(&self) -> Result<(), DeviceError> {
+            self.0.start()
+        }
+
+        fn info(&self) -> &DeviceInfo {
+            self.0.info()
+        }
+    }
+
+    fn quiet_session() -> Session {
+        let buffer = AudioBuffer::new(44_100, vec![vec![0.0f32; 4_410], vec![0.0f32; 4_410]]);
+        Session::from_buffers(buffer.clone(), buffer, BufferOptions::default())
+            .expect("build the fake-test session")
+    }
+
+    #[test]
+    fn reconnect_picks_up_a_new_default_rate_and_the_error_flag_surfaces() {
+        let backend = FakeBackend {
+            offers: Mutex::new(vec![offer(48_000)]),
+            streams: Mutex::new(Vec::new()),
+        };
+        let mut session = quiet_session();
+        let first = session
+            .attach_with_backend(&backend)
+            .expect("attach at 48 kHz");
+        assert_eq!(first.sample_rate, 48_000);
+        let again = session
+            .attach_with_backend(&backend)
+            .expect("healthy attach returns cached");
+        assert_eq!(again.sample_rate, 48_000);
+        assert_eq!(
+            backend.streams.lock().unwrap().len(),
+            1,
+            "no second build while healthy"
+        );
+
+        session.switch();
+        assert_eq!(session.state().active_version, VersionId::B);
+
+        backend.streams.lock().unwrap()[0].simulate_error();
+        assert!(
+            session.state().device_error,
+            "the error flag must reach the state"
+        );
+
+        *backend.offers.lock().unwrap() = vec![offer(44_100)];
+        let second = session
+            .attach_with_backend(&backend)
+            .expect("reattach after the error");
+        assert_eq!(second.sample_rate, 44_100, "the new default rate wins");
+        assert_eq!(
+            backend.streams.lock().unwrap().len(),
+            2,
+            "a fresh stream was built"
+        );
+        assert!(
+            !session.state().device_error,
+            "a healthy stream clears the flag"
+        );
+        assert_eq!(
+            session.device_info().map(|info| info.sample_rate),
+            Some(44_100)
+        );
     }
 }

@@ -21,21 +21,22 @@ pub use loudness::{integrated_loudness, loudness_match, LoudnessMatch};
 
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
-use crate::decode::{decode_file_with_cancel, AudioBuffer, DecodeErrorKind, TARGET_SAMPLE_RATE};
+use crate::decode::{
+    decode_file_with_sha256_and_cancel, AudioBuffer, DecodeError, DecodeErrorKind,
+    DecodeWithHashError, TARGET_SAMPLE_RATE,
+};
 
 use device::AttachedDevice;
-use engine::Shared;
+use engine::{Shared, CONTROL_MATCHING, CONTROL_PLAYING, CONTROL_VERSION_B};
 
 /// One of the two versions in a session. A is the input. B is the restored output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,14 +53,6 @@ impl VersionId {
         match self {
             VersionId::A => VersionId::B,
             VersionId::B => VersionId::A,
-        }
-    }
-
-    /// The atomic byte that names this version.
-    pub(crate) fn as_u8(self) -> u8 {
-        match self {
-            VersionId::A => 0,
-            VersionId::B => 1,
         }
     }
 }
@@ -99,7 +92,7 @@ pub enum LoadError {
         expected: String,
         actual: String,
     },
-    /// The pair of buffers would pass the memory budget.
+    /// The pair of buffers would exceed the memory budget.
     TooLong {
         path: PathBuf,
         estimated_bytes: u64,
@@ -335,8 +328,10 @@ impl Session {
     /// Load one pair from files. `on_stage` hears each stage. `cancel` stops the load.
     ///
     /// The header probe reads the container length before any full decode and refuses a
-    /// pair past the budget there. A post-decode check covers containers that state no
-    /// length.
+    /// stated length past the budget there. A container that states no length skips that
+    /// refusal. Its decode then stops at a frame cap from the budget, and a post-decode
+    /// check covers the pair sum in every case. The SHA-256 of each file comes from the
+    /// bytes its decode reads, so a file swapped after any check still reports changed.
     pub fn load(
         request: &LoadRequest,
         cancel: &AtomicBool,
@@ -358,29 +353,14 @@ impl Session {
                 path: request.output_path.clone(),
             });
         }
-        if let Some(expected) = &request.expected_input_sha256 {
-            let actual = hash_file(&request.input_path, cancel, LoadStage::CheckingFiles)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(LoadError::InputChanged {
-                    path: request.input_path.clone(),
-                    expected: expected.clone(),
-                    actual,
-                });
-            }
-        }
-        if let Some(expected) = &request.expected_output_sha256 {
-            let actual = hash_file(&request.output_path, cancel, LoadStage::CheckingFiles)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(LoadError::OutputChanged {
-                    path: request.output_path.clone(),
-                    expected: expected.clone(),
-                    actual,
-                });
-            }
-        }
+        let input_probe = probe_header(&request.input_path);
+        let output_probe = probe_header(&request.output_path);
         let mut estimated_total = 0u64;
-        for path in [&request.input_path, &request.output_path] {
-            if let Some(estimated) = probe_estimated_bytes(path) {
+        for (path, probe) in [
+            (&request.input_path, &input_probe),
+            (&request.output_path, &output_probe),
+        ] {
+            if let Some(estimated) = probe.as_ref().and_then(|probe| probe.stated_bytes) {
                 if estimated > budget {
                     return Err(LoadError::TooLong {
                         path: path.clone(),
@@ -398,14 +378,34 @@ impl Session {
                 budget_bytes: budget,
             });
         }
+        let input_channels = input_probe.map_or(2, |probe| probe.channels.max(1));
+        let output_channels = output_probe.map_or(2, |probe| probe.channels.max(1));
 
         on_stage(LoadStage::DecodingInput);
         check_cancel(cancel, LoadStage::DecodingInput)?;
-        let input = decode_one(&request.input_path, cancel, LoadStage::DecodingInput)?;
+        let input = decode_one(DecodeOne {
+            path: &request.input_path,
+            cancel,
+            stage: LoadStage::DecodingInput,
+            expected_sha256: request.expected_input_sha256.as_deref(),
+            input_file: true,
+            frame_limit: frame_limit_for_budget(budget, input_channels),
+            channels: input_channels,
+            budget_bytes: budget,
+        })?;
 
         on_stage(LoadStage::DecodingOutput);
         check_cancel(cancel, LoadStage::DecodingOutput)?;
-        let output = decode_one(&request.output_path, cancel, LoadStage::DecodingOutput)?;
+        let output = decode_one(DecodeOne {
+            path: &request.output_path,
+            cancel,
+            stage: LoadStage::DecodingOutput,
+            expected_sha256: request.expected_output_sha256.as_deref(),
+            input_file: false,
+            frame_limit: frame_limit_for_budget(budget, output_channels),
+            channels: output_channels,
+            budget_bytes: budget,
+        })?;
 
         let decoded_bytes = buffer_bytes(&input).saturating_add(buffer_bytes(&output));
         if decoded_bytes > budget {
@@ -417,6 +417,7 @@ impl Session {
         }
 
         on_stage(LoadStage::MeasuringLoudness);
+        check_cancel(cancel, LoadStage::MeasuringLoudness)?;
         let loudness_a =
             loudness::integrated_loudness_with_cancel(&input, cancel).map_err(|_| {
                 LoadError::Cancelled {
@@ -456,12 +457,12 @@ impl Session {
                 reason: "a compare version holds no frames".to_string(),
             });
         }
-        let input = input.resample_to(TARGET_SAMPLE_RATE);
-        let output = output.resample_to(TARGET_SAMPLE_RATE);
         let budget = options
             .memory_budget_bytes
             .unwrap_or_else(default_memory_budget_bytes);
-        let decoded_bytes = buffer_bytes(&input).saturating_add(buffer_bytes(&output));
+        // Judge the budget from the frame counts before any resample copy exists.
+        let decoded_bytes =
+            estimated_buffer_bytes(&input).saturating_add(estimated_buffer_bytes(&output));
         if decoded_bytes > budget {
             return Err(LoadError::TooLong {
                 path: PathBuf::new(),
@@ -469,6 +470,16 @@ impl Session {
                 budget_bytes: budget,
             });
         }
+        let input = if input.sample_rate() == TARGET_SAMPLE_RATE {
+            input
+        } else {
+            input.resample_to(TARGET_SAMPLE_RATE)
+        };
+        let output = if output.sample_rate() == TARGET_SAMPLE_RATE {
+            output
+        } else {
+            output.resample_to(TARGET_SAMPLE_RATE)
+        };
         let never = AtomicBool::new(false);
         let loudness_a = loudness::integrated_loudness_with_cancel(&input, &never).unwrap_or(None);
         let loudness_b = loudness::integrated_loudness_with_cancel(&output, &never).unwrap_or(None);
@@ -497,11 +508,6 @@ impl Session {
             loudness_b_db,
         } = parts;
         let matched = loudness_match(loudness_a_db, loudness_b_db);
-        let (gain_a, gain_b) = if volume_matching {
-            (matched.gain_a as f32, matched.gain_b as f32)
-        } else {
-            (1.0f32, 1.0f32)
-        };
         let planes_a = Arc::new(input.into_channels());
         let planes_b = Arc::new(output.into_channels());
         let frames_a = planes_a.first().map_or(0, Vec::len) as u64;
@@ -517,15 +523,15 @@ impl Session {
             matched_gain_a: matched.gain_a as f32,
             matched_gain_b: matched.gain_b as f32,
             offset_db: matched.offset_db,
-            playing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             device_error: AtomicBool::new(false),
-            selected: std::sync::atomic::AtomicU8::new(VersionId::A.as_u8()),
-            matching: AtomicBool::new(volume_matching),
-            gain_a_bits: std::sync::atomic::AtomicU32::new(gain_a.to_bits()),
-            gain_b_bits: std::sync::atomic::AtomicU32::new(gain_b.to_bits()),
+            control: std::sync::atomic::AtomicU32::new(if volume_matching {
+                CONTROL_MATCHING
+            } else {
+                0
+            }),
             seek_pos_bits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
-            seek_pending: AtomicBool::new(false),
+            seek_gen: std::sync::atomic::AtomicU64::new(0),
             request_gen: std::sync::atomic::AtomicU64::new(0),
             position_frames: std::sync::atomic::AtomicU64::new(0),
             callback_count: std::sync::atomic::AtomicU64::new(0),
@@ -547,10 +553,12 @@ impl Session {
     /// [`Session::attach_device`] for sound. A stream start failure returns
     /// [`DeviceError::StartFailed`] and sets the device error flag in the state.
     pub fn play(&self) -> Result<(), DeviceError> {
-        if self.shared.ended.load(Ordering::Relaxed) {
+        if self.shared.ended.load(Ordering::Relaxed)
+            || self.shared.position_frames.load(Ordering::Relaxed) >= self.shared.length_frames
+        {
             self.seek_to(0);
         }
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.set_control_bit(CONTROL_PLAYING, true);
         if let Some(device) = &self.device {
             if let Err(error) = device.start_if_needed() {
                 self.shared.device_error.store(true, Ordering::Relaxed);
@@ -560,22 +568,24 @@ impl Session {
         Ok(())
     }
 
-    /// Pause playback. The render core ramps to silence over 5 ms and freezes the position.
+    /// Pause playback. The render core ramps to silence over 5 ms at the paused position.
     pub fn pause(&self) -> Result<(), DeviceError> {
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.set_control_bit(CONTROL_PLAYING, false);
         Ok(())
     }
 
     /// Seek to one frame on the 44.1 kHz timeline. The target clamps to the length.
+    ///
+    /// A seek to the length is the end. Play after it restarts at zero.
     pub fn seek_to(&self, frame: u64) {
         let target = frame.min(self.shared.length_frames);
         self.shared
             .seek_pos_bits
             .store((target as f64).to_bits(), Ordering::Relaxed);
-        self.shared.seek_pending.store(true, Ordering::Relaxed);
-        if target < self.shared.length_frames {
-            self.shared.ended.store(false, Ordering::Relaxed);
-        }
+        self.shared.seek_gen.fetch_add(1, Ordering::AcqRel);
+        self.shared
+            .ended
+            .store(target >= self.shared.length_frames, Ordering::Relaxed);
         self.shared.position_frames.store(target, Ordering::Relaxed);
         self.shared.bump_request();
     }
@@ -591,12 +601,10 @@ impl Session {
     /// Select one version at the same sample index. The first changed sample lands in the
     /// next render block. A 512-frame device buffer bounds that block to about 12 ms.
     pub fn switch_to(&self, version: VersionId) {
-        let previous = self
-            .shared
-            .selected
-            .swap(version.as_u8(), Ordering::Relaxed);
-        if previous != version.as_u8() {
-            self.shared.bump_request();
+        let want_b = version == VersionId::B;
+        let is_b = self.shared.control_word() & CONTROL_VERSION_B != 0;
+        if want_b != is_b {
+            self.shared.set_control_bit(CONTROL_VERSION_B, want_b);
         }
     }
 
@@ -613,7 +621,8 @@ impl Session {
 
     /// The cheap state snapshot for a screen. Reads atomics only.
     pub fn state(&self) -> State {
-        let matching = self.shared.matching.load(Ordering::Relaxed);
+        let word = self.shared.control_word();
+        let matching = word & CONTROL_MATCHING != 0;
         State {
             position_frames: self
                 .shared
@@ -621,9 +630,13 @@ impl Session {
                 .load(Ordering::Relaxed)
                 .min(self.shared.length_frames),
             length_frames: self.shared.length_frames,
-            playing: self.shared.playing.load(Ordering::Relaxed),
+            playing: word & CONTROL_PLAYING != 0,
             ended: self.shared.ended.load(Ordering::Relaxed),
-            active_version: version_from_byte(self.shared.selected.load(Ordering::Relaxed)),
+            active_version: if word & CONTROL_VERSION_B != 0 {
+                VersionId::B
+            } else {
+                VersionId::A
+            },
             volume_matching: matching,
             offset_db: if matching { self.shared.offset_db } else { 0.0 },
             loudness_a_db: self.shared.loudness_a_db,
@@ -661,13 +674,25 @@ impl Session {
     }
 }
 
-/// The version an atomic byte names.
-fn version_from_byte(value: u8) -> VersionId {
-    if value == 1 {
-        VersionId::B
-    } else {
-        VersionId::A
-    }
+/// The f32 bytes one buffer holds after the resample to the target rate.
+fn estimated_buffer_bytes(buffer: &AudioBuffer) -> u64 {
+    let frames = frames_at_target_rate(buffer.frames() as u64, buffer.sample_rate());
+    frames
+        .saturating_mul(buffer.channel_count() as u64)
+        .saturating_mul(4)
+}
+
+/// The frame count at the target rate for one native frame count, rounded up.
+fn frames_at_target_rate(frames: u64, sample_rate: u32) -> u64 {
+    let rate = u128::from(sample_rate.max(1));
+    let target = u128::from(TARGET_SAMPLE_RATE);
+    let scaled = (u128::from(frames) * target).div_ceil(rate);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+/// The per-file frame cap a byte budget allows for one channel count.
+fn frame_limit_for_budget(budget_bytes: u64, channels: usize) -> u64 {
+    budget_bytes / (4 * channels.max(1) as u64)
 }
 
 /// The cancelled error for one load stage.
@@ -679,56 +704,99 @@ fn check_cancel(cancel: &AtomicBool, stage: LoadStage) -> Result<(), LoadError> 
     }
 }
 
-/// Decode one file through the restore decode path, with the stage on a cancel.
-fn decode_one(
-    path: &Path,
-    cancel: &AtomicBool,
+/// One file decode with its hash check and its frame cap.
+struct DecodeOne<'a> {
+    path: &'a Path,
+    cancel: &'a AtomicBool,
     stage: LoadStage,
-) -> Result<AudioBuffer, LoadError> {
-    decode_file_with_cancel(path, cancel).map_err(|error| {
-        if error.kind() == DecodeErrorKind::Cancelled {
-            LoadError::Cancelled { stage }
-        } else {
-            LoadError::DecodeFailed {
-                path: error.path().to_path_buf(),
-                reason: error.reason().to_string(),
+    expected_sha256: Option<&'a str>,
+    input_file: bool,
+    frame_limit: u64,
+    channels: usize,
+    budget_bytes: u64,
+}
+
+/// Decode one file through the restore decode path.
+///
+/// The hash covers the bytes this decode reads. A mismatch against the expected hash reads
+/// as the changed error for this file. A frame limit stop reads as [`LoadError::TooLong`].
+fn decode_one(task: DecodeOne) -> Result<AudioBuffer, LoadError> {
+    let (buffer, actual) =
+        decode_file_with_sha256_and_cancel(task.path, task.cancel, Some(task.frame_limit))
+            .map_err(|error: DecodeWithHashError| {
+                map_decode_error(
+                    task.path,
+                    error.error(),
+                    task.stage,
+                    task.channels,
+                    task.budget_bytes,
+                )
+            })?;
+    if let Some(expected) = task.expected_sha256 {
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(if task.input_file {
+                LoadError::InputChanged {
+                    path: task.path.to_path_buf(),
+                    expected: expected.to_string(),
+                    actual,
+                }
+            } else {
+                LoadError::OutputChanged {
+                    path: task.path.to_path_buf(),
+                    expected: expected.to_string(),
+                    actual,
+                }
+            });
+        }
+    }
+    Ok(buffer)
+}
+
+/// Map one decode failure to the load error for its stage.
+fn map_decode_error(
+    path: &Path,
+    error: &DecodeError,
+    stage: LoadStage,
+    channels: usize,
+    budget_bytes: u64,
+) -> LoadError {
+    match error.kind() {
+        DecodeErrorKind::Cancelled => LoadError::Cancelled { stage },
+        DecodeErrorKind::FrameLimit => {
+            let seen = error.frames_seen_at_target_rate().unwrap_or(0);
+            let estimated = seen
+                .saturating_mul(channels as u64)
+                .saturating_mul(4)
+                .max(budget_bytes.saturating_add(1));
+            LoadError::TooLong {
+                path: path.to_path_buf(),
+                estimated_bytes: estimated,
+                budget_bytes,
             }
         }
-    })
-}
-
-/// The lowercase hex SHA-256 of one file, unless the caller cancels.
-fn hash_file(path: &Path, cancel: &AtomicBool, stage: LoadStage) -> Result<String, LoadError> {
-    let mut file = File::open(path).map_err(|error| LoadError::DecodeFailed {
-        path: path.to_path_buf(),
-        reason: format!("read for the hash check: {error}"),
-    })?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        check_cancel(cancel, stage)?;
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| LoadError::DecodeFailed {
-                path: path.to_path_buf(),
-                reason: format!("read for the hash check: {error}"),
-            })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
+        _ => LoadError::DecodeFailed {
+            path: path.to_path_buf(),
+            reason: error.reason().to_string(),
+        },
     }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// The f32 bytes one container header implies at 44.1 kHz, before any full decode.
+/// What one container header states about its first audio track.
+struct HeaderProbe {
+    /// The channel count the header names.
+    channels: usize,
+    /// The f32 bytes at 44.1 kHz when the container states a length. `None` when it does not.
+    stated_bytes: Option<u64>,
+}
+
+/// Probe one container header before any full decode.
 ///
-/// The probe reads the first audio track length from the container. A container that states
-/// no length falls back to a file-size bound at 16 kbit/s, the lowest common audio bitrate.
-/// A probe failure returns `None`. The decode that follows then reports its own typed error.
-fn probe_estimated_bytes(path: &Path) -> Option<u64> {
+/// `stated_bytes` holds a value only when the container states a duration or a frame count.
+/// A container that states no length gives `None` there. The capped decode enforces the
+/// budget for that case. A probe failure returns `None` as a whole, and the decode that
+/// follows then reports its own typed error.
+fn probe_header(path: &Path) -> Option<HeaderProbe> {
     let file = File::open(path).ok()?;
-    let file_len = file.metadata().ok()?.len();
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
@@ -745,30 +813,35 @@ fn probe_estimated_bytes(path: &Path) -> Option<u64> {
     let track = format.default_track(TrackType::Audio)?;
     let params = track.codec_params.as_ref()?;
     let audio = params.audio()?;
-    let channels = audio.channels.as_ref().map_or(0, |value| value.count()) as u64;
+    let channels = audio.channels.as_ref().map_or(0, |value| value.count());
     if channels == 0 {
         return None;
     }
     let factor = track
         .time_base
         .map(|base| f64::from(base.numer.get()) / f64::from(base.denom.get()));
-    let seconds = match (track.duration, factor) {
-        (Some(duration), Some(factor)) => duration.get() as f64 * factor,
+    let stated_seconds = match (track.duration, factor) {
+        (Some(duration), Some(factor)) => Some(duration.get() as f64 * factor),
         _ => match (track.num_frames, factor) {
-            (Some(frames), Some(factor)) => frames as f64 * factor,
-            _ => file_len as f64 / 2000.0,
+            (Some(frames), Some(factor)) => Some(frames as f64 * factor),
+            _ => None,
         },
     };
-    if !seconds.is_finite() || seconds < 0.0 {
-        return None;
-    }
-    let frames = seconds * f64::from(TARGET_SAMPLE_RATE);
-    let bytes = frames * channels as f64 * 4.0;
-    if bytes >= u64::MAX as f64 {
-        Some(u64::MAX)
-    } else {
-        Some(bytes.ceil() as u64)
-    }
+    let stated_bytes = stated_seconds.and_then(|seconds| {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        let bytes = seconds * f64::from(TARGET_SAMPLE_RATE) * channels as f64 * 4.0;
+        Some(if bytes >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            bytes.ceil() as u64
+        })
+    });
+    Some(HeaderProbe {
+        channels,
+        stated_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -817,7 +890,9 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         std::fs::write(&path, &bytes).unwrap();
-        let estimated = probe_estimated_bytes(&path).expect("the header states one second");
+        let probe = probe_header(&path).expect("the header probes");
+        assert_eq!(probe.channels, 2);
+        let estimated = probe.stated_bytes.expect("the header states one second");
         assert!(
             (44_100u64 * 2 * 4..=44_100u64 * 2 * 4 + 8).contains(&estimated),
             "{estimated}"
