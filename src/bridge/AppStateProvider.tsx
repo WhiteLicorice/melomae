@@ -100,6 +100,9 @@ export interface AppContextValue {
   triageItems: TriageView[];
   triageLoaded: boolean;
   triageError: CommandError | null;
+  restoreStartError: CommandError | null;
+  reportRestoreStartError: (error: CommandError) => void;
+  clearRestoreStartError: () => void;
   historyVersion: number;
   refresh: () => Promise<void>;
   refreshJobs: () => Promise<JobView[]>;
@@ -153,6 +156,8 @@ export function AppStateProvider({
   const [triageItems, setTriageItems] = useState<TriageView[]>([]);
   const [triageLoaded, setTriageLoaded] = useState(false);
   const [triageError, setTriageError] = useState<CommandError | null>(null);
+  const [restoreStartError, setRestoreStartError] =
+    useState<CommandError | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
@@ -245,6 +250,18 @@ export function AppStateProvider({
     shouldFocusHeading.current = true;
     setRoute(next);
     window.location.hash = `#/${next}`;
+  }, []);
+
+  const reportRestoreStartError = useCallback((nextError: CommandError) => {
+    if (aliveRef.current) {
+      setRestoreStartError(nextError);
+    }
+  }, []);
+
+  const clearRestoreStartError = useCallback(() => {
+    if (aliveRef.current) {
+      setRestoreStartError(null);
+    }
   }, []);
 
   const refreshJobs = useCallback(async (): Promise<JobView[]> => {
@@ -716,6 +733,9 @@ export function AppStateProvider({
       triageItems,
       triageLoaded,
       triageError,
+      restoreStartError,
+      reportRestoreStartError,
+      clearRestoreStartError,
       historyVersion,
       refresh,
       refreshJobs,
@@ -756,6 +776,9 @@ export function AppStateProvider({
       triageItems,
       triageLoaded,
       triageError,
+      restoreStartError,
+      reportRestoreStartError,
+      clearRestoreStartError,
       historyVersion,
       refresh,
       refreshJobs,

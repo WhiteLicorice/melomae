@@ -44,6 +44,7 @@ function AppContent() {
     error,
     appStateError,
     jobsError,
+    restoreStartError,
     refresh,
     refreshJobs,
     setup,
@@ -158,6 +159,14 @@ function AppContent() {
           {route !== "restore" && scanError !== null ? (
             <ErrorAlert
               error={scanError}
+              retryLabel="Open Restore"
+              retryVariant="link"
+              onRetry={() => navigate("restore")}
+            />
+          ) : null}
+          {route !== "restore" && restoreStartError !== null ? (
+            <ErrorAlert
+              error={restoreStartError}
               retryLabel="Open Restore"
               retryVariant="link"
               onRetry={() => navigate("restore")}

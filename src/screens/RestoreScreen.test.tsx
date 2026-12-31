@@ -13,6 +13,7 @@ import type {
   AppStateView,
   BatchAck,
   BatchItemInput,
+  CommandError,
   Envelope,
   JobOutcomeView,
   ScanAck,
@@ -225,6 +226,9 @@ function renderScreen(overrides: {
   onRefreshTriage?: () => Promise<TriageView[]>;
   initialRoots?: string[];
   triageError?: { code: "store_error"; message: string; detail: string } | null;
+  startError?: CommandError | null;
+  onReportStartError?: (error: CommandError) => void;
+  onClearStartError?: () => void;
 } = {}) {
   const onStartScan =
     overrides.onStartScan ?? vi.fn().mockResolvedValue({ attemptId: 1 });
@@ -264,6 +268,9 @@ function renderScreen(overrides: {
       onNavigateSettings={onNavigateSettings}
       onRefreshTriage={onRefreshTriage}
       initialRoots={overrides.initialRoots}
+      startError={overrides.startError ?? null}
+      onReportStartError={overrides.onReportStartError}
+      onClearStartError={overrides.onClearStartError}
     />,
   );
 
@@ -2347,5 +2354,118 @@ describe("RestoreScreen", () => {
     });
     await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
     expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("starts the batch after the save when the user left Restore and does not navigate", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    unmount();
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+    expect(onReportStartError).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed format save once when the user left Restore and starts no batch", async () => {
+    let rejectSave!: (err: unknown) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    unmount();
+    await act(async () => {
+      rejectSave({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+
+    await waitFor(() => expect(onReportStartError).toHaveBeenCalledOnce());
+    expect(onReportStartError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Disk full" }),
+    );
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed batch start once when the user left Restore and does not navigate", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockRejectedValue({
+      code: "io_error",
+      message: "Start failed",
+      detail: "batch refused",
+    });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    unmount();
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+
+    await waitFor(() => expect(onReportStartError).toHaveBeenCalledOnce());
+    expect(onReportStartError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Start failed" }),
+    );
+    expect(onNavigateQueue).not.toHaveBeenCalled();
   });
 });
