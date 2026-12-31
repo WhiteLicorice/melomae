@@ -25,6 +25,7 @@ import type {
   CudaAck,
   CudaView,
   Envelope,
+  JobOutcomeView,
   JobView,
   OutputFolderView,
   OutputFormatView,
@@ -56,6 +57,7 @@ import {
   type CompareStatus,
 } from "../screens/compare/compareModel";
 import { clearHistoryViewSnapshot } from "../screens/history/historyModel";
+import type { EtaRecord } from "../screens/queue/queueModel";
 import { restoreFocus } from "../components/focus";
 import {
   applyEnvelope,
@@ -94,6 +96,14 @@ function isTerminalPayload(event: Envelope): boolean {
   );
 }
 
+const SETTINGS_STORED_KEY_BY_FIELD: Record<string, string> = {
+  outputFolder: "output_folder",
+  outputFormat: "output_format",
+  restoreDefault: "restore_default",
+  device: "device",
+  volumeMatching: "volume_matching",
+};
+
 function parseRoute(hash: string): RouteId | null {
   const raw = hash.replace(/^#\/?/, "").toLowerCase();
   if (
@@ -128,6 +138,39 @@ export interface CompareOpener {
   origin: CompareOrigin;
   source: CompareSource;
   selector: string;
+}
+
+/**
+ * Queue stream trackers held by the provider so that leaving Queue and coming
+ * back keeps the smoothed time left, seen sequence numbers, accumulated
+ * outcomes, and tick timeline.
+ */
+export interface QueueTrackingState {
+  etaByJob: Map<number, EtaRecord>;
+  maxPercentByJob: Map<number, number>;
+  maxPercentAttempt: Map<number, number>;
+  outcomesByJob: Map<number, JobOutcomeView>;
+  lastFinishedKey: string | null;
+  lastEventAt: Map<number, number>;
+  lastSeqSeen: Map<string, { attemptId: number; seq: number }>;
+  prevTickMs: number | null;
+  prevTickPerfMs: number | null;
+  tickJumpedAtMs: number | null;
+}
+
+function createQueueTrackingState(): QueueTrackingState {
+  return {
+    etaByJob: new Map(),
+    maxPercentByJob: new Map(),
+    maxPercentAttempt: new Map(),
+    outcomesByJob: new Map(),
+    lastFinishedKey: null,
+    lastEventAt: new Map(),
+    lastSeqSeen: new Map(),
+    prevTickMs: null,
+    prevTickPerfMs: null,
+    tickJumpedAtMs: null,
+  };
 }
 
 function createInitialCompareSession(initialRoute: RouteId): CompareSessionState {
@@ -190,7 +233,9 @@ export interface AppContextValue {
   formatSaveError: CommandError | null;
   saveOutputFormat: (format: OutputFormatView) => Promise<CommandError | null>;
   restoreStartPending: boolean;
+  pendingStartItems: BatchItemInput[] | null;
   startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
+  queueTracking: QueueTrackingState;
   outputFolderStatus: OutputFolderView | null;
   outputFolderError: CommandError | null;
   outputFolderCheckVisible: boolean;
@@ -281,10 +326,16 @@ export function AppStateProvider({
     null,
   );
   const [restoreStartPending, setRestoreStartPending] = useState(false);
+  const [pendingStartItems, setPendingStartItems] =
+    useState<BatchItemInput[] | null>(null);
+  const [queueTracking] = useState<QueueTrackingState>(
+    createQueueTrackingState,
+  );
   const pendingFormatChoiceRef = useRef<OutputFormatView | null>(null);
   const formatSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
   const pendingStartRef = useRef<Promise<BatchAck> | null>(null);
-  const saveSettingsChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const saveSettingsChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const settingsWriteSeqRef = useRef(0);
   const [outputFolderStatus, setOutputFolderStatus] =
     useState<OutputFolderView | null>(null);
   const [outputFolderError, setOutputFolderError] =
@@ -314,7 +365,7 @@ export function AppStateProvider({
   }, [setupClientProp]);
   const shouldFocusHeading = useRef(false);
   const activeRunsRef = useRef<Partial<Record<RunKind, ActiveRun>>>({});
-  const pendingEnvelopesRef = useRef<Envelope[]>([]);
+  const pendingEnvelopesRef = useRef<Array<{ event: Envelope; receivedAtMs: number }>>([]);
   const rafIdRef = useRef<number | null>(null);
   const jobsSeqRef = useRef(0);
   const triageSeqRef = useRef(0);
@@ -478,7 +529,12 @@ export function AppStateProvider({
     }
     pendingEnvelopesRef.current = [];
     if (aliveRef.current) {
-      setBridge((prev) => queued.reduce(applyEnvelope, prev));
+      setBridge((prev) =>
+        queued.reduce(
+          (state, item) => applyEnvelope(state, item.event, item.receivedAtMs),
+          prev,
+        ),
+      );
     }
   }, [cancelScheduledFlush]);
 
@@ -1358,12 +1414,26 @@ export function AppStateProvider({
 
   const reloadAppStateSnapshot = useCallback(async (): Promise<AppStateView> => {
     const seq = ++appStateSeqRef.current;
+    const settingsWriteSeq = settingsWriteSeqRef.current;
     try {
       const state = await loadAppState();
       if (aliveRef.current && seq === appStateSeqRef.current) {
         setError(null);
         setAppStateError(null);
-        setAppState(state);
+        setAppState((prev) => {
+          // A settings write that landed after this reload started is newer
+          // than the reload snapshot; keep its settings and device choice.
+          const next =
+            prev !== null && settingsWriteSeq !== settingsWriteSeqRef.current
+              ? {
+                  ...state,
+                  settings: prev.settings,
+                  device: { ...state.device, configured: prev.settings.device },
+                }
+              : state;
+          appStateRef.current = next;
+          return next;
+        });
         setBridge((prev) => applySnapshot(prev, state.processStartId));
       }
       return state;
@@ -1402,7 +1472,10 @@ export function AppStateProvider({
         return;
       }
 
-      pendingEnvelopesRef.current.push(event);
+      pendingEnvelopesRef.current.push({
+        event,
+        receivedAtMs: Date.now(),
+      });
       if (!isTerminalPayload(event)) {
         scheduleFlush();
         return;
@@ -1664,6 +1737,7 @@ export function AppStateProvider({
         return pendingStartRef.current;
       }
       setRestoreStartPending(true);
+      setPendingStartItems(items);
       setFormatSaveError(null);
       const task = (async (): Promise<BatchAck> => {
         const loop = formatSaveLoopRef.current;
@@ -1680,6 +1754,7 @@ export function AppStateProvider({
         if (pendingStartRef.current === task) {
           pendingStartRef.current = null;
           setRestoreStartPending(false);
+          setPendingStartItems(null);
         }
       };
       void task.then(clearPending, clearPending);
@@ -1785,6 +1860,7 @@ export function AppStateProvider({
         if (aliveRef.current) {
           if ("outputFormat" in patch) {
             setRestoreStartError(null);
+            setFormatSaveError(null);
           }
           if (isFolderPatch) {
             outputFolderSeqRef.current += 1;
@@ -1800,25 +1876,65 @@ export function AppStateProvider({
                 : null,
             );
           }
+          const appliedFields = Object.keys(patch);
+          settingsWriteSeqRef.current += 1;
           setAppState((prev) => {
-            const next =
-              prev === null
-                ? prev
-                : {
-                    ...prev,
-                    settings: updated,
-                    device: { ...prev.device, configured: updated.device },
-                  };
+            if (prev === null) {
+              return prev;
+            }
+            // Each answer carries a full snapshot. Apply only the fields this
+            // write changed, so a parallel write to another field keeps the
+            // newer value it already put on the screen.
+            const nextSettings: SettingsView = { ...prev.settings };
+            const appliedStoredKeys = new Set<string>();
+            for (const field of appliedFields) {
+              const storedKey = SETTINGS_STORED_KEY_BY_FIELD[field];
+              if (storedKey !== undefined) {
+                appliedStoredKeys.add(storedKey);
+              }
+              if (field === "outputFolder") {
+                nextSettings.outputFolder = updated.outputFolder;
+              } else if (field === "outputFormat") {
+                nextSettings.outputFormat = updated.outputFormat;
+              } else if (field === "restoreDefault") {
+                nextSettings.restoreDefault = updated.restoreDefault;
+              } else if (field === "device") {
+                nextSettings.device = updated.device;
+              } else if (field === "volumeMatching") {
+                nextSettings.volumeMatching = updated.volumeMatching;
+              }
+            }
+            const nextInvalidKeys = prev.settings.invalidKeys.filter(
+              (key) => !appliedStoredKeys.has(key),
+            );
+            for (const key of updated.invalidKeys) {
+              if (appliedStoredKeys.has(key) && !nextInvalidKeys.includes(key)) {
+                nextInvalidKeys.push(key);
+              }
+            }
+            nextSettings.invalidKeys = nextInvalidKeys;
+            const next: AppStateView = {
+              ...prev,
+              settings: nextSettings,
+              device:
+                "device" in patch
+                  ? { ...prev.device, configured: nextSettings.device }
+                  : prev.device,
+            };
             appStateRef.current = next;
             return next;
           });
         }
         return updated;
       };
-      const result = saveSettingsChainRef.current
-        .catch(() => undefined)
-        .then(run);
-      saveSettingsChainRef.current = result.catch(() => undefined);
+      const patchFields = Object.keys(patch);
+      const chains = saveSettingsChainsRef.current;
+      const previous = patchFields.map((field) => chains.get(field));
+      const result = Promise.all(previous).then(run);
+      const settled = result.catch(() => undefined);
+      for (const field of patchFields) {
+        chains.set(field, settled);
+      }
       return result;
     },
     [clearOutputFolderTimer],
@@ -1892,7 +2008,9 @@ export function AppStateProvider({
       formatSaveError,
       saveOutputFormat,
       restoreStartPending,
+      pendingStartItems,
       startBatchAfterSave,
+      queueTracking,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,
@@ -1964,7 +2082,9 @@ export function AppStateProvider({
       formatSaveError,
       saveOutputFormat,
       restoreStartPending,
+      pendingStartItems,
       startBatchAfterSave,
+      queueTracking,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,
