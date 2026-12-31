@@ -68,7 +68,12 @@ jobs:
           path: |
             target/release/bundle/nsis/*.exe
             target/release/bundle/nsis/*.sha256
-            target/release/melomae-cli.exe
+      - name: Upload the CLI binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: melomae-cli
+          path: target/release/melomae-cli.exe
+          retention-days: 7
           retention-days: 7
 
   install:
@@ -273,6 +278,12 @@ jobs:
           "VC_REDIST_INSTALLER=$redist" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "redistributable downloaded and signature checked: $redist"
 
+      - name: Download the CLI binary
+        uses: actions/download-artifact@v4
+        with:
+          name: melomae-cli
+          path: cli-bin
+
       - name: Missing runtime alert and restore after reinstall
         timeout-minutes: 30
         shell: pwsh
@@ -281,7 +292,7 @@ jobs:
           $env:PAYLOAD_INPUT = $env:PROOF_INPUT
           $env:PAYLOAD_OUT = $env:PROOF_OUTPUT
           $env:PAYLOAD_REPORT = Join-Path $env:RUNNER_TEMP 'vc-proof-report.json'
-          $env:MELOMAE_CLI_EXE = Join-Path $PWD 'installer\melomae-cli.exe'
+          $env:MELOMAE_CLI_EXE = Join-Path $PWD 'cli-bin\melomae-cli.exe'
           if (-not (Test-Path $env:MELOMAE_CLI_EXE)) { throw "cli binary missing from the artifact: $env:MELOMAE_CLI_EXE" }
           node tests/e2e/vc-runtime-proof.mjs
           if ($LASTEXITCODE -ne 0) { throw 'vc proof driver failed' }
