@@ -1777,6 +1777,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn free_space_resolves_a_relative_path() {
+        // The test runner works inside this crate. A relative folder
+        // that exists there names the same volume as its absolute form.
+        let relative = Path::new("tests");
+        if relative.exists() {
+            assert!(
+                free_space(relative).is_some(),
+                "a relative cache path still gets a free size"
+            );
+        }
+        let nested_missing = Path::new("tests").join("no-such-folder").join("deep");
+        assert!(
+            free_space(&nested_missing).is_some(),
+            "a missing folder under a relative path resolves its volume"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_resolves_a_verbatim_path() {
+        let cwd = std::env::current_dir().expect("current dir");
+        let verbatim = PathBuf::from(format!(r"\\?\{}{}", cwd.display(), r"\tests"));
+        assert!(
+            free_space(&verbatim).is_some(),
+            "a verbatim cache path still gets a free size"
+        );
+    }
+
+    #[test]
     fn consent_values_round_trip() {
         for consent in [
             CudaConsent::NotAsked,
