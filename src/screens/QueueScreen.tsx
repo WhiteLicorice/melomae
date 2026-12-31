@@ -112,6 +112,27 @@ export function QueueScreen() {
     void refreshTriage().catch(() => {});
   }, [refreshJobs, refreshTriage]);
 
+  // Drop location errors for job rows that are no longer in the queue.
+  useEffect(() => {
+    setLocationErrors((prev) => {
+      const ids = Object.keys(prev).map(Number);
+      if (ids.length === 0) {
+        return prev;
+      }
+      const present = new Set(jobs.map((job) => job.id));
+      if (ids.every((id) => present.has(id))) {
+        return prev;
+      }
+      const next = { ...prev };
+      for (const id of ids) {
+        if (!present.has(id)) {
+          delete next[id];
+        }
+      }
+      return next;
+    });
+  }, [jobs]);
+
   const batchRunning =
     appState?.running.some((entry) => entry.kind === "batch") ?? false;
 
@@ -156,6 +177,22 @@ export function QueueScreen() {
         }
         if (changed) {
           setOutcomesVersion((v) => v + 1);
+          const finishedIds = new Set(
+            finished.report.outcomes.map((outcome) => outcome.jobId),
+          );
+          setLocationErrors((prev) => {
+            const keys = Object.keys(prev).map(Number);
+            if (!keys.some((id) => finishedIds.has(id))) {
+              return prev;
+            }
+            const next = { ...prev };
+            for (const id of keys) {
+              if (finishedIds.has(id)) {
+                delete next[id];
+              }
+            }
+            return next;
+          });
         }
       }
     }
@@ -697,6 +734,14 @@ export function QueueScreen() {
       setJobBusy(jobId, true);
       setBannerError(null);
       setBannerRetry(null);
+      setLocationErrors((prev) => {
+        if (!(jobId in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[jobId];
+        return next;
+      });
       const currentIdx = visibleItems.findIndex((item) => item.id === jobId);
       const nextItem =
         currentIdx >= 0

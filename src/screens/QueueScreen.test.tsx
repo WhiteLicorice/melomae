@@ -1147,6 +1147,164 @@ describe("QueueScreen", () => {
     expect(screen.getByText(/D:\\Out\\secret\\song\.flac/)).toBeInTheDocument();
   });
 
+  it("clears a location error for a job when a new batch report finishes it", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          }),
+        );
+      }
+      if (command === "attach_batch") return Promise.resolve(1);
+      if (command === "list_jobs") {
+        return Promise.resolve([
+          makeJob({
+            id: 5,
+            inputPath: "D:\\Music\\song.mp3",
+            outputPath: "D:\\Out\\song.flac",
+            state: "done",
+          }),
+        ]);
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "reveal_job_output") {
+        return Promise.reject({
+          code: "job_output_gone",
+          message: "output file is gone",
+          detail: "output file is gone",
+        });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open location" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not open file location. The output file is missing.",
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    const ch = createdChannels[0];
+    act(() => {
+      ch.onmessage?.(
+        finishedEvent(1, 2, [
+          {
+            jobId: 5,
+            inputPath: "D:\\Music\\song.mp3",
+            outputPath: "D:\\Out\\song.flac",
+            result: "restored",
+            error: null,
+            skipReason: null,
+            unsupportedFields: [],
+            clamped: 0,
+            device: "cpu",
+            fallbackReason: null,
+            tagWarning: null,
+          },
+        ]),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
+    );
+  });
+
+  it("clears a location error when the job is retried", async () => {
+    let jobs: JobView[] = [
+      makeJob({
+        id: 5,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.flac",
+        state: "done",
+      }),
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          }),
+        );
+      }
+      if (command === "attach_batch") return Promise.resolve(1);
+      if (command === "list_jobs") return Promise.resolve(jobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "reveal_job_output") {
+        return Promise.reject({
+          code: "job_output_gone",
+          message: "output file is gone",
+          detail: "output file is gone",
+        });
+      }
+      if (command === "retry_job") {
+        return Promise.resolve({ attemptId: 99, oldJobId: 5 });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open location" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not open file location. The output file is missing.",
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    jobs = [
+      makeJob({
+        id: 5,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.flac",
+        state: "failed",
+        error: "stopped",
+      }),
+    ];
+    const ch = createdChannels[0];
+    act(() => {
+      ch.onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 2,
+        stage: "failed",
+        payload: {
+          kind: "failed",
+          error: {
+            code: "worker_failed",
+            message: "Stopped.",
+            detail: "raw",
+          },
+        },
+      } as Envelope);
+    });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(
+      screen.getByText(
+        "Could not open file location. The output file is missing.",
+      ),
+    ).toBeInTheDocument();
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        screen.queryByText(
+          "Could not open file location. The output file is missing.",
+        ),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
   it("surfaces non-CommandError rejections via toCommandError (F10)", async () => {
     setupInvoke({
       appState: makeAppState({ running: [] }),
