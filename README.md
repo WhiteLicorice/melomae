@@ -23,7 +23,7 @@ The first release isn't out yet. When it is:
 
 1. Download Melomae from [GitHub Releases](https://github.com/WhiteLicorice/melomae/releases), then install it:
    - **Windows 10 or 11:** run the `setup.exe` file. Windows may warn you because the app isn't signed. Click "More info", then "Run anyway".
-   - **Linux:** run the `.AppImage`, or install the `.deb`. It needs glibc 2.35 or later.
+   - **Linux:** packages come later. No Linux package is published yet. The AppImage and deb builds are planned, and they will need glibc 2.35 or later.
 2. Pick a folder for the new files.
 3. Drop your music in and press **Restore**.
 
