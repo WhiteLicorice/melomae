@@ -383,6 +383,9 @@ async function run() {
     runRedist("/install");
     restoreQuarantinedFiles();
     await stopProcessTree(driverTry.child);
+    if (REPORT) {
+      writeFileSync(REPORT, JSON.stringify(measurements, null, 2));
+    }
     return measurements;
   }
   note("driver starts without the runtime");
