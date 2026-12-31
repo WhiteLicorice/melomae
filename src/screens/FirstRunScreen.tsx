@@ -15,10 +15,10 @@ import {
   type SetupStep,
   type SetupView,
 } from "../bridge/setupClient";
+import { hasExtraErrorDetail } from "../bridge/errors";
 import { ErrorAlert } from "../components/ErrorAlert";
 import {
   isOutputFolderView,
-  normalizeOutputFolderError,
   outputFolderViewToError,
 } from "../components/outputFolder";
 import { restoreFocus, restoreFocusIfLost } from "../components/focus";
@@ -533,7 +533,7 @@ export function FirstRunScreen({
           ? "Melomae cannot use this folder. Choose another folder."
           : "Melomae could not save setup progress. Try again.",
       );
-      setStepError(failedInFolder ? normalizeOutputFolderError(err) : err);
+      setStepError(err);
     } finally {
       setSubmitting(false);
     }
@@ -616,10 +616,12 @@ export function FirstRunScreen({
           {stepError !== null ? (
             <div className="panel error-banner" role="alert">
               <p className="body-text">{stepError.message}</p>
-              <details className="disclosure">
-                <summary className="disclosure-summary">Details</summary>
-                <pre className="detail-pre mono">{stepError.detail}</pre>
-              </details>
+              {hasExtraErrorDetail(stepError) ? (
+                <details className="disclosure">
+                  <summary className="disclosure-summary">Details</summary>
+                  <pre className="detail-pre mono">{stepError.detail}</pre>
+                </details>
+              ) : null}
             </div>
           ) : null}
 
@@ -795,10 +797,12 @@ export function FirstRunScreen({
               {!benchRunning && !benchCancelling && benchError !== null ? (
                 <div className="panel error-banner" role="alert">
                   <p className="body-text">{benchError.message}</p>
-                  <details className="disclosure">
-                    <summary className="disclosure-summary">Details</summary>
-                    <pre className="detail-pre mono">{benchError.detail}</pre>
-                  </details>
+                  {hasExtraErrorDetail(benchError) ? (
+                    <details className="disclosure">
+                      <summary className="disclosure-summary">Details</summary>
+                      <pre className="detail-pre mono">{benchError.detail}</pre>
+                    </details>
+                  ) : null}
                 </div>
               ) : null}
 

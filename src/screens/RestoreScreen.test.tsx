@@ -2614,13 +2614,12 @@ describe("RestoreScreen", () => {
   });
 
   it("shows one output folder error with Choose folder on launch problem and on refused startBatch", async () => {
-    const bridgeMsg =
-      "The output folder D:\\Missing does not exist. Create the folder, or pick an existing folder.";
+    const bridgeMsg = "Cannot use folder D:\\Missing.";
     const onStartBatch = vi.fn(async () => {
       throw {
         code: "output_folder_invalid",
-        message: "That output folder is not usable. Pick a different folder.",
-        detail: bridgeMsg,
+        message: bridgeMsg,
+        detail: "",
       };
     });
     const onValidateOutputFolder = vi.fn(async (path: string) => ({
@@ -2650,6 +2649,7 @@ describe("RestoreScreen", () => {
     const alerts = await screen.findAllByRole("alert");
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent(bridgeMsg);
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
     const chooseBtn = screen.getByRole("button", { name: "Choose folder" });
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
 
@@ -2659,6 +2659,7 @@ describe("RestoreScreen", () => {
     await waitFor(() => expect(onValidateOutputFolder).toHaveBeenCalledWith("D:\\Bad"));
     expect(onSaveSettings).not.toHaveBeenCalled();
     expect(await screen.findByRole("alert")).toHaveTextContent("D:\\Bad");
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
 
     // Picking a valid folder saves and clears the error.
     mockOpenDialog.mockResolvedValueOnce("D:\\Good");
@@ -2668,14 +2669,13 @@ describe("RestoreScreen", () => {
   });
 
   it("uses shared outputFolderError when wired so a passing recheck clears a refused startBatch error", async () => {
-    const bridgeMsg =
-      "The output folder D:\\Missing does not exist. Create the folder, or pick an existing folder.";
+    const bridgeMsg = "Custom text for D:\\Missing.";
     const onReportOutputFolderError = vi.fn();
     const onStartBatch = vi.fn(async () => {
       throw {
         code: "output_folder_invalid",
-        message: "That output folder is not usable.",
-        detail: bridgeMsg,
+        message: bridgeMsg,
+        detail: "",
       };
     });
     const baseProps = {
@@ -2708,10 +2708,12 @@ describe("RestoreScreen", () => {
     await waitFor(() => expect(onReportOutputFolderError).toHaveBeenCalledOnce());
     const reported = onReportOutputFolderError.mock.calls[0][0];
     expect(reported.message).toBe(bridgeMsg);
+    expect(reported.detail).toBe("");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     rerender(<RestoreScreenView {...baseProps} outputFolderError={reported} />);
     expect(screen.getByRole("alert")).toHaveTextContent(bridgeMsg);
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeDisabled();
 
     rerender(<RestoreScreenView {...baseProps} outputFolderError={null} />);

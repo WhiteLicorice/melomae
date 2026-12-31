@@ -30,10 +30,7 @@ import type {
 } from "../bindings";
 import { commands, loadAppState, makeEventChannel } from "./client";
 import { toCommandError } from "./errors";
-import {
-  normalizeOutputFolderError,
-  outputFolderViewToError,
-} from "../components/outputFolder";
+import { outputFolderViewToError } from "../components/outputFolder";
 import {
   applyEnvelope,
   applySnapshot,
@@ -221,7 +218,7 @@ export function AppStateProvider({
     (caught: CommandError) => {
       outputFolderSeqRef.current += 1;
       clearOutputFolderTimer();
-      setOutputFolderError(normalizeOutputFolderError(caught));
+      setOutputFolderError(caught);
     },
     [clearOutputFolderTimer],
   );

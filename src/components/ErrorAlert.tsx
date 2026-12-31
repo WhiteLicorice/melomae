@@ -1,4 +1,5 @@
 import type { CommandError } from "../bindings";
+import { hasExtraErrorDetail } from "../bridge/errors";
 import type { SetupCommandError } from "../bridge/setupClient";
 
 export interface ErrorAlertProps {
@@ -18,6 +19,7 @@ export function ErrorAlert({
   retryLabel = "Try again",
   retryVariant = "primary",
 }: ErrorAlertProps) {
+  const showDetails = hasExtraErrorDetail(error);
   const body = (
     <>
       {title !== undefined ? (
@@ -39,10 +41,12 @@ export function ErrorAlert({
           </button>
         </div>
       ) : null}
-      <details className="disclosure">
-        <summary className="disclosure-summary">Details</summary>
-        <pre className="detail-pre mono">{error.detail}</pre>
-      </details>
+      {showDetails ? (
+        <details className="disclosure">
+          <summary className="disclosure-summary">Details</summary>
+          <pre className="detail-pre mono">{error.detail}</pre>
+        </details>
+      ) : null}
     </>
   );
 

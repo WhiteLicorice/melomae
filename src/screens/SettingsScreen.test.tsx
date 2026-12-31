@@ -797,16 +797,21 @@ describe("SettingsForm", () => {
     expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
   });
 
-  it("shows the bridge folder-naming detail message below the folder field on save failure", async () => {
+  it("shows the bridge folder-naming message below the folder field and hides Details when detail is empty or duplicate", async () => {
     const bridgeMsg =
       "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
-    const onSave = vi.fn(async () => {
-      throw {
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce({
         code: "output_folder_unusable",
-        message: "Melomae cannot write to that output folder. Pick a folder Melomae can write to.",
-        detail: bridgeMsg,
-      };
-    });
+        message: bridgeMsg,
+        detail: "",
+      })
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: bridgeMsg,
+        detail: "os error 5",
+      });
 
     render(
       <SettingsForm
@@ -825,5 +830,11 @@ describe("SettingsForm", () => {
     expect(alert).toHaveTextContent(bridgeMsg);
     expect(input).toHaveValue("D:\\Good");
     expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    mockOpenDialog.mockResolvedValueOnce("D:\\ReadOnly");
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    expect(await screen.findByText("os error 5")).toBeInTheDocument();
+    expect(screen.getByText("Details")).toBeInTheDocument();
   });
 });

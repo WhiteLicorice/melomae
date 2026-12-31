@@ -32,7 +32,6 @@ import { ErrorAlert } from "../components/ErrorAlert";
 import {
   isOutputFolderError,
   isOutputFolderView,
-  normalizeOutputFolderError,
   outputFolderViewToError,
 } from "../components/outputFolder";
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
@@ -1000,14 +999,15 @@ export function RestoreScreenView({
         setFolderError(null);
         onClearOutputFolderError?.();
       } catch (caught: unknown) {
-        const normalized = normalizeOutputFolderError(
-          toCommandError(caught, "Melomae cannot write to this folder."),
+        const folderErr = toCommandError(
+          caught,
+          "Melomae cannot write to this folder.",
         );
         if (onReportOutputFolderError) {
           setFolderError(null);
-          onReportOutputFolderError(normalized);
+          onReportOutputFolderError(folderErr);
         } else {
-          setFolderError(normalized);
+          setFolderError(folderErr);
         }
       }
     } catch (caught: unknown) {
@@ -1173,12 +1173,11 @@ export function RestoreScreenView({
         "Melomae could not start the batch.",
       );
       if (isOutputFolderError(startError)) {
-        const normalized = normalizeOutputFolderError(startError);
         if (onReportOutputFolderError) {
           setFolderError(null);
-          onReportOutputFolderError(normalized);
+          onReportOutputFolderError(startError);
         } else {
-          setFolderError(normalized);
+          setFolderError(startError);
         }
       } else if (mountedRef.current) {
         setActionError(startError);

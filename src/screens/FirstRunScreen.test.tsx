@@ -198,6 +198,7 @@ describe("FirstRunScreen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent(bridgeMsg);
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
     expect(props.saveOutputFolder).not.toHaveBeenCalled();
     expect(props.completeStep).not.toHaveBeenCalled();
   });

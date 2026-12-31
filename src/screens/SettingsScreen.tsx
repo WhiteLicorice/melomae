@@ -13,10 +13,10 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasExtraErrorDetail } from "../bridge/errors";
 import { NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { HelpTip } from "../components/HelpTip";
-import { normalizeOutputFolderError } from "../components/outputFolder";
 import {
   SegmentedControl,
   type SegmentedOption,
@@ -210,10 +210,12 @@ export function SettingsForm({
             Try again
           </button>
         </div>
-        <details className="disclosure">
-          <summary className="disclosure-summary">Details</summary>
-          <pre className="detail-pre mono">{status.error.detail}</pre>
-        </details>
+        {hasExtraErrorDetail(status.error) ? (
+          <details className="disclosure">
+            <summary className="disclosure-summary">Details</summary>
+            <pre className="detail-pre mono">{status.error.detail}</pre>
+          </details>
+        ) : null}
       </div>
     );
   };
@@ -269,9 +271,7 @@ export function SettingsForm({
       const error: CommandError =
         rawError.code === "no_nvidia_gpu"
           ? { ...rawError, message: NO_NVIDIA_GPU_MESSAGE }
-          : isFolderPatch
-            ? normalizeOutputFolderError(rawError)
-            : rawError;
+          : rawError;
       if (submittedFolder !== null) {
         if (isSubmittedDraftUnchanged(submittedFolder)) {
           updateFolderEdit(null);
@@ -435,10 +435,12 @@ export function SettingsForm({
                 <p className="field-error-text" role="alert">
                   {visibleFolderError.message}
                 </p>
-                <details className="disclosure">
-                  <summary className="disclosure-summary">Details</summary>
-                  <pre className="detail-pre mono">{visibleFolderError.detail}</pre>
-                </details>
+                {hasExtraErrorDetail(visibleFolderError) ? (
+                  <details className="disclosure">
+                    <summary className="disclosure-summary">Details</summary>
+                    <pre className="detail-pre mono">{visibleFolderError.detail}</pre>
+                  </details>
+                ) : null}
               </div>
             ) : null}
           </div>
