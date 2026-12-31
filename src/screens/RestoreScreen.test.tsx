@@ -1464,4 +1464,56 @@ describe("RestoreScreen", () => {
       expect(document.activeElement?.getAttribute("data-row-index")).toBe("4999");
     });
   });
+
+  it("disambiguates duplicate file names when one row is in a known root and one is not (F6)", () => {
+    const matched = makeRow({ path: "D:\\Root\\01.mp3", verdict: "restore" });
+    const unmatched = makeRow({ path: "E:\\Other\\01.mp3", verdict: "restore" });
+
+    // Order 1: matched first, unmatched second.
+    const first = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [matched, unmatched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other" }),
+    ).toBeInTheDocument();
+    first.unmount();
+
+    // Order 2: unmatched first, matched second.
+    const second = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [unmatched, matched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root" }),
+    ).toBeInTheDocument();
+    second.unmount();
+
+    // Subfolder collision where matched label matches unmatched parent name.
+    const subMatched = makeRow({
+      path: "D:\\Root\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const subUnmatched = makeRow({
+      path: "E:\\Other\\Rock\\01.mp3",
+      verdict: "restore",
+    });
+    const third = renderScreen({
+      initialRoots: ["D:\\Root"],
+      triageItems: [subMatched, subUnmatched],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Root\\Rock" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Other\\Rock" }),
+    ).toBeInTheDocument();
+    third.unmount();
+  });
 });

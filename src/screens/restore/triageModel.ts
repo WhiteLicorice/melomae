@@ -293,49 +293,69 @@ export function buildFolderLabels(
     knownRoots.filter((r) => r.trim().length > 0).map(normalizePathKey),
   );
   const multiRoot = nonEmptyRoots.size > 1;
-  const unmatched: Array<{ path: string; nameKey: string; parent: string }> = [];
+  const byName = new Map<
+    string,
+    Array<{ path: string; parent: string; matched: boolean }>
+  >();
 
   for (const row of rows) {
     const matchedRoot = findMatchingRoot(row.path, knownRoots);
+    const matched = matchedRoot !== null;
     if (matchedRoot !== null) {
       const sep = isWindowsPath(row.path) ? "\\" : "/";
       const parentParts = rawPathParts(parentDirOf(row.path));
       const rootParts = rawPathParts(matchedRoot);
       const isSingleFileRoot =
         normalizePathKey(matchedRoot) === normalizePathKey(row.path);
-      if (isSingleFileRoot) {
-        continue;
+      if (!isSingleFileRoot) {
+        const relParts =
+          parentParts.length >= rootParts.length
+            ? parentParts.slice(rootParts.length)
+            : [];
+        const parts = multiRoot ? [fileNameOf(matchedRoot), ...relParts] : relParts;
+        if (parts.length > 0) {
+          labels.set(row.path, parts.join(sep));
+        }
       }
-      const relParts =
-        parentParts.length >= rootParts.length
-          ? parentParts.slice(rootParts.length)
-          : [];
-      const parts = multiRoot ? [fileNameOf(matchedRoot), ...relParts] : relParts;
-      if (parts.length > 0) {
-        labels.set(row.path, parts.join(sep));
-      }
-    } else {
-      const name = fileNameOf(row.path);
-      const nameKey = isWindowsPath(row.path) ? name.toLowerCase() : name;
-      unmatched.push({
-        path: row.path,
-        nameKey,
-        parent: parentDirOf(row.path),
-      });
     }
+    const name = fileNameOf(row.path);
+    const nameKey = isWindowsPath(row.path) ? name.toLowerCase() : name;
+    const bucket = byName.get(nameKey) ?? [];
+    bucket.push({ path: row.path, parent: parentDirOf(row.path), matched });
+    byName.set(nameKey, bucket);
   }
 
-  // Disambiguate colliding file names when no knownRoot matches (e.g. cold restart).
-  const byName = new Map<string, Array<{ path: string; parent: string }>>();
-  for (const entry of unmatched) {
-    const bucket = byName.get(entry.nameKey) ?? [];
-    bucket.push({ path: entry.path, parent: entry.parent });
-    byName.set(entry.nameKey, bucket);
-  }
+  // Disambiguate colliding file names across all rows (matched, unmatched, or mixed).
   for (const bucket of byName.values()) {
     const uniqueParents = [...new Set(bucket.map((item) => item.parent))];
     if (uniqueParents.length < 2) {
       continue;
+    }
+    const hasUnmatched = bucket.some((item) => !item.matched);
+    if (!hasUnmatched) {
+      const seenLabels = new Set<string>();
+      const labelsByParent = new Map<string, string>();
+      let allDistinct = true;
+      for (const item of bucket) {
+        const raw = labels.get(item.path) ?? "";
+        const key = isWindowsPath(item.path) ? raw.toLowerCase() : raw;
+        const prevForParent = labelsByParent.get(item.parent);
+        if (prevForParent !== undefined && prevForParent !== key) {
+          allDistinct = false;
+          break;
+        }
+        if (prevForParent === undefined) {
+          if (seenLabels.has(key)) {
+            allDistinct = false;
+            break;
+          }
+          labelsByParent.set(item.parent, key);
+          seenLabels.add(key);
+        }
+      }
+      if (allDistinct) {
+        continue;
+      }
     }
     const splitParents = new Map<string, string[]>();
     let maxLen = 1;
