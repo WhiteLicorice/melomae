@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { createTauriSetupClient } from "./setupClient";
+import { createTauriSetupClient, toSetupError } from "./setupClient";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const channelInstances = vi.hoisted(() => [] as Array<{ onmessage: unknown }>);
@@ -69,5 +69,15 @@ describe("createTauriSetupClient", () => {
     invokeMock.mockResolvedValueOnce(null);
     await client.openCudaLicenses();
     expect(invokeMock).toHaveBeenLastCalledWith("open_cuda_licenses", undefined, undefined);
+  });
+
+  it("maps no_nvidia_gpu to a fixed user-facing message", () => {
+    const err = toSetupError(
+      { code: "no_nvidia_gpu", message: "raw backend text", detail: "nvml missing" },
+      "fallback",
+    );
+    expect(err.code).toBe("no_nvidia_gpu");
+    expect(err.message).toBe("No NVIDIA GPU was found on this computer.");
+    expect(err.detail).toBe("nvml missing");
   });
 });

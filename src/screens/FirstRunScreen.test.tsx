@@ -17,6 +17,12 @@ import type {
 } from "../bridge/setupClient";
 import { FirstRunScreen } from "./FirstRunScreen";
 
+const mockOpenDialog = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => mockOpenDialog(...args),
+}));
+
 function makeProps(overrides: Partial<Parameters<typeof FirstRunScreen>[0]> = {}) {
   let completed: SetupStep[] = [];
   const completeStep = vi.fn(async (step: SetupStep): Promise<SetupView> => {
@@ -62,6 +68,7 @@ describe("FirstRunScreen", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    mockOpenDialog.mockReset();
     window.localStorage.clear();
   });
 
@@ -140,6 +147,34 @@ describe("FirstRunScreen", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/choose an output folder/i);
     expect(props.validateOutputFolder).not.toHaveBeenCalled();
+  });
+
+  it("picks an output folder with Browse and leaves the field unchanged when cancelled", async () => {
+    const props = makeProps({
+      initialStep: "outputFolder",
+      initialOutputFolder: "D:\\Music\\Initial",
+    });
+    render(<FirstRunScreen {...props} />);
+
+    const input = screen.getByLabelText("Output folder");
+    mockOpenDialog.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    await waitFor(() => {
+      expect(mockOpenDialog).toHaveBeenCalledWith({
+        directory: true,
+        multiple: false,
+        defaultPath: "D:\\Music\\Initial",
+      });
+    });
+    expect(input).toHaveValue("D:\\Music\\Initial");
+
+    mockOpenDialog.mockResolvedValueOnce("E:\\Restored");
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    await waitFor(() => {
+      expect(input).toHaveValue("E:\\Restored");
+    });
+    expect(screen.getByText("Restored\\Artist\\Song.flac")).toBeInTheDocument();
+    expect(props.saveOutputFolder).not.toHaveBeenCalled();
   });
 
   it("shows stage-only progress bar without false percent, elapsed time, and large CPU/GPU values", async () => {

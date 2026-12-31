@@ -13,6 +13,7 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasNvidiaGpu, NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { HelpTip } from "../components/HelpTip";
 import {
@@ -20,6 +21,7 @@ import {
   type SegmentedOption,
 } from "../components/SegmentedControl";
 import { StatusChip, type StatusTone } from "../components/StatusChip";
+import { pickOutputFolder } from "./restore/triageModel";
 import "./SettingsScreen.css";
 
 interface SettingsFormProps {
@@ -78,7 +80,7 @@ function modelStatusInfo(state: ModelState): {
     case "ready":
       return { label: "Ready", tone: "ok" };
     case "wrong_hash":
-      return { label: "Wrong file", tone: "danger" };
+      return { label: "Damaged", tone: "danger" };
     case "missing":
       return { label: "Missing", tone: "danger" };
   }
@@ -164,13 +166,17 @@ export function SettingsForm({
       }
       setSaveStatus({ kind: "saved" });
     } catch (caught: unknown) {
-      const error: CommandError = isSaveError(caught)
+      const rawError: CommandError = isSaveError(caught)
         ? caught
         : {
             code: "internal",
             message: "Melomae could not save your settings. Try again.",
             detail: String(caught),
           };
+      const error: CommandError =
+        (rawError.code as string) === "no_nvidia_gpu"
+          ? { ...rawError, message: NO_NVIDIA_GPU_MESSAGE }
+          : rawError;
       if (submittedFolder !== null) {
         if (isSubmittedDraftUnchanged(submittedFolder)) {
           updateFolderEdit(null);
@@ -181,6 +187,30 @@ export function SettingsForm({
       } else {
         setSaveStatus({ kind: "failed", error });
       }
+    }
+  };
+
+  const handleBrowseFolder = async () => {
+    if (isSaving) {
+      return;
+    }
+    try {
+      const picked = await pickOutputFolder(folderDraft.trim() || null);
+      if (picked === null) {
+        return;
+      }
+      updateFolderEdit({ draft: picked });
+      setFolderError(null);
+      void applyPatch({ outputFolder: picked });
+    } catch (caught: unknown) {
+      const error: CommandError = isSaveError(caught)
+        ? caught
+        : {
+            code: "internal",
+            message: "Melomae could not open the folder picker. Try again.",
+            detail: String(caught),
+          };
+      setFolderError(error);
     }
   };
 
@@ -206,6 +236,7 @@ export function SettingsForm({
     { value: "gpu", label: "GPU", disabled: !device.gpuAvailable },
   ];
 
+  const nvidiaGpu = hasNvidiaGpu(device);
   const modelInfo = modelStatusInfo(model.state);
 
   return (
@@ -280,6 +311,14 @@ export function SettingsForm({
                     onKeyDown={handleFolderKeyDown}
                   />
                 </span>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-disabled={isSaving ? "true" : undefined}
+                  onClick={() => void handleBrowseFolder()}
+                >
+                  Browse
+                </button>
                 <button
                   type="submit"
                   className="btn"
@@ -364,10 +403,11 @@ export function SettingsForm({
               Device
             </span>
             <div className="setting-control">
-              <StatusChip
-                tone={device.gpuAvailable ? "ok" : "muted"}
-                label={device.gpuAvailable ? "GPU ready" : "No GPU"}
-              />
+              {device.gpuAvailable ? (
+                <StatusChip tone="ok" label="GPU ready" />
+              ) : nvidiaGpu === false ? (
+                <StatusChip tone="muted" label="No NVIDIA GPU" />
+              ) : null}
               <SegmentedControl
                 id="setting-device"
                 ariaLabelledBy="label-device"
@@ -416,19 +456,25 @@ export function SettingsForm({
             <div className="setting-row">
               <span className="setting-label field-label">GPU setup</span>
               <div className="setting-control">
-                {cuda ? (
-                  <StatusChip
-                    tone={gpuSetupStatusInfo(cuda).tone}
-                    label={gpuSetupStatusInfo(cuda).label}
-                  />
-                ) : null}
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={onOpenNvidiaSetup}
-                >
-                  Set up GPU
-                </button>
+                {nvidiaGpu === false ? (
+                  <StatusChip tone="muted" label="No NVIDIA GPU" />
+                ) : (
+                  <>
+                    {cuda ? (
+                      <StatusChip
+                        tone={gpuSetupStatusInfo(cuda).tone}
+                        label={gpuSetupStatusInfo(cuda).label}
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={onOpenNvidiaSetup}
+                    >
+                      Set up GPU
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ) : null}

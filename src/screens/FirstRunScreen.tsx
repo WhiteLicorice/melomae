@@ -17,6 +17,7 @@ import {
 } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { StatusChip } from "../components/StatusChip";
+import { pickOutputFolder } from "./restore/triageModel";
 import "./FirstRunScreen.css";
 
 interface FirstRunScreenProps {
@@ -407,6 +408,26 @@ export function FirstRunScreen({
     }
   };
 
+  const handleBrowseFolder = async () => {
+    if (submitting) {
+      return;
+    }
+    try {
+      const picked = await pickOutputFolder(folderDraft.trim() || null);
+      if (picked !== null) {
+        setFolderDraft(picked);
+        setStepError(null);
+      }
+    } catch (caught: unknown) {
+      setStepError(
+        toSetupError(
+          caught,
+          "Melomae could not open the folder picker. Try again.",
+        ),
+      );
+    }
+  };
+
   const handleFolderContinue = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
     if (submitting) {
@@ -557,26 +578,36 @@ export function FirstRunScreen({
                 <label htmlFor="setup-output-folder" className="field-label">
                   Output folder
                 </label>
-                <span
-                  className="setup-input-wrap"
-                  onClick={() => folderInputRef.current?.focus()}
-                >
-                  <input
-                    ref={folderInputRef}
-                    id="setup-output-folder"
-                    type="text"
-                    className="field-input setup-folder-input mono"
-                    value={folderDraft}
-                    aria-invalid={stepError !== null ? true : undefined}
-                    placeholder="D:\\Music\\Output"
-                    onChange={(event) => {
-                      setFolderDraft(event.target.value);
-                      if (stepError !== null) {
-                        setStepError(null);
-                      }
-                    }}
-                  />
-                </span>
+                <div className="setup-folder-row">
+                  <span
+                    className="setup-input-wrap"
+                    onClick={() => folderInputRef.current?.focus()}
+                  >
+                    <input
+                      ref={folderInputRef}
+                      id="setup-output-folder"
+                      type="text"
+                      className="field-input setup-folder-input mono"
+                      value={folderDraft}
+                      aria-invalid={stepError !== null ? true : undefined}
+                      placeholder="D:\\Music\\Output"
+                      onChange={(event) => {
+                        setFolderDraft(event.target.value);
+                        if (stepError !== null) {
+                          setStepError(null);
+                        }
+                      }}
+                    />
+                  </span>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={submitting}
+                    onClick={() => void handleBrowseFolder()}
+                  >
+                    Browse
+                  </button>
+                </div>
               </div>
 
               <div className="setup-tree" aria-label="Folder structure preview">

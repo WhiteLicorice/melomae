@@ -435,4 +435,22 @@ describe("NvidiaSetupView", () => {
     expect(otherLine).toBeInTheDocument();
     expect(otherLine.closest("div")).not.toHaveTextContent("View agreement");
   });
+
+  it("does not offer a download when no NVIDIA GPU is present", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        downloadBytes: 2.8 * 1024 * 1024 * 1024,
+        freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
+      },
+      device: { configured: "auto", gpuAvailable: false, nvidiaGpu: false } as Parameters<
+        typeof NvidiaSetupView
+      >[0]["device"],
+    });
+    render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getByText("No NVIDIA GPU")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept and download" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
+  });
 });

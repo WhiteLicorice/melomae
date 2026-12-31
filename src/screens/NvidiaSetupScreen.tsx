@@ -3,12 +3,14 @@ import { useEffect, useRef, useState } from "react";
 import type {
   CudaAck,
   CudaView,
+  DeviceView,
   DownloadStageView,
   Envelope,
   UseCpuReasonView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import {
+  hasNvidiaGpu,
   toSetupError,
   type SetupCommandError,
 } from "../bridge/setupClient";
@@ -18,6 +20,7 @@ import "./NvidiaSetupScreen.css";
 
 interface NvidiaSetupViewProps {
   cuda: CudaView;
+  device?: DeviceView;
   latestEvent: Envelope | null;
   onSetConsent: (accepted: boolean) => Promise<CudaView>;
   onStartDownload: () => Promise<CudaAck>;
@@ -59,7 +62,11 @@ function formatBytes(bytes: number): string {
 function cudaHeaderChip(
   cuda: CudaView,
   latestEvent: Envelope | null,
+  noNvidiaGpu: boolean,
 ): { label: string; tone: StatusTone } {
+  if (noNvidiaGpu) {
+    return { label: "No NVIDIA GPU", tone: "muted" };
+  }
   if (latestEvent?.payload.kind === "cudaProgress") {
     return { label: STAGE_LABELS[latestEvent.payload.progress.stage], tone: "muted" };
   }
@@ -112,6 +119,7 @@ function groupAgreements(agreements: CudaView["agreements"]): GroupedAgreement[]
 
 export function NvidiaSetupView({
   cuda,
+  device,
   latestEvent,
   onSetConsent,
   onStartDownload,
@@ -120,6 +128,7 @@ export function NvidiaSetupView({
   onOpenLicenses,
   onBack,
 }: NvidiaSetupViewProps) {
+  const noNvidiaGpu = device !== undefined && hasNvidiaGpu(device) === false;
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -164,14 +173,14 @@ export function NvidiaSetupView({
           : "Using CPU"
         : "";
 
-  const chip = cudaHeaderChip(cuda, latestEvent);
+  const chip = cudaHeaderChip(cuda, latestEvent, noNvidiaGpu);
   const progressPercent =
     progress && progress.bytesTotal > 0
       ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
       : null;
 
   const handleAccept = async () => {
-    if (busy || cuda.installed || cuda.agreements.length === 0) {
+    if (busy || noNvidiaGpu || cuda.installed || cuda.agreements.length === 0) {
       return;
     }
     setBusy(true);
@@ -426,7 +435,7 @@ export function NvidiaSetupView({
         </section>
       ) : null}
 
-      {progress === null ? (
+      {progress === null && !noNvidiaGpu ? (
         <div className="nvidia-actions">
           <button
             type="button"
@@ -487,6 +496,7 @@ export function NvidiaSetupScreen() {
   return (
     <NvidiaSetupView
       cuda={appState.cuda}
+      device={appState.device}
       latestEvent={bridge.streams["cuda"]?.latest ?? null}
       onSetConsent={setCudaConsent}
       onStartDownload={startCudaDownload}

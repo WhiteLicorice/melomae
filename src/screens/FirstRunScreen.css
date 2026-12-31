@@ -167,11 +167,18 @@
   gap: var(--space-2xs);
 }
 
+.setup-folder-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
 .setup-input-wrap {
   display: flex;
   align-items: center;
   min-height: var(--hit-min);
-  width: 100%;
+  flex: 1 1 0;
+  min-width: 0;
   cursor: text;
 }
 

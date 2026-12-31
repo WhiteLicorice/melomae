@@ -16,6 +16,12 @@ import type {
 } from "../bindings";
 import { SettingsForm } from "./SettingsScreen";
 
+const mockOpenDialog = vi.hoisted(() => vi.fn());
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => mockOpenDialog(...args),
+}));
+
 const baseSettings: SettingsView = {
   outputFolder: null,
   outputFormat: "flac",
@@ -40,6 +46,7 @@ const baseModel: ModelView = {
 describe("SettingsForm", () => {
   afterEach(() => {
     cleanup();
+    mockOpenDialog.mockReset();
   });
 
   it("renders single-row settings with segmented controls, GPU state beside Device, Model row, and no System status panel", () => {
@@ -83,7 +90,8 @@ describe("SettingsForm", () => {
     );
     expect(within(deviceGroup).getByRole("radio", { name: "CPU" })).toBeEnabled();
     expect(within(deviceGroup).getByRole("radio", { name: "GPU" })).toBeDisabled();
-    expect(screen.getByText("No GPU")).toBeInTheDocument();
+    expect(screen.queryByText("No GPU")).not.toBeInTheDocument();
+    expect(screen.queryByText("GPU ready")).not.toBeInTheDocument();
 
     expect(screen.getByText("Ready")).toBeInTheDocument();
     expect(screen.queryByText("Model ready")).not.toBeInTheDocument();
@@ -313,8 +321,97 @@ describe("SettingsForm", () => {
       />,
     );
 
-    expect(screen.getByText("Wrong file")).toBeInTheDocument();
+    expect(screen.getByText("Damaged")).toBeInTheDocument();
+    expect(screen.queryByText("Wrong file")).not.toBeInTheDocument();
     expect(screen.getByText(/def456/)).toBeInTheDocument();
+  });
+
+  it("shows GPU chip states and hides Set up GPU when no NVIDIA card is present", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const cuda = { consent: "not_asked" as const, agreements: [], otherComponents: [], installed: false, libDir: null };
+
+    // Card present, setup still open -> Device row has no chip, GPU setup shows Not set up + button.
+    const { rerender } = render(
+      <SettingsForm
+        settings={baseSettings}
+        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true } as DeviceView}
+        model={baseModel}
+        cuda={cuda}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+      />,
+    );
+    expect(screen.queryByText("No NVIDIA GPU")).not.toBeInTheDocument();
+    expect(screen.queryByText("GPU ready")).not.toBeInTheDocument();
+    expect(screen.getByText("Not set up")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Set up GPU" })).toBeInTheDocument();
+
+    // No NVIDIA card -> both Device and GPU setup show No NVIDIA GPU, and Set up GPU button is hidden.
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: false } as DeviceView}
+        model={baseModel}
+        cuda={cuda}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+      />,
+    );
+    expect(screen.getAllByText("No NVIDIA GPU")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Set up GPU" })).not.toBeInTheDocument();
+
+    // GPU works -> Device row shows GPU ready.
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={{ configured: "auto", gpuAvailable: true, nvidiaGpu: true } as DeviceView}
+        model={baseModel}
+        cuda={cuda}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+      />,
+    );
+    expect(screen.getByText("GPU ready")).toBeInTheDocument();
+  });
+
+  it("picks an output folder with Browse, saves at once, and ignores cancelled dialog", async () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      outputFolder: patch.outputFolder ?? "D:\\Music\\Initial",
+    } as SettingsView));
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    expect(screen.getByRole("button", { name: "Save folder" })).toBeDisabled();
+
+    mockOpenDialog.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    await waitFor(() => {
+      expect(mockOpenDialog).toHaveBeenCalledTimes(1);
+    });
+    expect(onSave).not.toHaveBeenCalled();
+    expect(input).toHaveValue("D:\\Music\\Initial");
+
+    mockOpenDialog.mockResolvedValueOnce("E:\\Picked");
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFolder: "E:\\Picked" });
+    });
+    expect(input).toHaveValue("E:\\Picked");
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save folder" })).toBeDisabled();
   });
 
   it("renders GPU setup and About entry buttons with CUDA status chips", () => {
