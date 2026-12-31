@@ -6,6 +6,9 @@ Lessons and conventions of this repository that the code does not show. `AGENTS.
 
 - The gate is `pnpm verify`. It stops at the first failed step, so one early failure hides the state of every later step.
 - Set `UV_PYTHON=3.14`. CI also runs Python 3.14, through `actions/setup-python`. With Python 3.15, pytest cannot start, because the locked `onnxruntime` 1.30.0 has no wheel for it (task 64).
+- `verify.yml` runs a `changes` job first. A change that touches only `.md` files (except `THIRD_PARTY_NOTICES.md` and `models/`) or only `web/` skips the long `verify` jobs and runs the small `docs` job.
+- For a push, `changes` compares against the newest ancestor with a successful `verify` push run. A red commit in that range still runs the full check, and a lookup failure fails open to the full check.
+- The `docs` job runs `tasks/validate_board.py`, the `tasks` unit tests, `pnpm exec eslint web`, `tools/tests/test_web.py`, and `tools/tests/test_license_exception.py`.
 - Remove `NODE_ENV` from the shell before Vitest. `NODE_ENV=production` fails with `React.act is not a function` (B-014).
 - `cargo test` stops at the first failed test target, and it skips every later target. After a failure, run the skipped targets with `--no-fail-fast` before you report a result.
 - A short temp root breaks path lookups. The GitHub Windows runner sets `TEMP` to an 8.3 path such as `RUNNER~1`, and the scan stores the long path form, so a temp helper must return the long form. Set `TEMP` and `TMP` to `(New-Object -ComObject Scripting.FileSystemObject).GetFolder($long).ShortPath` for a folder with a long name, and run the tests with `--no-fail-fast` to prove it.
