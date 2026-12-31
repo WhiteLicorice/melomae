@@ -292,6 +292,18 @@ impl BatchHandle {
         jobs.get(&job_id).cloned()
     }
 
+    /// The registered job ids in ascending order. A cancel-all caller
+    /// uses the list to end every waiting job at once.
+    pub fn registered_jobs(&self) -> Vec<JobId> {
+        let jobs = self
+            .job_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut ids: Vec<JobId> = jobs.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Registers a job and returns its flag. A batch cancel already given marks the flag too.
     fn register_job(&self, job_id: JobId) -> Arc<AtomicBool> {
         let mut jobs = self
@@ -974,22 +986,36 @@ fn finish_failed(
 /// Ends a job cancelled. No history row is written for a cancelled job.
 ///
 /// A refused write stops the batch instead, with no cancelled or failed
-/// outcome and no final event.
+/// outcome and no final event. One refusal stands down quietly: the
+/// store already holds the cancelled ending, because a cancel claim
+/// ended the queued job and emitted its event. The loop then returns
+/// the cancelled outcome for the count and emits nothing more, so the
+/// job ends in one state with one event.
 fn finish_cancelled(
     store: &Store,
     spec: &JobSpec,
     events: &mut dyn FnMut(PipelineEvent),
     base: &JobOutcome,
 ) -> JobEnd {
-    finish_and_sweep_temp(store, spec.job_id, |keep| {
+    match finish_and_sweep_temp(store, spec.job_id, |keep| {
         store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
-    })
-    .map_err(|error| stop(spec, error))?;
-    emit(events, spec.job_id, Stage::Cancelled, None, None, None);
-    Ok(JobOutcome {
-        result: JobResult::Cancelled,
-        ..base.clone()
-    })
+    }) {
+        Ok(()) => {
+            emit(events, spec.job_id, Stage::Cancelled, None, None, None);
+            Ok(JobOutcome {
+                result: JobResult::Cancelled,
+                ..base.clone()
+            })
+        }
+        Err(StoreError::IllegalTransition {
+            from: JobState::Cancelled,
+            ..
+        }) => Ok(JobOutcome {
+            result: JobResult::Cancelled,
+            ..base.clone()
+        }),
+        Err(error) => Err(stop(spec, error)),
+    }
 }
 
 /// Ends a job skipped in one transaction, with its reason on the outcome.
@@ -1046,6 +1072,20 @@ fn run_one_job(
         fallback_reason: None,
         tag_warning: None,
     };
+    // A cancel claim ends a waiting job at once, in the store and on
+    // the page, while an earlier job still runs. When the loop reaches
+    // such a job it counts the cancelled outcome and emits nothing:
+    // the job never starts and its one event already went out.
+    match store.job(spec.job_id) {
+        Ok(job) if job.state == JobState::Cancelled => {
+            return Ok(JobOutcome {
+                result: JobResult::Cancelled,
+                ..base.clone()
+            });
+        }
+        Ok(_) => {}
+        Err(error) => return Err(stop(spec, error)),
+    }
     emit(events, spec.job_id, Stage::Decoding, None, None, None);
 
     let Some(output) = spec.output_path.clone() else {
@@ -1216,8 +1256,17 @@ fn run_restored(
     let mut fallback_reason: Option<String> = None;
 
     let restored_audio = if spec.restore_enabled {
+        // A cancel claim that lands before this transition already
+        // ended the job. Stand down through the cancelled ending:
+        // it emits nothing more and keeps the one event.
         if let Err(error) = store.transition_job(spec.job_id, JobState::Restoring) {
-            return Err(stop(spec, error));
+            return match error {
+                StoreError::IllegalTransition {
+                    from: JobState::Cancelled,
+                    ..
+                } => finish_cancelled(store, spec, events, base),
+                other => Err(stop(spec, other)),
+            };
         }
         emit(events, spec.job_id, Stage::Restoring, None, None, None);
         if handle.cancelled(spec.job_id) {
@@ -1357,7 +1406,13 @@ fn run_restored(
     encode_base.fallback_reason = fallback_reason.clone();
 
     if let Err(error) = store.transition_job(spec.job_id, JobState::Encoding) {
-        return Err(stop(spec, error));
+        return match error {
+            StoreError::IllegalTransition {
+                from: JobState::Cancelled,
+                ..
+            } => finish_cancelled(store, spec, events, &encode_base),
+            other => Err(stop(spec, other)),
+        };
     }
     emit(events, spec.job_id, Stage::Encoding, None, None, None);
     if handle.cancelled(spec.job_id) {

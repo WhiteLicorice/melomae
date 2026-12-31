@@ -79,6 +79,7 @@ pub struct EventHub {
     seq: AtomicI64,
     sinks: Mutex<Vec<Arc<SinkEntry>>>,
     attach_lock: Mutex<()>,
+    delivery_lock: Mutex<()>,
     latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
     latest_message: Mutex<HashMap<i64, Envelope>>,
     last_progress_at: Mutex<HashMap<i64, Instant>>,
@@ -102,6 +103,7 @@ impl EventHub {
             seq: AtomicI64::new(0),
             sinks: Mutex::new(Vec::new()),
             attach_lock: Mutex::new(()),
+            delivery_lock: Mutex::new(()),
             latest: Mutex::new(HashMap::new()),
             latest_message: Mutex::new(HashMap::new()),
             last_progress_at: Mutex::new(HashMap::new()),
@@ -291,6 +293,11 @@ impl EventHub {
     }
 
     fn send_now(&self, job_id: Option<i64>, stage: EventStage, payload: BridgeEventPayload) {
+        // One emit at a time delivers. Sequence order stays delivery
+        // order even when two threads emit to this hub (the worker and
+        // a cancel claim from a command thread), so no sink sees a
+        // newer event before an older one and none drops as stale.
+        let _delivery = self.delivery_lock.lock().unwrap_or_else(|p| p.into_inner());
         // Sequence assignment, the latest insert, and the sink snapshot
         // share one `attach_lock` hold with the push and replay
         // collection of `add_sink`. No sink can slip between the

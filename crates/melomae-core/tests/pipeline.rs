@@ -695,6 +695,87 @@ fn pipeline_cancel_all_cancels_the_running_and_waiting_jobs() {
 }
 
 #[test]
+fn pipeline_a_job_claimed_cancelled_before_its_turn_is_counted_without_events() {
+    let dir = TempDir::new("melomae-pipeline-claim-cancelled-waiting");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let first_input = input_root.join("a.wav");
+    let second_input = input_root.join("b.wav");
+    write_tone_wav(&first_input);
+    write_tone_wav(&second_input);
+
+    let db = TempDb::new("claim-cancelled-waiting");
+    let store = db.open();
+    let claim_store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let cancelling = handle.clone();
+    let seen: Arc<Mutex<Vec<(JobId, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_in = seen.clone();
+    let mut claimed = false;
+    let report = run_batch(
+        &store,
+        &config(output_root.clone()),
+        &[
+            item(&input_root, first_input),
+            item(&input_root, second_input),
+        ],
+        &opener,
+        &handle,
+        &mut move |event| {
+            seen_in
+                .lock()
+                .expect("seen lock")
+                .push((event.job_id, format!("{:?}", event.stage)));
+            if !claimed && event.stage == Stage::Restoring && event.progress.is_none() {
+                claimed = true;
+                // The bridge claim, from a second connection: flag the
+                // waiting job and end it cancelled in the store at once.
+                let waiting = claim_store
+                    .jobs()
+                    .expect("read the jobs")
+                    .into_iter()
+                    .find(|job| job.state == JobState::Queued)
+                    .expect("the second job waits");
+                assert!(
+                    cancelling.cancel_job(waiting.id),
+                    "the waiting job registers"
+                );
+                assert!(
+                    claim_store
+                        .finish_cancelled_if_queued(waiting.id)
+                        .expect("the claim writes"),
+                    "the queued job takes the cancelled ending"
+                );
+            }
+        },
+    )
+    .expect("the batch must run");
+
+    assert!(report.store_failure.is_none(), "{report:?}");
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
+    let waiting = report
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.result == JobResult::Cancelled)
+        .expect("the waiting job outcome");
+    let seen = seen.lock().expect("seen lock");
+    assert!(
+        seen.iter().all(|(job_id, _)| *job_id != waiting.job_id),
+        "the loop emits no event for a job claimed cancelled: {seen:?}"
+    );
+    let job = store.job(waiting.job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(
+        store.history().expect("read the history").len(),
+        1,
+        "a cancelled job writes no history row"
+    );
+    assert!(!output_root.join("b.flac").exists());
+}
+
+#[test]
 fn pipeline_failure_isolation_truncated_input_fails_with_its_hash_and_batch_goes_on() {
     let dir = TempDir::new("melomae-pipeline-isolation");
     let input_root = dir.join("in");

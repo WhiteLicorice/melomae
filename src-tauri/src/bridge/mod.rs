@@ -1119,6 +1119,53 @@ mod tests {
         }
     }
 
+    /// A backend that holds until the test releases it and ignores
+    /// the cancel token. It proves a waiting job ends while the
+    /// running job still cannot end.
+    struct HeldBackend {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl RestoreBackend for HeldBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            progress(RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            });
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct HeldOpener {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for HeldOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(HeldBackend {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))
+        }
+    }
+
     struct PanicBackend;
 
     impl RestoreBackend for PanicBackend {
@@ -3925,6 +3972,17 @@ mod tests {
         service
             .cancel_job(second_id)
             .expect("waiting resumed job cancels");
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == second_id)
+            .expect("resumed job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "a waiting resumed job ends cancelled at once"
+        );
         release.store(true, Ordering::SeqCst);
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
@@ -3940,6 +3998,202 @@ mod tests {
             .find(|outcome| outcome.job_id == second_id)
             .expect("waiting job outcome");
         assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
+
+    fn cancelled_event_count(sink: &CollectSink, job_id: i64) -> usize {
+        sink.events()
+            .iter()
+            .filter(|event| {
+                event.job_id == Some(job_id)
+                    && matches!(
+                        &event.payload,
+                        BridgeEventPayload::BatchProgress { event }
+                            if event.stage == EventStage::Cancelled
+                    )
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_cancelled_waiting_job_is_cancelled_at_once_in_store_event_and_count() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-now");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service.cancel_job(waiting_id).expect("waiting job cancels");
+
+        // The first job still holds the batch. The waiting job must
+        // already read cancelled in the store and on the page.
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "the waiting job ends cancelled at once, not at its turn"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, waiting_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            arrived,
+            "the cancelled event reaches the page while the first job still runs"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(
+            waiting.result,
+            JobResultView::Cancelled,
+            "the batch counts the waiting job once"
+        );
+        assert_eq!(
+            cancelled_event_count(&sink, waiting_id),
+            1,
+            "exactly one cancelled event for the waiting job"
+        );
+        let decoding_events = sink
+            .events()
+            .iter()
+            .filter(|event| {
+                event.job_id == Some(waiting_id)
+                    && matches!(
+                        &event.payload,
+                        BridgeEventPayload::BatchProgress { event }
+                            if event.stage == EventStage::Decoding
+                    )
+            })
+            .count();
+        assert_eq!(decoding_events, 0, "the waiting job never starts");
+        let history = service.list_history(10, 0).expect("history reads");
+        assert_eq!(history.total, 1, "only the finished job writes history");
+        assert!(
+            history
+                .rows
+                .iter()
+                .all(|row| !row.input_path.contains("song.wav")),
+            "a cancelled job writes no history row"
+        );
+    }
+
+    #[test]
+    fn cancel_all_cancels_a_waiting_job_at_once() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-now");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(HeldOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let waiting_id = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service.cancel_batch().expect("cancel all answers");
+
+        // The running job still holds the batch and cannot end. The
+        // waiting job must already read cancelled in the store and
+        // on the page.
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == waiting_id)
+            .expect("waiting job row");
+        assert_eq!(
+            stored.state,
+            JobStateView::Cancelled,
+            "cancel all ends the waiting job at once"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, waiting_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            arrived,
+            "the cancelled event reaches the page while the first job still runs"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        for outcome in &report.outcomes {
+            assert_eq!(
+                outcome.result,
+                JobResultView::Cancelled,
+                "cancel all counts every job cancelled: {outcome:?}"
+            );
+        }
+        assert_eq!(cancelled_event_count(&sink, waiting_id), 1);
     }
 
     #[cfg(windows)]

@@ -874,6 +874,25 @@ impl Store {
         Ok(())
     }
 
+    /// Ends a queued job cancelled in one conditional write. Returns
+    /// `true` when this call wrote the ending. A job in every other
+    /// state keeps its state and the call returns `false`.
+    ///
+    /// The condition on the current state is the claim: the caller
+    /// that needs a waiting job done now (a cancel from the page)
+    /// writes only while the job still waits. Exactly one writer
+    /// takes the ending. The run loop either never starts the job or
+    /// stands down when it finds the cancelled state. No history row
+    /// belongs to a cancelled ending.
+    pub fn finish_cancelled_if_queued(&self, id: JobId) -> Result<bool, StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET state = ?1, error = NULL, temp_path = NULL
+             WHERE id = ?2 AND state = ?3",
+            params![JobState::Cancelled.as_str(), id, JobState::Queued.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Reads the history in insertion order.
     pub fn history(&self) -> Result<Vec<HistoryRow>, StoreError> {
         let mut statement = self.connection.prepare(
