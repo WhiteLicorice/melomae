@@ -96,6 +96,7 @@ export function QueueScreen() {
   const pendingContinueFocusRef = useRef(false);
   const pendingChipResetFocusRef = useRef(false);
   const prevListIdsRef = useRef<Set<number>>(new Set());
+  const prevActiveIdsRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     void refreshJobs().catch(() => {});
@@ -342,22 +343,33 @@ export function QueueScreen() {
     [visibleItems, filter],
   );
 
-  // Move focus to the active card when a focused list row promotes to active (F18).
+  // Move focus between the list row and active card when a focused job promotes or returns (F18).
   useEffect(() => {
     const prevListIds = prevListIdsRef.current;
+    const prevActiveIds = prevActiveIdsRef.current;
     prevListIdsRef.current = new Set(listItems.map((item) => item.id));
+    prevActiveIdsRef.current = new Set(activeItems.map((item) => item.id));
     if (
       focusedJobId === null ||
       document.activeElement !== document.body ||
-      !prevListIds.has(focusedJobId) ||
-      !activeItems.some((item) => item.id === focusedJobId)
+      pendingFocusJobRef.current !== null
     ) {
       return;
     }
-    const card = document.querySelector<HTMLElement>(
-      `article.queue-active-card[data-job-id='${focusedJobId}']`,
-    );
-    restoreFocus(card, "#heading-queue");
+    if (prevListIds.has(focusedJobId) && activeItems.some((item) => item.id === focusedJobId)) {
+      const card = document.querySelector<HTMLElement>(
+        `article.queue-active-card[data-job-id='${focusedJobId}']`,
+      );
+      restoreFocus(card, "#heading-queue");
+    } else if (
+      prevActiveIds.has(focusedJobId) &&
+      listItems.some((item) => item.id === focusedJobId)
+    ) {
+      const row = document.querySelector<HTMLElement>(
+        `article.queue-row[data-job-id='${focusedJobId}']`,
+      );
+      restoreFocus(row, "#heading-queue");
+    }
   }, [focusedJobId, listItems, activeItems]);
 
   const activeRovingId = useMemo(() => {

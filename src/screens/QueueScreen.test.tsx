@@ -1560,4 +1560,40 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("moves focus to the list row when a focused active card moves back to the list", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 55, lastSeq: 0 }] }),
+      jobs: [makeJob({ id: 1, state: "queued", inputPath: "D:\\Music\\track-01.mp3" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    const row = await screen.findByLabelText("track-01.mp3");
+    row.focus();
+    expect(document.activeElement).toBe(row);
+
+    // Promote job 1 from waiting list row to active card.
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 55, 1, "decoding"));
+    });
+    await waitFor(() => {
+      const card = document.querySelector<HTMLElement>("article.queue-active-card[data-job-id='1']");
+      expect(card).not.toBeNull();
+      expect(document.activeElement).toBe(card);
+    });
+
+    // Move job 1 from active card back to list row (cancelled).
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 55, 2, "cancelled"));
+    });
+    await waitFor(() => {
+      const backRow = document.querySelector<HTMLElement>("article.queue-row[data-job-id='1']");
+      expect(backRow).not.toBeNull();
+      expect(document.activeElement).toBe(backRow);
+    });
+  });
 });
