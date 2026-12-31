@@ -61,7 +61,7 @@ impl OnnxOpener {
     /// on its own and no chunk gets stored under a wrong key. GPU queries that fail
     /// give empty strings and a TF32 outcome of off, which is also the loader
     /// fallback. The GPU facts describe the machine, so they ride in the key of
-    /// CPU attempts too (R50 F1).
+    /// CPU attempts too.
     fn resume_parts_cached(&self) -> ResumeParts {
         let mut held = self
             .parts_cache

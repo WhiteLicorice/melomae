@@ -37,7 +37,7 @@ RUNTIME_LOAD_NAMES = [
     "cudnn_engines_tensor_ir64_9.dll",
     "cudnn_ext64_9.dll",
     # Downloaded and extracted by the pinned archives. No code path
-    # loads them by name. The permission lists them anyway (R37 F7).
+    # loads them by name. The permission lists them anyway.
     "cufftw64_11.dll",
     "nvblas64_12.dll",
 ]
@@ -139,7 +139,7 @@ def test_exceptions_file_covers_each_runtime_load_name():
 
 
 def test_exceptions_file_limit_and_agreement_sentences():
-    """The four R41 sentences stand in the permission, word for word.
+    """The four required sentences stand in the permission, word for word.
 
     Each assertion uses the whitespace-normalized text. A mutation
     of any one sentence turns this test red.

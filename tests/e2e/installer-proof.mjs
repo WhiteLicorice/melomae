@@ -1,4 +1,4 @@
-// Installer proof driver for ticket 27 (R75 fix round).
+// Installer proof driver for ticket 27.
 //
 // The windows-installer workflow runs this driver against the
 // installed app on a throwaway GitHub runner. It drives the

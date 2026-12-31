@@ -1596,7 +1596,7 @@ mod tests {
         fs::write(path, out).expect("write the tone WAV");
     }
 
-    /// Fix round 4: a root over the classic Windows path limit.
+    /// A root over the classic Windows path limit.
     ///
     /// `GetLongPathNameW` gets the path as written. Over the limit it cannot
     /// answer, so `long_path_form` keeps the spelling, and the walk still

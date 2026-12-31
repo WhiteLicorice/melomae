@@ -92,7 +92,7 @@ fn read_portable(tags: &TagSet) -> Vec<(String, String)> {
     pairs
 }
 
-/// Finding 4: the expected source manifest must match a native reader before the copier runs. The
+/// The expected source manifest must match a native reader before the copier runs. The
 /// native reader is format-specific, so it catches a field the fixture never wrote, or that the
 /// generic tag layer loses.
 #[test]
@@ -247,7 +247,7 @@ fn e2e_tag_copy_maps_standard_fields_and_keeps_the_front_cover() {
     }
 }
 
-/// Finding 1: an ID3 `TPUB` frame maps to the Vorbis `LABEL` field, not to `PUBLISHER`.
+/// An ID3 `TPUB` frame maps to the Vorbis `LABEL` field, not to `PUBLISHER`.
 #[test]
 fn picard_label_maps_id3_tpub_into_vorbis() {
     let fixtures = TagFixtures::build();
@@ -292,7 +292,7 @@ fn picard_label_maps_id3_tpub_into_vorbis() {
     );
 }
 
-/// Finding 1: the release status maps to Vorbis `RELEASESTATUS` from the ID3 and MP4 forms Picard
+/// The release status maps to Vorbis `RELEASESTATUS` from the ID3 and MP4 forms Picard
 /// documents, and from Vorbis into the ID3 form.
 #[test]
 fn picard_release_status_maps_across_the_formats() {
@@ -337,7 +337,7 @@ fn picard_release_status_maps_across_the_formats() {
     );
 }
 
-/// Finding 1: the script fits a WAV output as the `TXXX:SCRIPT` frame Picard documents, and is not
+/// The script fits a WAV output as the `TXXX:SCRIPT` frame Picard documents, and is not
 /// reported as a field the target cannot hold.
 #[test]
 fn picard_script_fits_a_wav_txxx_frame() {
@@ -370,7 +370,7 @@ fn picard_script_fits_a_wav_txxx_frame() {
     }
 }
 
-/// Finding 2: the original year and the original date stay separate. Both keep their own native
+/// The original year and the original date stay separate. Both keep their own native
 /// name in FLAC and Opus. A WAV output has no Picard field for the original year, so it is
 /// reported, and the original date stays unchanged.
 #[test]
@@ -422,7 +422,7 @@ fn original_year_and_date_stay_separate() {
     );
 }
 
-/// Fix round 2, finding 1: the encoder settings keep the Picard identity. An ID3 `TSSE` source and
+/// The encoder settings keep the Picard identity. An ID3 `TSSE` source and
 /// a Vorbis `ENCODERSETTINGS` source both write the literal Vorbis key `ENCODERSETTINGS` in FLAC
 /// and Opus, and the ID3 `TSSE` frame in WAV. Lofty's own Vorbis key, `ENCODING`, must not appear.
 #[test]
@@ -489,7 +489,7 @@ fn picard_encoder_settings_keeps_its_identity_in_every_output() {
     }
 }
 
-/// Fix round 2, ruling 2: two encoder-settings values in a Vorbis source stay two values in the
+/// Two encoder-settings values in a Vorbis source stay two values in the
 /// Vorbis targets.
 #[test]
 fn two_encoder_settings_values_stay_two_in_vorbis_targets() {
@@ -569,7 +569,7 @@ fn e2e_tag_copy_reports_a_field_the_target_cannot_hold() {
     }
 }
 
-/// Finding 3: ID3v2.4 stores several artist values as one frame with null separators. Both values
+/// ID3v2.4 stores several artist values as one frame with null separators. Both values
 /// must survive.
 #[test]
 fn id3v24_null_separated_artist_stays_two_values() {
@@ -605,7 +605,7 @@ fn id3v24_null_separated_artist_stays_two_values() {
     );
 }
 
-/// Finding 3: a single ID3v2.4 value that contains a slash stays one value. A writer must not split
+/// A single ID3v2.4 value that contains a slash stays one value. A writer must not split
 /// on the slash.
 #[test]
 fn id3v24_single_value_with_a_slash_stays_one_value() {
@@ -629,7 +629,7 @@ fn id3v24_single_value_with_a_slash_stays_one_value() {
     );
 }
 
-/// Finding 3: the current behavior keeps an ID3v2.3 slash-separated text frame verbatim as one
+/// The current behavior keeps an ID3v2.3 slash-separated text frame verbatim as one
 /// value. This test pins that behavior until the author decides the policy.
 #[test]
 fn id3v23_slash_text_stays_one_value_pending_author() {
@@ -756,7 +756,7 @@ fn e2e_tag_copy_outputs_read_back_in_ffprobe() {
     }
 }
 
-// --- Fix round 3: the full Picard tag-mapping audit -------------------------------------------
+// --- The full Picard tag-mapping audit -------------------------------------------
 
 /// The two-line lyrics text the lyrics tests use.
 const LYRICS_TEXT: &str = "The first line\nThe second line";
@@ -790,8 +790,8 @@ struct PicardRow {
 ///
 /// Source: <https://picard-docs.musicbrainz.org/en/latest/_static/MusicBrainz_Picard_Tag_Map.html>,
 /// checked 2026-10-13. Rows whose ID3 side is an involved-people role (`TIPL`/`TMCL`), a URL frame,
-/// `UFID`, `COMM`, `POPM`, or whose Vorbis key carries a parameter or a second key, are recorded in
-/// `evidence-15/picard-tag-mapping.md` and reported to the orchestrator instead of asserted here.
+/// `UFID`, `COMM`, `POPM`, or whose Vorbis key carries a parameter or a second key, are not
+/// asserted here.
 const PICARD_ROWS: &[PicardRow] = &[
     PicardRow {
         label: "AcoustID",
@@ -1390,7 +1390,7 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
     );
 }
 
-/// Finding 1: an ordinary ID3 `USLT` frame maps to the Vorbis `LYRICS` key, not `UNSYNCEDLYRICS`.
+/// An ordinary ID3 `USLT` frame maps to the Vorbis `LYRICS` key, not `UNSYNCEDLYRICS`.
 /// The WAV output keeps the `USLT` frame, and a Vorbis `LYRICS` source writes the `USLT` frame.
 #[test]
 fn picard_lyrics_use_the_literal_native_names() {
@@ -1456,7 +1456,7 @@ fn picard_lyrics_use_the_literal_native_names() {
     );
 }
 
-/// Finding 2: an ID3 `TKEY` frame maps to the Vorbis `KEY` key, not `INITIALKEY`, in every target,
+/// An ID3 `TKEY` frame maps to the Vorbis `KEY` key, not `INITIALKEY`, in every target,
 /// and a Vorbis `KEY` source writes the ID3 `TKEY` frame.
 #[test]
 fn picard_initial_key_uses_the_literal_native_names() {
@@ -1507,7 +1507,7 @@ fn picard_initial_key_uses_the_literal_native_names() {
     );
 }
 
-/// Finding 3: an ID3 `TBPM` frame maps to the Vorbis `BPM` key and `TSOC` to `COMPOSERSORT`, WAV
+/// An ID3 `TBPM` frame maps to the Vorbis `BPM` key and `TSOC` to `COMPOSERSORT`, WAV
 /// keeps `TBPM` and `TSOC`, a fractional BPM keeps its exact text in Vorbis and is reported for
 /// WAV, and a Vorbis `COMPOSERSORT` source writes the ID3 `TSOC` frame.
 #[test]
@@ -1624,7 +1624,7 @@ fn picard_synchronized_lyrics_stay_separate() {
     }
 }
 
-// --- Fix round 3, part 2: the Group A mappings and the Group B no-loss tests -------------------
+// --- The Group A mappings and the Group B no-loss tests -------------------
 
 /// A `UFID` owner that is not MusicBrainz.
 const FOREIGN_UFID_OWNER: &str = "http://example.com";
@@ -1933,7 +1933,7 @@ fn picard_license_maps_wcop_and_txxx() {
     );
 }
 
-/// Finding 1 of re-review 4: the license row keeps every value. A Vorbis source with two URL-only
+/// The license row keeps every value. A Vorbis source with two URL-only
 /// license values and with a URL plus a text value must copy all of them into FLAC, Opus, and WAV.
 /// Two or more values become one `TXXX:LICENSE` frame whose values are null-separated, so the native
 /// reader is checked for the exact values and their multiplicity.
@@ -1952,7 +1952,7 @@ fn picard_license_keeps_every_value_from_vorbis() {
     }
 }
 
-/// Finding 1 of re-review 4: the same, from an MP3 source whose `TXXX:LICENSE` frame carries the
+/// The same, from an MP3 source whose `TXXX:LICENSE` frame carries the
 /// values. The reader splits the frame, so both the values and the count must survive a copy.
 #[test]
 fn picard_license_keeps_every_value_from_id3() {
@@ -2402,7 +2402,7 @@ fn text_frame(id: &str, value: &str) -> Frame<'static> {
     ))
 }
 
-// --- Fix round 5: the reviewer's seven probes over repeated values ----------------------------
+// --- The seven probes over repeated values ----------------------------
 
 /// The values a native reader reports for one field, one string per value.
 ///
@@ -2524,17 +2524,16 @@ fn native_license_values_of(path: &Path, kind: NativeKind) -> Vec<String> {
     values
 }
 
-/// The `(key, wav-frame)` rows the reviewer's probes use, with the exact values each holds.
-///
-/// Finding 1: the standard override fields Picard stores in a `TXXX` frame. Finding 2: the record
-/// label. Finding 5: the scalar text lists that share the same generic conversion.
+/// The `(key, wav-frame)` rows of the standard override fields Picard stores in a `TXXX` frame,
+/// the record label, and the scalar text lists that share the same generic conversion, with the
+/// exact values each holds.
 const OVERRIDE_TEXT_ROWS: [(&str, &str); 3] = [
     ("ARTISTS", "TXXX:Artists"),
     ("WRITER", "TXXX:Writer"),
     ("WORK", "TXXX:WORK"),
 ];
 
-/// Finding 1 (blocking): every override text value survives in all three outputs. A native FLAC
+/// Every override text value survives in all three outputs. A native FLAC
 /// source holds two values for `ARTISTS`, `WRITER`, and `WORK`; each Vorbis output keeps both, and
 /// the WAV `TXXX` frame is checked for both values too.
 #[test]
@@ -2619,7 +2618,7 @@ fn generic_text_values_survive_or_are_reported() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Finding 3 (blocking): every WEBSITE URL survives in FLAC and Opus. `lofty`'s `Id3v2Tag` cannot
+/// Every WEBSITE URL survives in FLAC and Opus. `lofty`'s `Id3v2Tag` cannot
 /// hold two frames with the same id, so the WAV output keeps the first URL in its `WOAR` frame and
 /// names `WEBSITE` in the returned list for the rest.
 #[test]
@@ -2669,7 +2668,7 @@ fn website_values_all_survive_in_every_output() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Finding 3, second path: lofty's reader collapses two `WOAR` frames in an MP3 source into one, so
+/// A second path: lofty's reader collapses two `WOAR` frames in an MP3 source into one, so
 /// the loss happens before the write. `WEBSITE` must be named in the returned list, or both URLs
 /// must survive.
 #[test]
@@ -2730,7 +2729,7 @@ fn an_mp3_two_woar_frames_are_reported_or_survive() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Finding 4 (hardening): repeated movement numbers and totals. A Vorbis target keeps every value.
+/// Repeated movement numbers and totals. A Vorbis target keeps every value.
 /// The WAV `MVIN` frame can express only one pair, so either both pairs survive or the movement
 /// field is named in the returned list.
 #[test]
@@ -3184,7 +3183,7 @@ fn the_write_check_reports_a_value_the_wav_writer_drops() {
     );
 }
 
-// --- Fix round 6: distinct custom descriptions must not merge ---------------------------------
+// --- Distinct custom descriptions must not merge ---------------------------------
 
 /// The values a native reader reports for one custom description, matched by its exact key. A WAV
 /// `TXXX` frame is keyed by `TXXX:<description>`; a Vorbis comment keeps the description as its key.
@@ -3204,7 +3203,7 @@ fn custom_values(path: &Path, kind: NativeKind, description: &str) -> Vec<String
     values
 }
 
-/// Fix round 6, finding 1: four custom descriptions that differ only by case, underscore, hyphen, or
+/// Four custom descriptions that differ only by case, underscore, hyphen, or
 /// space stay four distinct fields. The writer grouped `TXXX` values with a comparison that ignored
 /// case and punctuation, so a WAV output merged all four into one `TXXX:MY_FIELD` frame and the
 /// other three identities disappeared. Each output must keep every description with its exact single
@@ -3268,7 +3267,7 @@ fn distinct_custom_descriptions_remain_distinct() {
     }
 }
 
-/// Fix round 6, finding 1: ordinary custom names that differ only by case stay distinct, and a
+/// Ordinary custom names that differ only by case stay distinct, and a
 /// custom name the target cannot hold is named. `MixedName` and `mixedname` must survive as two
 /// `TXXX` descriptions in a WAV output, and the invalid Vorbis keys `BAD=KEY` and `café` must be
 /// reported for a Vorbis target.
@@ -3540,7 +3539,7 @@ fn write_file(dir: &setup::TempDir, name: &str, bytes: &[u8]) -> std::path::Path
     path
 }
 
-/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes before its ID3
+/// Ticket 43: an MP3 with 4096 zero bytes before its ID3
 /// tag keeps its tags. The content probe searches only 1024 bytes.
 /// The name is the second choice and gives Mpeg for `.mp3`.
 #[test]
@@ -3561,7 +3560,7 @@ fn read_tags_reads_an_mp3_with_zero_bytes_before_its_id3_tag() {
     );
 }
 
-/// Ticket 43 fix round 2 (F1): an MP3 with 4096 zero bytes between the
+/// Ticket 43: an MP3 with 4096 zero bytes between the
 /// ID3 tag and the frames keeps its tags.
 #[test]
 fn read_tags_reads_an_mp3_with_zero_bytes_between_the_tag_and_the_frames() {
@@ -3584,7 +3583,7 @@ fn read_tags_reads_an_mp3_with_zero_bytes_between_the_tag_and_the_frames() {
     );
 }
 
-/// Ticket 43 fix round 2 (F2): a false ADTS sync between the ID3 tag and
+/// Ticket 43: a false ADTS sync between the ID3 tag and
 /// the frames must not stop the read. The name gives Mpeg as a second try.
 #[test]
 fn read_tags_reads_an_mp3_with_a_false_adts_sync_before_the_frames() {
@@ -3607,7 +3606,7 @@ fn read_tags_reads_an_mp3_with_a_false_adts_sync_before_the_frames() {
     );
 }
 
-/// Ticket 43 fix round 2: a FLAC stream in an Ogg container has no reader
+/// Ticket 43: a FLAC stream in an Ogg container has no reader
 /// in this stack. The name `.ogg` must not turn it into a stop.
 /// The result is NoReader, so the restore runs with its notice line.
 #[test]
@@ -3628,7 +3627,7 @@ fn read_tags_reports_no_reader_for_an_ogg_flac_file() {
     );
 }
 
-/// Ticket 43 fix round 2: a WebM file with a false sync in its first
+/// Ticket 43: a WebM file with a false sync in its first
 /// 1024 bytes reads as NoReader, not as a damaged MPEG or AAC file.
 #[test]
 fn read_tags_reports_no_reader_for_a_webm_file_with_a_false_sync() {
@@ -3649,7 +3648,7 @@ fn read_tags_reports_no_reader_for_a_webm_file_with_a_false_sync() {
     );
 }
 
-/// Ticket 43 fix round 3, finding N2: the content type gets the first try.
+/// Ticket 43: the content type gets the first try.
 /// The name type gets the second try.
 /// Both tries fail for a damaged Vorbis comment under the name `.mp3`.
 /// The error reason must come from the content try and must name Vorbis.

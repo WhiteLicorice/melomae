@@ -1,4 +1,4 @@
-; Uninstall hooks for Melomae (ticket 27, R75 fixes).
+; Uninstall hooks for Melomae (ticket 27).
 ;
 ; The template removes the app data folders only for the Delete
 ; app data check box, /DELETEAPPDATA, or /UPDATE. This hook keeps

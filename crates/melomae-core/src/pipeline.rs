@@ -151,7 +151,7 @@ pub struct JobOutcome {
     pub tag_warning: Option<String>,
 }
 
-/// A store write the batch could not record (fix round 3, F2).
+/// A store write the batch could not record.
 ///
 /// The batch stops at this job. No outcome or final event claims a result
 /// the store does not hold. The job row stays in its last recorded state and
@@ -174,7 +174,7 @@ pub struct BatchReport {
     pub store_failure: Option<StoreFailure>,
 }
 
-/// Internal stop signal: one refused store write ends the batch (fix round 3, F2).
+/// Internal stop signal: one refused store write ends the batch.
 struct StopBatch {
     job_id: JobId,
     error: StoreError,
@@ -348,7 +348,7 @@ impl BatchHandle {
 /// tries the GPU again.
 ///
 /// The free video memory is read once, right before a GPU session opens, and
-/// that figure stays with the cached session (fix round 4, Q8). The chunk
+/// that figure stays with the cached session. The chunk
 /// chooser gets the snapshot for every file of the session, so its own
 /// arena does not shrink the next file's chunk. An eviction or a new
 /// session reads the memory again. Host memory is not part of the snapshot.
@@ -551,8 +551,7 @@ impl EtaTracker {
             // zero can still be the end report of a full channel, so that
             // shape waits for the next report. The pipeline sets
             // expect_replay only when a resume file is present, so a fresh
-            // run never enters this branch (R50 F6 and check 7, R53
-            // Finding 4).
+            // run never enters this branch.
             let live = self.previous.is_some_and(|previous| previous == report)
                 || self.previous.is_some_and(|previous| {
                     report.channel > previous.channel
@@ -756,7 +755,7 @@ fn written_relative(input_root: &Path, input: &Path) -> Option<PathBuf> {
 
 /// The path of `input` relative to its root, for mirroring, with its resolved keys.
 ///
-/// The written path comes first (fix round 2 correction). If the input path
+/// The written path comes first. If the input path
 /// starts with the root path by components and the rest holds no `..`, the
 /// rest is the relative path with its own spelling. A junction inside the
 /// root, or one that points out of it, keeps its written place. The scan
@@ -878,7 +877,7 @@ pub fn plan_batch(
     for item in items {
         // The store keeps paths as text. A path with no exact Unicode text
         // would be stored lossily and could name a different file, so the
-        // plan refuses it (fix round 5, point 15).
+        // plan refuses it.
         if item.input_path.to_str().is_none() {
             return Err(PipelineError::Plan(format!(
                 "the input path `{}` is not valid Unicode text. Melomae stores paths as text \
@@ -1085,7 +1084,7 @@ fn history_device_of_settings(settings: Option<&str>) -> Option<HistoryDevice> {
     }
 }
 
-/// Ends a job through `finish` and settles its recorded temporary path (R46 F5, R51 F1).
+/// Ends a job through `finish` and settles its recorded temporary path.
 ///
 /// The temporary sweep runs first, behind the form check. The finish then
 /// writes the settle in its own transaction: it clears the column when the
@@ -1587,7 +1586,7 @@ fn run_restored(
         let channel_count = audio.channel_count();
         let mut eta_tracker = EtaTracker::new(channel_count);
         // A resume file on disk means this run may open with a replay report.
-        // The tracker then baselines on it instead of starting its clock (R50 F6).
+        // The tracker then baselines on it instead of starting its clock.
         eta_tracker.expect_replay = resume_request
             .as_ref()
             .is_some_and(|request| request.file.is_file());
@@ -2055,7 +2054,7 @@ fn last_provenance_value(output: &Path) -> Option<String> {
         .find(|field| field.name().eq_ignore_ascii_case("MELOMAE_PROVENANCE"))?;
     field.values().last().cloned()
 }
-/// Sweep one recorded temporary path (R46 F4 and F5).
+/// Sweep one recorded temporary path.
 ///
 /// The path goes only when it passes the form check against the job output
 /// and names a regular file. A path that exists and stays, for either
@@ -2101,7 +2100,7 @@ fn sweep_recorded_temp(
 /// fails the check stays and lands in `left_temporaries`. The sweep runs
 /// immediately after each repair, and once at the start over the rows that
 /// are not active, so a refusal or a crash between the requeue and the
-/// sweep cannot strand a repaired or requeued temporary (R46 F4). The
+/// sweep cannot strand a repaired or requeued temporary. The
 /// refused job itself is never swept before its retry.
 pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
     let all_jobs = store.jobs()?;
@@ -2117,7 +2116,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .collect();
 
     // Delete the resume file of every job whose row is gone or terminal (ticket 71
-    // scope 7, R50 F4). The sweep runs here, ahead of every repair write, so a
+    // scope 7). The sweep runs here, ahead of every repair write, so a
     // refused repair cannot strand an orphan resume file. A file of a queued or
     // active row stays, because the requeued job resumes from it.
     let known: HashSet<JobId> = all_jobs
@@ -2195,8 +2194,8 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
                 .flatten(),
             bitrate_kbps: job.bitrate_kbps,
         };
-        // Sweep first, then settle in the finish transaction (R51 F1). A
-        // later refusal must not strand this repaired temporary (R46 F4).
+        // Sweep first, then settle in the finish transaction. A
+        // later refusal must not strand this repaired temporary.
         // A refused finish writes nothing: the job keeps its state and its
         // recorded values, and its output file stays for the next start.
         // Its recorded path names a swept temporary at worst.
@@ -2211,7 +2210,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             )
             .map_err(PipelineError::Store)?;
         // The repair ends the job as done outside the job runner, so it removes
-        // the resume file itself (R50 F4). The sweep above already ran and keeps
+        // the resume file itself. The sweep above already ran and keeps
         // files of rows that were active at the read.
         let _ = fs::remove_file(resume_file_for(store, job.id));
         repaired_outputs.insert(resolved);
@@ -2683,7 +2682,7 @@ mod tests {
         }
     }
 
-    /// An opener with a scripted free-VRAM sequence (fix round 3, Q8).
+    /// An opener with a scripted free-VRAM sequence.
     struct VramFake {
         vram: Mutex<std::collections::VecDeque<Option<u64>>>,
         reads: Mutex<usize>,

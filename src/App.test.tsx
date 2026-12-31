@@ -452,7 +452,7 @@ describe("App", () => {
     });
   });
 
-  it("renders jobsError in shell and triageError inside Restore via ListErrorAlert with retry actions (R44 F1)", async () => {
+  it("renders jobsError in shell and triageError inside Restore via ListErrorAlert with retry actions", async () => {
     let jobsCalls = 0;
     let triageCalls = 0;
     let triageShouldFail = true;
@@ -524,7 +524,7 @@ describe("App", () => {
     });
   });
 
-  it("shows jobsError once on Queue and triageError once on Restore (R58 F1)", async () => {
+  it("shows jobsError once on Queue and triageError once on Restore", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "list_jobs") {
@@ -1293,7 +1293,7 @@ describe("App", () => {
     });
   });
 
-  it("does not let a stuck folder save hold back a format save or a start from Restore (R74 F3)", async () => {
+  it("does not let a stuck folder save hold back a format save or a start from Restore", async () => {
     window.location.hash = "#/restore";
     const { settingsCalls, resolveCall, startBatchCalls } = settingsHarness();
     render(<App setupClient={makeSetupClient(doneSetup)} />);
@@ -1341,7 +1341,7 @@ describe("App", () => {
     );
   });
 
-  it("shows WAV and equal loudness off when overlapping Settings saves answer B then stale A (R79 F3)", async () => {
+  it("shows WAV and equal loudness off when overlapping Settings saves answer B then stale A", async () => {
     window.location.hash = "#/settings";
     const { settingsCalls, resolveCall } = settingsHarness();
     render(<App setupClient={makeSetupClient(doneSetup)} />);
@@ -1382,7 +1382,7 @@ describe("App", () => {
     ).not.toBeChecked();
   });
 
-  it("shows WAV and equal loudness off when overlapping Settings saves answer A then stale B (R79 F3)", async () => {
+  it("shows WAV and equal loudness off when overlapping Settings saves answer A then stale B", async () => {
     window.location.hash = "#/settings";
     const { settingsCalls, resolveCall } = settingsHarness();
     render(<App setupClient={makeSetupClient(doneSetup)} />);
@@ -1421,7 +1421,7 @@ describe("App", () => {
     );
   });
 
-  it("keeps equal loudness off when save A fails after save B passed (R79 F3)", async () => {
+  it("keeps equal loudness off when save A fails after save B passed", async () => {
     window.location.hash = "#/settings";
     const { settingsCalls, resolveCall } = settingsHarness();
     render(<App setupClient={makeSetupClient(doneSetup)} />);
@@ -1467,7 +1467,7 @@ describe("App", () => {
     );
   });
 
-  it("shows a start refused for the output folder once on Queue after leaving Restore, with Open Restore (R74 F4)", async () => {
+  it("shows a start refused for the output folder once on Queue after leaving Restore, with Open Restore", async () => {
     window.location.hash = "#/restore";
     const folderMsg =
       "The output folder D:\\Output does not exist. Create the folder, or pick an existing folder.";
@@ -1514,7 +1514,7 @@ describe("App", () => {
     });
   });
 
-  it("shows the pressed selection and locks rows while the start waits after returning to Restore (R74 F5)", async () => {
+  it("shows the pressed selection and locks rows while the start waits after returning to Restore", async () => {
     window.location.hash = "#/restore";
     const triageRow = (path: string) => ({
       path,
@@ -1634,7 +1634,7 @@ describe("App", () => {
     }
   });
 
-  it("clears a stale format error when a format save succeeds in Settings (R74 F6)", async () => {
+  it("clears a stale format error when a format save succeeds in Settings", async () => {
     window.location.hash = "#/restore";
     const { settingsCalls, resolveCall } = settingsHarness();
     render(<App setupClient={makeSetupClient(doneSetup)} />);
@@ -1667,7 +1667,7 @@ describe("App", () => {
     await waitFor(() => expect(alertCount()).toBe(0));
   });
 
-  it("keeps a newer saved setting when a state reload from a finished batch resolves later (R74 F7)", async () => {
+  it("keeps a newer saved setting when a state reload from a finished batch resolves later", async () => {
     window.location.hash = "#/settings";
     const stateWithFolder = {
       ...readyState,

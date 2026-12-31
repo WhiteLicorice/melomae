@@ -336,7 +336,7 @@ fn restore_arguments(input: &Path, output: &Path) -> Vec<String> {
     ]
 }
 
-/// Fix round 1, B1: the CLI must refuse an output that resolves to the input.
+/// The CLI must refuse an output that resolves to the input.
 #[test]
 fn restore_rejects_the_output_equal_to_the_input() {
     let dir = TempDir::new("melomae-cli-identity");
@@ -382,7 +382,7 @@ fn restore_rejects_the_output_equal_to_the_input() {
     );
 }
 
-/// Fix round 1, B1: the CLI must refuse an existing output and leave it unchanged.
+/// The CLI must refuse an existing output and leave it unchanged.
 #[test]
 fn restore_rejects_an_existing_output() {
     let dir = TempDir::new("melomae-cli-output-exists");
@@ -422,7 +422,7 @@ fn restore_rejects_an_existing_output() {
     );
 }
 
-/// Fix round 1, B1: a missing output parent exits 1, names the folder, and creates nothing.
+/// A missing output parent exits 1, names the folder, and creates nothing.
 #[test]
 fn restore_rejects_a_missing_output_parent() {
     let dir = TempDir::new("melomae-cli-parent");

@@ -1,7 +1,7 @@
-//! Task 03 fix round 3: the remaining container findings, exercised through the public API.
+//! Task 03 container checks: a malformed edit list, Opus family 255, and a cut payload in every
+//! format, exercised through the public API.
 //!
-//! Every test builds its input in a temporary directory and removes it when the test ends. Each
-//! one corresponds to a finding in `review-03d.md`.
+//! Every test builds its input in a temporary directory and removes it when the test ends.
 
 mod common;
 mod setup;

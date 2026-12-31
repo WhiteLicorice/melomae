@@ -284,7 +284,7 @@ fn tone_with(channel: usize, frame: usize, value: f32) -> AudioBuffer {
     AudioBuffer::new(44_100, planes)
 }
 
-/// Fix round 1, B1: a NaN sample must be rejected with a named error, for every format.
+/// A NaN sample must be rejected with a named error, for every format.
 #[test]
 fn e2e_encode_rejects_a_nan_sample_in_every_format() {
     let dir = TempDir::new("melomae-encode-nan");
@@ -310,7 +310,7 @@ fn e2e_encode_rejects_a_nan_sample_in_every_format() {
     );
 }
 
-/// Fix round 1, B1: either infinity sign must be rejected. FLAC carries the positive sign and Opus
+/// Either infinity sign must be rejected. FLAC carries the positive sign and Opus
 /// the negative sign.
 #[test]
 fn e2e_encode_rejects_infinities() {
@@ -342,7 +342,7 @@ fn e2e_encode_rejects_infinities() {
     );
 }
 
-/// Fix round 1, B1: a rejected encode must not touch an older target and must leave no temporary
+/// A rejected encode must not touch an older target and must leave no temporary
 /// file.
 #[test]
 fn e2e_encode_rejects_without_touching_an_older_target() {
@@ -372,7 +372,7 @@ fn e2e_encode_rejects_without_touching_an_older_target() {
     );
 }
 
-/// Fix round 1, B1: a rejected encode must not create the output folder.
+/// A rejected encode must not create the output folder.
 #[test]
 fn e2e_encode_creates_no_folder_for_a_rejected_input() {
     let dir = TempDir::new("melomae-encode-no-folder");
@@ -391,7 +391,7 @@ fn e2e_encode_creates_no_folder_for_a_rejected_input() {
     assert!(!missing.exists(), "a rejected encode must create no folder");
 }
 
-/// Fix round 1, N1: a sample rate other than 44100 Hz must be rejected before any file is written.
+/// A sample rate other than 44100 Hz must be rejected before any file is written.
 #[test]
 fn e2e_encode_rejects_an_unsupported_sample_rate() {
     let dir = TempDir::new("melomae-encode-rate");
@@ -415,7 +415,7 @@ fn e2e_encode_rejects_an_unsupported_sample_rate() {
     );
 }
 
-/// Fix round 1, N2: an empty buffer must be rejected for every format.
+/// An empty buffer must be rejected for every format.
 #[test]
 fn e2e_encode_rejects_an_empty_buffer() {
     let dir = TempDir::new("melomae-encode-empty");
@@ -440,7 +440,7 @@ fn e2e_encode_rejects_an_empty_buffer() {
     );
 }
 
-/// Fix round 1, B2: a cancelled encode publishes nothing and removes its temporary file, for every
+/// A cancelled encode publishes nothing and removes its temporary file, for every
 /// format.
 #[test]
 fn e2e_encode_cancel_publishes_nothing_for_every_format() {
@@ -471,7 +471,7 @@ fn e2e_encode_cancel_publishes_nothing_for_every_format() {
     );
 }
 
-/// Fix round 1, B2: a cancelled encode must not delete or replace an older target.
+/// A cancelled encode must not delete or replace an older target.
 #[test]
 fn e2e_encode_cancel_keeps_an_older_target() {
     let dir = TempDir::new("melomae-encode-cancel-older");
@@ -540,7 +540,7 @@ fn plain_flac_bytes(audio: &AudioBuffer) -> Vec<u8> {
     sink.as_slice().to_vec()
 }
 
-/// Fix round 3 (F1) plus the Linux golden fix. On every system the streamed
+/// On every system the streamed
 /// bytes equal the plain in-memory writer on the same machine, the decoded
 /// samples equal the input as 24-bit integers, and the header MD5 matches
 /// the input. The recorded hashes stay Windows only: flacenc builds its LPC
@@ -658,7 +658,7 @@ fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
     }
 }
 
-/// Fix round 3 (F1): a cancel during the FLAC stream stops the encode promptly. It does
+/// A cancel during the FLAC stream stops the encode promptly. It does
 /// not wait for the whole stream to encode first.
 #[test]
 fn e2e_flac_encode_stops_promptly_on_cancel() {
@@ -707,7 +707,7 @@ fn e2e_flac_encode_stops_promptly_on_cancel() {
     );
 }
 
-/// Fix round 5 (point 2): a cancel during the Opus resample stops promptly.
+/// A cancel during the Opus resample stops promptly.
 /// The resample runs over the whole buffer before the first write.
 #[test]
 fn e2e_opus_encode_stops_promptly_on_cancel() {
@@ -756,7 +756,7 @@ fn e2e_opus_encode_stops_promptly_on_cancel() {
     );
 }
 
-/// Fix round 5 (point 7): a verbatim-prefixed target encodes normally. The
+/// A verbatim-prefixed target encodes normally. The
 /// parent folder creation and the publish both see the resolved plain path.
 #[cfg(windows)]
 #[test]
@@ -846,7 +846,7 @@ fn e2e_encode_reports_an_existing_target_without_replacing_it() {
     );
 }
 
-/// Fix round 1, B2: an uncancelled encode still completes and publishes the target.
+/// An uncancelled encode still completes and publishes the target.
 #[test]
 fn e2e_encode_without_cancel_publishes_the_target() {
     let dir = TempDir::new("melomae-encode-no-cancel");

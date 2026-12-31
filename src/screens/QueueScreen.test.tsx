@@ -1903,7 +1903,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("keeps the 5 s floor in a hidden window with one tick each minute (R74 F1)", async () => {
+  it("keeps the 5 s floor in a hidden window with one tick each minute", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
@@ -1971,7 +1971,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("shows the dash after a sleep even when performance.now advances during sleep (R74 F1)", async () => {
+  it("shows the dash after a sleep even when performance.now advances during sleep", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
@@ -2057,7 +2057,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("shows the dash after a sleep when performance.now pauses with the system (R74 F1)", async () => {
+  it("shows the dash after a sleep when performance.now pauses with the system", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
@@ -2115,7 +2115,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("keeps the time left when the user leaves Queue and returns after the predicted end (R74 F2)", async () => {
+  it("keeps the time left when the user leaves Queue and returns after the predicted end", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
@@ -2201,7 +2201,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("keeps the time left when the user returns before the predicted end (R74 F2)", async () => {
+  it("keeps the time left when the user returns before the predicted end", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };
@@ -2267,7 +2267,7 @@ describe("QueueScreen", () => {
     }
   });
 
-  it("anchors a report that arrived while Queue was closed at its arrival time (R74 F2)", async () => {
+  it("anchors a report that arrived while Queue was closed at its arrival time", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     const frames = spyAnimationFrames();
     const clock = { wall: new Date("2026-12-31T06:00:00Z").getTime(), perf: 0 };

@@ -1736,7 +1736,7 @@ fn pipeline_recovery_stops_at_a_refused_repair() {
     assert!(store.history().expect("read the history").is_empty());
 }
 
-/// R46 F4: a job repaired before a later refusal still loses its temporary
+/// A job repaired before a later refusal still loses its temporary
 /// in the same recovery. The refused job keeps its own temporary.
 #[test]
 fn pipeline_recovery_sweeps_a_repaired_temp_before_a_later_refusal() {
@@ -1809,7 +1809,7 @@ fn pipeline_recovery_sweeps_a_repaired_temp_before_a_later_refusal() {
     assert_eq!(store.history().expect("read the history").len(), 1);
 }
 
-/// R46 F4, crash window side: a recorded temporary of a job that is not
+/// A recorded temporary of a job that is not
 /// active (Done or Queued) is swept at the next start.
 #[test]
 fn pipeline_recovery_sweeps_stale_temporaries_of_finished_and_queued_jobs() {
@@ -1882,7 +1882,7 @@ fn pipeline_recovery_sweeps_stale_temporaries_of_finished_and_queued_jobs() {
     );
 }
 
-/// R46 F5: every terminal ending clears the recorded temp path, and
+/// Every terminal ending clears the recorded temp path, and
 /// recovery then touches no path of a finished row. A temporary that
 /// cannot be removed stays recorded, so the next start still knows it.
 #[test]
@@ -1977,7 +1977,7 @@ fn pipeline_terminal_endings_clear_the_recorded_temp_path() {
     );
 }
 
-/// R46 F5, keep-known side: when the recorded temporary cannot be removed
+/// When the recorded temporary cannot be removed
 /// (a directory sits there), the finished row keeps the path so the next
 /// start still knows and reports it. The directory lands at the recorded
 /// path from the Tagging event, after the publish freed the name.
@@ -2028,7 +2028,7 @@ fn pipeline_a_failed_temp_removal_keeps_the_path_recorded() {
     assert_eq!(recovery.left_temporaries, vec![temp_dir], "{recovery:?}");
 }
 
-/// R46 check 1 reporting gap: a directory at the recorded temporary path
+/// A directory at the recorded temporary path
 /// passes the form check, stays, and is reported left.
 #[test]
 fn pipeline_recovery_reports_a_directory_at_the_temporary_path_as_left() {
@@ -2056,7 +2056,7 @@ fn pipeline_recovery_reports_a_directory_at_the_temporary_path_as_left() {
     assert!(recovery.removed_temporaries.is_empty(), "{recovery:?}");
 }
 
-/// Fix round 5 (point 15): a path with no exact Unicode text is refused in
+/// A path with no exact Unicode text is refused in
 /// the plan, because the store keeps paths as text and a lossy text can
 /// name a different file.
 #[cfg(windows)]
@@ -2103,7 +2103,7 @@ fn pipeline_plan_refuses_a_non_unicode_input_or_output_path() {
     assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
     assert!(error.to_string().contains("Unicode"), "{error}");
 
-    // R46 mutation gap: a bad input root with a plain file name plans a
+    // A bad input root with a plain file name plans a
     // valid output path, so only the input check can refuse it.
     let bad_root = dir
         .path()
@@ -2293,7 +2293,7 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     let handle = BatchHandle::new();
     let cancelling = handle.clone();
     let started = std::time::Instant::now();
-    // Deterministic (fix round 5, point 9): the Decoding event fires before
+    // Deterministic: the Decoding event fires before
     // the first packet read, so cancelling in the callback sets the flag
     // before any block runs. No block can complete, which the recorded
     // values prove below.
@@ -2332,7 +2332,7 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     assert_eq!(job.provenance, None, "no encode was reached");
 }
 
-/// Installs an abort trigger on the test database (fix round 3, F2 shapes).
+/// Installs an abort trigger on the test database.
 fn install_trigger(db: &TempDb, sql: &str) {
     let connection = rusqlite::Connection::open(&db.path).expect("open the raw database");
     connection.execute_batch(sql).expect("install the trigger");
@@ -2623,7 +2623,7 @@ fn pipeline_pending_job_takes_its_format_from_its_recorded_path() {
     assert_eq!(&bytes[..4], b"fLaC", "the .flac file must hold FLAC data");
 }
 
-/// Fix round 5 (point 11): a resumed job takes its verdict from its row.
+/// A resumed job takes its verdict from its row.
 /// The history row must carry the recorded verdict, not a fresh guess.
 #[test]
 fn pipeline_pending_job_takes_its_verdict_from_its_row() {

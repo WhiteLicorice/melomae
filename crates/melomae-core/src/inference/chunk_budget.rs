@@ -20,7 +20,7 @@
 //!
 //! The whole-file reserve ([`file_reserve_bytes`]) does not depend on the
 //! chunk. The chooser reserves it before it picks a chunk, because the engine
-//! holds whole-file buffers that grow with the file length (review finding B1).
+//! holds whole-file buffers that grow with the file length.
 
 use std::fmt;
 
