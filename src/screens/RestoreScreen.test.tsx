@@ -1850,4 +1850,37 @@ describe("RestoreScreen", () => {
     expect(screen.getByRole("checkbox", { name: "Select k2.mp3" })).toBeChecked();
     r4.unmount();
   });
+
+  it("ignores a drop while a scan is running or starting so no second scan or error occurs", async () => {
+    let dropCb: ((event: { payload: unknown }) => void) | null = null;
+    mockOnDragDropEvent.mockImplementationOnce(async (cb) => {
+      dropCb = cb;
+      return () => {};
+    });
+
+    const onStartScan = vi.fn().mockRejectedValue({
+      code: "scan_already_running",
+      message: "A scan is already running. Wait for it to finish or cancel it first.",
+    });
+
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 100),
+      onStartScan,
+    });
+
+    await waitFor(() => {
+      expect(dropCb).not.toBeNull();
+    });
+
+    // Drop while scan is active: must not call onStartScan or show an error alert.
+    act(() => {
+      dropCb!({ payload: { type: "drop", paths: ["D:\\Extra"] } });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onStartScan).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Add folder" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add files" })).toBeDisabled();
+  });
 });

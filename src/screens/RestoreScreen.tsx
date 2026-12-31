@@ -328,6 +328,8 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
+  const scanActiveRef = useRef<boolean>(false);
+  const scanStartingRef = useRef<boolean>(false);
 
   const anchorPathRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -392,6 +394,7 @@ export function RestoreScreenView({
   }, [onRefreshTriage]);
 
   const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
+  scanActiveRef.current = scanState.active;
   const batchState = useMemo(
     () => deriveBatchReport(bridge, appState),
     [bridge, appState],
@@ -426,24 +429,31 @@ export function RestoreScreenView({
 
   const runScan = useCallback(
     async (roots: string[]) => {
-      if (roots.length === 0) {
+      if (
+        roots.length === 0 ||
+        scanActiveRef.current ||
+        scanStartingRef.current
+      ) {
         return;
       }
+      scanStartingRef.current = true;
       setActionError(null);
       setResultFilter(null);
-      setKnownRoots((prev) => {
-        const next = new Set(prev);
-        for (const root of roots) {
-          next.add(root);
-        }
-        return [...next];
-      });
       try {
         await onStartScan(roots);
+        setKnownRoots((prev) => {
+          const next = new Set(prev);
+          for (const root of roots) {
+            next.add(root);
+          }
+          return [...next];
+        });
       } catch (caught: unknown) {
         setActionError(
           toCommandError(caught, "Melomae could not start the scan."),
         );
+      } finally {
+        scanStartingRef.current = false;
       }
     },
     [onStartScan],
@@ -1238,7 +1248,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen}
+              disabled={pickerOpen || scanState.active}
               onClick={() => void handleAddFolders()}
             >
               Add folder
@@ -1246,7 +1256,7 @@ export function RestoreScreenView({
             <button
               type="button"
               className="btn"
-              disabled={pickerOpen}
+              disabled={pickerOpen || scanState.active}
               onClick={() => void handleAddFiles()}
             >
               Add files
