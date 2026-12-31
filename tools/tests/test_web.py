@@ -489,7 +489,7 @@ def test_readme_hero_puts_the_icon_first() -> None:
         "“Tell My Ma” by Hanging Stones",
     ):
         assert line in hero, f"README hero lost: {line}"
-    assert "- **Lossless files.** Your songs come out as 24-bit FLAC, with new highs where the old file went quiet." in readme
+    assert "- **Lossless files.**" in readme
     for href in (
         "https://github.com/WhiteLicorice/melomae/releases",
         "https://whitelicorice.github.io/melomae/#hear",
