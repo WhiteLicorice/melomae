@@ -2,6 +2,7 @@ import type {
   CompareLoadStage,
   CompareSource,
   CompareStateView,
+  CompareVersion,
   ErrorCode,
   HistoryRowView,
   JobView,
@@ -123,6 +124,26 @@ export function formatVolumeOffset(state: CompareStateView): string | null {
     return "0.0 dB";
   }
   return null;
+}
+
+export function formatBlindPValue(pValue: number): string {
+  if (!Number.isFinite(pValue) || pValue >= 1) {
+    return "1";
+  }
+  if (pValue < 0.0001) {
+    return "< 0.0001";
+  }
+  return Number(pValue.toPrecision(3)).toString();
+}
+
+export function formatBlindResultSentence(pValue: number): string {
+  return pValue < 0.05
+    ? "A result this good by guessing alone is unlikely."
+    : "This result is consistent with guessing.";
+}
+
+export function formatBlindVersionLabel(version: CompareVersion): string {
+  return version === "a" ? "Source" : "Restored";
 }
 
 export function formatCompareFormat(value: string | null | undefined): string | null {

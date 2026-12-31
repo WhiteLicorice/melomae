@@ -22,6 +22,7 @@ import type { SetupClient } from "../bridge/setupClient";
 import { CompareScreenView } from "./CompareScreen";
 import {
   canRetryCompareError,
+  formatBlindPValue,
   formatSliderValueText,
   formatTimeMs,
   formatVolumeOffset,
@@ -1402,5 +1403,364 @@ describe("App compare route, Queue button, StrictMode, and reload attach", () =>
       api.closeCompareAndBack();
     });
     expect(calls.filter((c) => c === "close")).toHaveLength(closesAfterLeaveA + 1);
+  });
+});
+
+describe("Blind listening test (ticket 32, lane BP)", () => {
+  afterEach(() => {
+    cleanup();
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+  });
+
+  function makeBlindState(
+    trial: number,
+    slot: "a" | "b" | "x",
+    overrides?: Partial<CompareStateView>,
+  ): CompareStateView {
+    return makeCompareState({
+      version: null,
+      volumeMatching: true,
+      gainADb: null,
+      gainBDb: null,
+      loudnessADb: null,
+      loudnessBDb: null,
+      blind: { trial, slot },
+      ...overrides,
+    });
+  }
+
+  it("unmounts every version identity, format, offset, loudness, and Generated detail text and keeps equal loudness on and disabled", () => {
+    render(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(2, "x")}
+        onBlindStart={vi.fn()}
+        onBlindSelect={vi.fn()}
+        onBlindAnswer={vi.fn()}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+
+    const switchEl = screen.getByRole("switch", {
+      name: "Equal loudness when comparing",
+    });
+    expect(switchEl).toBeChecked();
+    expect(switchEl).toBeDisabled();
+
+    // Check visible text AND accessible labels/descriptions/attributes for leaks.
+    const forbidden =
+      /\b(source|restored|generated detail|flac|wav|opus|mp3|ogg|lufs|dB|gpu|cpu)\b/i;
+    const bodyText = document.body.textContent ?? "";
+    expect(bodyText).not.toMatch(forbidden);
+
+    for (const el of document.querySelectorAll("*")) {
+      for (const attr of [
+        "aria-label",
+        "title",
+        "alt",
+        "placeholder",
+        "aria-valuetext",
+      ]) {
+        const val = el.getAttribute(attr);
+        if (val) {
+          expect(val, `attr ${attr} on <${el.tagName}>`).not.toMatch(forbidden);
+        }
+      }
+      const descBy = el.getAttribute("aria-describedby");
+      if (descBy) {
+        for (const id of descBy.split(/\s+/)) {
+          const target = document.getElementById(id);
+          if (target) {
+            expect(target.textContent ?? "", `describedby #${id}`).not.toMatch(
+              forbidden,
+            );
+          }
+        }
+      }
+    }
+    expect(screen.queryByRole("button", { name: "Help: Generated detail" })).not.toBeInTheDocument();
+  });
+
+  it("separates listening keys (A, B, X) from answer keys (1, 2) and starts blind mode with M or button", () => {
+    const onBlindStart = vi.fn();
+    const onBlindSelect = vi.fn();
+    const onBlindAnswer = vi.fn();
+    const onSelectVersion = vi.fn();
+
+    const { rerender } = render(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        onSelectVersion={onSelectVersion}
+        onBlindStart={onBlindStart}
+        onBlindSelect={onBlindSelect}
+        onBlindAnswer={onBlindAnswer}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: "m" });
+    expect(onBlindStart).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Blind test" }));
+    expect(onBlindStart).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(1, "x")}
+        onSelectVersion={onSelectVersion}
+        onBlindStart={onBlindStart}
+        onBlindSelect={onBlindSelect}
+        onBlindAnswer={onBlindAnswer}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: "a" });
+    fireEvent.keyDown(window, { key: "b" });
+    fireEvent.keyDown(window, { key: "x" });
+    expect(onBlindSelect).toHaveBeenNthCalledWith(1, "a");
+    expect(onBlindSelect).toHaveBeenNthCalledWith(2, "b");
+    expect(onBlindSelect).toHaveBeenNthCalledWith(3, "x");
+    expect(onBlindAnswer).not.toHaveBeenCalled();
+    expect(onSelectVersion).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "1" });
+    fireEvent.keyDown(window, { key: "2" });
+    expect(onBlindAnswer).toHaveBeenNthCalledWith(1, "a");
+    expect(onBlindAnswer).toHaveBeenNthCalledWith(2, "b");
+
+    // Pressing M inside an active session does not restart it.
+    fireEvent.keyDown(window, { key: "m" });
+    expect(onBlindStart).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs three trials via provider, shows neutral confirmation, then renders result and zero-trial result", async () => {
+    let blindTrial = 0;
+    let blindSlot: "a" | "b" | "x" = "x";
+    let rev = 10;
+
+    invokeMock.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 55 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "get_compare_state") {
+        return Promise.resolve(
+          blindTrial > 0
+            ? makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev })
+            : makeCompareState({ sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_start") {
+        blindTrial = 1;
+        blindSlot = "x";
+        rev += 1;
+        return Promise.resolve(
+          makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_select") {
+        blindSlot = args?.slot as "a" | "b" | "x";
+        rev += 1;
+        return Promise.resolve(
+          makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_answer") {
+        blindTrial += 1;
+        blindSlot = "x";
+        rev += 1;
+        return Promise.resolve(
+          makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_end") {
+        const completed = Math.max(0, blindTrial - 1);
+        blindTrial = 0;
+        rev += 1;
+        if (completed === 0) {
+          return Promise.resolve({
+            correct: 0,
+            trials: 0,
+            pValue: null,
+            outcomes: [],
+            a: "b",
+          });
+        }
+        return Promise.resolve({
+          correct: 2,
+          trials: completed,
+          pValue: 0.5,
+          outcomes: [true, false, true],
+          a: "b",
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/queue";
+    render(<App setupClient={completedSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 55, revision: 10 }),
+      });
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Blind test" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+
+    // Trial 1 -> Answer A (neutral recorded sign, no right/wrong).
+    fireEvent.click(screen.getByRole("button", { name: "Answer A" }));
+    expect(await screen.findByText("Trial 2")).toBeInTheDocument();
+    expect(screen.getByText("Trial 1 recorded")).toBeInTheDocument();
+    expect(document.body.textContent ?? "").not.toMatch(/\b(correct|incorrect|wrong|right)\b/i);
+
+    // Trial 2 -> Answer B.
+    fireEvent.click(screen.getByRole("button", { name: "Answer B" }));
+    expect(await screen.findByText("Trial 3")).toBeInTheDocument();
+    expect(screen.getByText("Trial 2 recorded")).toBeInTheDocument();
+
+    // Trial 3 -> Answer A.
+    fireEvent.click(screen.getByRole("button", { name: "Answer A" }));
+    expect(await screen.findByText("Trial 4")).toBeInTheDocument();
+
+    // End test -> 2 of 3 correct, marks, sentence, p, what A was.
+    fireEvent.click(screen.getByRole("button", { name: "End test" }));
+    expect(await screen.findByText("2 of 3 correct")).toBeInTheDocument();
+    expect(screen.getByText("p = 0.5")).toBeInTheDocument();
+    expect(screen.getByText("A was Restored")).toBeInTheDocument();
+    expect(screen.getByText(/consistent with guessing/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Trial 1: correct")).toBeInTheDocument();
+    expect(screen.getByLabelText("Trial 2: incorrect")).toBeInTheDocument();
+    expect(screen.getByLabelText("Trial 3: correct")).toBeInTheDocument();
+
+    // Test again, end at zero trials -> No trials completed, no p-value.
+    fireEvent.click(screen.getByRole("button", { name: "Test again" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "End test" }));
+    expect(await screen.findByText("No trials completed")).toBeInTheDocument();
+    expect(screen.queryByText(/p\s*=/i)).not.toBeInTheDocument();
+    expect(screen.getByText("A was Restored")).toBeInTheDocument();
+
+    // Back to compare returns to the normal player.
+    fireEvent.click(screen.getByRole("button", { name: "Back to compare" }));
+    expect(await screen.findByRole("button", { name: "Blind test" })).toBeInTheDocument();
+
+    // Start blind mode again, leave via Back to Queue (closes session and clears state).
+    fireEvent.click(screen.getByRole("button", { name: "Blind test" }));
+    expect(await screen.findByText("Trial 1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Back to Queue" }));
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "close_compare")).toHaveLength(1);
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(2));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 56, revision: 1 }),
+      });
+    });
+    expect(await screen.findByRole("button", { name: "Blind test" })).toBeInTheDocument();
+  });
+
+  it("shows unlikely sentence for p < 0.05 and keeps blind session on reload, device loss, and song end", async () => {
+    const onPlay = vi.fn();
+    const { rerender } = render(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeBlindState(4, "x", {
+          ended: true,
+          playing: false,
+          device: {
+            state: "error",
+            sampleRateHz: null,
+            channels: null,
+            sampleFormat: null,
+          },
+        })}
+        onPlay={onPlay}
+        onBlindStart={vi.fn()}
+        onBlindSelect={vi.fn()}
+        onBlindAnswer={vi.fn()}
+        onBlindEnd={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Trial 4")).toBeInTheDocument();
+    expect(screen.getByText("Sound device lost")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Play" })).toBeInTheDocument();
+    expect(document.body.textContent ?? "").not.toMatch(/\b(source|restored|generated detail)\b/i);
+
+    rerender(
+      <CompareScreenView
+        {...makeBaseViewProps()}
+        state={makeCompareState({ version: "a" })}
+        blindResult={{
+          correct: 9,
+          trials: 10,
+          pValue: 0.0107421875,
+          outcomes: [true, true, true, true, true, true, true, true, true, false],
+          a: "a",
+        }}
+        onBlindStart={vi.fn()}
+        onBlindSelect={vi.fn()}
+        onBlindAnswer={vi.fn()}
+        onBlindEnd={vi.fn()}
+        onBlindCloseResult={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("9 of 10 correct")).toBeInTheDocument();
+    expect(screen.getByText("p = 0.0107")).toBeInTheDocument();
+    expect(screen.getByText(/by guessing alone is unlikely/i)).toBeInTheDocument();
+    expect(screen.getByText("A was Source")).toBeInTheDocument();
+  });
+
+  it("keeps blind state when attaching after reload", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "attach_compare") {
+        return Promise.resolve({
+          sessionId: 77,
+          source: { kind: "job", job_id: 7 },
+        });
+      }
+      return Promise.resolve(null);
+    });
+    window.sessionStorage.setItem(
+      "melomae.compare.session",
+      JSON.stringify({ origin: "queue" }),
+    );
+    window.location.hash = "#/compare";
+    render(<App setupClient={completedSetup} />);
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeBlindState(5, "b", { sessionId: 77, revision: 20 }),
+      });
+    });
+
+    expect(await screen.findByText("Trial 5")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "B" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(document.body.textContent ?? "").not.toMatch(/\b(source|restored|generated detail)\b/i);
+  });
+
+  it("formats blind p-values matching BL contract examples", () => {
+    expect(formatBlindPValue(0.0107421875)).toBe("0.0107");
+    expect(formatBlindPValue(0.623046875)).toBe("0.623");
+    expect(formatBlindPValue(1)).toBe("1");
+    expect(formatBlindPValue(0.00001)).toBe("< 0.0001");
   });
 });

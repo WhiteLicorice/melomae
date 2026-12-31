@@ -6,8 +6,8 @@
 **SRS:** §10
 **Stack:** §H
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-31
+**Outcome:** Lane BP complete on `lane/blind-page`. Added blind ABX UI, key separation (`A`/`B`/`X` listen, `1`/`2` answer, `M` start outside blind mode), unmounted version/format/offset/loudness/Generated detail elements during blind trials, disabled checked equal-loudness switch, neutral `Trial N recorded` chip, result panel with proposal sentences (`A result this good by guessing alone is unlikely.` for `p < 0.05`), zero-trial panel (`No trials completed` with no p-value), focus restoration across blind mode transitions, and `compareLastRevisionRef` reset on leave/open. Red run saved in `rep/32-bp-red.txt`. Narrow tests pass (46/46 in `CompareScreen.test.tsx` and `a11y-scan.test.tsx`), `pnpm typecheck` passes, `pnpm lint` passes (0 errors, 1 pre-existing warning in `QueueScreen.tsx`), and `vite build` passes. Headless Edge preview screenshots captured (light, dark, 1100x720, 800x600, 400x300). Waiting for lane BR SHA to merge, build `tPC`, and run `tests/e2e/blind.mjs` with a silent file. Measured switch time belongs to lane BR.
 
 ## Goal
 

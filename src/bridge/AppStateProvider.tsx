@@ -15,6 +15,8 @@ import type {
   BatchAck,
   BatchItemInput,
   CommandError,
+  CompareBlindResult,
+  CompareBlindSlot,
   CompareEvent,
   CompareLoadStage,
   CompareSource,
@@ -117,6 +119,7 @@ export interface CompareSessionState {
   state: CompareStateView | null;
   error: CommandError | null;
   commandError: CommandError | null;
+  blindResult: CompareBlindResult | null;
 }
 
 export interface CompareOpener {
@@ -137,6 +140,7 @@ function createInitialCompareSession(initialRoute: RouteId): CompareSessionState
       state: null,
       error: null,
       commandError: null,
+      blindResult: null,
     };
   }
   return {
@@ -148,6 +152,7 @@ function createInitialCompareSession(initialRoute: RouteId): CompareSessionState
     state: null,
     error: null,
     commandError: null,
+    blindResult: null,
   };
 }
 
@@ -224,6 +229,11 @@ export interface AppContextValue {
   compareSeekBy: (deltaMs: number) => Promise<void>;
   compareSelectVersion: (version: CompareVersion) => Promise<void>;
   compareSetVolumeMatching: (on: boolean) => Promise<void>;
+  compareBlindStart: () => Promise<void>;
+  compareBlindSelect: (slot: CompareBlindSlot) => Promise<void>;
+  compareBlindAnswer: (slot: "a" | "b") => Promise<void>;
+  compareBlindEnd: () => Promise<void>;
+  clearCompareBlindResult: () => void;
 }
 
 const AppStateContext = createContext<AppContextValue | null>(null);
@@ -594,6 +604,8 @@ export function AppStateProvider({
           stage: null,
           state: event.state,
           error: null,
+          blindResult:
+            (event.state.blind ?? null) !== null ? null : prev.blindResult,
           commandError:
             event.state.device.state === "ready" ? null : prev.commandError,
         }));
@@ -608,6 +620,7 @@ export function AppStateProvider({
           stage: null,
           state: null,
           error: event.error,
+          blindResult: null,
         }));
         return;
       }
@@ -618,6 +631,7 @@ export function AppStateProvider({
           status: "replaced",
           stage: null,
           state: null,
+          blindResult: null,
         }));
       }
     },
@@ -655,6 +669,7 @@ export function AppStateProvider({
     compareAttachStartedRef.current = false;
     compareMetaRetryDoneRef.current = false;
     compareMetaFetchInFlightRef.current = false;
+    compareLastRevisionRef.current = -1;
     detachCompareChannel();
     clearCompareSession();
     setCompare((prev) => ({
@@ -666,6 +681,7 @@ export function AppStateProvider({
       state: null,
       error: null,
       commandError: null,
+      blindResult: null,
     }));
     if (shouldClose) {
       void enqueueCloseCompare();
@@ -681,6 +697,7 @@ export function AppStateProvider({
       compareAttachStartedRef.current = true;
       compareMetaRetryDoneRef.current = false;
       compareMetaFetchInFlightRef.current = false;
+      compareLastRevisionRef.current = -1;
 
       const nextState: CompareSessionState = {
         origin,
@@ -691,6 +708,7 @@ export function AppStateProvider({
         state: null,
         error: null,
         commandError: null,
+        blindResult: null,
       };
       compareRef.current = nextState;
       setCompare(nextState);
@@ -745,6 +763,7 @@ export function AppStateProvider({
             status: "failed",
             stage: null,
             state: null,
+            blindResult: null,
             error: toCommandError(
               caught,
               "Melomae could not open this compare. Try again.",
@@ -878,6 +897,7 @@ export function AppStateProvider({
             status: "empty",
             stage: null,
             state: null,
+            blindResult: null,
           }));
         } else {
           compareSessionMayBeOpenRef.current = true;
@@ -909,6 +929,7 @@ export function AppStateProvider({
           status: "failed",
           stage: null,
           state: null,
+          blindResult: null,
           error: toCommandError(
             caught,
             "Melomae could not reconnect to the compare player. Try again.",
@@ -1057,6 +1078,90 @@ export function AppStateProvider({
     },
     [runCompareCommand],
   );
+
+  const compareBlindStart = useCallback(async () => {
+    const token = compareTokenRef.current;
+    try {
+      const nextState = await commands.compareBlindStart();
+      if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
+        return;
+      }
+      if (acceptCompareRevision(nextState)) {
+        setCompare((prev) => ({
+          ...prev,
+          status: "ready",
+          stage: null,
+          state: nextState,
+          error: null,
+          blindResult: null,
+          commandError:
+            nextState.device.state === "ready" ? null : prev.commandError,
+        }));
+      }
+    } catch (caught: unknown) {
+      if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
+        return;
+      }
+      setCompare((prev) => ({
+        ...prev,
+        commandError: toCommandError(caught, "Could not start the blind test."),
+      }));
+    }
+  }, [acceptCompareRevision]);
+
+  const compareBlindSelect = useCallback(
+    async (slot: CompareBlindSlot) => {
+      await runCompareCommand(
+        () => commands.compareBlindSelect(slot),
+        "Could not switch slot.",
+        false,
+      );
+    },
+    [runCompareCommand],
+  );
+
+  const compareBlindAnswer = useCallback(
+    async (slot: "a" | "b") => {
+      await runCompareCommand(
+        () => commands.compareBlindAnswer(slot),
+        "Could not record the answer.",
+        false,
+      );
+    },
+    [runCompareCommand],
+  );
+
+  const compareBlindEnd = useCallback(async () => {
+    const token = compareTokenRef.current;
+    try {
+      const result = await commands.compareBlindEnd();
+      if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
+        return;
+      }
+      setCompare((prev) => ({
+        ...prev,
+        state: prev.state ? { ...prev.state, blind: null } : prev.state,
+        blindResult: result,
+        commandError: null,
+      }));
+    } catch (caught: unknown) {
+      if (!aliveRef.current || token === null || compareTokenRef.current !== token) {
+        return;
+      }
+      setCompare((prev) => ({
+        ...prev,
+        commandError: toCommandError(caught, "Could not end the blind test."),
+      }));
+    }
+  }, []);
+
+  const clearCompareBlindResult = useCallback(() => {
+    setCompare((prev) => ({
+      ...prev,
+      blindResult: null,
+      commandError: null,
+    }));
+  }, []);
 
   const reportRestoreStartError = useCallback((nextError: CommandError) => {
     if (aliveRef.current) {
@@ -1694,6 +1799,11 @@ export function AppStateProvider({
       compareSeekBy,
       compareSelectVersion,
       compareSetVolumeMatching,
+      compareBlindStart,
+      compareBlindSelect,
+      compareBlindAnswer,
+      compareBlindEnd,
+      clearCompareBlindResult,
     }),
     [
       route,
@@ -1761,6 +1871,11 @@ export function AppStateProvider({
       compareSeekBy,
       compareSelectVersion,
       compareSetVolumeMatching,
+      compareBlindStart,
+      compareBlindSelect,
+      compareBlindAnswer,
+      compareBlindEnd,
+      clearCompareBlindResult,
     ],
   );
 

@@ -1490,4 +1490,97 @@ describe("accessibility scans of all screens and states", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(readOnlyMsg);
     await scanScreen(document.body);
   });
+
+  it("scans Blind test active session, result, and zero-trial result", async () => {
+    const baseCompare = {
+      origin: "queue" as const,
+      meta: {
+        fileName: "Midnight Song.mp3",
+        outputFormat: "FLAC",
+        device: "GPU",
+        recordedAt: Math.floor(Date.UTC(2026, 11, 30) / 1000),
+        inputPath: "D:\\Music\\Midnight Song.mp3",
+        outputPath: "D:\\Out\\Midnight Song.flac",
+      },
+      stage: null,
+      error: null,
+      commandError: null,
+      canRetry: true,
+      onBack: vi.fn(),
+      onRetry: vi.fn(),
+      onPlay: vi.fn(),
+      onPause: vi.fn(),
+      onSeekTo: vi.fn(),
+      onSeekBy: vi.fn(),
+      onSelectVersion: vi.fn(),
+      onSetVolumeMatching: vi.fn(),
+      onBlindStart: vi.fn(),
+      onBlindSelect: vi.fn(),
+      onBlindAnswer: vi.fn(),
+      onBlindEnd: vi.fn(),
+      onBlindCloseResult: vi.fn(),
+    };
+    const blindState = {
+      sessionId: 1,
+      revision: 2,
+      playing: false,
+      ended: false,
+      positionMs: 83_000,
+      lengthMs: 225_000,
+      version: null,
+      volumeMatching: true,
+      gainADb: null,
+      gainBDb: null,
+      loudnessADb: null,
+      loudnessBDb: null,
+      blind: { trial: 3, slot: "x" as const },
+      device: { state: "ready" as const, sampleRateHz: 44100, channels: 2, sampleFormat: "f32" },
+    };
+
+    const { rerender } = render(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="ready" state={blindState} />
+      </AppShell>,
+    );
+    expect(screen.getByText("Trial 3")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{ ...blindState, version: "a", blind: null }}
+          blindResult={{
+            correct: 9,
+            trials: 10,
+            pValue: 0.0107421875,
+            outcomes: [true, true, true, true, true, true, true, true, true, false],
+            a: "b",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("9 of 10 correct")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{ ...blindState, version: "a", blind: null }}
+          blindResult={{
+            correct: 0,
+            trials: 0,
+            pValue: null,
+            outcomes: [],
+            a: "a",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("No trials completed")).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
 });
