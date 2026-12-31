@@ -1,0 +1,404 @@
+//! The Microsoft Visual C++ runtime check for ONNX Runtime (ticket 77).
+//!
+//! ONNX Runtime 1.31.1 needs four Microsoft Visual C++ runtime files:
+//! `msvcp140.dll`, `msvcp140_1.dll`, `vcruntime140.dll`, and
+//! `vcruntime140_1.dll`. Melomae ships no copy of them. On Windows the check
+//! finds the file that the Windows loader would load, reads its version
+//! resource without loading the library, and compares it with the floor of
+//! 14.38.0.0.
+//!
+//! Off Windows the check always answers present, so Linux behavior does not
+//! change. The pure [`check_system_runtime_with`] function takes the search
+//! folders and a version probe, so tests can drive every state without a
+//! system file.
+
+use std::path::{Path, PathBuf};
+
+/// The four Microsoft Visual C++ runtime files ONNX Runtime 1.31.1 needs.
+pub const VC_RUNTIME_FILES: [&str; 4] = [
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+];
+
+/// The Microsoft download address for the x64 Visual C++ Redistributable.
+pub const VC_REDIST_URL: &str = "https://aka.ms/vc14/vc_redist.x64.exe";
+
+/// A four-part Windows file version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RuntimeVersion {
+    parts: [u16; 4],
+}
+
+impl RuntimeVersion {
+    /// Build a version from its four parts.
+    pub const fn new(major: u16, minor: u16, build: u16, revision: u16) -> Self {
+        Self {
+            parts: [major, minor, build, revision],
+        }
+    }
+
+    /// The version parts in order: major, minor, build, revision.
+    pub const fn parts(self) -> [u16; 4] {
+        self.parts
+    }
+}
+
+impl std::fmt::Display for RuntimeVersion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}.{}.{}.{}",
+            self.parts[0], self.parts[1], self.parts[2], self.parts[3]
+        )
+    }
+}
+
+/// The oldest Microsoft Visual C++ runtime version ONNX Runtime 1.31.1 accepts.
+pub const VC_RUNTIME_MIN_VERSION: RuntimeVersion = RuntimeVersion::new(14, 38, 0, 0);
+
+/// What the probe found for one candidate file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeFileState {
+    /// No file exists at this path.
+    Missing,
+    /// A file exists, but it carries no readable file version.
+    WithoutVersion,
+    /// A file exists with this file version.
+    Version(RuntimeVersion),
+}
+
+/// The answer of the Visual C++ runtime check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemRuntimeState {
+    /// All four files are present at the floor or later.
+    Present,
+    /// At least one required file is not in the search folders.
+    Missing,
+    /// All four files exist, but at least one is older than the floor or has no version.
+    TooOld,
+}
+
+/// One complete answer of the check, with a technical detail text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemRuntimeCheck {
+    /// Present, missing, or too old.
+    pub state: SystemRuntimeState,
+    /// Technical text for the Details disclosure and the command line detail.
+    pub detail: String,
+}
+
+impl SystemRuntimeCheck {
+    /// The clean answer for a computer with the runtime.
+    pub fn present() -> Self {
+        Self {
+            state: SystemRuntimeState::Present,
+            detail: String::new(),
+        }
+    }
+
+    /// Whether the runtime is present at the floor or later.
+    pub fn is_present(&self) -> bool {
+        self.state == SystemRuntimeState::Present
+    }
+}
+
+fn folder_list(search_folders: &[PathBuf]) -> String {
+    if search_folders.is_empty() {
+        return "none".to_string();
+    }
+    search_folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Check the runtime with caller-given search folders and a file probe.
+///
+/// The folders are in Windows loader search order. For each required file,
+/// the first folder whose probe does not answer [`RuntimeFileState::Missing`]
+/// decides which file the loader would load. A missing file wins over an old
+/// file in the overall state when both exist.
+pub fn check_system_runtime_with(
+    search_folders: &[PathBuf],
+    probe: &dyn Fn(&Path) -> RuntimeFileState,
+) -> SystemRuntimeCheck {
+    let mut missing: Vec<String> = Vec::new();
+    let mut old: Vec<String> = Vec::new();
+    for name in VC_RUNTIME_FILES {
+        let mut chosen: Option<(PathBuf, RuntimeFileState)> = None;
+        for folder in search_folders {
+            let candidate = folder.join(name);
+            let state = probe(&candidate);
+            if state != RuntimeFileState::Missing {
+                chosen = Some((candidate, state));
+                break;
+            }
+        }
+        match chosen {
+            None => missing.push(name.to_string()),
+            Some((_, RuntimeFileState::WithoutVersion)) => {
+                old.push(format!("{name} has no version information"));
+            }
+            Some((path, RuntimeFileState::Version(version))) => {
+                if version < VC_RUNTIME_MIN_VERSION {
+                    old.push(format!(
+                        "{name} {version} at {} is older than {VC_RUNTIME_MIN_VERSION}",
+                        path.display()
+                    ));
+                }
+            }
+            Some((_, RuntimeFileState::Missing)) => {}
+        }
+    }
+    let searched = folder_list(search_folders);
+    if !missing.is_empty() {
+        let mut detail = format!(
+            "Microsoft Visual C++ runtime {VC_RUNTIME_MIN_VERSION} or later is required. \
+             Missing files: {}.",
+            missing.join(", ")
+        );
+        if !old.is_empty() {
+            detail.push_str(&format!(" Older or unreadable files: {}.", old.join("; ")));
+        }
+        detail.push_str(&format!(" Searched folders: {searched}."));
+        return SystemRuntimeCheck {
+            state: SystemRuntimeState::Missing,
+            detail,
+        };
+    }
+    if !old.is_empty() {
+        return SystemRuntimeCheck {
+            state: SystemRuntimeState::TooOld,
+            detail: format!(
+                "Microsoft Visual C++ runtime {VC_RUNTIME_MIN_VERSION} or later is required. \
+                 {}. Searched folders: {searched}.",
+                old.join("; ")
+            ),
+        };
+    }
+    SystemRuntimeCheck::present()
+}
+
+/// The folders the Windows loader searches, in order: the application
+/// folder, System32, the Windows folder, the current folder, then `PATH`.
+#[cfg(windows)]
+fn real_search_folders() -> Vec<PathBuf> {
+    fn path_key(path: &Path) -> String {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    }
+
+    fn push_unique(folders: &mut Vec<PathBuf>, folder: PathBuf) {
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        let key = path_key(&folder);
+        if !folders.iter().any(|existing| path_key(existing) == key) {
+            folders.push(folder);
+        }
+    }
+
+    let mut folders = Vec::new();
+    if let Some(folder) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        push_unique(&mut folders, folder);
+    }
+    if let Some(folder) = system_directory() {
+        push_unique(&mut folders, folder);
+    }
+    if let Some(folder) = windows_directory() {
+        push_unique(&mut folders, folder);
+    }
+    if let Ok(folder) = std::env::current_dir() {
+        push_unique(&mut folders, folder);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for folder in std::env::split_paths(&path) {
+            push_unique(&mut folders, folder);
+        }
+    }
+    folders
+}
+
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let needed = unsafe { GetSystemDirectoryW(std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+}
+
+#[cfg(windows)]
+fn windows_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    extern "system" {
+        fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let needed = unsafe { GetWindowsDirectoryW(std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer)))
+}
+
+/// The fixed prefix of `VS_FIXEDFILEINFO` that carries the file version.
+#[cfg(windows)]
+#[repr(C)]
+struct FixedFileVersion {
+    signature: u32,
+    struct_version: u32,
+    file_version_ms: u32,
+    file_version_ls: u32,
+}
+
+/// Read the file version resource of `path` without loading the library.
+#[cfg(windows)]
+fn read_file_version(path: &Path) -> Option<RuntimeVersion> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(filename: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            filename: *const u16,
+            handle: u32,
+            length: u32,
+            data: *mut u8,
+        ) -> i32;
+        fn VerQueryValueW(
+            block: *const u8,
+            sub_block: *const u16,
+            buffer: *mut *mut u8,
+            length: *mut u32,
+        ) -> i32;
+    }
+
+    const FIXED_FILE_INFO_SIGNATURE: u32 = 0xFEEF_04BD;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wide.as_ptr(), 0, size, data.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    let root: Vec<u16> = "\\".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value: *mut u8 = std::ptr::null_mut();
+    let mut length = 0u32;
+    if unsafe { VerQueryValueW(data.as_ptr(), root.as_ptr(), &mut value, &mut length) } == 0 {
+        return None;
+    }
+    if value.is_null() || (length as usize) < std::mem::size_of::<FixedFileVersion>() {
+        return None;
+    }
+    let info = unsafe { &*(value as *const FixedFileVersion) };
+    if info.signature != FIXED_FILE_INFO_SIGNATURE {
+        return None;
+    }
+    let ms = info.file_version_ms;
+    let ls = info.file_version_ls;
+    Some(RuntimeVersion::new(
+        (ms >> 16) as u16,
+        (ms & 0xFFFF) as u16,
+        (ls >> 16) as u16,
+        (ls & 0xFFFF) as u16,
+    ))
+}
+
+#[cfg(windows)]
+fn probe_runtime_file(path: &Path) -> RuntimeFileState {
+    if !path.is_file() {
+        return RuntimeFileState::Missing;
+    }
+    match read_file_version(path) {
+        Some(version) => RuntimeFileState::Version(version),
+        None => RuntimeFileState::WithoutVersion,
+    }
+}
+
+/// The debug-only state override used by the E2E script. The variable names
+/// a file that holds `missing`, `too_old`, or `present`. A release build
+/// ignores the variable.
+#[cfg(all(windows, debug_assertions))]
+const DEBUG_STATE_FILE_ENV: &str = "MELOMAE_VC_RUNTIME_STATE_FILE";
+
+#[cfg(all(windows, debug_assertions))]
+fn debug_override() -> Option<SystemRuntimeCheck> {
+    let path = std::env::var_os(DEBUG_STATE_FILE_ENV)?;
+    if path.is_empty() {
+        return None;
+    }
+    let state = std::fs::read_to_string(path).ok()?;
+    match state.trim() {
+        "missing" => Some(SystemRuntimeCheck {
+            state: SystemRuntimeState::Missing,
+            detail: format!(
+                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime files are missing."
+            ),
+        }),
+        "too_old" => Some(SystemRuntimeCheck {
+            state: SystemRuntimeState::TooOld,
+            detail: format!(
+                "Debug override ({DEBUG_STATE_FILE_ENV}): Microsoft Visual C++ runtime is older than {VC_RUNTIME_MIN_VERSION} or has no version."
+            ),
+        }),
+        "present" => Some(SystemRuntimeCheck::present()),
+        _ => None,
+    }
+}
+
+/// Check the Microsoft Visual C++ runtime on this computer.
+///
+/// On Windows this searches the places the Windows loader searches, in the
+/// same order: the folder of the running executable, the System32 folder, the
+/// Windows folder, the current folder, and the folders on `PATH`. It reads
+/// the file version from the first existing candidate for each required file
+/// and never loads the file. Off Windows it always answers present.
+pub fn check_system_runtime() -> SystemRuntimeCheck {
+    #[cfg(windows)]
+    {
+        #[cfg(debug_assertions)]
+        if let Some(check) = debug_override() {
+            return check;
+        }
+        let folders = real_search_folders();
+        check_system_runtime_with(&folders, &probe_runtime_file)
+    }
+    #[cfg(not(windows))]
+    {
+        SystemRuntimeCheck::present()
+    }
+}

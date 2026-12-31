@@ -76,6 +76,7 @@ export function QueueScreen() {
     openCompare,
     pendingCompareOpener,
     consumeCompareOpener,
+    openLink,
     queueTracking,
   } = useApp();
 
@@ -1029,6 +1030,7 @@ export function QueueScreen() {
           }
           retryLabel="Try again"
           retryVariant="secondary"
+          onOpenLink={openLink}
         />
       ) : null}
       <ListErrorAlert

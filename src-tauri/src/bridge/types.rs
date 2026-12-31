@@ -50,6 +50,8 @@ pub enum ErrorCode {
     ModelMissing,
     /// The ONNX Runtime library is missing.
     RuntimeMissing,
+    /// The Microsoft Visual C++ runtime that ONNX Runtime needs is missing or too old.
+    SystemRuntimeMissing,
     /// A worker thread panicked. The next start recovers first.
     WorkerFailed,
     /// The user cancelled this operation. Events carry this code only.
@@ -156,6 +158,9 @@ fn message_for(code: ErrorCode) -> &'static str {
         }
         ErrorCode::RuntimeMissing => {
             "The ONNX Runtime file is missing. Reinstall Melomae to restore it."
+        }
+        ErrorCode::SystemRuntimeMissing => {
+            "The Microsoft Visual C++ runtime is missing or too old."
         }
         ErrorCode::WorkerFailed => {
             "Part of Melomae stopped unexpectedly. Start the batch again."
@@ -1167,6 +1172,8 @@ pub enum LinkId {
     MelomaeWebsite,
     /// The GNU GPL version 3 license text.
     Gpl3,
+    /// The Microsoft Visual C++ Redistributable x64 download.
+    VcRedist,
     /// The third-party notices file.
     ThirdPartyNotices,
     /// The Apollo model notice file.

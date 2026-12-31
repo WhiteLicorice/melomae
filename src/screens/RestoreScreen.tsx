@@ -17,6 +17,7 @@ import type {
   CommandError,
   JobOutcomeView,
   JobResultView,
+  LinkId,
   OutputFormatView,
   ScanAck,
   ScanReportView,
@@ -300,6 +301,7 @@ export interface RestoreScreenViewProps {
   startPending?: boolean;
   pendingStartItems?: BatchItemInput[] | null;
   onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
+  onOpenLink?: (link: LinkId) => Promise<void>;
 }
 
 export function RestoreScreenView({
@@ -329,6 +331,7 @@ export function RestoreScreenView({
   startPending = false,
   pendingStartItems = null,
   onSaveOutputFormat,
+  onOpenLink,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
@@ -1382,8 +1385,28 @@ export function RestoreScreenView({
           aria-label="Alerts"
           tabIndex={0}
         >
-          {actionError !== null ? <ErrorAlert error={actionError} /> : null}
-          {startError !== null ? <ErrorAlert error={startError} /> : null}
+          {actionError !== null ? (
+            <ErrorAlert
+              error={actionError}
+              onRetry={
+                actionError.code === "system_runtime_missing"
+                  ? () => void handleStartBatch()
+                  : undefined
+              }
+              onOpenLink={onOpenLink}
+            />
+          ) : null}
+          {startError !== null ? (
+            <ErrorAlert
+              error={startError}
+              onRetry={
+                startError.code === "system_runtime_missing"
+                  ? () => void handleStartBatch()
+                  : undefined
+              }
+              onOpenLink={onOpenLink}
+            />
+          ) : null}
           {formatSaveError !== null ? (
             <ErrorAlert error={formatSaveError} />
           ) : null}
@@ -2009,6 +2032,7 @@ export function RestoreScreen() {
     saveSettings,
     navigate,
     refreshTriage,
+    openLink,
   } = useApp();
 
   const handleCancelScan = useCallback(() => commands.cancelScan(), []);
@@ -2049,6 +2073,7 @@ export function RestoreScreen() {
       outputFolderCheckVisible={outputFolderCheckVisible}
       onReportOutputFolderError={reportOutputFolderError}
       onClearOutputFolderError={clearOutputFolderError}
+      onOpenLink={openLink}
     />
   );
 }

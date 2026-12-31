@@ -16,7 +16,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 
 ## §2 — Platforms
 
-1. The MVP targets Windows 10 and 11 (x86_64) and Linux (x86_64, glibc 2.35 or later).
+1. The MVP targets Windows 10 and 11 (x86_64) and Linux (x86_64, glibc 2.35 or later). Windows needs the Microsoft Visual C++ runtime named in §3.6.
 2. macOS is a stretch target. It stays in the backlog until a feasibility record promotes it.
 3. Android is exploratory. A time-boxed spike must return GO before any Android app work starts.
 4. The app is a desktop app. There is no server mode. Restore runs on the user's CPU or GPU.
@@ -31,6 +31,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
    3. Measure the machine's restore speed. Show the expected minutes for a 4-minute track on CPU, and on GPU when one exists.
 4. The app needs no network access to install or run, at first run or later. One exception stands for the install on Windows: the installer downloads the Microsoft WebView2 runtime when the machine does not have it. The only network use in the app is the optional CUDA download of §11.12. That download runs only after the consent screen. It needs no account.
 5. The first Windows release ships unsigned. Code signing comes later. The release publishes a SHA-256 checksum for the installer. The release docs tell the user about the Windows warning for an unsigned installer and how to verify the checksum. The owner decided this on 2026-12-31.
+6. On Windows, Melomae needs the Microsoft Visual C++ runtime version 14.38 or later. The app ships no file of that runtime. When the runtime is missing or too old, the app shows one message before it loads ONNX Runtime, with a button that opens https://aka.ms/vc14/vc_redist.x64.exe and a `Try again` button. The app never starts the Microsoft installer. A plain conversion without restore needs no runtime. The command line tool names the same cause and the same address. A restart is not needed when Windows allows the runtime to install in the same process. The owner decided on 2026-12-31 to ship no Microsoft runtime file (ticket 77).
 
 ## §4 — Triage
 
