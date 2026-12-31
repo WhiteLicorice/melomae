@@ -921,7 +921,13 @@ async function run() {
         "con.commit()",
         "con.close()",
       ].join("\n");
-      execFileSync("python", ["-c", py, dbPath], { stdio: "inherit" });
+      const res = spawnSync("python", ["-c", py, dbPath], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      if (res.status !== 0) {
+        throw new Error(`Failed to seed F8 triage rows in SQLite: ${res.stderr}`);
+      }
     };
     seedF8Rows(join(E2E_DATA_DIR, "melomae.db"));
     await browser.refresh();
@@ -986,6 +992,7 @@ async function run() {
           if (chipCell) {
             chipCell.innerHTML = `<span class="${spec.chip.cls}"><span>${spec.chip.label}</span></span>`;
           }
+          const fSpanEl = line.querySelector(".restore-row-reason-folder");
           heights.push({
             title,
             cellHeight: nameCell.getBoundingClientRect().height,
@@ -993,6 +1000,9 @@ async function run() {
             scrollHeight: nameCell.scrollHeight,
             clientHeight: nameCell.clientHeight,
             childrenCount: nameCell.children.length,
+            folderClipped: fSpanEl
+              ? fSpanEl.scrollWidth > fSpanEl.clientWidth + 1
+              : false,
           });
         }
         return heights;
@@ -1017,6 +1027,9 @@ async function run() {
         }
         if (r.scrollHeight > r.clientHeight + 1) {
           throw new Error(`F8 name cell overflows vertically at ${size}: ${JSON.stringify(r)}`);
+        }
+        if (r.folderClipped) {
+          throw new Error(`F8 short folder clipped at ${size}: ${JSON.stringify(r)}`);
         }
       }
     }
