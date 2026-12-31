@@ -320,13 +320,7 @@ async function run() {
       async () => (await browser.$("h1").getText().catch(() => "")) === "Where to save",
       { timeout: 10000, timeoutMsg: "Did not advance to step 2" },
     );
-    const storedBeforeRestart = await browser.execute(() => ({
-      href: window.location.href,
-      raw: window.localStorage.getItem("melomae:mock-setup:v1"),
-    }));
-    console.log("Before restart:", JSON.stringify(storedBeforeRestart));
-
-    // Restart app to prove step 1 persisted and resumes at step 2
+    // Restart app to prove step 1 persisted in SQLite and resumes at step 2
     await browser.deleteSession();
     browser = null;
     await stopProcessTree(driver);
@@ -348,20 +342,12 @@ async function run() {
     const afterRestart = await browser.execute(() => ({
       href: window.location.href,
       heading: document.querySelector("h1")?.textContent ?? null,
-      raw: window.localStorage.getItem("melomae:mock-setup:v1"),
     }));
     console.log("After restart:", JSON.stringify(afterRestart));
-    measurements.resumedAtStep2AfterRestart = afterRestart.heading === "Where to save";
-    if (!measurements.resumedAtStep2AfterRestart) {
-      // Advance via step 1 Continue so remaining screens are still captured,
-      // and record the restart limitation honestly.
-      measurements.restartGapReason = `WebView2 storage after restart was ${afterRestart.raw}`;
-      await (await browser.$("//button[normalize-space(.)='Continue']")).click();
-      await browser.waitUntil(
-        async () => (await browser.$("h1").getText().catch(() => "")) === "Where to save",
-        { timeout: 10000, timeoutMsg: "Did not advance to step 2 after restart fallback" },
-      );
+    if (afterRestart.heading !== "Where to save") {
+      throw new Error(`Expected setup to resume at 'Where to save' after restart, got '${afterRestart.heading}'`);
     }
+    measurements.resumedAtStep2AfterRestart = true;
 
     // Step 2: Where to save
     const folderInput = await browser.$("#setup-output-folder");
@@ -534,19 +520,9 @@ async function run() {
       async () => (await browser.$$("h1")).length > 0,
       { timeout: 15000, timeoutMsg: "App did not render after decline restart" },
     );
-    const afterDeclineRestart = await browser.execute(() => document.querySelector("h1")?.textContent ?? "");
-    if (afterDeclineRestart === "What it does") {
-      // Mock localStorage did not survive WebView2 session restart; step through to Settings to verify SQLite CUDA decline persisted.
-      await (await browser.$("//button[normalize-space(.)='Continue']")).click();
-      await browser.waitUntil(async () => (await browser.$("h1").getText().catch(() => "")) === "Where to save", { timeout: 10000 });
-      await (await browser.$("//button[normalize-space(.)='Continue']")).click();
-      await browser.waitUntil(async () => (await browser.$("h1").getText().catch(() => "")) === "How fast", { timeout: 10000 });
-      await browser.waitUntil(async () => (await browser.$$("[role='alert']")).length > 0, { timeout: 10000 });
-      await (await browser.$("//button[normalize-space(.)='Continue']")).click();
-    }
     await browser.waitUntil(
       async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
-      { timeout: 15000, timeoutMsg: "Main shell did not open after restart" },
+      { timeout: 15000, timeoutMsg: "Main shell did not open directly after decline restart" },
     );
     await (await browser.$("//nav[@aria-label='Primary']//button[normalize-space(.)='Settings']")).click();
     await browser.waitUntil(

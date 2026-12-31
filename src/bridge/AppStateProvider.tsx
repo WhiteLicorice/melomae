@@ -19,7 +19,6 @@ import type {
   CudaView,
   Envelope,
   JobView,
-  ModelState,
   RetryAck,
   RunKind,
   RunningView,
@@ -36,7 +35,7 @@ import {
   type BridgeState,
 } from "./reducer";
 import {
-  createMockSetupClient,
+  createTauriSetupClient,
   type BenchmarkStage,
   type BenchmarkView,
   type LinkId,
@@ -175,16 +174,13 @@ export function AppStateProvider({
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
-  const modelStateRef = useRef<ModelState | null>(null);
   const defaultSetupClientRef = useRef<SetupClient | null>(null);
   const getSetupClient = useCallback((): SetupClient => {
     if (setupClientProp) {
       return setupClientProp;
     }
     if (defaultSetupClientRef.current === null) {
-      defaultSetupClientRef.current = createMockSetupClient({
-        getModelState: () => modelStateRef.current,
-      });
+      defaultSetupClientRef.current = createTauriSetupClient();
     }
     return defaultSetupClientRef.current;
   }, [setupClientProp]);
@@ -316,7 +312,6 @@ export function AppStateProvider({
     const seq = ++appStateSeqRef.current;
     try {
       const state = await loadAppState();
-      modelStateRef.current = state.model.state;
       if (aliveRef.current && seq === appStateSeqRef.current) {
         setError(null);
         setAppStateError(null);
@@ -548,7 +543,6 @@ export function AppStateProvider({
         if (!active || seq !== appStateSeqRef.current) {
           return;
         }
-        modelStateRef.current = state.model.state;
         setError(null);
         setAppStateError(null);
         setAppState(state);
