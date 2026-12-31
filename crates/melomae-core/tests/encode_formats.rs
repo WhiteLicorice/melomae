@@ -499,77 +499,90 @@ fn e2e_encode_cancel_keeps_an_older_target() {
     );
 }
 
-/// Fix round 3 (F1): the streamed FLAC writer emits the same bytes as the whole-stream
-/// writer did. The hashes were captured from the pre-change encoder for mono, stereo, and
-/// six channel buffers around the encoder block size.
+/// The 24-bit quantization the expected-sample comparison uses.
+fn quantize24(sample: f32) -> i32 {
+    let scaled = (f64::from(sample) * 8_388_608.0).round();
+    scaled.clamp(-8_388_608.0, 8_388_607.0) as i32
+}
+
+/// The plain in-memory flacenc writer: the whole-stream form the streaming
+/// writer replaced. It quantizes every sample, encodes with the fixed block
+/// size, restores the fixed block declaration, and writes through a byte sink.
+fn plain_flac_bytes(audio: &AudioBuffer) -> Vec<u8> {
+    use flacenc::bitsink::ByteSink;
+    use flacenc::component::BitRepr;
+    use flacenc::error::Verify;
+
+    let channels = audio.channel_count();
+    let frames = audio.frames();
+    let mut samples = Vec::with_capacity(frames * channels);
+    for frame in 0..frames {
+        for plane in audio.channels() {
+            samples.push(quantize24(plane[frame]));
+        }
+    }
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .expect("the plain writer config verifies");
+    let block_size = config.block_size;
+    let source = flacenc::source::MemSource::from_samples(
+        &samples,
+        channels,
+        24,
+        audio.sample_rate() as usize,
+    );
+    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, block_size)
+        .expect("the plain writer encodes");
+    stream
+        .stream_info_mut()
+        .set_block_sizes(block_size, block_size)
+        .expect("set the fixed block sizes");
+    let mut sink = ByteSink::new();
+    stream.write(&mut sink).expect("the plain writer writes");
+    sink.as_slice().to_vec()
+}
+
+/// Fix round 3 (F1) plus the Linux golden fix. On every system the streamed
+/// bytes equal the plain in-memory writer on the same machine, the decoded
+/// samples equal the input as 24-bit integers, and the header MD5 matches
+/// the input. The recorded hashes stay Windows only: flacenc builds its LPC
+/// window with the system cos, so coded bytes differ per OS while the
+/// samples stay the same.
 #[test]
 fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
-    use sha2::{Digest, Sha256};
+    use flacenc::source::{Context, Fill};
 
     let dir = TempDir::new("melomae-flac-golden");
-    let golden: [(usize, usize, &str); 12] = [
-        (
-            1,
-            4095,
-            "9eaab221d43db71750846468bbc14c8dc3aa20e9db98ded9c748495d8cf2cb9e",
-        ),
-        (
-            1,
-            4096,
-            "121b2c28360a98a83ee7acab0a8bda0c37d01f4c1b0d790cf71b007c8cc34796",
-        ),
-        (
-            1,
-            4097,
-            "80975a9356ede10faf3e9fd51ec15a24e60b0cabaadb71c833f492151eafe94b",
-        ),
-        (
-            1,
-            10000,
-            "9720635820cd0fbef4c76e7ae19388aadb9bfe53e7858f49fe3eb967fd86f09b",
-        ),
-        (
-            2,
-            4095,
-            "2935583fa2e5e1ca33dc8d5078ee69f9d8575df399c32904d4223bed91686b40",
-        ),
-        (
-            2,
-            4096,
-            "962d0267925b53582895675657f4c37e6970a13f5ad078a37b45000e99e0f6db",
-        ),
-        (
-            2,
-            4097,
-            "3b82307dd4e47a63ccd7357fcc8a76209a8fcbae04b87e1d48367a62c5cdf912",
-        ),
-        (
-            2,
-            10000,
-            "c228778c1be72df1af4c8ce58806de15010e0e767e6411a9a62f2d6682669172",
-        ),
-        (
-            6,
-            4095,
-            "693e728123f9096d90369e95e7569dd05c73bef7288eb91cf3503482bc0f270b",
-        ),
-        (
-            6,
-            4096,
-            "aec3ea23a1ae99c653c8c3b1085f6b667d52d1380ec9005ceb32b38211ee2f04",
-        ),
-        (
-            6,
-            4097,
-            "a5fc9a61f4bd4b1f4bb1d083af138d479ba148de56c285e7f07e1bb8b4e81e94",
-        ),
-        (
-            6,
-            10000,
-            "1ced3c77654e7e67cc3b9062b64faa1c9e06fad4a18d1ad11b41f5bcbbb7eafe",
-        ),
+    let cases: [(usize, usize); 12] = [
+        (1, 4095),
+        (1, 4096),
+        (1, 4097),
+        (1, 10000),
+        (2, 4095),
+        (2, 4096),
+        (2, 4097),
+        (2, 10000),
+        (6, 4095),
+        (6, 4096),
+        (6, 4097),
+        (6, 10000),
     ];
-    for (channels, frames, expected) in golden {
+    #[cfg(windows)]
+    let expected_hashes: [&str; 12] = [
+        "9eaab221d43db71750846468bbc14c8dc3aa20e9db98ded9c748495d8cf2cb9e",
+        "121b2c28360a98a83ee7acab0a8bda0c37d01f4c1b0d790cf71b007c8cc34796",
+        "80975a9356ede10faf3e9fd51ec15a24e60b0cabaadb71c833f492151eafe94b",
+        "9720635820cd0fbef4c76e7ae19388aadb9bfe53e7858f49fe3eb967fd86f09b",
+        "2935583fa2e5e1ca33dc8d5078ee69f9d8575df399c32904d4223bed91686b40",
+        "962d0267925b53582895675657f4c37e6970a13f5ad078a37b45000e99e0f6db",
+        "3b82307dd4e47a63ccd7357fcc8a76209a8fcbae04b87e1d48367a62c5cdf912",
+        "c228778c1be72df1af4c8ce58806de15010e0e767e6411a9a62f2d6682669172",
+        "693e728123f9096d90369e95e7569dd05c73bef7288eb91cf3503482bc0f270b",
+        "aec3ea23a1ae99c653c8c3b1085f6b667d52d1380ec9005ceb32b38211ee2f04",
+        "a5fc9a61f4bd4b1f4bb1d083af138d479ba148de56c285e7f07e1bb8b4e81e94",
+        "1ced3c77654e7e67cc3b9062b64faa1c9e06fad4a18d1ad11b41f5bcbbb7eafe",
+    ];
+    for (case, &(channels, frames)) in cases.iter().enumerate() {
         let planes: Vec<Vec<f32>> = (0..channels)
             .map(|channel| sine(44_100, 220.0 + 110.0 * channel as f64, 0.4, frames))
             .collect();
@@ -580,11 +593,64 @@ fn e2e_flac_streaming_writer_keeps_the_golden_bytes() {
             .expect("encode the golden buffer");
         assert!(matches!(result, EncodeResult::Complete(_)));
         let bytes = std::fs::read(&target).expect("read the golden output");
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let hash = hasher.finalize();
-        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(hex, expected, "channels={channels} frames={frames}");
+
+        // (1) Same-machine oracle: the plain in-memory writer on this system.
+        assert_eq!(
+            bytes,
+            plain_flac_bytes(&audio),
+            "channels={channels} frames={frames}",
+        );
+
+        // (3) Recorded hashes, Windows only. See the test doc comment.
+        #[cfg(windows)]
+        {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let hash = hasher.finalize();
+            let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(
+                hex, expected_hashes[case],
+                "channels={channels} frames={frames}"
+            );
+        }
+
+        // (2a) The decoded samples equal the input as 24-bit integers.
+        let expected: Vec<Vec<i32>> = audio
+            .channels()
+            .iter()
+            .map(|plane| plane.iter().map(|sample| quantize24(*sample)).collect())
+            .collect();
+        let decoded =
+            melomae_core::decode::decode_file_native(&target).expect("decode the golden output");
+        assert_eq!(decoded.channel_count(), channels);
+        assert_eq!(decoded.frames(), frames);
+        for (channel, plane) in decoded.channels().iter().enumerate() {
+            for (frame, sample) in plane.iter().enumerate() {
+                assert_eq!(
+                    quantize24(*sample),
+                    expected[channel][frame],
+                    "channels={channels} frames={frames} channel={channel} frame={frame}",
+                );
+            }
+        }
+
+        // (2b) The header MD5 is the digest of the interleaved input samples.
+        let mut interleaved = Vec::with_capacity(frames * channels);
+        for frame in 0..frames {
+            for channel in 0..channels {
+                interleaved.push(expected[channel][frame]);
+            }
+        }
+        let mut context = Context::new(24, channels);
+        context
+            .fill_interleaved(&interleaved)
+            .expect("fill the md5 context");
+        assert_eq!(
+            &bytes[26..42],
+            context.md5_digest().as_slice(),
+            "channels={channels} frames={frames} header md5",
+        );
     }
 }
 
