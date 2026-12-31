@@ -887,4 +887,42 @@ describe("App", () => {
       });
     }
   });
+
+  it("focuses the Restore heading when first-run setup finishes", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    const benchSetup: SetupClient = {
+      ...makeSetupClient({
+        completedSteps: ["caveat", "outputFolder"],
+        benchmark: null,
+      }),
+      completeSetupStep: vi.fn(async () => doneSetup),
+      runBenchmark: vi.fn(async () => ({
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      })),
+    };
+
+    render(<App setupClient={benchSetup} />);
+    await screen.findByRole("heading", { level: 1, name: "How fast" });
+    await screen.findByText("12.0 min");
+    const cont = screen.getByRole("button", { name: "Continue" });
+    cont.focus();
+    fireEvent.click(cont);
+
+    const restoreHeading = await screen.findByRole("heading", {
+      level: 1,
+      name: "Restore",
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(restoreHeading);
+    });
+  });
 });
