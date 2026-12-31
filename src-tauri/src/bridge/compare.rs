@@ -482,12 +482,18 @@ impl CompareState {
     }
 }
 
+/// Runs at the start of a load thread, before the budget read.
+/// Production holds no hook. Tests gate the load start with it.
+pub(crate) type CompareLoadStartSeam = Arc<dyn Fn() + Send + Sync>;
+
 /// The compare state one bridge service owns. One session at a time.
 pub struct CompareShared {
     state: Mutex<CompareState>,
     changed: Condvar,
+    batch_slot: Arc<Mutex<Option<super::RunningBatch>>>,
     attach_seam: Mutex<Option<CompareAttachSeam>>,
     load_seam: Mutex<Option<CompareLoadSeam>>,
+    load_start_seam: Mutex<Option<CompareLoadStartSeam>>,
     start_seam: Mutex<Option<CompareStartSeam>>,
 }
 
@@ -507,15 +513,43 @@ pub(crate) type StateKey = (
 );
 
 impl CompareShared {
-    /// A shared compare state with no session.
-    pub fn new() -> Self {
+    /// A shared compare state with no session. The batch slot is
+    /// the service slot, held by arc so the load thread can read
+    /// the batch state at the start of the load.
+    pub fn new(batch_slot: Arc<Mutex<Option<super::RunningBatch>>>) -> Self {
         Self {
             state: Mutex::new(CompareState::fresh()),
             changed: Condvar::new(),
+            batch_slot,
             attach_seam: Mutex::new(None),
             load_seam: Mutex::new(None),
+            load_start_seam: Mutex::new(None),
             start_seam: Mutex::new(None),
         }
+    }
+
+    /// Run the load start hook, when a test set one.
+    pub(crate) fn load_start_hook(&self) {
+        let seam = self
+            .load_start_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            seam();
+        }
+    }
+
+    /// The memory budget beside a running batch, read now. With
+    /// no batch the load takes no budget from the bridge, and the
+    /// core default rule stands.
+    pub(crate) fn budget_beside_batch_if_running(&self) -> Option<u64> {
+        let batch_runs = self
+            .batch_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        batch_runs.then(melomae_core::playback::default_budget_beside_batch)
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, CompareState> {
@@ -743,7 +777,7 @@ impl CompareShared {
 
 impl Default for CompareShared {
     fn default() -> Self {
-        Self::new()
+        Self::new(Arc::new(Mutex::new(None)))
     }
 }
 
@@ -1107,9 +1141,14 @@ fn run_load(
 fn run_load_inner(
     shared: Arc<CompareShared>,
     session_id: i64,
-    request: LoadRequest,
+    mut request: LoadRequest,
     cancel: Arc<AtomicBool>,
 ) {
+    // The batch state and the budget read here, at the start of
+    // the load. A batch that starts after this is accepted: it
+    // sizes itself from the free memory of its own start moment.
+    shared.load_start_hook();
+    request.memory_budget_bytes = shared.budget_beside_batch_if_running();
     let stage_shared = shared.clone();
     let on_stage = move |stage: LoadStage| {
         if let Some((seq, gate)) = stage_shared.record_stage(session_id, stage) {
@@ -1174,21 +1213,14 @@ impl BridgeService {
         let attach_source = source;
         let resolved = resolve_compare_source(self, source)?;
         let volume_matching = self.get_settings()?.volume_matching;
-        // Beside a running batch the pair takes the smaller share.
-        // With no batch the core default rule stays in charge.
-        let batch_runs = self
-            .batch_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
-        let memory_budget_bytes =
-            batch_runs.then(melomae_core::playback::default_budget_beside_batch);
+        // The budget beside a batch is read on the load thread at
+        // the start of the load, not here.
         let request = LoadRequest {
             input_path: resolved.input_path,
             output_path: resolved.output_path,
             expected_input_sha256: resolved.expected_input_sha256,
             volume_matching,
-            memory_budget_bytes,
+            memory_budget_bytes: None,
             label_a: None,
             label_b: None,
             x_version: None,
@@ -1559,6 +1591,16 @@ impl BridgeService {
         *self
             .compare
             .load_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
+
+    /// Install a load start hook seam for tests.
+    #[cfg(test)]
+    pub fn set_compare_load_start_seam(&self, seam: Option<CompareLoadStartSeam>) {
+        *self
+            .compare
+            .load_start_seam
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
     }
@@ -3516,6 +3558,130 @@ mod tests {
                 gate: self.gate.clone(),
             }))
         }
+    }
+
+    #[test]
+    fn compare_budget_reads_the_batch_on_the_load_thread_at_load_start() {
+        let work = TestWorkspace::new("budget-late-batch");
+        let service = test_service(&work);
+        service.set_test_chunk_seconds(4.0);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let batch_dir = work.dir("batch-in");
+        let output_dir = work.dir("batch-out");
+        let batch1 = batch_dir.join("batch1.wav");
+        write_stereo_wav(&batch1, 2.0, 0.8);
+        let patch =
+            serde_json::json!({ "output_folder": output_dir.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+        let text = batch1.to_string_lossy().into_owned();
+        let meta = std::fs::metadata(&batch1).expect("batch input metadata");
+        let modified_at = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|span| i64::try_from(span.as_secs()).unwrap_or(0))
+            .unwrap_or(0);
+        service
+            .store_retry(|store| {
+                store.upsert_triage_item(&melomae_core::store::TriageItem {
+                    path: text.clone(),
+                    size_bytes: i64::try_from(meta.len()).unwrap_or(0),
+                    modified_at,
+                    analysis_version: 1,
+                    container: None,
+                    codec: None,
+                    bitrate_kbps: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    duration_seconds: None,
+                    spectral_cutoff_hz: None,
+                    verdict: melomae_core::store::Verdict::Restore,
+                    reason: None,
+                    scanned_at: 0,
+                })
+            })
+            .expect("triage row seeds");
+        let batch_item = crate::bridge::BatchItemInput {
+            input_root: batch_dir.to_string_lossy().into_owned(),
+            input_path: text,
+            restore_enabled: true,
+        };
+
+        // The load thread holds at its start hook. The budget read
+        // happens after the hook, so a batch that starts while the
+        // hook holds still counts beside the load.
+        let hook_entered = Arc::new(AtomicBool::new(false));
+        let hook_release = Arc::new(AtomicBool::new(false));
+        let seam_entered = hook_entered.clone();
+        let seam_release = hook_release.clone();
+        service.set_compare_load_start_seam(Some(Arc::new(move || {
+            seam_entered.store(true, Ordering::Relaxed);
+            while !seam_release.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })));
+        let recorded_budget = Arc::new(Mutex::new(None::<u64>));
+        let seam_budget = recorded_budget.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                *seam_budget.lock().expect("budget slot") = request.memory_budget_bytes;
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open before the batch starts");
+        wait_until("the load thread reached its start hook", || {
+            hook_entered.load(Ordering::Relaxed)
+        });
+
+        let gate = Arc::new(BatchGate {
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            peaks: Mutex::new(Vec::new()),
+        });
+        let batch_sink = Arc::new(crate::bridge::CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item],
+                Arc::new(BatchGateOpener { gate: gate.clone() }),
+                batch_sink.clone(),
+            )
+            .expect("batch starts after the open");
+        wait_until("the batch worker entered the restore", || {
+            gate.entered.load(Ordering::Relaxed)
+        });
+
+        hook_release.store(true, Ordering::Relaxed);
+        wait_for_state(&sink, ack.session_id);
+        let budget = recorded_budget
+            .lock()
+            .expect("budget slot")
+            .expect("beside the late batch the load thread passes a budget");
+        assert!(
+            budget <= 1024 * 1024 * 1024,
+            "budget {budget} passes 1 GiB beside a batch"
+        );
+        gate.release.store(true, Ordering::Relaxed);
+        wait_until("the batch finished event", || {
+            batch_sink.events().iter().any(|event| {
+                matches!(
+                    event.payload,
+                    crate::bridge::BridgeEventPayload::BatchFinished { .. }
+                )
+            })
+        });
+        let current = service
+            .get_compare_state()
+            .expect("the compare stays open beside the batch");
+        assert_eq!(current.session_id, ack.session_id);
+        service.close_compare().expect("close");
     }
 
     #[test]

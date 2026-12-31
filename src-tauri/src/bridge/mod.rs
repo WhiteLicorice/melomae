@@ -421,7 +421,7 @@ pub struct BridgeService {
     recovery_gate: RecoveryGate,
     recovery_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     gpu_availability_seam: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    batch_slot: Mutex<Option<RunningBatch>>,
+    batch_slot: Arc<Mutex<Option<RunningBatch>>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
     last_batch_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
@@ -497,6 +497,7 @@ impl BridgeService {
         }
         let _ = fs::create_dir_all(&cache_dir);
         let store = Store::open(&db_path).map_err(CommandError::from_store)?;
+        let batch_slot = Arc::new(Mutex::new(None));
         Ok(Self {
             db_path,
             exe_dir,
@@ -507,7 +508,7 @@ impl BridgeService {
             recovery_gate: RecoveryGate::new(),
             recovery_seam: Mutex::new(None),
             gpu_availability_seam: Mutex::new(None),
-            batch_slot: Mutex::new(None),
+            batch_slot: batch_slot.clone(),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
             last_batch_hub: Mutex::new(None),
@@ -518,7 +519,7 @@ impl BridgeService {
             reveal_opener: Mutex::new(default_reveal_opener()),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
-            compare: Arc::new(compare::CompareShared::new()),
+            compare: Arc::new(compare::CompareShared::new(batch_slot)),
             #[cfg(test)]
             notice_root_for_test: Mutex::new(None),
             run_claim: Mutex::new(None),
