@@ -265,6 +265,8 @@ export function RestoreScreenView({
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
   const lastProgressRefreshRef = useRef<number>(0);
   const pendingFocusIndexRef = useRef<number | null>(null);
+  const gridRowFocusedRef = useRef<boolean>(false);
+  const focusedPathRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!restoreTouched && appState !== null) {
@@ -891,6 +893,53 @@ export function RestoreScreenView({
     null;
 
   const virtualRows = virtualizer.getVirtualItems();
+
+  // Recover focus when the active row leaves the DOM (filter, rescan, or scroll-out).
+  useEffect(() => {
+    if (pendingFocusIndexRef.current !== null || !gridRowFocusedRef.current) {
+      return;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      return;
+    }
+    if (visibleRows.length === 0) {
+      gridRowFocusedRef.current = false;
+      focusedPathRef.current = null;
+      headerCheckboxRef.current?.focus();
+      return;
+    }
+    const currentIndex = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
+    const currentEl = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-row-index="${currentIndex}"]`,
+    );
+    if (currentEl) {
+      if (focusedPathRef.current !== visibleRows[currentIndex]?.path) {
+        focusedPathRef.current = visibleRows[currentIndex]?.path ?? null;
+        currentEl.focus();
+      }
+      return;
+    }
+    if (virtualRows.length > 0) {
+      const firstIdx = virtualRows[0].index;
+      const lastIdx = virtualRows[virtualRows.length - 1].index;
+      const nearestIdx =
+        currentIndex < firstIdx
+          ? firstIdx
+          : currentIndex > lastIdx
+            ? lastIdx
+            : currentIndex;
+      const nearestEl = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-row-index="${nearestIdx}"]`,
+      );
+      if (nearestEl) {
+        focusedPathRef.current = visibleRows[nearestIdx]?.path ?? null;
+        setFocusedIndex(nearestIdx);
+        nearestEl.focus();
+      }
+    }
+  }, [visibleRows, virtualRows, safeFocusedIndex]);
+
   const startLabel = restoreEnabled
     ? `Restore ${formatCount(selectedTotalCount)}`
     : `Encode ${formatCount(selectedTotalCount)}`;
@@ -1150,7 +1199,7 @@ export function RestoreScreenView({
                       className="restore-checkbox"
                       aria-label="Select visible files"
                       checked={allVisibleSelected}
-                      disabled={visibleSelectable.length === 0}
+                      aria-disabled={visibleSelectable.length === 0}
                       onChange={handleHeaderToggle}
                     />
                   </div>
@@ -1289,7 +1338,22 @@ export function RestoreScreenView({
                             style={{
                               top: `${virtualRow.start}px`,
                             }}
-                            onFocus={() => setFocusedIndex(index)}
+                            onFocus={() => {
+                              gridRowFocusedRef.current = true;
+                              focusedPathRef.current = row.path;
+                              setFocusedIndex(index);
+                            }}
+                            onBlur={(event) => {
+                              const next = event.relatedTarget as Node | null;
+                              if (
+                                next !== null &&
+                                !event.currentTarget
+                                  .closest("[role='grid']")
+                                  ?.contains(next)
+                              ) {
+                                gridRowFocusedRef.current = false;
+                              }
+                            }}
                             onClick={(event: ReactMouseEvent<HTMLDivElement>) => {
                               const target = event.target as HTMLElement | null;
                               if (
@@ -1310,6 +1374,7 @@ export function RestoreScreenView({
                             >
                               <input
                                 type="checkbox"
+                                tabIndex={-1}
                                 className="restore-checkbox"
                                 aria-label={checkboxLabel}
                                 checked={checked}

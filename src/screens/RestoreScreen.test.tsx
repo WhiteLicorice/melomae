@@ -1023,4 +1023,119 @@ describe("RestoreScreen", () => {
     expect(emptyMsg).toHaveAttribute("role", "status");
     expect(grid.contains(emptyMsg)).toBe(false);
   });
+
+  it("uses one tab stop for rows and recovers focus on filter, rescan, and mouse scroll-out", async () => {
+    const rows = Array.from({ length: 200 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(3, "0")}.mp3`,
+        verdict: idx === 1 ? "restore" : "lossless",
+      }),
+    );
+
+    const { rerender } = render(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={rows}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+
+    const grid = screen.getByRole("grid", { name: "Files" });
+    // Only the active roving row is a tab stop; row checkboxes have tabindex="-1".
+    const rowCheckboxes = Array.from(
+      grid.querySelectorAll<HTMLInputElement>("input.restore-checkbox"),
+    ).slice(1); // skip header checkbox
+    expect(rowCheckboxes.length).toBeGreaterThan(0);
+    for (const box of rowCheckboxes) {
+      expect(box).toHaveAttribute("tabindex", "-1");
+    }
+    expect(grid.querySelectorAll("[role='row'][tabindex='0']")).toHaveLength(1);
+
+    // 1. Focus row 1 ("restore"), then filter it out via rescan -> focus moves to nearest row.
+    const row1 = grid.querySelector("[data-row-index='1']") as HTMLElement;
+    act(() => {
+      row1.focus();
+    });
+    expect(document.activeElement).toBe(row1);
+
+    const withoutRow1 = rows.filter((r) => r.path !== rows[1].path);
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={withoutRow1}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.getAttribute("role")).toBe("row");
+      expect(active?.getAttribute("data-row-index")).toBe("1");
+    });
+
+    // 2. Scroll the focused row out of the virtual viewport with the mouse -> focus moves to nearest visible row.
+    const viewport = grid.querySelector(".restore-grid-viewport") as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 120 * 36 } });
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.getAttribute("role")).toBe("row");
+      const activeIdx = Number(active?.getAttribute("data-row-index"));
+      expect(activeIdx).toBeGreaterThan(50);
+    });
+
+    // 3. Filter leaving zero matching rows -> focus moves to the header checkbox.
+    const restoreSingle = [makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" })];
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={restoreSingle}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+    const onlyRow = grid.querySelector("[data-row-index='0']") as HTMLElement;
+    act(() => {
+      onlyRow.focus();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={createBridgeState()}
+        triageItems={[makeRow({ path: "D:\\Music\\other.flac", verdict: "lossless" })]}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+      />,
+    );
+    const headerBox = screen.getByRole("checkbox", {
+      name: "Select visible files",
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(headerBox);
+    });
+  });
 });
