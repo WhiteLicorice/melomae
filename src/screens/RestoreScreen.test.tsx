@@ -1055,6 +1055,94 @@ describe("RestoreScreen", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("moves focus to the alert's first button when a start error appears with focus lost", async () => {
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      startError: {
+        code: "system_runtime_missing",
+        message: "The Microsoft Visual C++ runtime is missing or too old.",
+        detail: "missing vcruntime140.dll",
+      },
+    });
+    const getBtn = await screen.findByRole("button", {
+      name: "Get it from Microsoft",
+    });
+    await waitFor(() => expect(document.activeElement).toBe(getBtn));
+  });
+
+  it("keeps focus in a field when an alert appears asynchronously", async () => {
+    let rejectStart!: (error: unknown) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<BatchAck>((_resolve, reject) => {
+          rejectStart = reject;
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onStartBatch,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    select.focus();
+    await act(async () => {
+      rejectStart({
+        code: "system_runtime_missing",
+        message: "The Microsoft Visual C++ runtime is missing or too old.",
+        detail: "missing vcruntime140.dll",
+      });
+    });
+    await screen.findByTestId("system-runtime-alert");
+    expect(document.activeElement).toBe(select);
+  });
+
+  it("keeps focus off the page body after Try again when another error follows", async () => {
+    const missing: CommandError = {
+      code: "system_runtime_missing",
+      message: "The Microsoft Visual C++ runtime is missing or too old.",
+      detail: "missing vcruntime140.dll",
+    };
+    const other: CommandError = {
+      code: "store_error",
+      message: "Melomae could not start the batch.",
+      detail: "database busy",
+    };
+    let rejectStart!: (error: unknown) => void;
+    const onStartBatch = vi
+      .fn()
+      .mockRejectedValueOnce(missing)
+      .mockImplementationOnce(
+        () =>
+          new Promise<BatchAck>((_resolve, reject) => {
+            rejectStart = reject;
+          }),
+      );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onStartBatch,
+    });
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    startBtn.focus();
+    fireEvent.click(startBtn);
+    await screen.findByTestId("system-runtime-alert");
+    const tryBtn = screen.getByRole("button", { name: "Try again" });
+    tryBtn.focus();
+    fireEvent.click(tryBtn);
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledTimes(2));
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => {
+      rejectStart(other);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(other.message),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    const alerts = document.querySelector(".restore-alerts");
+    expect(alerts).not.toBeNull();
+    expect(alerts!.contains(document.activeElement)).toBe(true);
+  });
+
   it("disables Start for missing and wrong_hash models with Settings link buttons only when Restore switch is on", () => {
     const cases: Array<{ state: "missing" | "wrong_hash"; reason: string }> = [
       { state: "missing", reason: "Model missing" },

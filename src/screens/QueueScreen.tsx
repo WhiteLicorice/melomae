@@ -86,6 +86,7 @@ export function QueueScreen() {
   const [bannerRetry, setBannerRetry] = useState<
     { kind: "resume" } | { kind: "retry"; jobId: number } | null
   >(null);
+  const [alertRetryPending, setAlertRetryPending] = useState(false);
   const [locationErrors, setLocationErrors] = useState<Record<number, LocationErrorView>>({});
   const [announcement, setAnnouncement] = useState("");
   const [stalledJobIds, setStalledJobIds] = useState<Set<number>>(() => new Set());
@@ -121,6 +122,33 @@ export function QueueScreen() {
   const pendingChipResetFocusRef = useRef(false);
   const prevListIdsRef = useRef<Set<number>>(new Set());
   const prevActiveIdsRef = useRef<Set<number>>(new Set());
+  const alertsRef = useRef<HTMLDivElement | null>(null);
+  const alertRetryPendingRef = useRef(false);
+  const recoverAfterAlertRetryRef = useRef(false);
+
+  const queueHasAlerts =
+    bannerError !== null || jobsError !== null || triageError !== null;
+
+  useEffect(() => {
+    if (queueHasAlerts) {
+      recoverAfterAlertRetryRef.current = false;
+      const target =
+        alertsRef.current?.querySelector<HTMLElement>("button") ??
+        alertsRef.current;
+      restoreFocusIfLost(target, "#heading-queue");
+    } else if (alertRetryPending) {
+      restoreFocusIfLost(alertsRef.current, "#heading-queue");
+    } else if (recoverAfterAlertRetryRef.current) {
+      recoverAfterAlertRetryRef.current = false;
+      restoreFocusIfLost(null, "#heading-queue");
+    }
+  }, [
+    queueHasAlerts,
+    alertRetryPending,
+    bannerError,
+    jobsError,
+    triageError,
+  ]);
 
   useEffect(() => {
     void refreshJobs().catch(() => {});
@@ -836,6 +864,27 @@ export function QueueScreen() {
     }
   }, [resumeBatch, refresh]);
 
+  const handleBannerRetry = useCallback(() => {
+    if (bannerRetry === null || alertRetryPendingRef.current) {
+      return;
+    }
+    alertRetryPendingRef.current = true;
+    setAlertRetryPending(true);
+    void (async () => {
+      try {
+        if (bannerRetry.kind === "resume") {
+          await handleContinue();
+        } else {
+          await handleRetry(bannerRetry.jobId);
+        }
+      } finally {
+        alertRetryPendingRef.current = false;
+        recoverAfterAlertRetryRef.current = true;
+        setAlertRetryPending(false);
+      }
+    })();
+  }, [bannerRetry, handleContinue, handleRetry]);
+
   const handleReconnect = useCallback(async () => {
     setBannerError(null);
     setBannerRetry(null);
@@ -1018,29 +1067,33 @@ export function QueueScreen() {
         {announcement}
       </div>
 
-      {bannerError ? (
-        <ErrorAlert
-          error={bannerError}
-          onRetry={
-            bannerRetry?.kind === "resume"
-              ? () => void handleContinue()
-              : bannerRetry?.kind === "retry"
-                ? () => void handleRetry(bannerRetry.jobId)
-                : undefined
-          }
-          retryLabel="Try again"
-          retryVariant="secondary"
-          onOpenLink={openLink}
-        />
+      {queueHasAlerts || alertRetryPending ? (
+        <div
+          ref={alertsRef}
+          className="queue-alerts"
+          role="region"
+          aria-label="Alerts"
+          tabIndex={0}
+        >
+          {bannerError ? (
+            <ErrorAlert
+              error={bannerError}
+              onRetry={bannerRetry !== null ? handleBannerRetry : undefined}
+              retryLabel="Try again"
+              retryVariant="secondary"
+              onOpenLink={openLink}
+            />
+          ) : null}
+          <ListErrorAlert
+            error={jobsError}
+            onRetry={() => void refreshJobs().catch(() => {})}
+          />
+          <ListErrorAlert
+            error={triageError}
+            onRetry={() => void refreshTriage().catch(() => {})}
+          />
+        </div>
       ) : null}
-      <ListErrorAlert
-        error={jobsError}
-        onRetry={() => void refreshJobs().catch(() => {})}
-      />
-      <ListErrorAlert
-        error={triageError}
-        onRetry={() => void refreshTriage().catch(() => {})}
-      />
 
       {!jobsLoaded && items.length === 0 ? (
         <p className="body-text">Loading</p>

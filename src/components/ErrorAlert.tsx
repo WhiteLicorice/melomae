@@ -81,7 +81,9 @@ export function ErrorAlert({
       </p>
       {actions}
       {openError !== null ? (
-        <p className="body-text">{openError}</p>
+        <p className="body-text" role="alert">
+          {openError}
+        </p>
       ) : null}
       {showDetails ? (
         <details className="disclosure">

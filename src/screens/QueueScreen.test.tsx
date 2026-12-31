@@ -992,6 +992,78 @@ describe("QueueScreen", () => {
     await waitFor(() => expect(retrySpy).toHaveBeenCalledTimes(2));
   });
 
+  it("moves focus to the alert's first button when a list error appears with focus lost", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") {
+        return Promise.reject({
+          code: "store_failed",
+          message: "Could not load jobs.",
+          detail: "sqlite busy on jobs table",
+        });
+      }
+      if (command === "list_triage_items") return Promise.resolve([]);
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const retryBtn = await screen.findByRole("button", { name: "Try again" });
+    await waitFor(() => expect(document.activeElement).toBe(retryBtn));
+  });
+
+  it("keeps focus off the page body after Try again when another error follows", async () => {
+    const missing = {
+      code: "system_runtime_missing",
+      message: "The Microsoft Visual C++ runtime is missing or too old.",
+      detail: "missing msvcp140.dll",
+    };
+    const other = {
+      code: "output_folder_invalid",
+      message: "The output folder D:\\Missing does not exist.",
+      detail: "",
+    };
+    let rejectResume!: (error: unknown) => void;
+    const resumeBatch = vi
+      .fn()
+      .mockRejectedValueOnce(missing)
+      .mockImplementationOnce(
+        () =>
+          new Promise<{ attemptId: number }>((_resolve, reject) => {
+            rejectResume = reject;
+          }),
+      );
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\waiting.mp3", state: "queued" })],
+      resumeBatch,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    await screen.findByTestId("system-runtime-alert");
+    const tryBtn = screen.getByRole("button", { name: "Try again" });
+    tryBtn.focus();
+    fireEvent.click(tryBtn);
+    await waitFor(() => expect(resumeBatch).toHaveBeenCalledTimes(2));
+    expect(document.activeElement).not.toBe(document.body);
+    await act(async () => {
+      rejectResume(other);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(other.message),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    const alerts = document.querySelector(".queue-alerts");
+    expect(alerts).not.toBeNull();
+    expect(alerts!.contains(document.activeElement)).toBe(true);
+  });
+
   it("renders jobsError with ErrorAlert and retries list_jobs on Try again", async () => {
     let fail = true;
     invokeMock.mockImplementation((command: string) => {

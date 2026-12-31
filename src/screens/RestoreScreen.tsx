@@ -360,6 +360,10 @@ export function RestoreScreenView({
   const [dragActive, setDragActive] = useState(false);
   const [actionError, setActionError] = useState<CommandError | null>(null);
   const [folderError, setFolderError] = useState<CommandError | null>(null);
+  const [alertRetryPending, setAlertRetryPending] = useState(false);
+  const alertsRef = useRef<HTMLDivElement | null>(null);
+  const alertRetryPendingRef = useRef(false);
+  const recoverAfterAlertRetryRef = useRef(false);
   const [restoreEnabled, setRestoreEnabled] = useState<boolean>(
     () => appState?.settings.restoreDefault ?? true,
   );
@@ -1074,6 +1078,61 @@ export function RestoreScreenView({
 
   const activeFolderError = folderError ?? outputFolderError;
   const outputFolder = appState?.settings.outputFolder ?? null;
+
+  const restoreHasAlerts =
+    actionError !== null ||
+    startError !== null ||
+    formatSaveError !== null ||
+    activeFolderError !== null ||
+    scanState.error !== null ||
+    (batchState.report?.storeFailure !== null &&
+      batchState.report?.storeFailure !== undefined) ||
+    triageError !== null;
+
+  useEffect(() => {
+    if (restoreHasAlerts) {
+      recoverAfterAlertRetryRef.current = false;
+      const target =
+        alertsRef.current?.querySelector<HTMLElement>("button") ??
+        alertsRef.current;
+      restoreFocusIfLost(target, "#heading-restore");
+    } else if (alertRetryPending) {
+      restoreFocusIfLost(alertsRef.current, "#heading-restore");
+    } else if (recoverAfterAlertRetryRef.current) {
+      recoverAfterAlertRetryRef.current = false;
+      restoreFocusIfLost(null, "#heading-restore");
+    }
+  }, [
+    restoreHasAlerts,
+    alertRetryPending,
+    actionError,
+    startError,
+    formatSaveError,
+    activeFolderError,
+    scanState.error,
+    batchState.report?.storeFailure,
+    triageError,
+  ]);
+
+  const handleAlertRetry = useCallback(
+    (work: () => Promise<void>) => {
+      if (alertRetryPendingRef.current) {
+        return;
+      }
+      alertRetryPendingRef.current = true;
+      setAlertRetryPending(true);
+      void (async () => {
+        try {
+          await work();
+        } finally {
+          alertRetryPendingRef.current = false;
+          recoverAfterAlertRetryRef.current = true;
+          setAlertRetryPending(false);
+        }
+      })();
+    },
+    [],
+  );
   const outputFolderLabel = outputFolder
     ? `Output: ${fileNameOf(outputFolder)}`
     : "Output folder";
@@ -1372,14 +1431,9 @@ export function RestoreScreenView({
         ) : null}
       </header>
 
-      {actionError !== null ||
-      startError !== null ||
-      formatSaveError !== null ||
-      activeFolderError !== null ||
-      scanState.error !== null ||
-      batchState.report?.storeFailure ||
-      triageError !== null ? (
+      {restoreHasAlerts || alertRetryPending ? (
         <div
+          ref={alertsRef}
           className="restore-alerts"
           role="region"
           aria-label="Alerts"
@@ -1390,7 +1444,7 @@ export function RestoreScreenView({
               error={actionError}
               onRetry={
                 actionError.code === "system_runtime_missing"
-                  ? () => void handleStartBatch()
+                  ? () => handleAlertRetry(() => handleStartBatch())
                   : undefined
               }
               onOpenLink={onOpenLink}
@@ -1401,7 +1455,7 @@ export function RestoreScreenView({
               error={startError}
               onRetry={
                 startError.code === "system_runtime_missing"
-                  ? () => void handleStartBatch()
+                  ? () => handleAlertRetry(() => handleStartBatch())
                   : undefined
               }
               onOpenLink={onOpenLink}
