@@ -560,17 +560,22 @@ fn state_view(
     } else {
         (0.0, 0.0)
     };
+    // No stream counts as open outside the ready state. The three
+    // stream fields stay null there, and playback reads as stopped
+    // when the device is gone, even though the core keeps its
+    // playing bit until the next command.
+    let stream_open = device_state == CompareDeviceState::Ready;
     let (sample_rate_hz, channels, sample_format) = match device_info {
-        Some(info) => (
+        Some(info) if stream_open => (
             Some(info.sample_rate),
             Some(info.channels),
             Some(info.sample_format.clone()),
         ),
-        None => (None, None, None),
+        _ => (None, None, None),
     };
     CompareStateView {
         session_id,
-        playing: state.playing,
+        playing: state.playing && stream_open,
         ended: state.ended,
         position_ms: frames_to_ms(state.position_frames),
         length_ms: frames_to_ms(state.length_frames),
@@ -1248,6 +1253,7 @@ impl BridgeService {
                     }
                     Err(error) => {
                         slot.device_state = CompareDeviceState::Error;
+                        slot.device_info = None;
                         return Err(device_error_to_command(error));
                     }
                 }
@@ -1256,6 +1262,7 @@ impl BridgeService {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     slot.device_state = CompareDeviceState::Error;
+                    slot.device_info = None;
                     Err(device_error_to_command(error))
                 }
             }
@@ -2422,6 +2429,62 @@ mod tests {
             .expect("play retries the default device");
         assert!(played.playing);
         assert_eq!(played.device.state, CompareDeviceState::Ready);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn compare_error_state_shows_no_stream_fields_and_not_playing() {
+        let work = TestWorkspace::new("device-error-view");
+        let service = test_service(&work);
+        let fail_reconnect = Arc::new(AtomicBool::new(false));
+        let seam_fail = fail_reconnect.clone();
+        service.set_compare_attach_seam(Some(Arc::new(
+            move |_session: &mut Session, reconnect: bool| {
+                if reconnect && seam_fail.load(Ordering::Relaxed) {
+                    return Err(DeviceError::StartFailed("device gone".to_string()));
+                }
+                Ok(melomae_core::playback::DeviceInfo {
+                    sample_rate: 44_100,
+                    channels: 2,
+                    sample_format: "F32".to_string(),
+                })
+            },
+        )));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        let playing = service.compare_play().expect("play");
+        assert!(playing.playing);
+
+        {
+            let mut slot = service.compare.slot.lock().expect("slot lock");
+            slot.as_mut().expect("session open").device_state = CompareDeviceState::Error;
+        }
+        let gone = service.get_compare_state().expect("state");
+        assert!(
+            !gone.playing,
+            "playing must read false when the device is gone"
+        );
+        assert_eq!(gone.device.state, CompareDeviceState::Error);
+        assert_eq!(gone.device.sample_rate_hz, None);
+        assert_eq!(gone.device.channels, None);
+        assert_eq!(gone.device.sample_format, None);
+
+        fail_reconnect.store(true, Ordering::Relaxed);
+        let error = service.compare_play().expect_err("play with a gone device");
+        assert_eq!(error.code, ErrorCode::CompareNoDevice);
+        let after = service
+            .get_compare_state()
+            .expect("state after the failed play");
+        assert!(!after.playing);
+        assert_eq!(after.device.sample_rate_hz, None);
+        assert_eq!(after.device.channels, None);
+        assert_eq!(after.device.sample_format, None);
         service.close_compare().expect("close");
     }
 
