@@ -424,6 +424,8 @@ pub struct BridgeService {
     test_chunk_seconds: Mutex<Option<f64>>,
     #[cfg(test)]
     test_prereq_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    test_nvidia_gpu: Mutex<Option<bool>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -504,6 +506,8 @@ impl BridgeService {
             test_chunk_seconds: Mutex::new(None),
             #[cfg(test)]
             test_prereq_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_nvidia_gpu: Mutex::new(None),
         })
     }
 
@@ -555,6 +559,31 @@ impl BridgeService {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    /// Install the test answer for the NVIDIA driver check. Tests
+    /// pass true or false by argument, so no test depends on the
+    /// host driver. Production builds read the real driver.
+    #[cfg(test)]
+    pub fn set_test_nvidia_gpu(&self, present: bool) {
+        *self
+            .test_nvidia_gpu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(present);
+    }
+
+    /// Whether the NVIDIA driver reports at least one CUDA device.
+    /// The answer caches in the core for the process.
+    pub(crate) fn nvidia_gpu_present(&self) -> bool {
+        #[cfg(test)]
+        if let Some(present) = *self
+            .test_nvidia_gpu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return present;
+        }
+        melomae_core::inference::nvidia_gpu_present()
     }
 
     /// The chunk size for auto sizing. `None` sizes from the machine.
@@ -889,6 +918,7 @@ impl BridgeService {
             device: DeviceView {
                 gpu_available: self.gpu_available(),
                 configured: settings.device,
+                nvidia_gpu: self.nvidia_gpu_present(),
             },
             model: self.model_state(),
             settings,
@@ -975,6 +1005,7 @@ mod tests {
                 .expect("service opens"),
         );
         service.set_test_chunk_seconds(4.0);
+        service.set_test_nvidia_gpu(true);
         service
     }
 
@@ -1401,6 +1432,7 @@ mod tests {
             ErrorCode::ScanFailed,
             ErrorCode::ModelMissing,
             ErrorCode::ModelHashMismatch,
+            ErrorCode::NoNvidiaGpu,
             ErrorCode::NotScanned,
             ErrorCode::RuntimeMissing,
             ErrorCode::WorkerFailed,
@@ -3052,6 +3084,46 @@ mod tests {
             !service.gpu_available_with(&fake),
             "after a decline the cached cuda answer must not serve"
         );
+    }
+
+    #[test]
+    fn device_view_reports_the_driver_answer_through_the_seam() {
+        let work = TempWorkspace::new("nvidia-device-view");
+        let service = service_in(&work);
+        service.set_test_nvidia_gpu(true);
+        let state = service.get_app_state().expect("app state");
+        assert!(
+            state.device.nvidia_gpu,
+            "the driver answer reaches the view"
+        );
+        assert!(
+            !state.device.gpu_available,
+            "no runtime in the fixture, so no provider answer yet"
+        );
+        service.set_test_nvidia_gpu(false);
+        let state = service.get_app_state().expect("app state");
+        assert!(!state.device.nvidia_gpu);
+    }
+
+    #[test]
+    fn cuda_download_start_refuses_without_an_nvidia_gpu() {
+        let work = TempWorkspace::new("no-nvidia-start");
+        let service = service_in(&work);
+        service.set_cuda_consent(true).expect("accept records");
+        service.set_test_nvidia_gpu(false);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(true));
+        let error = service
+            .start_cuda_download_with_probe(
+                Arc::new(CollectSink::default()),
+                Arc::new(BlockingProbe {
+                    entered: entered.clone(),
+                    release,
+                }),
+            )
+            .expect_err("no NVIDIA GPU, no download");
+        assert_eq!(error.code, ErrorCode::NoNvidiaGpu);
+        assert!(!entered.load(Ordering::SeqCst), "the probe never runs");
     }
 
     #[test]

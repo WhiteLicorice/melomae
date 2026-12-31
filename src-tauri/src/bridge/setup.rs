@@ -702,6 +702,7 @@ mod tests {
             .expect("service opens"),
         );
         service.set_test_chunk_seconds(4.0);
+        service.set_test_nvidia_gpu(true);
         service
     }
 

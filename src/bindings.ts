@@ -321,6 +321,12 @@ export type DeviceView = {
 	configured: DeviceSetting,
 	/**  True when the runtime in use reports a CUDA provider. */
 	gpuAvailable: boolean,
+	/**
+	 *  True when the NVIDIA driver reports at least one CUDA device.
+	 *  It needs no downloaded library, so it answers before the CUDA
+	 *  setup runs.
+	 */
+	nvidiaGpu: boolean,
 };
 
 /**  One download progress report for the CUDA setup. */
@@ -445,6 +451,8 @@ export type ErrorCode =
 "benchmark_running" | 
 /**  The link or the notice file is not available. */
 "link_unavailable" | 
+/**  No NVIDIA GPU reports a CUDA device on this computer. */
+"no_nvidia_gpu" | 
 /**  An unexpected failure with no narrower code. */
 "internal";
 

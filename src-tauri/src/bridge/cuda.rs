@@ -276,6 +276,12 @@ impl BridgeService {
                     format!("stored consent is {word}"),
                 ));
             }
+            if !self.nvidia_gpu_present() {
+                return Err(CommandError::new(
+                    ErrorCode::NoNvidiaGpu,
+                    "the NVIDIA driver reports no CUDA device",
+                ));
+            }
             let attempt_id = self.mint_attempt();
             self.claim_run(attempt_id, ClaimKind::Cuda)?;
             let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));

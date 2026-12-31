@@ -62,6 +62,8 @@ pub enum ErrorCode {
     BenchmarkRunning,
     /// The link or the notice file is not available.
     LinkUnavailable,
+    /// No NVIDIA GPU reports a CUDA device on this computer.
+    NoNvidiaGpu,
     /// An unexpected failure with no narrower code.
     Internal,
 }
@@ -139,6 +141,9 @@ fn message_for(code: ErrorCode) -> &'static str {
         }
         ErrorCode::ModelHashMismatch => {
             "The model file does not match the pinned version. Download the model again, or reinstall Melomae."
+        }
+        ErrorCode::NoNvidiaGpu => {
+            "No NVIDIA GPU was found on this computer. Melomae cannot use the CUDA download here."
         }
         ErrorCode::LinkUnavailable => {
             "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file."
@@ -655,6 +660,10 @@ pub struct DeviceView {
     pub configured: DeviceSetting,
     /// True when the runtime in use reports a CUDA provider.
     pub gpu_available: bool,
+    /// True when the NVIDIA driver reports at least one CUDA device.
+    /// It needs no downloaded library, so it answers before the CUDA
+    /// setup runs.
+    pub nvidia_gpu: bool,
 }
 
 /// The model file state: ready, missing, or wrong hash.
