@@ -1,3 +1,6 @@
 allowBuilds:
   edgedriver: false
   geckodriver: false
+minimumReleaseAgeExclude:
+  - '@tanstack/react-virtual@3.15.6'
+  - '@tanstack/virtual-core@3.22.4'

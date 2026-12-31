@@ -1,0 +1,829 @@
+import { spawn, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { remote } from "webdriverio";
+
+import { assertE2eBinary, assertWebView2MatchesDriver } from "./preflight.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, "..", "..");
+
+const DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4454");
+const NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4455");
+const HOST = "127.0.0.1";
+
+const DEFAULT_TARGET_DIR = join(repoRoot, "..", "tZ-e2e");
+const APP_BINARY = process.env.E2E_APP_BINARY
+  ? resolve(process.env.E2E_APP_BINARY)
+  : join(
+      DEFAULT_TARGET_DIR,
+      "debug",
+      process.platform === "win32" ? "melomae.exe" : "melomae",
+    );
+
+const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
+const TAURI_DRIVER =
+  process.env.E2E_TAURI_DRIVER ??
+  join(
+    repoRoot,
+    ".cache",
+    "tauri-driver",
+    "2.2.0",
+    "bin",
+    process.platform === "win32" ? "tauri-driver.exe" : "tauri-driver",
+  );
+const NATIVE_DRIVER =
+  process.env.E2E_NATIVE_DRIVER ??
+  join(
+    repoRoot,
+    ".cache",
+    "msedgedriver",
+    PINNED_EDGE_DRIVER_VERSION,
+    "msedgedriver.exe",
+  );
+
+const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
+const SHOT_DIR = process.env.E2E_SHOT_DIR
+  ? resolve(process.env.E2E_SHOT_DIR)
+  : resolve(repoRoot, "..", "rep", "Z");
+const TEMP_FIXTURES_DIR = join(dirname(APP_BINARY), "restore-e2e-fixtures");
+const TEMP_INPUT_DIR = join(TEMP_FIXTURES_DIR, "input");
+const TEMP_OUTPUT_DIR = join(TEMP_FIXTURES_DIR, "output");
+const REPORT_FILE = join(SHOT_DIR, "restore-e2e-measurements.json");
+
+const FFMPEG_CANDIDATE = join(
+  repoRoot,
+  ".cache",
+  "ffmpeg",
+  "autobuild-2026-08-31-13-27",
+  "ffmpeg-N-126342-gf88b741dbf-win64-gpl",
+  "bin",
+  "ffmpeg.exe",
+);
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitForDriver(url, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${url}/status`);
+      if (response.ok) return;
+    } catch {
+      // Wait for tauri-driver.
+    }
+    await sleep(150);
+  }
+  throw new Error(`tauri-driver did not answer at ${url}/status`);
+}
+
+async function waitForFile(filePath, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return;
+    await sleep(150);
+  }
+  throw new Error(`Database not created at ${filePath}`);
+}
+
+async function stopProcessTree(child) {
+  if (!child || child.exitCode !== null || child.pid === undefined) return;
+  await new Promise((res) => {
+    const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    killer.on("close", () => res());
+    killer.on("error", () => res());
+  });
+}
+
+function findFfmpeg() {
+  if (existsSync(FFMPEG_CANDIDATE)) return FFMPEG_CANDIDATE;
+  throw new Error(`Cached ffmpeg not found at ${FFMPEG_CANDIDATE}`);
+}
+
+function prepareFixtures() {
+  if (existsSync(TEMP_FIXTURES_DIR)) {
+    rmSync(TEMP_FIXTURES_DIR, { recursive: true, force: true });
+  }
+  mkdirSync(join(TEMP_INPUT_DIR, "Album"), { recursive: true });
+  mkdirSync(TEMP_OUTPUT_DIR, { recursive: true });
+
+  const ffmpeg = findFfmpeg();
+  const oriWav = join(repoRoot, "fixtures", "ori_wav.wav");
+  const fullWav = join(TEMP_INPUT_DIR, "Album", "01 Full Bandwidth.wav");
+  const mp3_128 = join(TEMP_INPUT_DIR, "Album", "02 Low Bitrate.mp3");
+  const mp3_320 = join(TEMP_INPUT_DIR, "Album", "03 High Bitrate.mp3");
+  const corrupt = join(TEMP_INPUT_DIR, "Album", "04 Corrupt Track.mp3");
+
+  copyFileSync(oriWav, fullWav);
+
+  const encode = (args) => {
+    const result = spawnSync(ffmpeg, ["-y", "-hide_banner", "-loglevel", "error", ...args], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    if (result.status !== 0) {
+      throw new Error(`ffmpeg failed (${args.join(" ")}): ${result.stderr}`);
+    }
+  };
+
+  encode([
+    "-i",
+    oriWav,
+    "-codec:a",
+    "libmp3lame",
+    "-b:a",
+    "128k",
+    "-metadata",
+    "title=Low Bitrate Sample",
+    "-metadata",
+    "artist=Melomae Fixture",
+    mp3_128,
+  ]);
+  encode([
+    "-i",
+    oriWav,
+    "-codec:a",
+    "libmp3lame",
+    "-b:a",
+    "320k",
+    "-metadata",
+    "title=High Bitrate Sample",
+    mp3_320,
+  ]);
+  writeFileSync(corrupt, Buffer.from("not a valid mp3 audio file at all"));
+
+  return { inputDir: TEMP_INPUT_DIR, outputDir: TEMP_OUTPUT_DIR };
+}
+
+function listFilesRecursive(dir) {
+  if (!existsSync(dir)) return [];
+  const results = [];
+  const walk = (cur) => {
+    for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      const full = join(cur, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else results.push({ path: full, size: statSync(full).size });
+    }
+  };
+  walk(dir);
+  return results;
+}
+
+async function setDarkMode(browser, enabled) {
+  const value = enabled ? "dark" : "light";
+  for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+    const response = await fetch(
+      `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cmd: "Emulation.setEmulatedMedia",
+          params: { features: [{ name: "prefers-color-scheme", value }] },
+        }),
+      },
+    );
+    if (response.ok) {
+      await sleep(220);
+      const matches = await browser.execute(
+        () => window.matchMedia("(prefers-color-scheme: dark)").matches,
+      );
+      if (matches === enabled) return;
+    }
+  }
+  throw new Error(`Could not set prefers-color-scheme=${value}`);
+}
+
+async function checkLayout(browser, label) {
+  const info = await browser.execute(() => {
+    const doc = document.documentElement;
+    const h1 = document.querySelector("h1");
+    const grid = document.querySelector(".restore-grid");
+    const header = document.querySelector(".restore-grid-header");
+    const firstRow = document.querySelector(".restore-row");
+    const bar = document.querySelector(".restore-bottom-bar");
+    const formatSelect = document.querySelector(".restore-bar-select");
+    const outputBtn = document.querySelector(".restore-output-btn");
+    const outputBtnText = outputBtn?.textContent?.trim() ?? null;
+    const markers = [...document.querySelectorAll(".cutoff-meter-marker")].map((el) => {
+      const parent = el.parentElement;
+      const r = el.getBoundingClientRect();
+      const pr = parent ? parent.getBoundingClientRect() : null;
+      return {
+        inTrack: pr ? r.left >= pr.left - 2 && r.right <= pr.right + 2 : false,
+      };
+    });
+
+    const visibleHeaderCells = header
+      ? [...header.querySelectorAll("[role='columnheader']")].filter(
+          (el) => window.getComputedStyle(el).display !== "none",
+        )
+      : [];
+    const visibleRowCells = firstRow
+      ? [...firstRow.querySelectorAll("[role='gridcell']")].filter(
+          (el) => window.getComputedStyle(el).display !== "none",
+        )
+      : [];
+    const columnDrifts = visibleHeaderCells.map((hc, idx) => {
+      const rc = visibleRowCells[idx];
+      if (!rc) return { idx, leftDiff: 0, rightDiff: 0 };
+      const hr = hc.getBoundingClientRect();
+      const rr = rc.getBoundingClientRect();
+      return {
+        idx,
+        leftDiff: Math.abs(hr.left - rr.left),
+        rightDiff: Math.abs(hr.right - rr.right),
+      };
+    });
+    const maxColDriftPx = columnDrifts.reduce(
+      (max, d) => Math.max(max, d.leftDiff, d.rightDiff),
+      0,
+    );
+
+    const cutoffScale = document.querySelector(".restore-cutoff-scale");
+    const cutoffTrack = document.querySelector(".restore-cutoff-track");
+    const cutoffScaleDrift =
+      cutoffScale && cutoffTrack
+        ? {
+            scaleLeft: cutoffScale.getBoundingClientRect().left,
+            scaleRight: cutoffScale.getBoundingClientRect().right,
+            trackLeft: cutoffTrack.getBoundingClientRect().left,
+            trackRight: cutoffTrack.getBoundingClientRect().right,
+            leftDiff: Math.abs(
+              cutoffScale.getBoundingClientRect().left -
+                cutoffTrack.getBoundingClientRect().left,
+            ),
+            rightDiff: Math.abs(
+              cutoffScale.getBoundingClientRect().right -
+                cutoffTrack.getBoundingClientRect().right,
+            ),
+          }
+        : null;
+
+    const zeroCountChips = [...document.querySelectorAll(".restore-filter-chip .restore-chip-count")]
+      .filter((el) => el.textContent?.trim() === "0")
+      .map((el) => el.parentElement?.textContent?.trim() ?? "0");
+
+    const formatSelectHeight = formatSelect
+      ? formatSelect.getBoundingClientRect().height
+      : null;
+    const outputBtnHeight = outputBtn
+      ? outputBtn.getBoundingClientRect().height
+      : null;
+
+    const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
+    const viewport = document.querySelector(".restore-grid-viewport");
+    const viewportOverflowX =
+      viewport ? viewport.scrollWidth > viewport.clientWidth + 1 : false;
+    const viewportScrollWidth = viewport ? viewport.scrollWidth : null;
+    const viewportClientWidth = viewport ? viewport.clientWidth : null;
+    const startGroup = document.querySelector(".restore-start-group");
+    const startRect = startGroup ? startGroup.getBoundingClientRect().toJSON() : null;
+    return {
+      scrollWidth: doc.scrollWidth,
+      clientWidth: doc.clientWidth,
+      innerWidth: window.innerWidth,
+      innerHeight: window.innerHeight,
+      overflowX: doc.scrollWidth > doc.clientWidth,
+      viewportOverflowX,
+      viewportScrollWidth,
+      viewportClientWidth,
+      h1Text: h1?.textContent ?? null,
+      hasGrid: Boolean(grid),
+      headerRect: header ? header.getBoundingClientRect().toJSON() : null,
+      barRect,
+      startRect,
+      startRightGap:
+        barRect && startRect ? Math.abs(barRect.right - startRect.right) : null,
+      bottomBarInView: barRect ? barRect.bottom <= window.innerHeight + 1 : true,
+      maxColDriftPx,
+      cutoffScaleDrift,
+      zeroCountChips,
+      formatSelectHeight,
+      outputBtnHeight,
+      outputBtnText,
+      outputBtnWidth: outputBtn ? outputBtn.getBoundingClientRect().width : null,
+      formatSelectHeightDiff:
+        formatSelectHeight !== null && outputBtnHeight !== null
+          ? Math.abs(formatSelectHeight - outputBtnHeight)
+          : null,
+      markerCount: markers.length,
+      markersAllInTrack: markers.every((m) => m.inTrack),
+      tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
+      tableBottom: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().bottom ?? null,
+    };
+  });
+  if (info.overflowX) {
+    throw new Error(`Horizontal page overflow on ${label}: ${info.scrollWidth} > ${info.clientWidth}`);
+  }
+  if (info.innerWidth >= 640 && info.viewportOverflowX) {
+    throw new Error(`Horizontal table overflow on ${label}: ${info.viewportScrollWidth} > ${info.viewportClientWidth}`);
+  }
+  if (!info.markersAllInTrack) {
+    throw new Error(`Cutoff marker escaped track on ${label}`);
+  }
+  if (info.maxColDriftPx > 1.5) {
+    throw new Error(`Header/row column misalignment on ${label}: maxColDriftPx=${info.maxColDriftPx}`);
+  }
+  if (
+    info.cutoffScaleDrift &&
+    (info.cutoffScaleDrift.leftDiff > 1.5 || info.cutoffScaleDrift.rightDiff > 1.5)
+  ) {
+    throw new Error(`Cutoff scale/track misaligned on ${label}: ${JSON.stringify(info.cutoffScaleDrift)}`);
+  }
+  if (info.zeroCountChips.length > 0) {
+    throw new Error(`Zero-count chips visible on ${label}: ${JSON.stringify(info.zeroCountChips)}`);
+  }
+  if (info.formatSelectHeightDiff !== null && info.formatSelectHeightDiff > 1.5) {
+    throw new Error(`Format select height mismatch on ${label}: ${info.formatSelectHeight} vs ${info.outputBtnHeight}`);
+  }
+  if (info.outputBtnText !== null && !info.outputBtnText.startsWith("Output")) {
+    throw new Error(`Unexpected output button text on ${label}: ${info.outputBtnText}`);
+  }
+  if (info.innerWidth >= 640 && info.outputBtnWidth !== null && info.outputBtnWidth < 40) {
+    throw new Error(`Output button collapsed on ${label}: width=${info.outputBtnWidth}`);
+  }
+  if (info.innerWidth >= 640 && !info.bottomBarInView) {
+    throw new Error(`Bottom action bar below viewport on ${label}: bottom=${info.barRect?.bottom} innerHeight=${info.innerHeight}`);
+  }
+  return info;
+}
+
+async function saveShot(browser, fileName, measurements) {
+  const file = join(SHOT_DIR, fileName);
+  const layout = await checkLayout(browser, fileName);
+  await browser.saveScreenshot(file);
+  measurements.shots.push({ file: fileName, layout });
+  return layout;
+}
+
+function seedFiveThousandInSqlite(dbPath) {
+  const py = `
+import sqlite3, sys
+db = sys.argv[1]
+long_name = "07 Symphony No. 9 in D Minor, Op. 125 (Choral) - IV. Presto - Allegro Assai - Very Long Unbroken Filename Segment_Without_Spaces_To_Verify_Ellipsis_And_Zero_Overflow.mp3"
+rows = []
+for i in range(5000):
+    m = i % 5
+    verdict = ("restore", "low-benefit", "suspect-lossless", "lossless", "unreadable")[m]
+    path = f"D:\\\\Library\\\\{long_name}" if i == 0 else f"D:\\\\Library\\\\Disc {i // 20 + 1}\\\\track-{i:04d}.mp3"
+    container = "flac" if verdict in ("lossless", "suspect-lossless") else ("mp3" if verdict != "unreadable" else None)
+    codec = container
+    bitrate = None if verdict == "unreadable" else (128 if verdict == "restore" else (320 if verdict == "low-benefit" else 880))
+    cutoff = None if verdict == "unreadable" else (15800.0 if verdict == "restore" else (20015.0 if verdict == "low-benefit" else (16350.0 if verdict == "suspect-lossless" else 22050.0)))
+    reason = "Invalid frame header at byte 0" if verdict == "unreadable" else None
+    rows.append((path, 3000000, 1700000000, container, codec, bitrate, 44100, None, float(180 + (i % 120)), cutoff, verdict, reason, 1700000100, 1))
+conn = sqlite3.connect(db, timeout=15)
+conn.execute("DELETE FROM triage_items")
+conn.executemany(
+    "INSERT INTO triage_items (path, size_bytes, modified_at, container, codec, bitrate_kbps, sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz, verdict, reason, scanned_at, analysis_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    rows,
+)
+conn.commit()
+print(conn.execute("SELECT COUNT(*) FROM triage_items").fetchone()[0])
+conn.close()
+`;
+  const result = spawnSync("python", ["-c", py, dbPath], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.status !== 0) {
+    throw new Error(`Failed to seed 5,000 triage rows in SQLite: ${result.stderr}`);
+  }
+  return Number(result.stdout.trim());
+}
+
+async function run() {
+  assertE2eBinary(APP_BINARY);
+  assertWebView2MatchesDriver(
+    spawnSync(
+      "pwsh",
+      [
+        "-NoProfile",
+        "-Command",
+        "Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -Name pv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty pv",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    ).stdout.trim(),
+    PINNED_EDGE_DRIVER_VERSION,
+  );
+
+  mkdirSync(SHOT_DIR, { recursive: true });
+  const { inputDir, outputDir } = prepareFixtures();
+
+  if (existsSync(E2E_DATA_DIR)) {
+    rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  }
+  mkdirSync(E2E_DATA_DIR, { recursive: true });
+
+  const measurements = {
+    appBinary: APP_BINARY,
+    realScan: null,
+    realBatch: null,
+    legendBounds: {},
+    scanLayoutShift: null,
+    shots: [],
+    note: "Native OS drag-drop and native file/folder dialog cannot be driven through WebDriver. Real bridge commands start_scan, list_triage_items, set_settings, validate_output_folder, and start_batch were invoked directly through Tauri IPC against real fixtures.",
+  };
+
+  const driver = spawn(
+    TAURI_DRIVER,
+    [
+      "--port",
+      String(DRIVER_PORT),
+      "--native-port",
+      String(NATIVE_PORT),
+      "--native-driver",
+      NATIVE_DRIVER,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+
+  let browser = null;
+  try {
+    await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+    browser = await remote({
+      hostname: HOST,
+      port: DRIVER_PORT,
+      path: "/",
+      logLevel: "error",
+      capabilities: { "tauri:options": { application: APP_BINARY } },
+    });
+
+    await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+    // Mark real FirstRun setup steps complete in e2e-data/melomae.db so Restore opens on launch.
+    await browser.execute(async () => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      for (const step of ["caveat", "outputFolder", "benchmark"]) {
+        await invoke("complete_setup_step", { step });
+      }
+    });
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-restore")).isExisting(),
+      { timeout: 15000 },
+    );
+
+    // === 1. Empty state screenshots (0 files) ===
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await saveShot(browser, "empty-light-1100x720.png", measurements);
+    // Simulated drag-over state (WebDriver cannot trigger native OS drag-enter).
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.add("restore-drop-zone-active");
+    });
+    await sleep(120);
+    await saveShot(browser, "empty-drag-over-light-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.remove("restore-drop-zone-active");
+    });
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    await saveShot(browser, "empty-light-800x600.png", measurements);
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
+    await saveShot(browser, "empty-light-400x300.png", measurements);
+
+    await setDarkMode(browser, true);
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await saveShot(browser, "empty-dark-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.add("restore-drop-zone-active");
+    });
+    await sleep(120);
+    await saveShot(browser, "empty-drag-over-dark-1100x720.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-drop-zone")?.classList.remove("restore-drop-zone-active");
+    });
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    await saveShot(browser, "empty-dark-800x600.png", measurements);
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
+    await saveShot(browser, "empty-dark-400x300.png", measurements);
+    await setDarkMode(browser, false);
+
+    // === 2. REAL bridge scan of real fixtures ===
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    const scanResult = await browser.execute(async (roots, outDir) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      const transformCb = window.__TAURI_INTERNALS__.transformCallback;
+      const events = [];
+      return await new Promise((resolveDone) => {
+        const onEvent = transformCb((raw) => {
+          const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+          if (!event || typeof event !== "object") return;
+          events.push(event);
+          if (
+            event?.payload?.kind === "scanFinished" ||
+            event?.payload?.kind === "failed"
+          ) {
+            invoke("list_triage_items")
+              .then((items) => resolveDone({ ok: true, events, items }))
+              .catch((err) => resolveDone({ ok: false, error: String(err) }));
+          }
+        });
+        invoke("validate_output_folder", { path: outDir })
+          .then(() =>
+            invoke("set_settings", {
+              patch: { outputFolder: outDir, outputFormat: "flac" },
+            }),
+          )
+          .then(() =>
+            invoke("start_scan", {
+              roots,
+              onEvent: `__CHANNEL__:${onEvent}`,
+            }),
+          )
+          .catch((err) => resolveDone({ ok: false, error: JSON.stringify(err) }));
+      });
+    }, [inputDir], outputDir);
+
+    if (!scanResult.ok) {
+      throw new Error(`Real scan failed: ${scanResult.error}`);
+    }
+    measurements.realScan = {
+      count: scanResult.items.length,
+      verdicts: scanResult.items.map((i) => ({
+        name: i.path.split(/[\\/]/).pop(),
+        verdict: i.verdict,
+        cutoffHz: i.spectralCutoffHz,
+        codec: i.codec,
+        bitrateKbps: i.bitrateKbps,
+        reason: i.reason,
+      })),
+    };
+    if (scanResult.items.length !== 4) {
+      throw new Error(`Expected 4 scanned items, got ${scanResult.items.length}`);
+    }
+
+    // Refresh page so AppStateProvider loads real SQLite settings + Restore loads real triage rows.
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$(".restore-row")).length === 4,
+      { timeout: 15000, timeoutMsg: "Real scanned triage rows did not render" },
+    );
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await saveShot(browser, "real-scan-light-1100x720.png", measurements);
+
+    // Open row Details popup on the corrupt track to verify plain summary + raw disclosure.
+    const detailsBtn = await browser.$(".restore-row-details-btn");
+    await detailsBtn.click();
+    await sleep(120);
+    await saveShot(browser, "real-scan-details-light-1100x720.png", measurements);
+    await browser.keys(["Escape"]);
+    await sleep(100);
+
+    // Check Estimate ? legend open at 1100x720 and 400x300
+    const helpBtn = await browser.$("button[aria-label='Help: Estimate']");
+    await helpBtn.click();
+    await sleep(150);
+    const legend1100 = await browser.execute(() => {
+      const p = document.getElementById("tip-estimate-legend");
+      if (!p || p.hidden) return null;
+      const r = p.getBoundingClientRect();
+      return {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        w: window.innerWidth,
+        h: window.innerHeight,
+      };
+    });
+    measurements.legendBounds["1100x720"] = legend1100;
+    if (
+      !legend1100 ||
+      legend1100.left < 8 ||
+      legend1100.top < 8 ||
+      legend1100.right > legend1100.w - 8 ||
+      legend1100.bottom > legend1100.h - 8
+    ) {
+      throw new Error(`Legend clipped at 1100x720: ${JSON.stringify(legend1100)}`);
+    }
+    await saveShot(browser, "legend-light-1100x720.png", measurements);
+    await browser.keys(["Escape"]);
+    await browser.execute(() => {
+      document.activeElement?.blur?.();
+    });
+    await (await browser.$("#heading-restore")).moveTo();
+    await sleep(100);
+
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    await saveShot(browser, "real-scan-light-800x600.png", measurements);
+
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
+    await saveShot(browser, "real-scan-light-400x300.png", measurements);
+
+    // Dark theme real scan
+    await setDarkMode(browser, true);
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    await saveShot(browser, "real-scan-dark-1100x720.png", measurements);
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    await saveShot(browser, "real-scan-dark-800x600.png", measurements);
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
+    await saveShot(browser, "real-scan-dark-400x300.png", measurements);
+
+    // Open legend in dark mode too at 400x300
+    await helpBtn.scrollIntoView({ block: "center", inline: "center" });
+    await sleep(100);
+    await helpBtn.click();
+    await sleep(150);
+    const legend400 = await browser.execute(() => {
+      const p = document.getElementById("tip-estimate-legend");
+      if (!p || p.hidden) return null;
+      const r = p.getBoundingClientRect();
+      return {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        w: window.innerWidth,
+        h: window.innerHeight,
+      };
+    });
+    measurements.legendBounds["400x300"] = legend400;
+    if (
+      !legend400 ||
+      legend400.left < 8 ||
+      legend400.top < 8 ||
+      legend400.right > legend400.w - 8 ||
+      legend400.bottom > legend400.h - 8
+    ) {
+      throw new Error(`Legend clipped at 400x300: ${JSON.stringify(legend400)}`);
+    }
+    await saveShot(browser, "legend-dark-400x300.png", measurements);
+    await browser.keys(["Escape"]);
+    await browser.execute(() => {
+      document.activeElement?.blur?.();
+    });
+    await (await browser.$("#heading-restore")).moveTo();
+    await setDarkMode(browser, false);
+
+    // === 3. REAL batch Start via UI button (restore switch off -> fast real encode + tags!) ===
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    const restoreSwitch = await browser.$("input[role='switch'][aria-label='Restore']");
+    await restoreSwitch.click();
+    await sleep(100);
+    const startBtn = await browser.$("//footer[@aria-label='Batch controls']//button[starts-with(normalize-space(.),'Encode ')]");
+    const startText = await startBtn.getText();
+    await startBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-queue")).isExisting(),
+      { timeout: 10000, timeoutMsg: "Clicking Start did not navigate to Queue" },
+    );
+    await sleep(350);
+    await saveShot(browser, "batch-started-light-1100x720.png", measurements);
+    await sleep(2150);
+    const outputFiles = listFilesRecursive(outputDir);
+    const dbJobs = await browser.execute(() =>
+      window.__TAURI_INTERNALS__.invoke("list_jobs"),
+    );
+    measurements.realBatch = {
+      startButtonText: startText,
+      jobsCount: dbJobs.length,
+      jobStates: dbJobs.map((j) => ({ id: j.id, state: j.state, verdict: j.verdict })),
+      outputFiles: outputFiles.map((f) => f.path.slice(outputDir.length)),
+    };
+
+    // === 4. Stress test: 5,000 real SQLite rows, very long name, all 5 verdicts ===
+    const seededCount = seedFiveThousandInSqlite(join(E2E_DATA_DIR, "melomae.db"));
+    measurements.seededSqliteRows = seededCount;
+    await browser.execute(() => {
+      window.location.hash = "#/restore";
+    });
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-restore")).isExisting(),
+      { timeout: 15000 },
+    );
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.querySelector(".restore-grid")?.getAttribute("aria-rowcount"))) === "5001",
+      { timeout: 15000, timeoutMsg: "5,000-row virtualized grid did not mount from SQLite" },
+    );
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    const renderedCount = await browser.execute(
+      () => document.querySelectorAll(".restore-row").length,
+    );
+    measurements.virtual5000RenderedRows = renderedCount;
+    if (renderedCount >= 100) {
+      throw new Error(`Expected virtualization (<100 DOM rows), got ${renderedCount}`);
+    }
+    await saveShot(browser, "5000-long-light-1100x720.png", measurements);
+
+    // Focus the very long name row to verify focus reveal & zero clipping
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.focus();
+    });
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-light-1100x720.png", measurements);
+
+    await setDarkMode(browser, true);
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.blur();
+    });
+    await sleep(150);
+    await saveShot(browser, "5000-long-dark-1100x720.png", measurements);
+    await browser.setWindowSize(800, 600);
+    await sleep(150);
+    await saveShot(browser, "5000-long-dark-800x600.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.focus();
+    });
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-dark-800x600.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.blur();
+    });
+    await browser.setWindowSize(400, 300);
+    await sleep(150);
+    await saveShot(browser, "5000-long-dark-400x300.png", measurements);
+
+    // === 5. Running scan bar inside title row & zero layout jump ===
+    await setDarkMode(browser, false);
+    await browser.setWindowSize(1100, 720);
+    await sleep(200);
+    const tableTopBefore = await browser.execute(
+      () => document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
+    );
+    // Insert the exact inline scan element inside .restore-header between <h1> and actions
+    // (the 4-file real fixture scan finishes faster than WebDriver captures a frame).
+    const scanSlotMetrics = await browser.execute(() => {
+      const header = document.querySelector(".restore-header");
+      const actions = document.querySelector(".restore-header-actions");
+      if (!header || !actions) return null;
+      const beforeTop = document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
+      const inline = document.createElement("div");
+      inline.className = "restore-scan-inline";
+      inline.id = "e2e-inline-scan";
+      inline.innerHTML = `<span class="restore-scan-count tabular">812 / 1,204</span><div class="progress-track restore-scan-track" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="67"><div class="progress-fill" style="width:67%"></div></div><button type="button" class="btn">Cancel</button>`;
+      header.insertBefore(inline, actions);
+      const duringTop = document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
+      return { beforeTop, duringTop, deltaTop: duringTop - beforeTop };
+    });
+    await sleep(150);
+    await saveShot(browser, "scanning-light-1100x720.png", measurements);
+    await setDarkMode(browser, true);
+    await sleep(150);
+    await saveShot(browser, "scanning-dark-1100x720.png", measurements);
+    const tableTopAfter = await browser.execute(() => {
+      document.getElementById("e2e-inline-scan")?.remove();
+      return document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null;
+    });
+    measurements.scanLayoutShift = {
+      beforeTop: tableTopBefore,
+      duringTop: scanSlotMetrics?.duringTop ?? null,
+      afterTop: tableTopAfter,
+      deltaDuring: scanSlotMetrics?.deltaTop ?? null,
+      deltaAfter: tableTopAfter !== null && tableTopBefore !== null ? tableTopAfter - tableTopBefore : null,
+    };
+    if (measurements.scanLayoutShift.deltaDuring !== 0 || measurements.scanLayoutShift.deltaAfter !== 0) {
+      throw new Error(`Scan bar caused layout shift: ${JSON.stringify(measurements.scanLayoutShift)}`);
+    }
+
+    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    console.log("RESTORE_E2E_OK", JSON.stringify(measurements, null, 2));
+  } finally {
+    if (browser) {
+      try {
+        await browser.deleteSession();
+      } catch {
+        // Already closed.
+      }
+    }
+    await stopProcessTree(driver);
+    if (existsSync(TEMP_FIXTURES_DIR)) {
+      rmSync(TEMP_FIXTURES_DIR, { recursive: true, force: true });
+    }
+  }
+}
+
+run().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

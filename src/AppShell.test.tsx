@@ -71,7 +71,13 @@ describe("App shell", () => {
 
   beforeEach(() => {
     invokeMock.mockReset();
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     window.location.hash = "";
   });
 
@@ -142,7 +148,9 @@ describe("App shell", () => {
     render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
-    for (const label of ["Restore", "Queue", "History"] as const) {
+    fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
+    expect(screen.getByRole("main")).toHaveTextContent("Drop music here");
+    for (const label of ["History"] as const) {
       fireEvent.click(within(nav).getByRole("button", { name: label }));
       const main = screen.getByRole("main");
       expect(main).toHaveTextContent(/not ready yet/i);

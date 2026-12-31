@@ -101,7 +101,13 @@ describe("App", () => {
   });
 
   it("loads the app state from get_app_state and opens Restore by default", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
@@ -197,7 +203,13 @@ describe("App", () => {
   });
 
   it("opens FirstRun without the sidebar on a fresh profile and resumes on step 2 after restart", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     const setupClient = makeSetupClient({ completedSteps: [], benchmark: null });
 
     const { unmount } = render(<App setupClient={setupClient} />);
@@ -221,7 +233,13 @@ describe("App", () => {
   });
 
   it("opens NVIDIA setup and About from Settings while keeping Settings active in the rail", async () => {
-    invokeMock.mockResolvedValue(readyState);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
@@ -248,18 +266,30 @@ describe("App", () => {
   });
 
   it("opens Queue first when jobs are waiting and no batch is running", async () => {
-    invokeMock.mockResolvedValue({
-      ...readyState,
-      pendingJobs: [
-        {
-          id: 1,
-          inputPath: "D:\\Music\\a.mp3",
-          restoreEnabled: true,
-          state: "queued",
-          createdAt: 1,
-        },
-      ],
-      running: [],
+    const pendingJobs = [
+      {
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        restoreEnabled: true,
+        state: "queued",
+        createdAt: 1,
+      },
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          pendingJobs,
+          running: [],
+        });
+      }
+      if (command === "list_jobs") {
+        return Promise.resolve(pendingJobs);
+      }
+      if (command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
@@ -306,13 +336,24 @@ describe("App", () => {
   });
 
   it("replaces the screen with an error state and Try again action on failed first load", async () => {
-    invokeMock
-      .mockRejectedValueOnce({
-        code: "store_error",
-        message: "Melomae could not save to its database. Try again.",
-        detail: "database is locked (raw detail)",
-      })
-      .mockResolvedValueOnce(readyState);
+    let firstLoad = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state" && firstLoad) {
+        firstLoad = false;
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not save to its database. Try again.",
+          detail: "database is locked (raw detail)",
+        });
+      }
+      if (command === "get_app_state") {
+        return Promise.resolve(readyState);
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     expect(
@@ -331,13 +372,21 @@ describe("App", () => {
     expect(
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/not ready yet/i)).toBeInTheDocument();
+    expect(screen.getByText("Drop music here")).toBeInTheDocument();
   });
 
   it("shows a fixed user message and raw detail disclosure when first load rejects with a string", async () => {
-    invokeMock.mockRejectedValueOnce(
-      "invalid args `x` for command `get_app_state`: missing field",
-    );
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.reject(
+          "invalid args `x` for command `get_app_state`: missing field",
+        );
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
     render(<App setupClient={makeSetupClient(doneSetup)} />);
 
     const alert = await screen.findByRole("alert");
@@ -397,9 +446,10 @@ describe("App", () => {
     });
   });
 
-  it("renders jobsError and triageError via ListErrorAlert with retry actions (R44 F1)", async () => {
+  it("renders jobsError in shell and triageError inside Restore via ListErrorAlert with retry actions (R44 F1)", async () => {
     let jobsCalls = 0;
     let triageCalls = 0;
+    let triageShouldFail = true;
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "list_jobs") {
@@ -415,7 +465,7 @@ describe("App", () => {
       }
       if (command === "list_triage_items") {
         triageCalls++;
-        if (triageCalls === 1) {
+        if (triageShouldFail) {
           return Promise.reject({
             code: "store_error",
             message: "Melomae could not read the scanned files. Try again.",
@@ -432,18 +482,39 @@ describe("App", () => {
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
 
+    const restoreSection = document.querySelector(".restore-screen") as HTMLElement;
     const alerts = await screen.findAllByRole("alert");
     expect(alerts).toHaveLength(2);
     expect(alerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+    expect(restoreSection.contains(alerts[0])).toBe(false);
     expect(alerts[1]).toHaveTextContent("Melomae could not read the scanned files. Try again.");
+    expect(restoreSection.contains(alerts[1])).toBe(true);
 
-    const retryButtons = screen.getAllByRole("button", { name: "Try again" });
+    // Navigating away removes the Restore-owned triageError from the shell.
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    const settingsAlerts = screen.getAllByRole("alert");
+    expect(settingsAlerts).toHaveLength(1);
+    expect(settingsAlerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+
+    // Returning to Restore shows triageError again and both retries work.
+    fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+    triageShouldFail = false;
+    const triageBeforeRetry = triageCalls;
+    const retryButtons = await screen.findAllByRole("button", { name: "Try again" });
+    expect(retryButtons).toHaveLength(2);
     fireEvent.click(retryButtons[0]);
     fireEvent.click(retryButtons[1]);
     await waitFor(() => {
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(jobsCalls).toBe(2);
-      expect(triageCalls).toBe(2);
+      expect(triageCalls).toBeGreaterThan(triageBeforeRetry);
     });
   });
 

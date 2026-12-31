@@ -6,8 +6,8 @@
 **SRS:** §4, §6, §9
 **Stack:** §A
 **Assigned to:** Agent
-**Started:** —
-**Outcome:** —
+**Started:** 2026-12-30
+**Outcome:** Implemented Queue screen (`src/screens/QueueScreen.tsx`, `src/screens/QueueScreen.css`, `src/screens/queue/*`) with TanStack Virtual `3.15.4`, fixed 5-column desktop grid (`name`, `status`, `device`, `verdict`, `actions`), responsive wrap below `980px`, `52px` quiet rows, hidden zero-count chips when non-empty, `Continue` button calling `resumeBatch` and `refresh` when jobs wait with no active batch, `Cancel` and `Cancel all` with confirm dialog, `Open location` calling `commands.revealJobOutput(jobId)` (merged from lane T `c67d10e`, no path sent from the page), and sticky `fallbackMessage` (merged from lane U `0f37a568` and `0b4b00a3`). Stall timeout is `180_000` ms (3 min), chosen from Stack §K and SRS §12.2: torch CPU RTF baseline `2.70` (Ryzen 7 6800H, 8 threads), ONNX CPU limit `1.2 * 2.70 = 3.24`, default chunk `22 s` (`20 + 2 * 1`), giving `71.3 s` per chunk at max spec (`~140 s` on a slower 4-core CPU). 500-job profile: Vitest jsdom `[PROFILE-500] mount=211.5ms renderedRows=16/499 burst500=0.6ms` (earlier runs `33.5ms..88.3ms` mount, `0.4ms..0.6ms` burst) and WebView2 E2E rendered `17` virtualized rows at `1100x720` (`12` at `800x600`, `9` at `800x600-200pct`, which is `400x300` CSS pixels). Not persisted on `JobView` after restart: `skipReason`, `clamped`, and `unsupportedFields` arrive only in live `JobOutcomeView` (`batchFinished`). After a restart, Queue shows only stored fields: `state`, `error`, `verdict`, and `device` from `provenance`. Also `src-tauri/src/bridge/hub.rs` replays only the last `restoring` event per stage on reload, so an earlier GPU fallback notice is not replayed. E2E (`tests/e2e/queue.mjs`) passed: restore-off batch wrote 3 FLAC outputs, single cancel and `Cancel all` left 0 output files, and crash mid-batch then restart and `Continue` produced 4 unique Opus outputs while keeping finished `crash-1.opus` unchanged (`size=18300`, `mtimeMs=1798674380925.3477`). A multi-chunk `apollo.onnx` restore cancel run was not executed in a `heavy` slot yet.
 
 ## Goal
 
@@ -53,10 +53,10 @@ Run the tests. They fail because the screen does not exist.
 
 ## Acceptance criteria
 
-- [ ] A cancel from the UI stops the job within one chunk.
-- [ ] No raw Rust error text shows on a failed job.
-- [ ] `Outcome` records a profile of the 500-job stream.
-- [ ] The new tests failed first for the expected reason.
+- [ ] A cancel from the UI stops the job within one chunk. (Restore-off Opus cancel verified; multi-chunk `apollo.onnx` restore cancel not yet run in a `heavy` slot.)
+- [x] No raw Rust error text shows on a failed job.
+- [x] `Outcome` records a profile of the 500-job stream.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify

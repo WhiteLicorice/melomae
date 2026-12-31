@@ -329,4 +329,27 @@ describe("stylesheet contract", () => {
     expect(cleaned).toMatch(/\.switch-input::after\s*\{[^}]*top\s*:\s*-12px\s*;/);
     expect(cleaned).toMatch(/\.disclosure-summary\s*\{[^}]*min-height\s*:\s*var\(--hit-min\)\s*;/);
   });
+
+  it("keeps Restore header and rows on one shared column grid at desktop and narrow widths", () => {
+    const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+    const headerMatch = /\.restore-grid-header\s*\{[^}]*grid-template-columns\s*:\s*([^;]+);/.exec(
+      cleaned,
+    );
+    const rowMatch = /\.restore-row\s*\{[^}]*grid-template-columns\s*:\s*([^;]+);/.exec(
+      cleaned,
+    );
+    expect(headerMatch).not.toBeNull();
+    expect(rowMatch).not.toBeNull();
+    expect(normalize(headerMatch![1])).toBe(normalize(rowMatch![1]));
+
+    const narrowBlocks = extractMediaBlocks(
+      cleaned,
+      /@media\s*\(\s*max-width\s*:\s*960px\s*\)\s*\{/,
+    );
+    expect(narrowBlocks.length).toBeGreaterThan(0);
+    const narrowBody = narrowBlocks.join("\n");
+    expect(narrowBody).toMatch(
+      /\.restore-grid-header\s*,\s*\.restore-row\s*\{[^}]*grid-template-columns\s*:\s*[^;]+;/,
+    );
+  });
 });

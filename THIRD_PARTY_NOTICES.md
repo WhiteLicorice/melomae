@@ -287,6 +287,7 @@ full, below.
 | objc2-io-surface | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-quartz-core | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-ui-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-uniform-type-identifiers | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-user-notifications | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-web-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | ogg_pager | 0.7.2 | MIT OR Apache-2.0 |
@@ -344,6 +345,7 @@ full, below.
 | regex-lite | 0.1.9 | MIT OR Apache-2.0 |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 |
+| rfd | 0.18.0 | MIT |
 | rubato | 5.0.1 | MIT OR Apache-2.0 |
 | rusqlite | 0.40.2 | MIT |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT |
@@ -427,7 +429,9 @@ full, below.
 | tauri-build | 2.8.1 | Apache-2.0 OR MIT |
 | tauri-codegen | 2.8.1 | Apache-2.0 OR MIT |
 | tauri-macros | 2.8.1 | Apache-2.0 OR MIT |
-| tauri-plugin | 2.6.3 | Apache-2.0 OR MIT |
+| tauri-plugin | 2.8.1 | Apache-2.0 OR MIT |
+| tauri-plugin-dialog | 2.9.0 | Apache-2.0 OR MIT |
+| tauri-plugin-fs | 2.8.0 | Apache-2.0 OR MIT |
 | tauri-plugin-opener | 2.5.5 | Apache-2.0 OR MIT |
 | tauri-runtime | 2.13.1 | Apache-2.0 OR MIT |
 | tauri-runtime-wry | 2.14.0 | Apache-2.0 OR MIT |
@@ -577,7 +581,10 @@ full, below.
 
 | Component | Version | License |
 | --- | --- | --- |
+| @tanstack/react-virtual | 3.15.6 | MIT |
+| @tanstack/virtual-core | 3.22.4 | MIT |
 | @tauri-apps/api | 2.13.0 | Apache-2.0 OR MIT |
+| @tauri-apps/plugin-dialog | 2.9.0 | MIT OR Apache-2.0 |
 | @tauri-apps/plugin-opener | 2.5.5 | MIT OR Apache-2.0 |
 | react | 19.3.0 | MIT |
 | react-dom | 19.3.0 | MIT |
@@ -1685,7 +1692,10 @@ Creator: Person: Daniel Thompson-Yvetot
 
 Components covered by this text:
 
+- @tauri-apps/plugin-dialog 2.9.0 (`LICENSE.spdx`)
 - @tauri-apps/plugin-opener 2.5.5 (`LICENSE.spdx`)
+- tauri-plugin-dialog 2.9.0 (`LICENSE.spdx`)
+- tauri-plugin-fs 2.8.0 (`LICENSE.spdx`)
 - tauri-plugin-opener 2.5.5 (`LICENSE.spdx`)
 
 ```
@@ -9180,6 +9190,8 @@ Components covered by this text:
 - tauri-build 2.8.1 (`LICENSE-APACHE-2.0`)
 - tauri-codegen 2.8.1 (`LICENSE-APACHE-2.0`)
 - tauri-macros 2.8.1 (`LICENSE-APACHE-2.0`)
+- tauri-plugin-dialog 2.9.0 (`LICENSE_APACHE-2.0`)
+- tauri-plugin-fs 2.8.0 (`LICENSE_APACHE-2.0`)
 - tauri-plugin-opener 2.5.5 (`LICENSE_APACHE-2.0`)
 - tauri-runtime 2.13.1 (`LICENSE-APACHE-2.0`)
 - tauri-runtime-wry 2.14.0 (`LICENSE-APACHE-2.0`)
@@ -20403,6 +20415,8 @@ Components covered by this text:
 - tauri-build 2.8.1 (`LICENSE-MIT`)
 - tauri-codegen 2.8.1 (`LICENSE-MIT`)
 - tauri-macros 2.8.1 (`LICENSE-MIT`)
+- tauri-plugin-dialog 2.9.0 (`LICENSE_MIT`)
+- tauri-plugin-fs 2.8.0 (`LICENSE_MIT`)
 - tauri-plugin-opener 2.5.5 (`LICENSE_MIT`)
 - tauri-runtime 2.13.1 (`LICENSE-MIT`)
 - tauri-runtime-wry 2.14.0 (`LICENSE-MIT`)
@@ -20885,6 +20899,36 @@ SOFTWARE.
 
 Components covered by this text:
 
+- rfd 0.18.0 (`src/backend/xdg_desktop_portal/window_identifier/LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2020 Bilal Elmoussaoui
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - cfg_aliases 0.2.2 (`LICENSE`)
 
 ```
@@ -21072,12 +21116,73 @@ SOFTWARE.
 
 Components covered by this text:
 
+- @tanstack/react-virtual 3.15.6 (`LICENSE`)
+- @tanstack/virtual-core 3.22.4 (`LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2021-present Tanner Linsley
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
 - tao-macros 0.1.4 (`LICENSE-MIT`)
 
 ```
 MIT License
 
 Copyright (c) 2022 - Present Tauri Apps Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### MIT
+
+Components covered by this text:
+
+- rfd 0.18.0 (`LICENSE`)
+
+```
+MIT License
+
+Copyright (c) 2022 Bartłomiej Maryńczak
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -21411,6 +21516,7 @@ Components that ship no license file, covered by the standard text:
 - objc2-io-surface 0.3.2
 - objc2-quartz-core 0.3.2
 - objc2-ui-kit 0.3.2
+- objc2-uniform-type-identifiers 0.3.2
 - objc2-user-notifications 0.3.2
 - objc2-web-kit 0.3.2
 - ogg_pager 0.7.2
@@ -21421,7 +21527,7 @@ Components that ship no license file, covered by the standard text:
 - specta-macros 2.0.0-rc.29
 - specta-serde 0.0.16
 - specta-typescript 0.0.16
-- tauri-plugin 2.6.3
+- tauri-plugin 2.8.1
 - tauri-specta-macros 2.0.0-rc.30
 - webview2-com 0.39.1
 - webview2-com-macros 0.8.1

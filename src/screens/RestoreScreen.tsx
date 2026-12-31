@@ -1,14 +1,1659 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+
+import type {
+  AppStateView,
+  BatchAck,
+  BatchItemInput,
+  BatchReportView,
+  CommandError,
+  JobOutcomeView,
+  JobResultView,
+  OutputFormatView,
+  ScanAck,
+  ScanReportView,
+  SettingsPatch,
+  SettingsView,
+  TriageView,
+  VerdictView,
+} from "../bindings";
+import { useApp } from "../bridge/AppStateProvider";
+import { commands } from "../bridge/client";
+import type { BridgeState } from "../bridge/reducer";
+import { ErrorAlert } from "../components/ErrorAlert";
+import { ListErrorAlert } from "../components/ListErrorAlert";
+import { CutoffMeter } from "./restore/CutoffMeter";
+import { EstimateLegendTip } from "./restore/EstimateLegendTip";
+import {
+  attachDropListener,
+  BATCH_RESULT_META,
+  BATCH_RESULT_ORDER,
+  buildBatchItems,
+  buildFolderLabels,
+  computeBatchResultCounts,
+  computeVerdictCounts,
+  defaultSelectedForVerdict,
+  fileNameOf,
+  formatAudioFormat,
+  formatCount,
+  formatDuration,
+  humanizeRowReason,
+  isSelectable,
+  pickAudioFiles,
+  pickFolders,
+  pickOutputFolder,
+  VERDICT_META,
+  VERDICT_ORDER,
+} from "./restore/triageModel";
+import { BatchResultShape, VerdictShape } from "./restore/VerdictShape";
 import "./RestoreScreen.css";
 
-export function RestoreScreen() {
+const ROW_HEIGHT = 36;
+
+function isCommandError(value: unknown): value is CommandError {
   return (
-    <section className="screen" aria-labelledby="heading-restore">
-      <header className="screen-header">
+    typeof value === "object" &&
+    value !== null &&
+    "code" in value &&
+    "message" in value &&
+    typeof (value as { message: unknown }).message === "string" &&
+    "detail" in value &&
+    typeof (value as { detail: unknown }).detail === "string"
+  );
+}
+
+function toCommandError(caught: unknown, fallback: string): CommandError {
+  if (isCommandError(caught)) {
+    return caught;
+  }
+  return {
+    code: "internal",
+    message: fallback,
+    detail: String(caught),
+  };
+}
+
+function outcomeReason(outcome: JobOutcomeView): string | null {
+  if (outcome.result === "failed") {
+    return outcome.error ?? null;
+  }
+  if (outcome.result === "skipped") {
+    return outcome.skipReason ?? null;
+  }
+  if (outcome.fallbackReason) {
+    return outcome.fallbackReason;
+  }
+  if (outcome.unsupportedFields.length > 0) {
+    return `Dropped tags: ${outcome.unsupportedFields.join(", ")}`;
+  }
+  if (outcome.tagWarning) {
+    return outcome.tagWarning;
+  }
+  if (outcome.clamped > 0) {
+    return `${formatCount(outcome.clamped)} clamped`;
+  }
+  return null;
+}
+
+interface ScanUiState {
+  active: boolean;
+  label: string;
+  done: number | null;
+  total: number | null;
+  error: CommandError | null;
+  finishedReport: ScanReportView | null;
+}
+
+function deriveScanState(bridge: BridgeState): ScanUiState {
+  const latest = bridge.streams.scan?.latest;
+  if (!latest) {
+    return {
+      active: false,
+      label: "",
+      done: null,
+      total: null,
+      error: null,
+      finishedReport: null,
+    };
+  }
+  const payload = latest.payload;
+  if (payload.kind === "scanProgress") {
+    const progress = payload.progress;
+    if (progress.kind === "visiting") {
+      const done = progress.done ?? 0;
+      const total = progress.total ?? 0;
+      return {
+        active: true,
+        label: `${formatCount(done)} / ${formatCount(total)}`,
+        done,
+        total,
+        error: null,
+        finishedReport: null,
+      };
+    }
+    const found = progress.found ?? 0;
+    return {
+      active: true,
+      label: `Found ${formatCount(found)}`,
+      done: null,
+      total: null,
+      error: null,
+      finishedReport: null,
+    };
+  }
+  if (payload.kind === "scanFinished") {
+    return {
+      active: false,
+      label: "",
+      done: null,
+      total: null,
+      error: null,
+      finishedReport: payload.report,
+    };
+  }
+  if (payload.kind === "failed") {
+    return {
+      active: false,
+      label: "",
+      done: null,
+      total: null,
+      error: payload.error,
+      finishedReport: null,
+    };
+  }
+  return {
+    active: false,
+    label: "",
+    done: null,
+    total: null,
+    error: null,
+    finishedReport: null,
+  };
+}
+
+function deriveBatchReport(
+  bridge: BridgeState,
+  appState: AppStateView | null,
+): {
+  running: boolean;
+  report: BatchReportView | null;
+} {
+  const batchSummary = bridge.streams["batch:null"]?.latest;
+  if (batchSummary?.payload.kind === "batchFinished") {
+    return { running: false, report: batchSummary.payload.report };
+  }
+  if (batchSummary?.payload.kind === "failed") {
+    return { running: false, report: null };
+  }
+  const hasActiveBatchSummary =
+    batchSummary !== null && batchSummary !== undefined;
+  const hasActiveJobStream = Object.entries(bridge.streams).some(
+    ([key, stream]) =>
+      key.startsWith("batch:") &&
+      key !== "batch:null" &&
+      stream.latest !== null &&
+      stream.latest.stage !== "done" &&
+      stream.latest.stage !== "failed" &&
+      stream.latest.stage !== "cancelled" &&
+      stream.latest.stage !== "skipped",
+  );
+  const hasRunningAppStateJob = (appState?.running.length ?? 0) > 0;
+  return {
+    running:
+      hasActiveBatchSummary || hasActiveJobStream || hasRunningAppStateJob,
+    report: null,
+  };
+}
+
+export interface RestoreScreenViewProps {
+  appState: AppStateView | null;
+  bridge: BridgeState;
+  triageItems: TriageView[];
+  triageError?: CommandError | null;
+  onStartScan: (roots: string[]) => Promise<ScanAck>;
+  onCancelScan: () => Promise<null>;
+  onStartBatch: (items: BatchItemInput[]) => Promise<BatchAck>;
+  onSaveSettings: (patch: SettingsPatch) => Promise<SettingsView>;
+  onValidateOutputFolder: (
+    path: string,
+  ) => Promise<{ path: string; ok: boolean }>;
+  onNavigateQueue: () => void;
+  onRefreshTriage: () => Promise<TriageView[]>;
+  initialRoots?: string[];
+}
+
+export function RestoreScreenView({
+  appState,
+  bridge,
+  triageItems,
+  triageError = null,
+  onStartScan,
+  onCancelScan,
+  onStartBatch,
+  onSaveSettings,
+  onValidateOutputFolder,
+  onNavigateQueue,
+  onRefreshTriage,
+  initialRoots = [],
+}: RestoreScreenViewProps) {
+  const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
+    const initial = new Set<string>();
+    for (const row of triageItems) {
+      if (isSelectable(row) && defaultSelectedForVerdict(row.verdict)) {
+        initial.add(row.path);
+      }
+    }
+    return initial;
+  });
+  const seenPathsRef = useRef<Set<string>>(
+    new Set(triageItems.map((row) => row.path)),
+  );
+  const [verdictFilter, setVerdictFilter] = useState<VerdictView | null>(null);
+  const [resultFilter, setResultFilter] = useState<JobResultView | null>(null);
+  const [openDetailPath, setOpenDetailPath] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const [actionError, setActionError] = useState<CommandError | null>(null);
+  const [folderError, setFolderError] = useState<CommandError | null>(null);
+  const [restoreEnabled, setRestoreEnabled] = useState<boolean>(
+    () => appState?.settings.restoreDefault ?? true,
+  );
+  const [restoreTouched, setRestoreTouched] = useState(false);
+  const [startingBatch, setStartingBatch] = useState(false);
+  const [batchStartAccepted, setBatchStartAccepted] = useState(false);
+  const [savingFormat, setSavingFormat] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [cancellingScan, setCancellingScan] = useState(false);
+  const [focusedIndex, setFocusedIndex] = useState<number>(0);
+
+  const pickerOpenRef = useRef<boolean>(false);
+  const cancellingScanRef = useRef<boolean>(false);
+
+  const anchorPathRef = useRef<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
+  const lastProgressRefreshRef = useRef<number>(0);
+  const pendingFocusIndexRef = useRef<number | null>(null);
+  const gridRowFocusedRef = useRef<boolean>(false);
+  const focusedPathRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!restoreTouched && appState !== null) {
+      setRestoreEnabled(appState.settings.restoreDefault);
+    }
+  }, [appState, restoreTouched]);
+
+  // Apply SRS §4.5 defaults only to newly discovered rows; never overwrite user toggles.
+  useEffect(() => {
+    const additions: string[] = [];
+    const present = new Set<string>();
+    for (const row of triageItems) {
+      present.add(row.path);
+      if (!seenPathsRef.current.has(row.path)) {
+        seenPathsRef.current.add(row.path);
+        if (isSelectable(row) && defaultSelectedForVerdict(row.verdict)) {
+          additions.push(row.path);
+        }
+      }
+    }
+    setSelectedPaths((prev) => {
+      let changed = additions.length > 0;
+      const next = new Set(prev);
+      for (const p of additions) {
+        next.add(p);
+      }
+      for (const p of prev) {
+        if (!present.has(p)) {
+          next.delete(p);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [triageItems]);
+
+  // Refresh stored triage items on mount.
+  useEffect(() => {
+    void onRefreshTriage().catch(() => {});
+  }, [onRefreshTriage]);
+
+  const scanState = useMemo(() => deriveScanState(bridge), [bridge]);
+  const batchState = useMemo(
+    () => deriveBatchReport(bridge, appState),
+    [bridge, appState],
+  );
+
+  // Clear local start-accepted flag once a terminal batch report arrives.
+  const hasTerminalBatch =
+    batchState.report !== null ||
+    bridge.streams["batch:null"]?.latest?.payload.kind === "failed";
+  useEffect(() => {
+    if (hasTerminalBatch && batchStartAccepted) {
+      setBatchStartAccepted(false);
+    }
+  }, [hasTerminalBatch, batchStartAccepted]);
+
+  // Stream newly written rows during a running scan (throttled).
+  const scanProgressKey =
+    bridge.streams.scan?.latest?.payload.kind === "scanProgress"
+      ? `${bridge.streams.scan.attemptId}:${bridge.streams.scan.lastSeq}`
+      : null;
+
+  useEffect(() => {
+    if (!scanProgressKey) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastProgressRefreshRef.current >= 250) {
+      lastProgressRefreshRef.current = now;
+      void onRefreshTriage().catch(() => {});
+    }
+  }, [scanProgressKey, onRefreshTriage]);
+
+  const runScan = useCallback(
+    async (roots: string[]) => {
+      if (roots.length === 0) {
+        return;
+      }
+      setActionError(null);
+      setResultFilter(null);
+      setKnownRoots((prev) => {
+        const next = new Set(prev);
+        for (const root of roots) {
+          next.add(root);
+        }
+        return [...next];
+      });
+      try {
+        await onStartScan(roots);
+      } catch (caught: unknown) {
+        setActionError(
+          toCommandError(caught, "Melomae could not start the scan."),
+        );
+      }
+    },
+    [onStartScan],
+  );
+
+  // Native Tauri drag-drop listener (tauri://drag-*).
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    attachDropListener({
+      onDragStateChange: (next) => {
+        if (active) {
+          setDragActive(next);
+        }
+      },
+      onDropPaths: (paths) => {
+        if (active) {
+          void runScan(paths);
+        }
+      },
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {
+        // Non-Tauri test or browser environment without webview IPC.
+      });
+    return () => {
+      active = false;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  }, [runScan]);
+
+  const outcomesByPath = useMemo(() => {
+    const map = new Map<string, JobOutcomeView>();
+    if (batchState.report) {
+      for (const outcome of batchState.report.outcomes) {
+        map.set(outcome.inputPath, outcome);
+      }
+    }
+    return map;
+  }, [batchState.report]);
+
+  const verdictCounts = useMemo(
+    () => computeVerdictCounts(triageItems),
+    [triageItems],
+  );
+
+  const batchResultCounts = useMemo(
+    () =>
+      batchState.report
+        ? computeBatchResultCounts(batchState.report.outcomes)
+        : null,
+    [batchState.report],
+  );
+
+  const visibleRows = useMemo(() => {
+    return triageItems.filter((row) => {
+      if (verdictFilter !== null && row.verdict !== verdictFilter) {
+        return false;
+      }
+      if (resultFilter !== null) {
+        const outcome = outcomesByPath.get(row.path);
+        if (!outcome || outcome.result !== resultFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [triageItems, verdictFilter, resultFilter, outcomesByPath]);
+
+  // Clamp focus safely whenever the visible list shrinks or becomes empty.
+  const safeFocusedIndex =
+    visibleRows.length === 0
+      ? -1
+      : Math.min(Math.max(0, focusedIndex), visibleRows.length - 1);
+
+  useEffect(() => {
+    if (safeFocusedIndex !== focusedIndex && safeFocusedIndex >= 0) {
+      setFocusedIndex(safeFocusedIndex);
+    } else if (visibleRows.length === 0 && focusedIndex !== 0) {
+      setFocusedIndex(0);
+    }
+  }, [safeFocusedIndex, focusedIndex, visibleRows.length]);
+
+  const folderLabels = useMemo(
+    () => buildFolderLabels(triageItems, knownRoots),
+    [triageItems, knownRoots],
+  );
+
+  const visibleSelectable = useMemo(
+    () => visibleRows.filter(isSelectable),
+    [visibleRows],
+  );
+
+  const selectedVisibleCount = useMemo(() => {
+    let count = 0;
+    for (const row of visibleSelectable) {
+      if (selectedPaths.has(row.path)) {
+        count++;
+      }
+    }
+    return count;
+  }, [visibleSelectable, selectedPaths]);
+
+  const allVisibleSelected =
+    visibleSelectable.length > 0 &&
+    selectedVisibleCount === visibleSelectable.length;
+  const someVisibleSelected =
+    selectedVisibleCount > 0 && selectedVisibleCount < visibleSelectable.length;
+
+  useEffect(() => {
+    if (headerCheckboxRef.current) {
+      headerCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const selectedTotalCount = useMemo(() => {
+    let count = 0;
+    for (const row of triageItems) {
+      if (isSelectable(row) && selectedPaths.has(row.path)) {
+        count++;
+      }
+    }
+    return count;
+  }, [triageItems, selectedPaths]);
+
+  // TanStack Virtual's hook returns non-memoizable functions by design.
+  // eslint-disable-next-line react-hooks/incompatible-library
+  const virtualizer = useVirtualizer({
+    count: visibleRows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => ROW_HEIGHT,
+    overscan: 8,
+    scrollPaddingStart: ROW_HEIGHT,
+    initialRect: { width: 800, height: 460 },
+  });
+
+  const focusRowElement = useCallback(
+    (index: number) => {
+      if (index < 0 || index >= visibleRows.length) {
+        return;
+      }
+      setFocusedIndex(index);
+      virtualizer.scrollToIndex(index);
+      pendingFocusIndexRef.current = index;
+      const attemptFocus = () => {
+        if (pendingFocusIndexRef.current !== index) {
+          return;
+        }
+        const el = scrollRef.current?.querySelector<HTMLElement>(
+          `[data-row-index="${index}"]`,
+        );
+        if (el) {
+          pendingFocusIndexRef.current = null;
+          el.focus();
+        }
+      };
+      attemptFocus();
+      if (pendingFocusIndexRef.current === index) {
+        requestAnimationFrame(attemptFocus);
+      }
+    },
+    [virtualizer, visibleRows.length],
+  );
+
+  const toggleSingleRow = useCallback((row: TriageView) => {
+    if (!isSelectable(row)) {
+      return;
+    }
+    anchorPathRef.current = row.path;
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(row.path)) {
+        next.delete(row.path);
+      } else {
+        next.add(row.path);
+      }
+      return next;
+    });
+  }, []);
+
+  const selectRangeTo = useCallback(
+    (targetIndex: number) => {
+      if (targetIndex < 0 || targetIndex >= visibleRows.length) {
+        return;
+      }
+      const anchorPath = anchorPathRef.current;
+      const anchorIndex = anchorPath
+        ? visibleRows.findIndex((row) => row.path === anchorPath)
+        : targetIndex;
+      const startIndex = anchorIndex === -1 ? targetIndex : anchorIndex;
+      const lo = Math.min(startIndex, targetIndex);
+      const hi = Math.max(startIndex, targetIndex);
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        for (let i = lo; i <= hi; i++) {
+          const row = visibleRows[i];
+          if (row && isSelectable(row)) {
+            next.add(row.path);
+          }
+        }
+        return next;
+      });
+    },
+    [visibleRows],
+  );
+
+  const handleRowSelection = useCallback(
+    (index: number, shiftKey: boolean) => {
+      const row = visibleRows[index];
+      if (!row || !isSelectable(row)) {
+        return;
+      }
+      if (shiftKey && anchorPathRef.current !== null) {
+        selectRangeTo(index);
+      } else {
+        toggleSingleRow(row);
+      }
+    },
+    [visibleRows, selectRangeTo, toggleSingleRow],
+  );
+
+  const handleHeaderToggle = useCallback(() => {
+    if (visibleSelectable.length === 0) {
+      return;
+    }
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const row of visibleSelectable) {
+          next.delete(row.path);
+        }
+      } else {
+        for (const row of visibleSelectable) {
+          next.add(row.path);
+        }
+      }
+      return next;
+    });
+  }, [visibleSelectable, allVisibleSelected]);
+
+  const handleGridKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLElement>) => {
+      if (visibleRows.length === 0) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (
+        target?.tagName === "INPUT" ||
+        target?.tagName === "SELECT" ||
+        target?.tagName === "BUTTON"
+      ) {
+        return;
+      }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        setSelectedPaths((prev) => {
+          const next = new Set(prev);
+          for (const row of visibleSelectable) {
+            next.add(row.path);
+          }
+          return next;
+        });
+        return;
+      }
+
+      const current = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const nextIndex = Math.min(visibleRows.length - 1, current + 1);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const nextIndex = Math.max(0, current - 1);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
+      } else if (event.key === "PageDown") {
+        event.preventDefault();
+        const pageStep = Math.max(
+          1,
+          Math.floor(
+            ((scrollRef.current?.clientHeight ?? ROW_HEIGHT * 10) - ROW_HEIGHT) /
+              ROW_HEIGHT,
+          ),
+        );
+        const nextIndex = Math.min(visibleRows.length - 1, current + pageStep);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
+      } else if (event.key === "PageUp") {
+        event.preventDefault();
+        const pageStep = Math.max(
+          1,
+          Math.floor(
+            ((scrollRef.current?.clientHeight ?? ROW_HEIGHT * 10) - ROW_HEIGHT) /
+              ROW_HEIGHT,
+          ),
+        );
+        const nextIndex = Math.max(0, current - pageStep);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(0);
+        }
+        focusRowElement(0);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        const last = visibleRows.length - 1;
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(last);
+        }
+        focusRowElement(last);
+      } else if (event.key === " ") {
+        event.preventDefault();
+        const row = visibleRows[current];
+        if (row) {
+          toggleSingleRow(row);
+        }
+      }
+    },
+    [
+      visibleRows,
+      visibleSelectable,
+      safeFocusedIndex,
+      focusRowElement,
+      selectRangeTo,
+      toggleSingleRow,
+    ],
+  );
+
+  const handleAddFolders = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
+    setActionError(null);
+    try {
+      const picked = await pickFolders();
+      if (picked.length > 0) {
+        await runScan(picked);
+      }
+    } catch (caught: unknown) {
+      setActionError(
+        toCommandError(caught, "Melomae could not open the folder picker."),
+      );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
+    }
+  }, [runScan]);
+
+  const handleAddFiles = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
+    setActionError(null);
+    try {
+      const picked = await pickAudioFiles();
+      if (picked.length > 0) {
+        await runScan(picked);
+      }
+    } catch (caught: unknown) {
+      setActionError(
+        toCommandError(caught, "Melomae could not open the file picker."),
+      );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
+    }
+  }, [runScan]);
+
+  const handlePickOutputFolder = useCallback(async () => {
+    if (pickerOpenRef.current) {
+      return;
+    }
+    pickerOpenRef.current = true;
+    setPickerOpen(true);
+    setFolderError(null);
+    setActionError(null);
+    try {
+      const picked = await pickOutputFolder(appState?.settings.outputFolder);
+      if (!picked) {
+        return;
+      }
+      await onValidateOutputFolder(picked);
+      await onSaveSettings({ outputFolder: picked });
+    } catch (caught: unknown) {
+      setFolderError(
+        toCommandError(caught, "Melomae cannot write to this folder."),
+      );
+    } finally {
+      pickerOpenRef.current = false;
+      setPickerOpen(false);
+    }
+  }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
+
+  const handleFormatChange = useCallback(
+    async (format: OutputFormatView) => {
+      setSavingFormat(true);
+      setActionError(null);
+      try {
+        await onSaveSettings({ outputFormat: format });
+      } catch (caught: unknown) {
+        setActionError(
+          toCommandError(caught, "Melomae could not save the output format."),
+        );
+      } finally {
+        setSavingFormat(false);
+      }
+    },
+    [onSaveSettings],
+  );
+
+  const handleCancelScan = useCallback(async () => {
+    if (cancellingScanRef.current) {
+      return;
+    }
+    cancellingScanRef.current = true;
+    setCancellingScan(true);
+    try {
+      await onCancelScan();
+    } catch (caught: unknown) {
+      setActionError(
+        toCommandError(caught, "Melomae could not cancel the scan."),
+      );
+    } finally {
+      cancellingScanRef.current = false;
+      setCancellingScan(false);
+    }
+  }, [onCancelScan]);
+
+  const outputFolder = appState?.settings.outputFolder ?? null;
+  const outputFolderLabel = outputFolder
+    ? `Output: ${fileNameOf(outputFolder)}`
+    : "Output folder";
+  const outputFormat: OutputFormatView =
+    appState?.settings.outputFormat ?? "flac";
+  const modelState = appState?.model.state ?? "ready";
+
+  const disabledReason = useMemo(() => {
+    if (batchState.running || startingBatch || batchStartAccepted) {
+      return "Batch running";
+    }
+    if (!outputFolder) {
+      return "No output folder";
+    }
+    if (folderError !== null) {
+      return "Output folder invalid";
+    }
+    if (selectedTotalCount === 0) {
+      return "No files selected";
+    }
+    if (restoreEnabled && modelState === "missing") {
+      return "Model missing";
+    }
+    if (restoreEnabled && modelState === "wrong_hash") {
+      return "Model hash mismatch";
+    }
+    return null;
+  }, [
+    batchState.running,
+    startingBatch,
+    batchStartAccepted,
+    outputFolder,
+    folderError,
+    selectedTotalCount,
+    restoreEnabled,
+    modelState,
+  ]);
+
+  const handleStartBatch = useCallback(async () => {
+    if (disabledReason !== null) {
+      return;
+    }
+    setStartingBatch(true);
+    setActionError(null);
+    try {
+      const items = buildBatchItems(
+        triageItems,
+        selectedPaths,
+        knownRoots,
+        restoreEnabled,
+      );
+      await onStartBatch(items);
+      setBatchStartAccepted(true);
+      onNavigateQueue();
+    } catch (caught: unknown) {
+      setActionError(
+        toCommandError(caught, "Melomae could not start the batch."),
+      );
+    } finally {
+      setStartingBatch(false);
+    }
+  }, [
+    disabledReason,
+    triageItems,
+    selectedPaths,
+    knownRoots,
+    restoreEnabled,
+    onStartBatch,
+    onNavigateQueue,
+  ]);
+
+  useEffect(() => {
+    if (openDetailPath === null) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpenDetailPath(null);
+      }
+    };
+    const onMouseDown = (event: MouseEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest(".restore-row-detail-popup, .restore-row-details-btn")) {
+        setOpenDetailPath(null);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("mousedown", onMouseDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [openDetailPath]);
+
+  const hasRows = triageItems.length > 0;
+  const scanPercent =
+    scanState.done !== null && scanState.total !== null && scanState.total > 0
+      ? Math.min(100, Math.round((scanState.done / scanState.total) * 100))
+      : null;
+
+  const otherError =
+    actionError ??
+    folderError ??
+    scanState.error ??
+    batchState.report?.storeFailure ??
+    null;
+
+  const virtualRows = virtualizer.getVirtualItems();
+
+  // Recover focus when the active row leaves the DOM (filter, rescan, or scroll-out).
+  useEffect(() => {
+    if (pendingFocusIndexRef.current !== null || !gridRowFocusedRef.current) {
+      return;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body) {
+      return;
+    }
+    if (visibleRows.length === 0) {
+      gridRowFocusedRef.current = false;
+      focusedPathRef.current = null;
+      headerCheckboxRef.current?.focus();
+      return;
+    }
+    const currentIndex = safeFocusedIndex >= 0 ? safeFocusedIndex : 0;
+    const currentEl = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-row-index="${currentIndex}"]`,
+    );
+    if (currentEl) {
+      if (focusedPathRef.current !== visibleRows[currentIndex]?.path) {
+        focusedPathRef.current = visibleRows[currentIndex]?.path ?? null;
+        currentEl.focus();
+      }
+      return;
+    }
+    if (virtualRows.length > 0) {
+      const firstIdx = virtualRows[0].index;
+      const lastIdx = virtualRows[virtualRows.length - 1].index;
+      const nearestIdx =
+        currentIndex < firstIdx
+          ? firstIdx
+          : currentIndex > lastIdx
+            ? lastIdx
+            : currentIndex;
+      const nearestEl = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-row-index="${nearestIdx}"]`,
+      );
+      if (nearestEl) {
+        focusedPathRef.current = visibleRows[nearestIdx]?.path ?? null;
+        setFocusedIndex(nearestIdx);
+        nearestEl.focus();
+      }
+    }
+  }, [visibleRows, virtualRows, safeFocusedIndex]);
+
+  const startLabel = restoreEnabled
+    ? `Restore ${formatCount(selectedTotalCount)}`
+    : `Encode ${formatCount(selectedTotalCount)}`;
+
+  return (
+    <section className="screen restore-screen" aria-labelledby="heading-restore">
+      <header className="screen-header restore-header">
         <h1 id="heading-restore" className="screen-title" tabIndex={-1}>
           Restore
         </h1>
+        {scanState.active ? (
+          <div className="restore-scan-inline">
+            <span
+              className="restore-scan-count tabular"
+              role="status"
+              aria-live="polite"
+            >
+              {scanState.label}
+            </span>
+            <div
+              className="progress-track restore-scan-track"
+              role="progressbar"
+              aria-label="Scan progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={scanPercent !== null ? scanPercent : undefined}
+              aria-valuetext={scanState.label}
+            >
+              <div
+                className="progress-fill"
+                style={{
+                  width: scanPercent !== null ? `${scanPercent}%` : "0%",
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn"
+              disabled={cancellingScan}
+              onClick={() => void handleCancelScan()}
+            >
+              Cancel
+            </button>
+          </div>
+        ) : null}
+        {hasRows ? (
+          <div className="restore-header-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={pickerOpen}
+              onClick={() => void handleAddFolders()}
+            >
+              Add folder
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={pickerOpen}
+              onClick={() => void handleAddFiles()}
+            >
+              Add files
+            </button>
+          </div>
+        ) : null}
       </header>
-      <p className="body-text">Not ready yet</p>
+
+      {otherError !== null ? (
+        <ErrorAlert error={otherError} />
+      ) : (
+        <ListErrorAlert
+          error={triageError}
+          onRetry={() => void onRefreshTriage().catch(() => {})}
+        />
+      )}
+
+      {scanState.finishedReport?.cancelled ? (
+        <div className="panel warn-banner" role="status">
+          <p className="body-text">Scan cancelled</p>
+        </div>
+      ) : null}
+
+      {scanState.finishedReport && scanState.finishedReport.skips.length > 0 ? (
+        <div className="panel warn-banner" role="status">
+          <p className="body-text">
+            {formatCount(scanState.finishedReport.skips.length)} path(s) could
+            not be opened
+          </p>
+          <details className="disclosure">
+            <summary className="disclosure-summary">Details</summary>
+            <pre className="detail-pre mono">
+              {scanState.finishedReport.skips
+                .map((skip) => `${skip.path}: ${skip.reason}`)
+                .join("\n")}
+            </pre>
+          </details>
+        </div>
+      ) : null}
+
+      {!hasRows && !scanState.active ? (
+        <div
+          className={
+            dragActive
+              ? "restore-drop-zone restore-drop-zone-active"
+              : "restore-drop-zone"
+          }
+        >
+          <svg
+            className="restore-empty-mark"
+            width="56"
+            height="56"
+            viewBox="0 0 56 56"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M6 16C6 13.8 7.8 12 10 12H22L26 17H46C48.2 17 50 18.8 50 21V41C50 43.2 48.2 45 46 45H10C7.8 45 6 43.2 6 41V16Z"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M27 36V25L36 23V33.5"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <circle cx="24.2" cy="36" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+            <circle cx="33.2" cy="33.5" r="2.8" stroke="currentColor" strokeWidth="1.75" />
+          </svg>
+          <p className="restore-empty-status">Drop music here</p>
+          <div className="restore-empty-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={pickerOpen}
+              onClick={() => void handleAddFolders()}
+            >
+              Add folder
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={pickerOpen}
+              onClick={() => void handleAddFiles()}
+            >
+              Add files
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {batchResultCounts !== null ? (
+            <div
+              className="restore-batch-bar"
+              role="group"
+              aria-label="Batch results"
+            >
+              {BATCH_RESULT_ORDER.filter(
+                (result) =>
+                  batchResultCounts[result] > 0 || resultFilter === result,
+              ).map((result) => {
+                const meta = BATCH_RESULT_META[result];
+                const active = resultFilter === result;
+                return (
+                  <button
+                    key={result}
+                    type="button"
+                    aria-pressed={active}
+                    className={
+                      active
+                        ? `restore-filter-chip restore-tone-${meta.tone} restore-filter-chip-active`
+                        : `restore-filter-chip restore-tone-${meta.tone}`
+                    }
+                    onClick={() => {
+                      setResultFilter((prev) =>
+                        prev === result ? null : result,
+                      );
+                      setVerdictFilter(null);
+                    }}
+                  >
+                    <BatchResultShape result={result} />
+                    <span>{meta.label}</span>
+                    <span className="restore-chip-count tabular">
+                      {formatCount(batchResultCounts[result])}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+
+          <div
+            className="restore-filter-bar"
+            role="group"
+            aria-label="Filter by estimate"
+          >
+            {VERDICT_ORDER.filter(
+              (verdict) =>
+                verdictCounts[verdict] > 0 || verdictFilter === verdict,
+            ).map((verdict) => {
+              const meta = VERDICT_META[verdict];
+              const count = verdictCounts[verdict];
+              const active = verdictFilter === verdict;
+              return (
+                <button
+                  key={verdict}
+                  type="button"
+                  aria-pressed={active}
+                  className={
+                    active
+                      ? `restore-filter-chip restore-tone-${meta.tone} restore-filter-chip-active`
+                      : `restore-filter-chip restore-tone-${meta.tone}`
+                  }
+                  onClick={() => {
+                    setVerdictFilter((prev) =>
+                      prev === verdict ? null : verdict,
+                    );
+                    setResultFilter(null);
+                  }}
+                >
+                  <VerdictShape verdict={verdict} />
+                  <span>{meta.label}</span>
+                  <span className="restore-chip-count tabular">
+                    {formatCount(count)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            className={
+              dragActive
+                ? "restore-table-wrap restore-table-wrap-drop"
+                : "restore-table-wrap"
+            }
+          >
+            <div
+              role="grid"
+              aria-label="Files"
+              aria-rowcount={visibleRows.length + 1}
+              className={
+                visibleRows.length === 0
+                  ? "restore-grid restore-grid-empty"
+                  : "restore-grid"
+              }
+              onKeyDown={handleGridKeyDown}
+            >
+              <div
+                ref={scrollRef}
+                className="restore-grid-viewport"
+              >
+                <div role="row" aria-rowindex={1} className="restore-grid-header">
+                  <div role="columnheader" className="restore-col-header restore-cell-check">
+                    <input
+                      ref={headerCheckboxRef}
+                      type="checkbox"
+                      className="restore-checkbox"
+                      aria-label="Select visible files"
+                      checked={allVisibleSelected}
+                      aria-disabled={visibleSelectable.length === 0}
+                      onChange={handleHeaderToggle}
+                    />
+                  </div>
+                  <div role="columnheader" className="restore-col-header">
+                    Name
+                  </div>
+                  <div role="columnheader" className="restore-col-header">
+                    <span>Estimate</span>
+                    <EstimateLegendTip />
+                  </div>
+                  <div role="columnheader" className="restore-col-header">
+                    Format
+                  </div>
+                  <div
+                    role="columnheader"
+                    className="restore-col-header restore-col-header-cutoff"
+                  >
+                    <span>Cutoff</span>
+                    <span className="restore-cutoff-scale-row" aria-hidden="true">
+                      <span className="restore-cutoff-scale">
+                        <span>0</span>
+                        <span>22.05 kHz</span>
+                      </span>
+                      <span className="restore-cutoff-value-spacer" />
+                    </span>
+                  </div>
+                  <div
+                    role="columnheader"
+                    className="restore-col-header restore-col-header-duration"
+                  >
+                    Duration
+                  </div>
+                </div>
+
+                <div role="rowgroup" className="restore-grid-body">
+                  {visibleRows.length > 0 ? (
+                    <div
+                      className="restore-grid-spacer"
+                      style={{ height: `${virtualizer.getTotalSize()}px` }}
+                    >
+                      {virtualRows.map((virtualRow) => {
+                        const index = virtualRow.index;
+                        const row = visibleRows[index];
+                        if (!row) {
+                          return null;
+                        }
+                        const selectable = isSelectable(row);
+                        const checked = selectable && selectedPaths.has(row.path);
+                        const meta = VERDICT_META[row.verdict];
+                        const name = fileNameOf(row.path);
+                        const folderLabel = folderLabels.get(row.path) ?? null;
+                        const checkboxLabel = folderLabel
+                          ? `Select ${name} in ${folderLabel}`
+                          : `Select ${name}`;
+                        const outcome = outcomesByPath.get(row.path);
+                        const batchMeta = outcome
+                          ? BATCH_RESULT_META[outcome.result]
+                          : null;
+                        const rawReason =
+                          row.verdict === "unreadable"
+                            ? row.reason ?? "Cannot decode"
+                            : outcome
+                              ? outcomeReason(outcome)
+                              : null;
+                        const reasonInfo = rawReason
+                          ? humanizeRowReason(rawReason)
+                          : null;
+                        const isUnreadable = row.verdict === "unreadable";
+                        const detailOpen =
+                          reasonInfo?.detail != null &&
+                          openDetailPath === row.path;
+                        const reasonNode = reasonInfo ? (
+                          <span className="restore-row-reason-line">
+                            <span
+                              className={
+                                isUnreadable || outcome?.result === "failed"
+                                  ? "restore-row-reason"
+                                  : "restore-row-reason restore-row-reason-warn"
+                              }
+                              title={reasonInfo.summary}
+                            >
+                              {reasonInfo.summary}
+                            </span>
+                            {reasonInfo.detail ? (
+                              <button
+                                type="button"
+                                className="restore-row-details-btn"
+                                aria-expanded={detailOpen}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setOpenDetailPath((prev) =>
+                                    prev === row.path ? null : row.path,
+                                  );
+                                }}
+                              >
+                                Details
+                              </button>
+                            ) : null}
+                            {detailOpen && reasonInfo.detail ? (
+                              <div
+                                className={
+                                  isUnreadable
+                                    ? "restore-row-detail-popup restore-row-detail-popup-end"
+                                    : "restore-row-detail-popup"
+                                }
+                                role="region"
+                                aria-label={`Details for ${name}`}
+                                onClick={(event) => event.stopPropagation()}
+                              >
+                                <pre className="detail-pre mono">
+                                  {reasonInfo.detail}
+                                </pre>
+                              </div>
+                            ) : null}
+                          </span>
+                        ) : null;
+                        const durationLabel = formatDuration(row.durationSeconds);
+                        const isTabTarget = index === safeFocusedIndex;
+
+                        return (
+                          <div
+                            key={row.path}
+                            data-row-index={index}
+                            role="row"
+                            aria-rowindex={index + 2}
+                            aria-selected={selectable ? checked : undefined}
+                            tabIndex={isTabTarget ? 0 : -1}
+                            className={[
+                              "restore-row",
+                              checked ? "restore-row-selected" : "",
+                              selectable ? "" : "restore-row-unreadable",
+                              detailOpen ? "restore-row-detail-open" : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
+                            style={{
+                              top: `${virtualRow.start}px`,
+                            }}
+                            onFocus={() => {
+                              gridRowFocusedRef.current = true;
+                              focusedPathRef.current = row.path;
+                              setFocusedIndex(index);
+                            }}
+                            onBlur={(event) => {
+                              const next = event.relatedTarget as Node | null;
+                              if (
+                                next !== null &&
+                                !event.currentTarget
+                                  .closest("[role='grid']")
+                                  ?.contains(next)
+                              ) {
+                                gridRowFocusedRef.current = false;
+                              }
+                            }}
+                            onClick={(event: ReactMouseEvent<HTMLDivElement>) => {
+                              const target = event.target as HTMLElement | null;
+                              if (
+                                target?.tagName === "INPUT" ||
+                                target?.closest(".restore-row-details-btn, .restore-row-detail-popup")
+                              ) {
+                                return;
+                              }
+                              setFocusedIndex(index);
+                              if (selectable) {
+                                handleRowSelection(index, event.shiftKey);
+                              }
+                            }}
+                          >
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-check"
+                            >
+                              <input
+                                type="checkbox"
+                                tabIndex={-1}
+                                className="restore-checkbox"
+                                aria-label={checkboxLabel}
+                                checked={checked}
+                                disabled={!selectable}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setFocusedIndex(index);
+                                  handleRowSelection(index, event.shiftKey);
+                                }}
+                                onChange={() => {}}
+                              />
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-name"
+                            >
+                              <span className="restore-file-name" title={row.path}>
+                                {name}
+                                {durationLabel !== "—" ? (
+                                  <span className="restore-name-duration">
+                                    {` · ${durationLabel}`}
+                                  </span>
+                                ) : null}
+                              </span>
+                              {folderLabel ? (
+                                <span
+                                  className="restore-file-folder"
+                                  title={folderLabel}
+                                >
+                                  {folderLabel}
+                                </span>
+                              ) : null}
+                              {!isUnreadable ? reasonNode : null}
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-estimate"
+                            >
+                              {batchMeta ? (
+                                <span
+                                  className={`restore-verdict-chip restore-tone-${batchMeta.tone}`}
+                                >
+                                  <BatchResultShape result={batchMeta.result} />
+                                  <span>{batchMeta.label}</span>
+                                </span>
+                              ) : (
+                                <span
+                                  className={`restore-verdict-chip restore-tone-${meta.tone}`}
+                                >
+                                  <VerdictShape verdict={row.verdict} />
+                                  <span>{meta.label}</span>
+                                </span>
+                              )}
+                            </div>
+                            {isUnreadable ? (
+                              <div
+                                role="gridcell"
+                                aria-colspan={2}
+                                className="restore-cell restore-cell-reason-span"
+                              >
+                                {reasonNode}
+                              </div>
+                            ) : (
+                              <>
+                                <div
+                                  role="gridcell"
+                                  className="restore-cell restore-cell-format"
+                                >
+                                  {formatAudioFormat(row)}
+                                </div>
+                                <div
+                                  role="gridcell"
+                                  className="restore-cell restore-cell-cutoff"
+                                >
+                                  <CutoffMeter cutoffHz={row.spectralCutoffHz} />
+                                </div>
+                              </>
+                            )}
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-duration"
+                            >
+                              {formatDuration(row.durationSeconds)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+            {visibleRows.length === 0 ? (
+              <div className="restore-empty-filter body-text" role="status">
+                No matching files
+              </div>
+            ) : null}
+          </div>
+
+          <footer className="restore-bottom-bar" aria-label="Batch controls">
+            <div className="restore-bottom-group">
+              <span className="restore-selection-count" aria-live="polite">
+                {formatCount(selectedTotalCount)} of{" "}
+                {formatCount(triageItems.length)}
+              </span>
+
+              <label className="restore-bar-field restore-bar-field-format">
+                <span className="label-text">Format</span>
+                <select
+                  aria-label="Output format"
+                  className="field-select restore-bar-select"
+                  value={outputFormat}
+                  disabled={savingFormat}
+                  onChange={(event) =>
+                    void handleFormatChange(
+                      event.target.value as OutputFormatView,
+                    )
+                  }
+                >
+                  <option value="flac">FLAC</option>
+                  <option value="wav">WAV</option>
+                  <option value="opus">Opus</option>
+                </select>
+              </label>
+
+              <label className="restore-bar-field">
+                <span className="label-text">Restore</span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-label="Restore"
+                  className="switch-input"
+                  checked={restoreEnabled}
+                  onChange={(event) => {
+                    setRestoreTouched(true);
+                    setRestoreEnabled(event.target.checked);
+                  }}
+                />
+              </label>
+
+              <button
+                type="button"
+                className="btn restore-output-btn"
+                disabled={pickerOpen}
+                title={outputFolder ?? undefined}
+                aria-label={
+                  outputFolder
+                    ? `Output folder: ${outputFolder}`
+                    : "Output folder"
+                }
+                onClick={() => void handlePickOutputFolder()}
+              >
+                <span className="restore-output-btn-text">
+                  {outputFolderLabel}
+                </span>
+              </button>
+            </div>
+
+            <div className="restore-start-group">
+              {disabledReason ? (
+                <span className="restore-disabled-reason" role="status">
+                  {disabledReason}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={disabledReason !== null}
+                onClick={() => void handleStartBatch()}
+              >
+                {startLabel}
+              </button>
+            </div>
+          </footer>
+        </>
+      )}
     </section>
+  );
+}
+
+export function RestoreScreen() {
+  const {
+    appState,
+    bridge,
+    triageItems,
+    triageError,
+    startScan,
+    startBatch,
+    saveSettings,
+    navigate,
+    refreshTriage,
+  } = useApp();
+
+  const handleCancelScan = useCallback(() => commands.cancelScan(), []);
+  const handleValidateOutputFolder = useCallback(
+    (path: string) => commands.validateOutputFolder(path),
+    [],
+  );
+  const handleNavigateQueue = useCallback(() => navigate("queue"), [navigate]);
+
+  return (
+    <RestoreScreenView
+      appState={appState}
+      bridge={bridge}
+      triageItems={triageItems}
+      triageError={triageError}
+      onStartScan={startScan}
+      onCancelScan={handleCancelScan}
+      onStartBatch={startBatch}
+      onSaveSettings={saveSettings}
+      onValidateOutputFolder={handleValidateOutputFolder}
+      onNavigateQueue={handleNavigateQueue}
+      onRefreshTriage={refreshTriage}
+    />
   );
 }

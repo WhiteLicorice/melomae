@@ -1,0 +1,446 @@
+import type {
+  CommandError,
+  DeviceSetting,
+  DeviceView,
+  EventStage,
+  JobOutcomeView,
+  JobStateView,
+  JobView,
+  PipelineEventView,
+  TriageView,
+  VerdictView,
+} from "../../bindings";
+
+type ProgressWithChannels = PipelineEventView & { channels?: number | null };
+import type { TrackedStream } from "../../bridge/reducer";
+import type { StatusShape, StatusTone } from "../../components/StatusChip";
+
+/**
+ * Stall timeout for a running job with no incoming event.
+ *
+ * Grounded in docs/melomae-stack.md §K and SRS §12.2:
+ * - Reference torch CPU RTF (Ryzen 7 6800H, 8 threads, 3 s stereo): 2.70
+ * - SRS §12.2 ONNX Runtime CPU limit: 1.2 * 2.70 = 3.24 RTF
+ * - Default chunk budget (chunk=20 s, overlap=1 s, pad=1 s): 22 s per chunk
+ * - One chunk at RTF 3.24 takes 22 * 3.24 = 71.3 s (~1.2 min)
+ * - A slower 4-core CPU can take ~140 s for one chunk
+ * 180 s (3 min) is 2.5x the reference max-spec chunk time and avoids false alarms.
+ */
+export const STALL_TIMEOUT_MS = 180_000;
+
+export type QueueBucket = "active" | "waiting" | "done" | "failed" | "cancelled";
+
+export interface QueueCounts {
+  active: number;
+  waiting: number;
+  done: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface VerdictInfo {
+  label: string;
+  shape: string;
+}
+
+export interface StageMeta {
+  label: string;
+  bucket: QueueBucket;
+  tone: StatusTone;
+  shape: StatusShape;
+}
+
+export interface QueueJobItem {
+  id: number;
+  inputPath: string;
+  outputPath: string | null;
+  hasOutput: boolean;
+  fileName: string;
+  restoreEnabled: boolean;
+  stageKey: JobStateView | EventStage;
+  stageLabel: string;
+  bucket: QueueBucket;
+  tone: StatusTone;
+  shape: StatusShape;
+  verdict: VerdictView | null;
+  formatLabel: string | null;
+  chunk: number | null;
+  chunks: number | null;
+  channel: number | null;
+  percent: number | null;
+  chunkLabel: string | null;
+  etaSeconds: number | null;
+  etaText: string;
+  deviceChip: {
+    label: string;
+    tone: StatusTone;
+    shape: StatusShape;
+    fallbackDetail: string | null;
+  } | null;
+  clamped: number;
+  unsupportedFields: string[];
+  errorMessage: string | null;
+  errorDetail: string | null;
+  skipReason: string | null;
+  isStalled: boolean;
+}
+
+export interface EtaRecord {
+  attemptId: number;
+  smoothedSeconds: number | null;
+  hadFallback: boolean;
+}
+
+export function fileNameFromPath(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  if (seconds === 0) {
+    return "0 s";
+  }
+  if (seconds < 60) {
+    const rounded = Math.ceil(seconds / 5) * 5;
+    return rounded >= 60 ? "1 min" : `${rounded} s`;
+  }
+  const totalMinutes = Math.ceil(seconds / 60);
+  if (totalMinutes >= 60) {
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return minutes > 0 ? `${hours} hr ${minutes} min` : `${hours} hr`;
+  }
+  return `${totalMinutes} min`;
+}
+
+/**
+ * Exponential smoothing so ETA does not jump wildly chunk to chunk.
+ * Pass `reset = true` on GPU fallback so a slower CPU estimate replaces
+ * the old GPU estimate immediately.
+ */
+export function smoothEta(
+  prev: number | null,
+  next: number | null | undefined,
+  reset: boolean,
+): number | null {
+  if (typeof next !== "number" || !Number.isFinite(next) || next < 0) {
+    return reset ? null : prev;
+  }
+  if (reset || prev === null || !Number.isFinite(prev) || prev < 0) {
+    return next;
+  }
+  return prev * 0.65 + next * 0.35;
+}
+
+export function friendlyLocationError(err: CommandError): string {
+  switch (err.code) {
+    case "job_output_gone":
+      return "Could not open file location. The output file is missing.";
+    case "job_no_output":
+      return "Could not open file location. No output file exists.";
+    case "job_not_found":
+      return "Could not open file location. The job was not found.";
+    default:
+      return "Could not open file location.";
+  }
+}
+
+export function friendlyJobError(raw: string | null | undefined): string {
+  if (!raw || raw.trim().length === 0) {
+    return "This file failed. Retry to run it again.";
+  }
+  if (/decode|decoder|corrupt|invalid data|unsupported codec|symphonia/i.test(raw)) {
+    return "Could not read this file. Check that it plays and try again.";
+  }
+  if (/insufficient.*memory|out of memory|\boom\b|allocation/i.test(raw)) {
+    return "Not enough memory to restore this file. Close other apps and retry.";
+  }
+  if (/permission|access is denied|read-only|cannot write/i.test(raw)) {
+    return "Cannot write to the output folder. Choose another folder in Settings.";
+  }
+  if (/no space|disk full/i.test(raw)) {
+    return "Not enough disk space. Free space and retry.";
+  }
+  if (/no such file|not found|cannot find/i.test(raw)) {
+    return "Source file was not found. Check that it still exists.";
+  }
+  if (/model|onnx|provider|inference|nonfinite|bothfailed/i.test(raw)) {
+    return "Restore stopped before finishing. Retry or switch Device to CPU.";
+  }
+  if (/encode|tag|metadata|flac|opus|wav/i.test(raw)) {
+    return "Could not write the output file. Retry or check the output folder.";
+  }
+  return "This file failed. Retry to run it again.";
+}
+
+export function parseProvenanceDevice(
+  provenance: string | null | undefined,
+): "cpu" | "gpu" | null {
+  if (!provenance) {
+    return null;
+  }
+  const match = /\bdevice=(cpu|gpu)\b/i.exec(provenance);
+  if (!match) {
+    return null;
+  }
+  return match[1].toLowerCase() === "gpu" ? "gpu" : "cpu";
+}
+
+export function formatBitrateCodec(
+  codec: string | null | undefined,
+  bitrateKbps: number | null | undefined,
+): string | null {
+  const cleanCodec = codec?.trim() ? codec.trim().toUpperCase() : null;
+  const cleanBitrate =
+    typeof bitrateKbps === "number" && Number.isFinite(bitrateKbps) && bitrateKbps > 0
+      ? `${Math.round(bitrateKbps)} kb/s`
+      : null;
+  if (cleanCodec && cleanBitrate) {
+    return `${cleanCodec} ${cleanBitrate}`;
+  }
+  return cleanCodec ?? cleanBitrate;
+}
+
+export function verdictDisplay(verdict: VerdictView): VerdictInfo {
+  switch (verdict) {
+    case "restore":
+      return { label: "Can restore", shape: "●" };
+    case "low-benefit":
+      return { label: "Little to gain", shape: "◐" };
+    case "suspect-lossless":
+      return { label: "Looks converted", shape: "◇" };
+    case "lossless":
+      return { label: "Already full bandwidth", shape: "■" };
+    case "unreadable":
+      return { label: "Can't read", shape: "⊗" };
+  }
+}
+
+export function stageMeta(stage: JobStateView | EventStage): StageMeta {
+  switch (stage) {
+    case "queued":
+      return { label: "Waiting", bucket: "waiting", tone: "muted", shape: "ring" };
+    case "decoding":
+      return { label: "Reading", bucket: "active", tone: "muted", shape: "open-dot" };
+    case "restoring":
+      return { label: "Restoring", bucket: "active", tone: "warn", shape: "open-dot" };
+    case "encoding":
+      return { label: "Writing", bucket: "active", tone: "muted", shape: "open-dot" };
+    case "tagging":
+      return { label: "Tagging", bucket: "active", tone: "muted", shape: "open-dot" };
+    case "done":
+    case "finished":
+      return { label: "Done", bucket: "done", tone: "ok", shape: "dot" };
+    case "skipped":
+      return { label: "Skipped", bucket: "done", tone: "warn", shape: "triangle" };
+    case "failed":
+      return { label: "Failed", bucket: "failed", tone: "danger", shape: "cross" };
+    case "cancelled":
+      return { label: "Cancelled", bucket: "cancelled", tone: "muted", shape: "ring" };
+    case "scanning":
+    case "downloading":
+      return { label: "Waiting", bucket: "waiting", tone: "muted", shape: "ring" };
+  }
+}
+
+function extractProgress(stream: TrackedStream | undefined): PipelineEventView | null {
+  const payload = stream?.latest?.payload;
+  if (payload?.kind === "batchProgress") {
+    return payload.event;
+  }
+  return null;
+}
+
+function isTerminalState(state: JobStateView | EventStage): boolean {
+  return (
+    state === "done" ||
+    state === "failed" ||
+    state === "cancelled" ||
+    state === "skipped" ||
+    state === "finished"
+  );
+}
+
+function resolveDeviceChip(params: {
+  restoreEnabled: boolean;
+  fallbackDetail: string | null;
+  outcomeDevice: DeviceSetting | null | undefined;
+  provenanceDevice: "cpu" | "gpu" | null;
+  appDevice: DeviceView | null;
+  bucket: QueueBucket;
+}): QueueJobItem["deviceChip"] {
+  if (!params.restoreEnabled) {
+    return {
+      label: "Encode only",
+      tone: "muted",
+      shape: "ring",
+      fallbackDetail: null,
+    };
+  }
+  if (params.fallbackDetail) {
+    return {
+      label: "CPU instead of GPU",
+      tone: "warn",
+      shape: "triangle",
+      fallbackDetail: params.fallbackDetail,
+    };
+  }
+  const explicit =
+    params.outcomeDevice === "gpu" || params.outcomeDevice === "cpu"
+      ? params.outcomeDevice
+      : params.provenanceDevice;
+  if (explicit === "gpu") {
+    return { label: "GPU", tone: "muted", shape: "dot", fallbackDetail: null };
+  }
+  if (explicit === "cpu") {
+    return { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
+  }
+  if (params.bucket === "active" || params.bucket === "waiting") {
+    if (params.appDevice) {
+      const useGpu =
+        params.appDevice.configured === "gpu" ||
+        (params.appDevice.configured === "auto" && params.appDevice.gpuAvailable);
+      return useGpu
+        ? { label: "GPU", tone: "muted", shape: "dot", fallbackDetail: null }
+        : { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
+    }
+  }
+  return null;
+}
+
+export function deriveQueueItems(params: {
+  jobs: JobView[];
+  triageByPath: Map<string, TriageView>;
+  streams: Record<string, TrackedStream>;
+  etaByJob: Map<number, EtaRecord>;
+  maxPercentByJob?: Map<number, number>;
+  outcomesByJob: Map<number, JobOutcomeView>;
+  appDevice: DeviceView | null;
+  stalledJobIds: Set<number>;
+}): { items: QueueJobItem[]; counts: QueueCounts } {
+  const counts: QueueCounts = {
+    active: 0,
+    waiting: 0,
+    done: 0,
+    failed: 0,
+    cancelled: 0,
+  };
+
+  const items: QueueJobItem[] = params.jobs.map((job) => {
+    const stream = params.streams[`batch:${job.id}`];
+    const progress = extractProgress(stream);
+    const outcome = params.outcomesByJob.get(job.id);
+    const triage = params.triageByPath.get(job.inputPath);
+    const fallbackDetail =
+      outcome?.fallbackReason ?? stream?.fallbackMessage ?? null;
+
+    let effectiveStage: JobStateView | EventStage = job.state;
+    if (outcome) {
+      if (outcome.result === "skipped") {
+        effectiveStage = "skipped";
+      } else if (outcome.result === "failed") {
+        effectiveStage = "failed";
+      } else if (outcome.result === "cancelled") {
+        effectiveStage = "cancelled";
+      } else {
+        effectiveStage = "done";
+      }
+    } else if (progress) {
+      // Never let a stale non-terminal event override a terminal DB row.
+      if (!isTerminalState(job.state) || isTerminalState(progress.stage)) {
+        effectiveStage = progress.stage;
+      }
+    }
+
+    const meta = stageMeta(effectiveStage);
+    counts[meta.bucket] += 1;
+
+    const typedProgress = progress as ProgressWithChannels | null;
+    const isRestoringProgress =
+      effectiveStage === "restoring" &&
+      typedProgress !== null &&
+      typeof typedProgress.chunks === "number" &&
+      typedProgress.chunks > 0 &&
+      typeof typedProgress.chunk === "number" &&
+      typedProgress.chunk >= 0 &&
+      typeof typedProgress.channels === "number" &&
+      typedProgress.channels > 0;
+
+    let chunk: number | null = null;
+    let chunks: number | null = null;
+    let channel: number | null = null;
+    let percent: number | null = null;
+    let chunkLabel: string | null = null;
+
+    if (isRestoringProgress && typedProgress) {
+      const chCount = typedProgress.channels!;
+      const perCh = typedProgress.chunks!;
+      const chIdx = Math.max(0, Math.min(chCount - 1, typedProgress.channel ?? 0));
+      const total = chCount * perCh;
+      const completed = Math.min(total, chIdx * perCh + typedProgress.chunk! + 1);
+      const rawPercent = Math.min(100, Math.max(0, Math.round((completed / total) * 100)));
+      const prevMax = params.maxPercentByJob?.get(job.id) ?? 0;
+      percent = Math.max(prevMax, rawPercent);
+      chunk = completed;
+      chunks = total;
+      channel = chIdx;
+      chunkLabel = `${completed} / ${total}`;
+    }
+
+    const etaRec = params.etaByJob.get(job.id);
+    const etaSeconds =
+      effectiveStage === "restoring"
+        ? (etaRec?.smoothedSeconds ?? progress?.etaSeconds ?? null)
+        : null;
+
+    const rawError =
+      meta.bucket === "failed" ? (outcome?.error ?? job.error ?? null) : null;
+
+    const hasOutput =
+      meta.bucket === "done" &&
+      effectiveStage !== "skipped" &&
+      Boolean(job.outputPath);
+
+    return {
+      id: job.id,
+      inputPath: job.inputPath,
+      outputPath: job.outputPath ?? null,
+      hasOutput,
+      fileName: fileNameFromPath(job.inputPath),
+      restoreEnabled: job.restoreEnabled,
+      stageKey: effectiveStage,
+      stageLabel: meta.label,
+      bucket: meta.bucket,
+      tone: meta.tone,
+      shape: meta.shape,
+      verdict: job.verdict ?? triage?.verdict ?? null,
+      formatLabel: formatBitrateCodec(triage?.codec, triage?.bitrateKbps),
+      chunk,
+      chunks,
+      channel,
+      percent,
+      chunkLabel,
+      etaSeconds,
+      etaText: effectiveStage === "restoring" ? formatEta(etaSeconds) : "—",
+      deviceChip: resolveDeviceChip({
+        restoreEnabled: job.restoreEnabled,
+        fallbackDetail,
+        outcomeDevice: outcome?.device,
+        provenanceDevice: parseProvenanceDevice(job.provenance),
+        appDevice: params.appDevice,
+        bucket: meta.bucket,
+      }),
+      clamped: outcome?.clamped ?? 0,
+      unsupportedFields: outcome?.unsupportedFields ?? [],
+      errorMessage: meta.bucket === "failed" ? friendlyJobError(rawError) : null,
+      errorDetail: rawError,
+      skipReason: outcome?.skipReason ?? null,
+      isStalled: meta.bucket === "active" && params.stalledJobIds.has(job.id),
+    };
+  });
+
+  return { items, counts };
+}

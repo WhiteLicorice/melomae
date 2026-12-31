@@ -47,10 +47,12 @@ describe("HelpTip", () => {
       fireEvent.click(trigger);
       expect(tooltip).not.toHaveAttribute("hidden");
       expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(trigger).toHaveAttribute("aria-describedby", "tip-folder");
 
       fireEvent.keyDown(document, { key: "Escape" });
       expect(tooltip).toHaveAttribute("hidden");
       expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(trigger).not.toHaveAttribute("aria-describedby");
     } finally {
       vi.useRealTimers();
     }
@@ -191,5 +193,25 @@ describe("HelpTip", () => {
     const top = Number.parseFloat(tooltip.style.top);
     expect(left).toBe(152); // 400 - 240 - 8
     expect(top).toBe(194); // 260 - 60 - 6
+  });
+
+  it("renders optional rich children with popupClassName and keeps aria-describedby wiring", () => {
+    render(
+      <HelpTip
+        id="tip-rich"
+        label="Rich"
+        popupClassName="custom-rich-popup"
+      >
+        <span data-testid="rich-body">Formatted content</span>
+      </HelpTip>,
+    );
+
+    const trigger = screen.getByRole("button", { name: "Help: Rich" });
+    const tooltip = document.getElementById("tip-rich")!;
+    expect(tooltip).toHaveClass("help-tip-popup", "custom-rich-popup");
+
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-describedby", "tip-rich");
+    expect(screen.getByTestId("rich-body")).toHaveTextContent("Formatted content");
   });
 });

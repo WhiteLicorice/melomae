@@ -41,10 +41,8 @@ function AppContent() {
     error,
     appStateError,
     jobsError,
-    triageError,
     refresh,
     refreshJobs,
-    refreshTriage,
     setup,
     setupLoaded,
     setupError,
@@ -111,10 +109,6 @@ function AppContent() {
           <ListErrorAlert
             error={jobsError}
             onRetry={() => void refreshJobs().catch(() => {})}
-          />
-          <ListErrorAlert
-            error={triageError}
-            onRetry={() => void refreshTriage().catch(() => {})}
           />
           {selectScreen(route)}
         </>
