@@ -586,4 +586,27 @@ describe("App", () => {
       );
     });
   });
+
+  it("does not flash Restore before get_app_state resolves", async () => {
+    let resolveAppState!: (value: unknown) => void;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return new Promise((resolve) => {
+          resolveAppState = resolve;
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient({ completedSteps: ["caveat"], benchmark: null })} />);
+    expect(screen.queryByRole("heading", { level: 1, name: "Restore" })).not.toBeInTheDocument();
+
+    resolveAppState(readyState);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+  });
 });

@@ -55,6 +55,10 @@ function AppContent() {
 
   const refreshError = appStateError ?? error;
 
+  if (appState === null && error === null) {
+    return null;
+  }
+
   if (appState !== null && !setupLoaded) {
     if (setupError !== null) {
       return (
