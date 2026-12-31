@@ -13,6 +13,7 @@ import type {
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
 import { VERDICT_META, formatCodecBitrate } from "../restore/triageModel";
+import { formatWithBitrate } from "../outputFormat";
 
 /**
  * Stall timeout for a running job with no incoming event.
@@ -516,7 +517,7 @@ export function deriveQueueItems(params: {
       tone: meta.tone,
       shape: meta.shape,
       verdict: job.verdict ?? triage?.verdict ?? null,
-      formatLabel: formatBitrateCodec(triage?.codec, triage?.bitrateKbps),
+      formatLabel: formatWithBitrate(job.outputFormat, job.bitrateKbps),
       chunk,
       chunks,
       channel,

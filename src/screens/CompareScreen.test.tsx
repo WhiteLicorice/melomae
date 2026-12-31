@@ -22,7 +22,9 @@ import type { SetupClient } from "../bridge/setupClient";
 import { CompareScreenView } from "./CompareScreen";
 import {
   canRetryCompareError,
+  compareMetaFromJob,
   formatBlindPValue,
+  formatCompareFormat,
   formatSliderValueText,
   formatTimeMs,
   formatVolumeOffset,
@@ -74,6 +76,9 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
     settings: {
       outputFolder: "D:\\Out",
       outputFormat: "flac",
+      mp3Bitrate: 320,
+      oggBitrate: 320,
+      opusBitrate: 256,
       restoreDefault: true,
       device: "auto",
       volumeMatching: true,
@@ -174,6 +179,21 @@ function makeBaseViewProps() {
 }
 
 describe("compareModel helpers", () => {
+  it("shows the output format with its bitrate, such as MP3 320", () => {
+    expect(
+      compareMetaFromJob(
+        makeJob({
+          outputPath: "D:\\Out\\Album\\Midnight Song.mp3",
+          outputFormat: "mp3",
+          bitrateKbps: 320,
+        }),
+      ).outputFormat,
+    ).toBe("MP3 320");
+    expect(formatCompareFormat("D:\\Out\\song.ogg")).toBe("Ogg");
+    expect(formatCompareFormat("D:\\Out\\song.opus")).toBe("Opus");
+    expect(formatCompareFormat("D:\\Out\\song.mp3")).toBe("MP3");
+  });
+
   it("formats elapsed and total time in tabular minutes and seconds", () => {
     expect(formatTimeMs(0)).toBe("0:00");
     expect(formatTimeMs(5_400)).toBe("0:05");

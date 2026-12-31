@@ -712,7 +712,7 @@
   flex: 0 0 auto;
   z-index: 10;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
@@ -725,9 +725,9 @@
 .restore-bottom-group {
   display: inline-flex;
   flex: 1 1 0;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-sm);
+  gap: var(--space-xs) var(--space-sm);
   min-width: 0;
 }
 
@@ -892,7 +892,8 @@
     gap: var(--space-2xs);
   }
 
-  .restore-bar-field-format .label-text {
+  .restore-bar-field-format .label-text,
+  .restore-bar-field-bitrate .label-text {
     position: absolute;
     width: 1px;
     height: 1px;

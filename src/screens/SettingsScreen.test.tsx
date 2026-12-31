@@ -25,6 +25,9 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 const baseSettings: SettingsView = {
   outputFolder: null,
   outputFormat: "flac",
+  mp3Bitrate: 320,
+  oggBitrate: 320,
+  opusBitrate: 256,
   restoreDefault: true,
   device: "auto",
   volumeMatching: true,
@@ -121,6 +124,133 @@ describe("SettingsForm", () => {
     expect(saveBtn).toBeDisabled();
   });
 
+  it("offers five formats in the agreed order and shows the bitrate row only for lossy formats", async () => {
+    let current: SettingsView = { ...baseSettings };
+    const onSave = vi.fn(async (patch: SettingsPatch) => {
+      current = { ...current, ...patch } as SettingsView;
+      return current;
+    });
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    expect(
+      within(formatGroup)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["FLAC", "MP3", "Ogg", "Opus", "WAV"]);
+    expect(
+      within(formatGroup).getByRole("radio", { name: "FLAC" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("radiogroup", { name: "Bitrate" })).toBeNull();
+
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "MP3" }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFormat: "mp3" });
+    });
+    const mp3Bitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(mp3Bitrate)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["128", "192", "256", "320"]);
+    expect(
+      within(mp3Bitrate).getByRole("radio", { name: "320" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "Ogg" }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFormat: "ogg" });
+    });
+    const oggBitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(oggBitrate)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["128", "192", "256", "320", "500"]);
+    expect(
+      within(oggBitrate).getByRole("radio", { name: "320" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFormat: "opus" });
+    });
+    const opusBitrate = await screen.findByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(opusBitrate).getByRole("radio", { name: "256" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(within(opusBitrate).queryByRole("radio", { name: "500" })).toBeNull();
+
+    fireEvent.click(within(formatGroup).getByRole("radio", { name: "FLAC" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("radiogroup", { name: "Bitrate" })).toBeNull();
+    });
+  });
+
+  it("remembers the bitrate for each lossy format and saves it with its own state", async () => {
+    const settings: SettingsView = {
+      ...baseSettings,
+      outputFormat: "ogg",
+      mp3Bitrate: 192,
+      oggBitrate: 500,
+      opusBitrate: 256,
+    };
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...settings,
+      ...patch,
+    } as SettingsView));
+    render(
+      <SettingsForm
+        settings={settings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(bitrateGroup).getByRole("radio", { name: "500" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    // A bitrate save carries the explicit format field and its own row status.
+    fireEvent.click(within(bitrateGroup).getByRole("radio", { name: "256" }));
+    expect(onSave).toHaveBeenCalledWith({ oggBitrate: 256 });
+    const bitrateRow = bitrateGroup.closest(".setting-row-block") as HTMLElement;
+    expect(await within(bitrateRow).findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("shows each format's own remembered bitrate when the format changes", () => {
+    const settings: SettingsView = {
+      ...baseSettings,
+      outputFormat: "mp3",
+      mp3Bitrate: 192,
+      oggBitrate: 500,
+      opusBitrate: 256,
+    };
+    render(
+      <SettingsForm
+        settings={settings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={vi.fn(async (patch: SettingsPatch) => ({
+          ...settings,
+          ...patch,
+        } as SettingsView))}
+      />,
+    );
+    const mp3Bitrates = screen.getByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(mp3Bitrates).getByRole("radio", { name: "192" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(within(mp3Bitrates).queryByRole("radio", { name: "500" })).toBeNull();
+  });
+
   it("persists format, device, and switch changes and shows Saved in the header", async () => {
     let current: SettingsView = { ...baseSettings };
     const onSave = vi.fn(async (patch: SettingsPatch) => {
@@ -144,7 +274,12 @@ describe("SettingsForm", () => {
     });
     const formatRow = formatGroup.closest(".setting-row-block") as HTMLElement;
     expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
-    expect(screen.getByText("Ogg, 48 kHz, 256 kb/s")).toBeInTheDocument();
+    expect(screen.getByText("Ogg, 48 kHz")).toBeInTheDocument();
+    const bitrateGroup = screen.getByRole("radiogroup", { name: "Bitrate" });
+    expect(
+      within(bitrateGroup).getByRole("radio", { name: "256" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText("kb/s")).toBeInTheDocument();
 
     fireEvent.click(
       screen.getByRole("switch", { name: "Equal loudness when comparing" }),

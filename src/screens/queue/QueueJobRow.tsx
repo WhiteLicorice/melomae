@@ -98,6 +98,12 @@ export function QueueJobRow({
             </span>
           ) : null}
         </div>
+
+        <div className="queue-row-col queue-row-col-format">
+          {item.formatLabel ? (
+            <span className="queue-meta-text tabular">{item.formatLabel}</span>
+          ) : null}
+        </div>
       </div>
 
       {hasSecondary ? (

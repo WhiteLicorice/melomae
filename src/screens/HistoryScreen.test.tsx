@@ -199,6 +199,27 @@ describe("HistoryScreen", () => {
     expect(await screen.findByText("recovered-song.mp3")).toBeInTheDocument();
   });
 
+  it("shows the format with its remembered bitrate, such as MP3 320", async () => {
+    mockListHistoryPage.mockResolvedValue(
+      makePage(
+        [
+          makeRow({
+            id: 1,
+            fileName: "song.mp3",
+            outputFormat: "mp3",
+            bitrateKbps: 320,
+            result: "restored",
+          }),
+        ],
+        null,
+        1,
+      ),
+    );
+    render(<HistoryScreen />);
+    const grid = await screen.findByRole("grid", { name: "History" });
+    expect(within(grid).getByText("MP3 320")).toBeInTheDocument();
+  });
+
   it("renders table columns newest first with Restore verdict labels, empty device name, and encode-only result", async () => {
     const rows = [
       makeRow({

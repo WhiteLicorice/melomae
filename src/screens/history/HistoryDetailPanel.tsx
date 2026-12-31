@@ -78,7 +78,7 @@ export function HistoryDetailPanel({
 }: HistoryDetailPanelProps) {
   const resultMeta = historyResultMeta(row);
   const verdictMeta = row.verdict ? VERDICT_META[row.verdict] : null;
-  const formatLabel = formatOutputFormat(row.outputFormat);
+  const formatLabel = formatOutputFormat(row.outputFormat, row.bitrateKbps);
   const deviceLabel = formatDevice(row.device);
   const dateText = formatRecordedAt(row.recordedAt);
 

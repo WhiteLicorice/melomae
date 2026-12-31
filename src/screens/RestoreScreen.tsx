@@ -37,6 +37,14 @@ import {
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
 import { StatusChip } from "../components/StatusChip";
+import {
+  BITRATE_CHOICES,
+  FORMAT_LABEL,
+  bitrateForFormat,
+  bitratePatch,
+  isLossyFormat,
+  type LossyFormat,
+} from "./outputFormat";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
 import {
@@ -345,6 +353,14 @@ export function RestoreScreenView({
   const [dragActive, setDragActive] = useState(false);
   const [actionError, setActionError] = useState<CommandError | null>(null);
   const [folderError, setFolderError] = useState<CommandError | null>(null);
+  const [pendingBitrate, setPendingBitrate] = useState<{
+    format: LossyFormat;
+    kbps: number;
+  } | null>(null);
+  const [savingBitrate, setSavingBitrate] = useState(false);
+  const [bitrateSaveError, setBitrateSaveError] = useState<CommandError | null>(
+    null,
+  );
   const [restoreEnabled, setRestoreEnabled] = useState<boolean>(
     () => appState?.settings.restoreDefault ?? true,
   );
@@ -368,6 +384,11 @@ export function RestoreScreenView({
   const startingBatchRef = useRef<boolean>(false);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
+  const pendingBitrateChoiceRef = useRef<{
+    format: LossyFormat;
+    kbps: number;
+  } | null>(null);
+  const bitrateSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
 
   const anchorPathRef = useRef<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -1035,6 +1056,52 @@ export function RestoreScreenView({
     [onSaveOutputFormat, onClearStartError],
   );
 
+  const handleBitrateChange = useCallback(
+    (format: LossyFormat, kbps: number): Promise<CommandError | null> => {
+      pendingBitrateChoiceRef.current = { format, kbps };
+      setPendingBitrate({ format, kbps });
+      setBitrateSaveError(null);
+      setActionError(null);
+      onClearStartError?.();
+      if (bitrateSaveLoopRef.current !== null) {
+        return bitrateSaveLoopRef.current;
+      }
+      setSavingBitrate(true);
+      const loop = (async (): Promise<CommandError | null> => {
+        let failed: CommandError | null = null;
+        try {
+          while (pendingBitrateChoiceRef.current !== null) {
+            const choice = pendingBitrateChoiceRef.current;
+            pendingBitrateChoiceRef.current = null;
+            failed = null;
+            try {
+              await onSaveSettings(bitratePatch(choice.format, choice.kbps));
+              if (pendingBitrateChoiceRef.current === null) {
+                setPendingBitrate(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingBitrateChoiceRef.current === null) {
+                failed = toCommandError(
+                  caught,
+                  "Melomae could not save the bitrate.",
+                );
+                setPendingBitrate(null);
+                setBitrateSaveError(failed);
+              }
+            }
+          }
+          return failed;
+        } finally {
+          setSavingBitrate(false);
+          bitrateSaveLoopRef.current = null;
+        }
+      })();
+      bitrateSaveLoopRef.current = loop;
+      return loop;
+    },
+    [onSaveSettings, onClearStartError],
+  );
+
   const handleCancelScan = useCallback(async () => {
     if (cancellingScanRef.current) {
       return;
@@ -1060,6 +1127,15 @@ export function RestoreScreenView({
     : "Output folder";
   const outputFormat: OutputFormatView =
     appState?.settings.outputFormat ?? "flac";
+  const displayOutputFormat: OutputFormatView =
+    pendingFormat ?? outputFormat;
+  const activeBitrate = isLossyFormat(displayOutputFormat)
+    ? pendingBitrate !== null && pendingBitrate.format === displayOutputFormat
+      ? pendingBitrate.kbps
+      : appState !== null
+        ? bitrateForFormat(appState.settings, displayOutputFormat)
+        : null
+    : null;
   const modelState = appState?.model.state ?? "ready";
 
   const disabledReason = useMemo(() => {
@@ -1107,6 +1183,13 @@ export function RestoreScreenView({
     setActionError(null);
     onClearStartError?.();
     try {
+      const pendingBitrateSave = bitrateSaveLoopRef.current;
+      if (pendingBitrateSave !== null) {
+        const saveError = await pendingBitrateSave;
+        if (saveError !== null) {
+          throw saveError;
+        }
+      }
       const items = buildBatchItems(
         triageItems,
         selectedPaths,
@@ -1348,6 +1431,7 @@ export function RestoreScreenView({
       {actionError !== null ||
       startError !== null ||
       formatSaveError !== null ||
+      bitrateSaveError !== null ||
       activeFolderError !== null ||
       scanState.error !== null ||
       batchState.report?.storeFailure ||
@@ -1362,6 +1446,9 @@ export function RestoreScreenView({
           {startError !== null ? <ErrorAlert error={startError} /> : null}
           {formatSaveError !== null ? (
             <ErrorAlert error={formatSaveError} />
+          ) : null}
+          {bitrateSaveError !== null ? (
+            <ErrorAlert error={bitrateSaveError} />
           ) : null}
           {activeFolderError !== null ? (
             <ErrorAlert
@@ -1876,18 +1963,49 @@ export function RestoreScreenView({
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
-                  value={pendingFormat ?? outputFormat}
+                  value={displayOutputFormat}
                   onChange={(event) => {
                     void handleFormatChange(
                       event.target.value as OutputFormatView,
                     );
                   }}
                 >
-                  <option value="flac">FLAC</option>
-                  <option value="wav">WAV</option>
-                  <option value="opus">Opus</option>
+                  <option value="flac">{FORMAT_LABEL.flac}</option>
+                  <option value="mp3">{FORMAT_LABEL.mp3}</option>
+                  <option value="ogg">{FORMAT_LABEL.ogg}</option>
+                  <option value="opus">{FORMAT_LABEL.opus}</option>
+                  <option value="wav">{FORMAT_LABEL.wav}</option>
                 </select>
               </label>
+
+              {isLossyFormat(displayOutputFormat) && activeBitrate !== null ? (
+                <label className="restore-bar-field restore-bar-field-bitrate">
+                  <span className="label-text">Bitrate</span>
+                  {savingBitrate ? (
+                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                  ) : null}
+                  <select
+                    aria-label="Bitrate"
+                    className="field-select restore-bar-select"
+                    value={String(activeBitrate)}
+                    onChange={(event) => {
+                      if (isLossyFormat(displayOutputFormat)) {
+                        void handleBitrateChange(
+                          displayOutputFormat,
+                          Number(event.target.value),
+                        );
+                      }
+                    }}
+                  >
+                    {BITRATE_CHOICES[displayOutputFormat].map((kbps) => (
+                      <option key={kbps} value={String(kbps)}>
+                        {kbps}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="muted-text mono setting-meta">kb/s</span>
+                </label>
+              ) : null}
 
               <label className="restore-bar-field">
                 <span className="label-text">Restore</span>

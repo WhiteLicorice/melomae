@@ -45,6 +45,9 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
     settings: {
       outputFolder: "D:\\Out",
       outputFormat: "flac",
+      mp3Bitrate: 320,
+      oggBitrate: 320,
+      opusBitrate: 256,
       restoreDefault: true,
       device: "auto",
       volumeMatching: true,
@@ -298,7 +301,7 @@ describe("QueueScreen", () => {
       appState: makeAppState({
         running: [{ kind: "batch", attemptId: 7, lastSeq: 0 }],
       }),
-      jobs: [makeJob({ id: 10, state: "queued" })],
+      jobs: [makeJob({ id: 10, state: "queued", outputFormat: "mp3", bitrateKbps: 320 })],
       triage: [makeTriage({ path: "D:\\Music\\track-01.mp3", codec: "mp3", bitrateKbps: 128 })],
     });
     render(
@@ -318,7 +321,7 @@ describe("QueueScreen", () => {
     expect(barReading).toHaveAttribute("aria-valuetext", "Reading");
     const activeCard = screen.getByRole("article", { name: "track-01.mp3" });
     expect(within(activeCard).getAllByText("Reading")).toHaveLength(1);
-    expect(screen.getByText("MP3 · 128 kb/s")).toBeInTheDocument();
+    expect(screen.getByText("MP3 320")).toBeInTheDocument();
     expect(screen.getByText("Can restore")).toBeInTheDocument();
 
     const live = screen.getByRole("status", { hidden: false }).closest("[aria-live='polite']")

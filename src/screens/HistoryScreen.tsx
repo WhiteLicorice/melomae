@@ -1407,7 +1407,7 @@ export function HistoryScreenView({
                       const verdictMeta = row.verdict
                         ? VERDICT_META[row.verdict]
                         : null;
-                      const formatLabel = formatOutputFormat(row.outputFormat);
+                      const formatLabel = formatOutputFormat(row.outputFormat, row.bitrateKbps);
                       const deviceLabel = formatDevice(row.device);
                       const resultMeta = historyResultMeta(row);
 
