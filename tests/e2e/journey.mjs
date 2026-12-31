@@ -303,14 +303,20 @@ async function installTelemetry(browser) {
 async function collectTelemetry(browser, label) {
   const pageState = await browser.execute(() => {
     const bodyText = (document.body?.innerText ?? "").trim();
-    const tel = window.__SC_TELEMETRY__ ?? {
-      cspViolations: [],
-      consoleErrors: [],
-      pageErrors: [],
-      unhandledRejections: [],
-      headingsSeen: [],
-    };
+    const tel = window.__SC_TELEMETRY__;
+    if (!tel || typeof tel !== "object") {
+      return {
+        telemetryMissing: true,
+        bodyLength: bodyText.length,
+        cspViolations: [],
+        consoleErrors: [],
+        pageErrors: [],
+        unhandledRejections: [],
+        headingsSeen: [],
+      };
+    }
     return {
+      telemetryMissing: false,
       bodyLength: bodyText.length,
       cspViolations: [...tel.cspViolations],
       consoleErrors: [...tel.consoleErrors],
@@ -319,6 +325,13 @@ async function collectTelemetry(browser, label) {
       headingsSeen: [...tel.headingsSeen],
     };
   });
+
+  if (pageState.telemetryMissing) {
+    throw new Error(
+      `Telemetry object window.__SC_TELEMETRY__ is missing at ${label}. ` +
+        "The page replaced the telemetry object before collection.",
+    );
+  }
 
   if (pageState.bodyLength === 0) {
     throw new Error(`Empty page detected during journey (${label})`);
@@ -600,48 +613,72 @@ async function run() {
     }
 
     // 8. Restart the app cold and confirm it lands on Restore without first run or flash.
-    await browser.deleteSession();
-    browser = null;
-    await stopProcessTree(driver);
-    driver = null;
-    await sleep(600);
+    const restartRuns = Number(process.env.E2E_JOURNEY_RESTART_RUNS ?? "1");
+    measurements.restartRuns = [];
+    for (let restartRun = 1; restartRun <= restartRuns; restartRun++) {
+      await browser.deleteSession();
+      browser = null;
+      await stopProcessTree(driver);
+      driver = null;
+      await sleep(600);
 
-    ports = allocPorts();
-    driver = spawnDriver(ports);
-    driver.stderr.on("data", (c) => {
-      driverStderr += c.toString();
-    });
-    await waitForDriver(`http://${HOST}:${ports.driverPort}`);
-    browser = await startSession(ports.driverPort);
+      ports = allocPorts();
+      driver = spawnDriver(ports);
+      driver.stderr.on("data", (c) => {
+        driverStderr += c.toString();
+      });
+      await waitForDriver(`http://${HOST}:${ports.driverPort}`);
+      browser = await startSession(ports.driverPort);
 
-    await installTelemetry(browser);
-    await browser.waitUntil(
-      async () => (await browser.$$("h1")).length > 0,
-      { timeout: 15000, timeoutMsg: "No h1 rendered after cold restart" },
-    );
-    await sleep(250);
-    const tRestart = await collectTelemetry(browser, "after-restart");
-    assertCleanTelemetry(tRestart);
-    measurements.telemetry.push(tRestart);
-    measurements.restartHeading = tRestart.headingsSeen[tRestart.headingsSeen.length - 1] ?? null;
-    measurements.restartHeadingsSeen = tRestart.headingsSeen;
-
-    if (measurements.restartHeading !== "Restore") {
-      throw new Error(
-        `Expected 'Restore' after restart, got '${measurements.restartHeading}' (seen: ${JSON.stringify(tRestart.headingsSeen)})`,
+      await browser.waitUntil(
+        async () => (await browser.$$("h1")).length > 0,
+        { timeout: 15000, timeoutMsg: "No h1 rendered after cold restart" },
       );
-    }
-    const flashedOther = tRestart.headingsSeen.some((h) => h !== "Restore");
-    if (flashedOther) {
-      throw new Error(
-        `Flashed another screen on restart: ${JSON.stringify(tRestart.headingsSeen)}`,
+      await browser.waitUntil(
+        async () =>
+          browser.execute(
+            () =>
+              document.readyState === "complete" &&
+              document.querySelectorAll("nav[aria-label='Primary'] button").length === 4 &&
+              document.querySelector("h1")?.textContent?.trim() === "Restore",
+          ),
+        { timeout: 15000, timeoutMsg: "Page was not ready after cold restart" },
       );
+      await sleep(250);
+      await installTelemetry(browser);
+      await sleep(250);
+      const tRestart = await collectTelemetry(browser, `after-restart-${restartRun}`);
+      assertCleanTelemetry(tRestart);
+      measurements.telemetry.push(tRestart);
+      const heading = tRestart.headingsSeen[tRestart.headingsSeen.length - 1] ?? null;
+      measurements.restartHeading = heading;
+      measurements.restartHeadingsSeen = tRestart.headingsSeen;
+
+      if (heading !== "Restore") {
+        throw new Error(
+          `Expected 'Restore' after restart, got '${heading}' (seen: ${JSON.stringify(tRestart.headingsSeen)})`,
+        );
+      }
+      const flashedOther = tRestart.headingsSeen.some((h) => h !== "Restore");
+      if (flashedOther) {
+        throw new Error(
+          `Flashed another screen on restart: ${JSON.stringify(tRestart.headingsSeen)}`,
+        );
+      }
+      const navAfterRestart = (await browser.$$("nav[aria-label='Primary'] button")).length;
+      if (navAfterRestart !== 4) {
+        throw new Error(`Expected 4 nav buttons after restart, got ${navAfterRestart}`);
+      }
+      await browser.saveScreenshot(
+        join(
+          SHOT_DIR,
+          restartRuns === 1
+            ? "05-restart-restore.png"
+            : `05-restart-restore-${restartRun}.png`,
+        ),
+      );
+      measurements.restartRuns.push({ run: restartRun, heading, headingsSeen: tRestart.headingsSeen });
     }
-    const navAfterRestart = (await browser.$$("nav[aria-label='Primary'] button")).length;
-    if (navAfterRestart !== 4) {
-      throw new Error(`Expected 4 nav buttons after restart, got ${navAfterRestart}`);
-    }
-    await browser.saveScreenshot(join(SHOT_DIR, "05-restart-restore.png"));
 
     writeFileSync(REPORT_FILE, JSON.stringify(measurements, null, 2));
   } finally {

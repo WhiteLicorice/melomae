@@ -292,6 +292,41 @@
   flex-wrap: wrap;
 }
 
+@media (forced-colors: active) {
+  .setup-step-item[data-state="current"] .setup-step-num {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+
+  .setup-swatch-original {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+
+  .setup-swatch-generated {
+    forced-color-adjust: none;
+    border-color: CanvasText;
+    background: repeating-linear-gradient(
+      -45deg,
+      CanvasText 0,
+      CanvasText 2px,
+      transparent 2px,
+      transparent 5px
+    );
+  }
+
+  .setup-spectrum-svg {
+    forced-color-adjust: none;
+    --color-cutoff: CanvasText;
+    --color-warn: CanvasText;
+    --color-control-edge: CanvasText;
+    --color-ink-muted: CanvasText;
+    --color-ink: CanvasText;
+  }
+}
+
 @media (max-width: 639px) {
   .setup-frame {
     padding: var(--space-sm);

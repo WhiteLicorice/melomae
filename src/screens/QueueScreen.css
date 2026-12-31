@@ -403,6 +403,15 @@
   }
 }
 
+@media (forced-colors: active) {
+  .queue-filter-chip-active {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+}
+
 @media (max-width: 1249px) {
   .queue-row {
     grid-template-columns: minmax(0, 1fr) auto;
