@@ -30,6 +30,7 @@ REPO_URL = "https://github.com/WhiteLicorice/melomae"
 PAGE_URL = "https://whitelicorice.github.io/melomae/"
 OG_IMAGE_URL = PAGE_URL + "og-image.png"
 TAGLINE = "Melomae puts them back, in lossless FLAC."
+END_LEDE = "Your songs come back in lossless FLAC."
 README_MACHINE = "It all happens on your own machine. No audio leaves the house."
 META_DESCRIPTION = (
     "Turn old MP3s into lossless FLACs with the missing highs filled back in. "
@@ -330,7 +331,7 @@ def test_title_and_description_lengths() -> None:
     for key in ("og:description", "twitter:description"):
         assert parser.meta.get(key) == TAGLINE, f"{key} does not carry the tagline"
     assert len(TAGLINE) <= 160
-    assert TAGLINE in INDEX.read_text(encoding="utf-8"), "the end section carries the tagline"
+    assert f'<p class="lede">{END_LEDE}</p>' in INDEX.read_text(encoding="utf-8")
 
 
 def test_json_ld_is_a_software_application() -> None:
@@ -355,7 +356,8 @@ def test_json_ld_is_a_software_application() -> None:
     assert data["offers"]["@type"] == "Offer"
     assert data["offers"]["price"] == 0
     assert data["license"] == REPO_URL + "/blob/master/LICENSE"
-    assert data["url"] == REPO_URL
+    assert data["url"] == PAGE_URL
+    assert data["sameAs"] == REPO_URL
     assert data["image"] == OG_IMAGE_URL
     for absent in (
         "aggregateRating",
@@ -387,6 +389,9 @@ def test_head_icons_exist_with_their_stated_sizes() -> None:
     svg_icons = [icon for icon in by_rel["icon"] if icon.get("type") == "image/svg+xml"]
     png_icons = [icon for icon in by_rel["icon"] if icon.get("type") == "image/png"]
     assert svg_icons, "the head names an SVG icon"
+    assert all(icon.get("sizes") == "any" for icon in svg_icons), (
+        "the SVG icon link states sizes=any"
+    )
     assert png_icons, "the head names a PNG icon"
     assert any(
         icon.get("href") == "icon-192.png"
