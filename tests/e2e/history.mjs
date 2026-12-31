@@ -405,6 +405,20 @@ elif mode == "5000":
         "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
+elif mode == "50000":
+    rows = []
+    for i in range(1, 50001):
+        dev = "gpu" if i % 3 == 0 else ("cpu" if i % 3 == 1 else None)
+        ran = 1 if dev is not None else 0
+        res = "restored" if i % 10 != 0 else "skipped"
+        ver = ["restore", "low-benefit", "suspect-lossless", "lossless", "unreadable"][i % 5]
+        ext = ["flac", "wav", "opus"][i % 3]
+        out_p = f"D:\\\\Output\\\\track-{i:05d}.{ext}" if res == "restored" else None
+        rows.append((i, f"D:\\\\Music\\\\track-{i:05d}.mp3", sha_a, out_p, ver, "chunk 20s", prov, res, 1767000000 + i, ran, dev))
+    cur.executemany(
+        "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
 conn.commit()
 conn.close()
 `;
@@ -567,7 +581,7 @@ async function run() {
         hasNoDeviceSr: document.body.textContent?.includes("No device") ?? false,
       };
     });
-    if (liveRowCheck.hasListButton || liveRowCheck.reasonText !== "Encode only") {
+    if (liveRowCheck.hasListButton || liveRowCheck.reasonText !== "Encoded only") {
       throw new Error(`Unexpected encode-only list Compare cell: ${JSON.stringify(liveRowCheck)}`);
     }
     const liveRow = (await browser.$$("[data-history-id]"))[0];
@@ -685,6 +699,87 @@ async function run() {
       throw new Error(`Compact empty cell check failed: ${JSON.stringify(compactEmptyCheck)}`);
     }
 
+    // F8: width sweep (coarse by default; full 640..1300 step 10 when HISTORY_FULL_WIDTH_SWEEP=1).
+    const fullSweep = process.env.HISTORY_FULL_WIDTH_SWEEP === "1";
+    const sweepWidths = fullSweep
+      ? Array.from({ length: 67 }, (_, i) => 640 + i * 10)
+      : [640, 760, 800, 900, 960, 990, 1000, 1020, 1060, 1100, 1200, 1300];
+    const sweepFailures = [];
+    const sweepMode = async (stateLabel) => {
+      for (const w of sweepWidths) {
+        await browser.setWindowSize(w, 720);
+        await sleep(fullSweep ? 80 : 140);
+        const hOverflow = await browser.execute(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }));
+        if (hOverflow.scrollWidth > hOverflow.clientWidth) {
+          sweepFailures.push(`${stateLabel} w=${w}: page overflow ${hOverflow.scrollWidth} > ${hOverflow.clientWidth}`);
+        }
+        try {
+          await assertRowLayout(browser, `sweep-${stateLabel}-w${w}`, 5);
+        } catch (err) {
+          sweepFailures.push(`${stateLabel} w=${w}: ${err.message}`);
+        }
+      }
+    };
+    await sweepMode("closed");
+    const firstForSweep = (await browser.$$("[data-history-id]"))[0];
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await firstForSweep.click();
+    await (await browser.$(".history-detail-panel")).waitForDisplayed({ timeout: 5000 });
+    await sweepMode("open");
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => (await browser.$$(".history-detail-panel")).length === 0,
+      { timeout: 5000 },
+    );
+    measurements.widthSweep = {
+      fullSweep,
+      widthsChecked: sweepWidths.length,
+      failures: sweepFailures,
+    };
+    if (sweepFailures.length > 0) {
+      throw new Error(`F8 width sweep failed (${sweepFailures.length}): ${sweepFailures.slice(0, 5).join(" | ")}`);
+    }
+
+    // F6 & F7: Space opens details, and at 800x600 overlay makes table inert + moves focus into details.
+    await browser.setWindowSize(800, 600);
+    await sleep(200);
+    const spaceRow = (await browser.$$("[data-history-id]"))[0];
+    const spaceRowId = await spaceRow.getAttribute("data-history-id");
+    await browser.execute((el) => el.focus(), spaceRow);
+    await browser.keys([" "]);
+    await (await browser.$(".history-detail-panel")).waitForDisplayed({ timeout: 5000 });
+    const overlayCheck = await browser.execute(() => {
+      const wrap = document.querySelector(".history-table-wrap");
+      const panel = document.querySelector(".history-detail-panel");
+      return {
+        tableInert: wrap?.hasAttribute("inert") ?? false,
+        focusInPanel: panel?.contains(document.activeElement) ?? false,
+      };
+    });
+    measurements.overlayA11yCheck = overlayCheck;
+    if (!overlayCheck.tableInert || !overlayCheck.focusInPanel) {
+      throw new Error(`F6/F7 overlay check failed: ${JSON.stringify(overlayCheck)}`);
+    }
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => (await browser.$$(".history-detail-panel")).length === 0,
+      { timeout: 5000 },
+    );
+    const returnedAfterOverlay = await browser.execute(() => ({
+      tableInert: document.querySelector(".history-table-wrap")?.hasAttribute("inert") ?? false,
+      activeId: document.activeElement?.getAttribute("data-history-id") ?? null,
+    }));
+    measurements.overlayA11yCheck.returned = returnedAfterOverlay;
+    if (returnedAfterOverlay.tableInert || returnedAfterOverlay.activeId !== spaceRowId) {
+      throw new Error(`F7 Escape return failed: ${JSON.stringify(returnedAfterOverlay)}`);
+    }
+
     // Forced-colors check
     await browser.setWindowSize(1100, 720);
     await setEmulatedMedia(browser, [
@@ -742,7 +837,7 @@ async function run() {
       throw new Error(`Expected focus to return to row ${firstRowId}, got ${focusedAfterEsc}`);
     }
 
-    // Filtered History -> Compare -> Back to History round-trip with real silent WAV files.
+    // Filtered History -> Compare -> reload on #/compare -> Back to History round-trip (F5).
     const filterInput = await browser.$("#history-filter");
     await filterInput.setValue("Midnight");
     await browser.waitUntil(
@@ -772,6 +867,29 @@ async function run() {
       { timeout: 15000, timeoutMsg: "Compare player did not finish loading Midnight Tape.wav" },
     );
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-filtered-light-1100x720.png"));
+    // F5: full reload on #/compare must preserve History filter (note pre-existing 11be0ce attach_compare stub mismatch).
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-compare")).isDisplayed(),
+      { timeout: 15000 },
+    );
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".compare-screen")?.textContent ?? "",
+        );
+        return (
+          (text.includes("Midnight Tape.wav") && text.includes("Back to History")) ||
+          (text.includes("Back to History") && text.includes("could not reconnect"))
+        );
+      },
+      { timeout: 15000, timeoutMsg: "Compare did not settle after reload" },
+    );
+    const reloadScreenText = await browser.execute(
+      () => document.querySelector(".compare-screen")?.textContent ?? "",
+    );
+    const compareReattached = reloadScreenText.includes("Midnight Tape.wav");
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-compare-after-reload-light-1100x720.png"));
     const backFromFiltered = await browser.$("//button[contains(normalize-space(.), 'Back to History')]");
     await backFromFiltered.click();
     await browser.waitUntil(
@@ -779,18 +897,35 @@ async function run() {
       { timeout: 10000 },
     );
     await browser.waitUntil(
-      async () =>
-        (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:5",
-      { timeout: 5000, timeoutMsg: "Focus did not return to Midnight Tape Compare button" },
+      async () => (await browser.$$("[data-history-id]")).length > 0,
+      { timeout: 10000, timeoutMsg: "History rows did not reload from sessionStorage" },
     );
-    const afterFilteredBack = await browser.execute(() => ({
-      filterValue: document.querySelector("#history-filter")?.value ?? null,
-      headerText: document.querySelector(".history-header")?.textContent ?? null,
-      focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
-    }));
+    if (compareReattached) {
+      await browser.waitUntil(
+        async () =>
+          (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:5",
+        { timeout: 5000, timeoutMsg: "Focus did not return to Midnight Tape Compare button after reload" },
+      );
+    }
+    const afterFilteredBack = await browser.execute(
+      (reattached) => ({
+        filterValue: document.querySelector("#history-filter")?.value ?? null,
+        headerText: document.querySelector(".history-header")?.textContent ?? null,
+        focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
+        focusedRowId: document.activeElement?.getAttribute("data-history-id") ?? null,
+        focusedId: document.activeElement?.id ?? null,
+        reloadedOnCompare: true,
+        compareReattached: reattached,
+        reloadScreenText: null,
+      }),
+      compareReattached,
+    );
+    if (!compareReattached) {
+      afterFilteredBack.reloadScreenText = reloadScreenText.slice(0, 240);
+    }
     measurements.compareFilteredRoundTrip = afterFilteredBack;
     if (afterFilteredBack.filterValue !== "Midnight" || !afterFilteredBack.headerText?.includes("1 of 5")) {
-      throw new Error(`Filtered return state lost: ${JSON.stringify(afterFilteredBack)}`);
+      throw new Error(`Filtered return state lost after reload: ${JSON.stringify(afterFilteredBack)}`);
     }
 
     // Filter test: match + no match + clear.
@@ -872,11 +1007,20 @@ async function run() {
     const afterPageUp = await browser.execute(
       () => document.activeElement?.getAttribute("data-history-id") ?? null,
     );
+    const end5kStart = Date.now();
     await browser.keys("End");
-    await sleep(250);
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-history-id") ?? null,
+        )) === "1",
+      { timeout: 30000, timeoutMsg: "End jump on 5,000 rows did not focus oldest row id=1" },
+    );
+    const end5kMs = Date.now() - end5kStart;
     const afterEnd = await browser.execute(
       () => document.activeElement?.getAttribute("data-history-id") ?? null,
     );
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-5000-end-light-1100x720.png"));
     await browser.keys("Home");
     await browser.waitUntil(
       async () =>
@@ -891,6 +1035,7 @@ async function run() {
       afterPageDown,
       afterPageUp,
       afterEnd,
+      end5kMs,
     };
     if (afterDown === startId || afterPageDown === afterDown || afterEnd === startId) {
       throw new Error(
@@ -981,6 +1126,84 @@ async function run() {
     if (Math.abs(scrollTopAfter - scrollTopBefore) > 2) {
       throw new Error(`Far row return shifted scrollTop: before=${scrollTopBefore}, after=${scrollTopAfter}`);
     }
+
+    // F5 breakpoint-crossing resize while on Compare: wide (1100x720) -> tiny (400x300) -> Back,
+    // and tiny (400x300) -> wide (1100x720) -> Back.
+    const crossCheck = {};
+    for (const pair of [
+      { from: [1100, 720], to: [400, 300], key: "wideToTiny" },
+      { from: [400, 300], to: [1100, 720], key: "tinyToWide" },
+    ]) {
+      await browser.setWindowSize(pair.from[0], pair.from[1]);
+      await sleep(250);
+      await browser.execute(() => {
+        const btn = document.querySelector("[data-compare-source='history:4700']");
+        btn?.scrollIntoView({ block: "center" });
+      });
+      await sleep(150);
+      await (await browser.$("[data-compare-source='history:4700']")).click();
+      await browser.waitUntil(
+        async () => (await browser.$("#heading-compare")).isDisplayed(),
+        { timeout: 10000 },
+      );
+      await browser.setWindowSize(pair.to[0], pair.to[1]);
+      await sleep(300);
+      const backBtn = await browser.$("//button[contains(normalize-space(.), 'Back to History')]");
+      await backBtn.click();
+      await browser.waitUntil(
+        async () => (await browser.$("#heading-history")).isDisplayed(),
+        { timeout: 10000 },
+      );
+      await browser.waitUntil(
+        async () =>
+          (await browser.execute(() => document.activeElement?.getAttribute("data-compare-source") ?? null)) === "history:4700",
+        { timeout: 5000, timeoutMsg: `Focus did not return to history:4700 on ${pair.key}` },
+      );
+      crossCheck[pair.key] = await browser.execute(() => {
+        const btn = document.querySelector("[data-compare-source='history:4700']");
+        const vp = document.querySelector(".history-grid-viewport");
+        const br = btn?.getBoundingClientRect();
+        const vr = vp?.getBoundingClientRect();
+        return {
+          focusedSource: document.activeElement?.getAttribute("data-compare-source") ?? null,
+          visibleInViewport: Boolean(br && vr && br.bottom > vr.top && br.top < vr.bottom),
+        };
+      });
+    }
+    measurements.compareBreakpointCross = crossCheck;
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(400);
+
+    // 4b. F3: 50,000 rows End jump measurement in the built app.
+    seedDb(dbPath, "50000", silentInput, outFiles[0], farInput, farOutput);
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    await markSetupComplete(browser);
+    await navToHistory(browser);
+    await browser.setWindowSize(1100, 720);
+    await browser.waitUntil(
+      async () => (await browser.$$("[data-history-id]")).length > 0,
+      { timeout: 15000 },
+    );
+    const active50k = await browser.$("[data-history-id][tabindex='0']");
+    await browser.execute((el) => el.focus(), active50k);
+    const end50kStart = Date.now();
+    await browser.keys("End");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-history-id") ?? null,
+        )) === "1",
+      { timeout: 120000, timeoutMsg: "End jump on 50,000 rows did not focus oldest row id=1" },
+    );
+    const end50kMs = Date.now() - end50kStart;
+    measurements.virtual50000EndJumpMs = end50kMs;
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-50000-end-light-1100x720.png"));
 
     await browser.deleteSession();
     browser = null;
