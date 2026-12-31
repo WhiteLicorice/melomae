@@ -855,6 +855,106 @@ describe("accessibility scans of all screens and states", () => {
       await screen.findByRole("region", { name: "Details for restored-track.mp3" }),
     ).toBeInTheDocument();
     await scanScreen(document.body);
+
+    // Blocked-compare details panel (aria-disabled Compare button + full reason).
+    fireEvent.click(screen.getByText("encoded-track.flac"));
+    expect(
+      await screen.findByRole("region", { name: "Details for encoded-track.flac" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // No-match state.
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async (_l, _c, filter) =>
+            filter ? { rows: [], nextCursor: null, total: 0 } : { rows: sampleRows, nextCursor: null, total: 2 }
+          }
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByText("restored-track.mp3")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Find"), { target: { value: "zzz" } });
+    expect(await screen.findByText("No matching files.")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Initial error state.
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => {
+            throw {
+              code: "store_error",
+              message: "Melomae could not read history. Try again.",
+              detail: "database unavailable",
+            };
+          }}
+          getHistoryDetail={async () => sampleRows[0]}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Load-more error state (existing rows stay visible with footer alert).
+    let pageCalls = 0;
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => {
+            pageCalls += 1;
+            if (pageCalls === 1) {
+              return { rows: sampleRows, nextCursor: 1, total: 3 };
+            }
+            throw {
+              code: "store_error",
+              message: "Melomae could not load more history. Try again.",
+              detail: "disk read error",
+            };
+          }}
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Delayed loading state (> 1 s).
+    vi.useFakeTimers();
+    try {
+      render(
+        <AppShell route="history" onNavigate={() => {}}>
+          <HistoryScreenView
+            listHistoryPage={() => new Promise(() => {})}
+            getHistoryDetail={async () => sampleRows[0]}
+            onOpenCompare={vi.fn()}
+            onNavigateRestore={vi.fn()}
+            persistState={false}
+          />
+        </AppShell>,
+      );
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Loading");
+    } finally {
+      vi.useRealTimers();
+    }
+    await scanScreen(document.body);
   });
 
   it("scans the Loading page", async () => {
