@@ -69,7 +69,7 @@ function makeAppState(overrides: Partial<AppStateView> = {}): AppStateView {
     pendingJobs: [],
     running: [],
     settings: makeSettings(),
-    device: { configured: "auto", gpuAvailable: false },
+    device: { configured: "auto", gpuAvailable: false, nvidiaGpu: false },
     model: {
       state: "ready",
       path: "D:\\Melomae\\apollo.onnx",

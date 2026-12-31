@@ -443,9 +443,7 @@ describe("NvidiaSetupView", () => {
         downloadBytes: 2.8 * 1024 * 1024 * 1024,
         freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
       },
-      device: { configured: "auto", gpuAvailable: false, nvidiaGpu: false } as Parameters<
-        typeof NvidiaSetupView
-      >[0]["device"],
+      device: { configured: "auto", gpuAvailable: false, nvidiaGpu: false },
     });
     render(<NvidiaSetupView {...props} />);
 

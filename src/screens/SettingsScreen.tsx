@@ -13,7 +13,7 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
-import { hasNvidiaGpu, NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
+import { NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { HelpTip } from "../components/HelpTip";
 import {
@@ -174,7 +174,7 @@ export function SettingsForm({
             detail: String(caught),
           };
       const error: CommandError =
-        (rawError.code as string) === "no_nvidia_gpu"
+        rawError.code === "no_nvidia_gpu"
           ? { ...rawError, message: NO_NVIDIA_GPU_MESSAGE }
           : rawError;
       if (submittedFolder !== null) {
@@ -236,7 +236,6 @@ export function SettingsForm({
     { value: "gpu", label: "GPU", disabled: !device.gpuAvailable },
   ];
 
-  const nvidiaGpu = hasNvidiaGpu(device);
   const modelInfo = modelStatusInfo(model.state);
 
   return (
@@ -405,7 +404,7 @@ export function SettingsForm({
             <div className="setting-control">
               {device.gpuAvailable ? (
                 <StatusChip tone="ok" label="GPU ready" />
-              ) : nvidiaGpu === false ? (
+              ) : !device.nvidiaGpu ? (
                 <StatusChip tone="muted" label="No NVIDIA GPU" />
               ) : null}
               <SegmentedControl
@@ -456,7 +455,7 @@ export function SettingsForm({
             <div className="setting-row">
               <span className="setting-label field-label">GPU setup</span>
               <div className="setting-control">
-                {nvidiaGpu === false ? (
+                {!device.nvidiaGpu ? (
                   <StatusChip tone="muted" label="No NVIDIA GPU" />
                 ) : (
                   <>

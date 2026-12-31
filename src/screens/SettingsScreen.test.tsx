@@ -34,6 +34,7 @@ const baseSettings: SettingsView = {
 const baseDevice: DeviceView = {
   configured: "auto",
   gpuAvailable: false,
+  nvidiaGpu: true,
 };
 
 const baseModel: ModelView = {
@@ -287,7 +288,7 @@ describe("SettingsForm", () => {
     const { rerender } = render(
       <SettingsForm
         settings={baseSettings}
-        device={{ configured: "gpu", gpuAvailable: true }}
+        device={{ configured: "gpu", gpuAvailable: true, nvidiaGpu: true }}
         model={{
           state: "missing",
           path: "models/apollo.onnx",
@@ -310,7 +311,7 @@ describe("SettingsForm", () => {
     rerender(
       <SettingsForm
         settings={baseSettings}
-        device={{ configured: "gpu", gpuAvailable: true }}
+        device={{ configured: "gpu", gpuAvailable: true, nvidiaGpu: true }}
         model={{
           state: "wrong_hash",
           path: "models/apollo.onnx",
@@ -338,7 +339,7 @@ describe("SettingsForm", () => {
     const { rerender } = render(
       <SettingsForm
         settings={baseSettings}
-        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true } as DeviceView}
+        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
         model={baseModel}
         cuda={cuda}
         onSave={onSave}
@@ -354,7 +355,7 @@ describe("SettingsForm", () => {
     rerender(
       <SettingsForm
         settings={baseSettings}
-        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: false } as DeviceView}
+        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: false }}
         model={baseModel}
         cuda={cuda}
         onSave={onSave}
@@ -368,7 +369,7 @@ describe("SettingsForm", () => {
     rerender(
       <SettingsForm
         settings={baseSettings}
-        device={{ configured: "auto", gpuAvailable: true, nvidiaGpu: true } as DeviceView}
+        device={{ configured: "auto", gpuAvailable: true, nvidiaGpu: true }}
         model={baseModel}
         cuda={cuda}
         onSave={onSave}

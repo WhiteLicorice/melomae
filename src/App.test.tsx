@@ -74,7 +74,7 @@ const readyState = {
     volumeMatching: true,
     invalidKeys: [],
   },
-  device: { configured: "auto", gpuAvailable: false },
+  device: { configured: "auto", gpuAvailable: false, nvidiaGpu: true },
   model: {
     state: "ready",
     path: "apollo.onnx",

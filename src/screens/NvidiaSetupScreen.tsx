@@ -10,7 +10,6 @@ import type {
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import {
-  hasNvidiaGpu,
   toSetupError,
   type SetupCommandError,
 } from "../bridge/setupClient";
@@ -128,7 +127,7 @@ export function NvidiaSetupView({
   onOpenLicenses,
   onBack,
 }: NvidiaSetupViewProps) {
-  const noNvidiaGpu = device !== undefined && hasNvidiaGpu(device) === false;
+  const noNvidiaGpu = device !== undefined && !device.nvidiaGpu;
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);

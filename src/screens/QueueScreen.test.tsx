@@ -50,7 +50,7 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
       volumeMatching: true,
       invalidKeys: [],
     },
-    device: { configured: "auto", gpuAvailable: true },
+    device: { configured: "auto", gpuAvailable: true, nvidiaGpu: true },
     model: {
       state: "ready",
       path: "apollo.onnx",

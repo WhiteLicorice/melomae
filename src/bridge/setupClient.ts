@@ -5,7 +5,6 @@ import {
   type BenchmarkStage,
   type BenchmarkView,
   type CommandError,
-  type DeviceView,
   type ErrorCode,
   type LinkId,
   type SetupStep,
@@ -13,15 +12,6 @@ import {
 } from "../bindings";
 
 export const NO_NVIDIA_GPU_MESSAGE = "No NVIDIA GPU was found on this computer.";
-
-/**
- * Return DeviceView.nvidiaGpu when the bridge reports it. Returns undefined
- * while merging ahead of the backend field commit.
- */
-export function hasNvidiaGpu(device: DeviceView): boolean | undefined {
-  const value = (device as DeviceView & { nvidiaGpu?: unknown }).nvidiaGpu;
-  return typeof value === "boolean" ? value : undefined;
-}
 
 export type {
   BenchmarkStage,
@@ -69,7 +59,7 @@ export function toSetupError(
   fallbackMessage: string,
 ): SetupCommandError {
   if (isSetupError(caught)) {
-    if ((caught.code as string) === "no_nvidia_gpu") {
+    if (caught.code === "no_nvidia_gpu") {
       return { ...caught, message: NO_NVIDIA_GPU_MESSAGE };
     }
     return caught;
