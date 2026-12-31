@@ -780,6 +780,23 @@ describe("RestoreScreen", () => {
     fireEvent.keyDown(grid, { key: "ArrowUp" });
     expect(within(grid).getAllByRole("row")[1]).toHaveAttribute("aria-rowindex", "2");
 
+    // PageDown moves forward by one viewport page of rows; PageUp moves back and clamps at 0.
+    // jsdom clientHeight is 460 px with 36 px sticky header and 36 px rows -> 11 rows per page.
+    fireEvent.keyDown(grid, { key: "PageDown" });
+    await waitFor(() => {
+      expect(
+        grid.querySelector("[aria-rowindex='13'][tabindex='0']"),
+      ).not.toBeNull();
+    });
+    fireEvent.keyDown(grid, { key: "PageUp" });
+    await waitFor(() => {
+      expect(
+        grid.querySelector("[aria-rowindex='2'][tabindex='0']"),
+      ).not.toBeNull();
+    });
+    fireEvent.keyDown(grid, { key: "PageUp" });
+    expect(within(grid).getAllByRole("row")[1]).toHaveAttribute("aria-rowindex", "2");
+
     fireEvent.keyDown(grid, { key: "End" });
     const viewport = grid.querySelector(".restore-grid-viewport") as HTMLElement;
     fireEvent.scroll(viewport, { target: { scrollTop: 5000 * 36 } });

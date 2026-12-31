@@ -634,6 +634,40 @@ export function RestoreScreenView({
           selectRangeTo(nextIndex);
         }
         focusRowElement(nextIndex);
+      } else if (event.key === "PageDown") {
+        event.preventDefault();
+        const pageStep = Math.max(
+          1,
+          Math.floor(
+            ((scrollRef.current?.clientHeight ?? ROW_HEIGHT * 10) - ROW_HEIGHT) /
+              ROW_HEIGHT,
+          ),
+        );
+        const nextIndex = Math.min(visibleRows.length - 1, current + pageStep);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
+      } else if (event.key === "PageUp") {
+        event.preventDefault();
+        const pageStep = Math.max(
+          1,
+          Math.floor(
+            ((scrollRef.current?.clientHeight ?? ROW_HEIGHT * 10) - ROW_HEIGHT) /
+              ROW_HEIGHT,
+          ),
+        );
+        const nextIndex = Math.max(0, current - pageStep);
+        if (event.shiftKey) {
+          if (anchorPathRef.current === null && visibleRows[current]) {
+            anchorPathRef.current = visibleRows[current].path;
+          }
+          selectRangeTo(nextIndex);
+        }
+        focusRowElement(nextIndex);
       } else if (event.key === "Home") {
         event.preventDefault();
         if (event.shiftKey) {
