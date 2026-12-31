@@ -563,7 +563,19 @@ impl super::BridgeService {
 
         let mut gpu_minutes = None;
         let mut gpu_failed = None;
-        if self.gpu_available() {
+        // The probe carries the same panic guard as both device tries.
+        // A panic in it reads as a GPU failure and keeps the CPU
+        // figure. Without the guard it would unwind past the GPU
+        // stage and lose the CPU result with it.
+        let gpu_available =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gpu_available())) {
+                Ok(available) => available,
+                Err(_) => {
+                    gpu_failed = Some(GPU_FAILED_MESSAGE.to_string());
+                    false
+                }
+            };
+        if gpu_available {
             on_stage(BenchmarkStage::Gpu);
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancel_error());
@@ -1280,6 +1292,37 @@ mod tests {
         assert!(
             gpu_minutes > 0.0 && gpu_minutes < 0.5,
             "the gpu estimate times full chunks: {gpu_minutes}"
+        );
+    }
+
+    #[test]
+    fn a_panic_in_the_gpu_probe_keeps_the_cpu_figure() {
+        let work = TempDir::new("bench-probe-panic");
+        let service = service_in(&work);
+        service.set_gpu_availability_for_test(Arc::new(|| panic!("fake gpu probe panic")));
+        let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(200)));
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener.clone())
+            .expect("a probe panic keeps the cpu figure");
+        assert!(view.cpu_minutes > 0.0, "the cpu figure survives");
+        assert_eq!(view.cpu_failed, None);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(
+            view.gpu_failed.as_deref(),
+            Some(GPU_FAILED_MESSAGE),
+            "the probe panic reads as a gpu failure"
+        );
+        assert_eq!(
+            *opener.devices.lock().expect("devices"),
+            vec![Device::Cpu],
+            "no gpu open follows the probe panic"
+        );
+        let stored = service.get_setup().expect("setup reads").benchmark;
+        assert_eq!(stored, Some(view), "the cpu figure is stored");
+        assert!(
+            !service.benchmark_running(),
+            "slot must clear after the probe panic"
         );
     }
 

@@ -412,6 +412,7 @@ pub struct BridgeService {
     next_attempt: AtomicI64,
     recovery_gate: RecoveryGate,
     recovery_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    gpu_availability_seam: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     batch_slot: Mutex<Option<RunningBatch>>,
     scan_slot: Mutex<Option<RunningScan>>,
     cuda_slot: Mutex<Option<RunningCuda>>,
@@ -496,6 +497,7 @@ impl BridgeService {
             next_attempt: AtomicI64::new(0),
             recovery_gate: RecoveryGate::new(),
             recovery_seam: Mutex::new(None),
+            gpu_availability_seam: Mutex::new(None),
             batch_slot: Mutex::new(None),
             scan_slot: Mutex::new(None),
             cuda_slot: Mutex::new(None),
@@ -746,7 +748,24 @@ impl BridgeService {
         pick_runtime_path(&self.resolve_runtime_path(), cuda_dir.as_deref())
     }
 
+    /// Install the GPU availability seam for tests. Production calls
+    /// never set it.
+    pub fn set_gpu_availability_for_test(&self, seam: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .gpu_availability_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(seam);
+    }
+
     fn gpu_available(&self) -> bool {
+        let seam = self
+            .gpu_availability_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            return seam();
+        }
         let runtime = self.batch_runtime_path();
         self.gpu_available_with(&OnnxOpener::new(runtime, self.resolve_model_path()))
     }
