@@ -945,7 +945,7 @@ async function runKeyboardShellJourney(browser, measurements) {
   await waitForSaved(browser);
   formatState = await readSegmentedSelection(browser, "setting-output-format");
   keyboard.stops.push({ name: "settings-format-right", ...formatState });
-  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "WAV") {
+  if (formatState.isBody || !formatState.focusedInGroup || formatState.selectedText !== "MP3") {
     throw new Error(`ArrowRight focus/selection defect on Output format: ${JSON.stringify(formatState)}`);
   }
   await pressKey(browser, "ArrowLeft");
