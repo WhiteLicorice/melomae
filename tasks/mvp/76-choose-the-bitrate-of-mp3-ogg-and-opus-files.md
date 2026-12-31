@@ -41,15 +41,15 @@ Write one failing test for each item: the format, the bitrate, and the sample ra
 
 ## Acceptance criteria
 
-- [ ] An independent decoder reads each format at each bitrate, with the exact number of samples of the source.
-- [ ] The decoded file is aligned with the restored audio to the sample.
-- [ ] The mean bitrate of a music fixture is within 10 percent of the choice, or the report states why the encoder needs less.
-- [ ] Every tag and picture of the fixtures survives, or the job report names it.
-- [ ] No setting makes Melomae change, replace, or delete an input file.
-- [ ] A stopped job continues with its own format and bitrate, and a cancel leaves no partial file.
-- [ ] Compare plays each format in step with its source.
-- [ ] A database of an older version opens with its settings unchanged.
-- [ ] The license gate passes, and the notices name each encoder with its full license text.
+- [x] An independent decoder reads each format at each bitrate, with the exact number of samples of the source.
+- [x] The decoded file is aligned with the restored audio to the sample.
+- [x] The mean bitrate of a music fixture is within 10 percent of the choice, or the report states why the encoder needs less.
+- [x] Every tag and picture of the fixtures survives, or the job report names it.
+- [x] No setting makes Melomae change, replace, or delete an input file.
+- [x] A stopped job continues with its own format and bitrate, and a cancel leaves no partial file.
+- [x] Compare plays each format in step with its source.
+- [x] A database of an older version opens with its settings unchanged.
+- [x] The license gate passes, and the notices name each encoder with its full license text.
 
 ## Verify
 
