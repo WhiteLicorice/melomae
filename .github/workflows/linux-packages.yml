@@ -108,17 +108,17 @@ jobs:
         run: |
           set -eu
           find_packages() {
-            find "$1" -maxdepth 4 -name "$2" -type f
+            find "$1" -name "$2" -type f -not -path './node_modules/*'
           }
-          deb=$(find_packages . 'Melomae_*.deb' | head -n 1)
+          deb=$(find_packages . '*.deb' | head -n 1)
           appimage=$(find_packages . '*.AppImage' | head -n 1)
           test -n "$deb"
           test -n "$appimage"
           python tools/check_linux_payload.py --write-checksum "$deb"
           python tools/check_linux_payload.py --write-checksum "$appimage"
           ls -l "$deb" "$appimage" "$deb.sha256" "$appimage.sha256"
-          sha256sum -c "$deb.sha256"
-          sha256sum -c "$appimage.sha256"
+          (cd "$(dirname "$deb")" && sha256sum -c "$(basename "$deb.sha256")")
+          (cd "$(dirname "$appimage")" && sha256sum -c "$(basename "$appimage.sha256")")
           mkdir -p dist-packages
           cp "$deb" "$deb.sha256" "$appimage" "$appimage.sha256" dist-packages/
 
@@ -178,14 +178,15 @@ jobs:
           appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
           test -n "$deb"
           test -n "$appimage"
-          sha256sum -c "$deb.sha256"
-          sha256sum -c "$appimage.sha256"
+          (cd dist-packages && sha256sum -c "$(basename "$deb.sha256")")
+          (cd dist-packages && sha256sum -c "$(basename "$appimage.sha256")")
           dpkg-deb -x "$deb" deb-payload
           dpkg-deb -f "$deb" Depends > control.txt
           mkdir -p appimage-work
           cp "$appimage" appimage-work/
-          chmod +x appimage-work/*.AppImage
-          (cd appimage-work && ./melomae*.AppImage --appimage-extract > /dev/null)
+          appimage_name=$(basename "$appimage")
+          chmod +x "appimage-work/$appimage_name"
+          (cd appimage-work && "./$appimage_name" --appimage-extract > /dev/null)
           mv appimage-work/squashfs-root appimage-payload
           echo "DEB_PAYLOAD:"; find deb-payload -type f | sort
           echo "APPIMAGE_PAYLOAD:"; find appimage-payload -type f | sort
