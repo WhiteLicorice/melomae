@@ -1373,8 +1373,6 @@ mod tests {
 
     const CPU_LINE: &str =
         "chunk 8s: reserve 1 bytes, predicted inference peak 2 bytes, total 3 bytes";
-    const GPU_LINE: &str =
-        "chunk 8s: reserve 1 bytes, predicted video memory peak 2 bytes, host total 3 bytes";
 
     fn pair_files(
         work: &TestWorkspace,
