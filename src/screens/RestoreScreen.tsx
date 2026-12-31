@@ -226,6 +226,7 @@ export interface RestoreScreenViewProps {
     path: string,
   ) => Promise<{ path: string; ok: boolean }>;
   onNavigateQueue: () => void;
+  onNavigateSettings?: () => void;
   onRefreshTriage: () => Promise<TriageView[]>;
   initialRoots?: string[];
 }
@@ -241,6 +242,7 @@ export function RestoreScreenView({
   onSaveSettings,
   onValidateOutputFolder,
   onNavigateQueue,
+  onNavigateSettings,
   onRefreshTriage,
   initialRoots = [],
 }: RestoreScreenViewProps) {
@@ -872,7 +874,7 @@ export function RestoreScreenView({
       return "Model missing";
     }
     if (restoreEnabled && modelState === "wrong_hash") {
-      return "Model hash mismatch";
+      return "Model damaged";
     }
     return null;
   }, [
@@ -1002,6 +1004,9 @@ export function RestoreScreenView({
       }
     }
   }, [visibleRows, virtualRows, safeFocusedIndex]);
+
+  const isModelError =
+    disabledReason === "Model missing" || disabledReason === "Model damaged";
 
   const startLabel = restoreEnabled
     ? `Restore ${formatCount(selectedTotalCount)}`
@@ -1601,9 +1606,19 @@ export function RestoreScreenView({
 
             <div className="restore-start-group">
               {disabledReason ? (
-                <span className="restore-disabled-reason" role="status">
-                  {disabledReason}
-                </span>
+                isModelError && onNavigateSettings ? (
+                  <button
+                    type="button"
+                    className="restore-disabled-reason restore-disabled-reason-link"
+                    onClick={onNavigateSettings}
+                  >
+                    {disabledReason}
+                  </button>
+                ) : (
+                  <span className="restore-disabled-reason" role="status">
+                    {disabledReason}
+                  </span>
+                )
               ) : null}
               <button
                 type="button"
@@ -1640,6 +1655,10 @@ export function RestoreScreen() {
     [],
   );
   const handleNavigateQueue = useCallback(() => navigate("queue"), [navigate]);
+  const handleNavigateSettings = useCallback(
+    () => navigate("settings"),
+    [navigate],
+  );
 
   return (
     <RestoreScreenView
@@ -1653,6 +1672,7 @@ export function RestoreScreen() {
       onSaveSettings={saveSettings}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
+      onNavigateSettings={handleNavigateSettings}
       onRefreshTriage={refreshTriage}
     />
   );

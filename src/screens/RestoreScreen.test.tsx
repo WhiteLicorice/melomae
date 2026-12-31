@@ -220,6 +220,7 @@ function renderScreen(overrides: {
   onSaveSettings?: (patch: SettingsPatch) => Promise<SettingsView>;
   onValidateOutputFolder?: (path: string) => Promise<{ path: string; ok: boolean }>;
   onNavigateQueue?: () => void;
+  onNavigateSettings?: () => void;
   onRefreshTriage?: () => Promise<TriageView[]>;
   initialRoots?: string[];
   triageError?: { code: "store_error"; message: string; detail: string } | null;
@@ -242,6 +243,7 @@ function renderScreen(overrides: {
     overrides.onValidateOutputFolder ??
     vi.fn(async (path: string) => ({ path, ok: true }));
   const onNavigateQueue = overrides.onNavigateQueue ?? vi.fn();
+  const onNavigateSettings = overrides.onNavigateSettings ?? vi.fn();
   const onRefreshTriage =
     overrides.onRefreshTriage ??
     vi.fn(async () => overrides.triageItems ?? []);
@@ -258,6 +260,7 @@ function renderScreen(overrides: {
       onSaveSettings={onSaveSettings}
       onValidateOutputFolder={onValidateOutputFolder}
       onNavigateQueue={onNavigateQueue}
+      onNavigateSettings={onNavigateSettings}
       onRefreshTriage={onRefreshTriage}
       initialRoots={overrides.initialRoots}
     />,
@@ -271,6 +274,7 @@ function renderScreen(overrides: {
     onSaveSettings,
     onValidateOutputFolder,
     onNavigateQueue,
+    onNavigateSettings,
     onRefreshTriage,
   };
 }
@@ -569,6 +573,7 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
     expect(screen.getByText("No output folder")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "No output folder" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Output folder" })).toHaveTextContent(
       "Output folder",
     );
@@ -600,6 +605,7 @@ describe("RestoreScreen", () => {
 
     expect(screen.getByRole("button", { name: "Restore 0" })).toBeDisabled();
     expect(screen.getByText("No files selected")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "No files selected" })).not.toBeInTheDocument();
   });
 
   it("sends only paths and restore choice on Start and navigates to Queue", async () => {
@@ -899,15 +905,17 @@ describe("RestoreScreen", () => {
     expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
 
-  it("disables Start for missing and wrong_hash models only when Restore switch is on", () => {
+  it("disables Start for missing and wrong_hash models with Settings link buttons only when Restore switch is on", () => {
     const cases: Array<{ state: "missing" | "wrong_hash"; reason: string }> = [
       { state: "missing", reason: "Model missing" },
-      { state: "wrong_hash", reason: "Model hash mismatch" },
+      { state: "wrong_hash", reason: "Model damaged" },
     ];
 
     for (const { state, reason } of cases) {
+      const onNavigateSettings = vi.fn();
       const rendered = renderScreen({
         triageItems: FIVE_VERDICT_FIXTURES,
+        onNavigateSettings,
         appState: makeAppState({
           model: {
             state,
@@ -919,11 +927,14 @@ describe("RestoreScreen", () => {
       });
 
       expect(screen.getByRole("button", { name: "Restore 3" })).toBeDisabled();
-      expect(screen.getByText(reason)).toBeInTheDocument();
+      expect(screen.queryByText("Model hash mismatch")).not.toBeInTheDocument();
+      const reasonBtn = screen.getByRole("button", { name: reason });
+      fireEvent.click(reasonBtn);
+      expect(onNavigateSettings).toHaveBeenCalledOnce();
 
       fireEvent.click(screen.getByRole("switch", { name: "Restore" }));
       expect(screen.getByRole("button", { name: "Encode 3" })).toBeEnabled();
-      expect(screen.queryByText(reason)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: reason })).not.toBeInTheDocument();
 
       rendered.unmount();
     }
