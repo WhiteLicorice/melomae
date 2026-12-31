@@ -1469,6 +1469,17 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    /// Whether this process runs as the root user. A root user ignores a
+    /// folder mode, so a test that denies write access by mode must skip.
+    #[cfg(unix)]
+    fn unix_runs_as_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim() == "0")
+            .unwrap_or(false)
+    }
+
     fn batch_item(service: &BridgeService, input_dir: &Path, input_path: &Path) -> BatchItemInput {
         let path_text = input_path.to_string_lossy().into_owned();
         let (size_bytes, modified_at) = match fs::metadata(input_path) {
@@ -1909,6 +1920,7 @@ mod tests {
         assert!(empty.detail.is_empty(), "no system text holds no detail");
     }
 
+    #[cfg(windows)]
     #[test]
     fn output_folder_save_detail_holds_the_system_text_for_a_denied_folder() {
         let work = TempWorkspace::new("outfolder-save-denied");
@@ -1932,6 +1944,45 @@ mod tests {
             .output()
             .expect("icacls runs again");
         assert!(restore.status.success(), "icacls restore must succeed");
+        assert_eq!(error.code, ErrorCode::OutputFolderUnusable);
+        assert!(
+            error.message.contains("cannot write"),
+            "the typed message stands: {}",
+            error.message
+        );
+        assert!(
+            error.detail.contains("os error"),
+            "the detail holds the system text: {}",
+            error.detail
+        );
+    }
+
+    /// Off Windows a read-only folder mode is the deny. A root user writes into
+    /// the folder whatever the mode says, so the test skips there, like the
+    /// triage scan deny tests in `crates/melomae-core/tests/triage_scan.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn output_folder_save_detail_holds_the_system_text_for_a_denied_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if unix_runs_as_root() {
+            eprintln!("skip: a root user ignores the folder mode, so the write still works");
+            return;
+        }
+        let work = TempWorkspace::new("outfolder-save-denied");
+        let service = service_in(&work);
+        let folder = work.dir("denied");
+        let original = fs::metadata(&folder)
+            .expect("metadata reads")
+            .permissions()
+            .mode();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500))
+            .expect("set the read-only mode");
+        let patch = serde_json::json!({ "output_folder": folder.to_string_lossy().into_owned() });
+        let error = service
+            .set_settings(patch.as_object().expect("object"))
+            .expect_err("a folder without write access refuses the save");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(original))
+            .expect("restore the folder mode");
         assert_eq!(error.code, ErrorCode::OutputFolderUnusable);
         assert!(
             error.message.contains("cannot write"),
@@ -2996,9 +3047,12 @@ mod tests {
     fn batch_and_scan_lists_refuse_more_than_the_cap() {
         let work = TempWorkspace::new("list-caps");
         let service = service_in(&work);
+        let root = work.dir("music");
+        let root_text = root.to_string_lossy().into_owned();
+        let song_text = root.join("song.wav").to_string_lossy().into_owned();
         let item = BatchItemInput {
-            input_root: "C:\\music".to_string(),
-            input_path: "C:\\music\\song.wav".to_string(),
+            input_root: root_text.clone(),
+            input_path: song_text.clone(),
             restore_enabled: true,
         };
         let over_items: Vec<BatchItemInput> = std::iter::repeat_n(item, 100_001).collect();
@@ -3009,8 +3063,8 @@ mod tests {
 
         let at_cap: Vec<BatchItemInput> = std::iter::repeat_n(
             BatchItemInput {
-                input_root: "C:\\music".to_string(),
-                input_path: "C:\\music\\song.wav".to_string(),
+                input_root: root_text.clone(),
+                input_path: song_text,
                 restore_enabled: true,
             },
             100_000,
@@ -3028,7 +3082,7 @@ mod tests {
             preview.errors.first()
         );
 
-        let over_roots: Vec<String> = std::iter::repeat_n("C:\\music".to_string(), 1_001).collect();
+        let over_roots: Vec<String> = std::iter::repeat_n(root_text, 1_001).collect();
         let error = service
             .start_scan(over_roots, Arc::new(CollectSink::default()))
             .expect_err("over the root cap");
@@ -4298,22 +4352,48 @@ mod tests {
                 archive.component
             );
         }
-        assert_eq!(
-            view.other_components.len(),
-            1,
-            "unexpected extra otherComponents: {:?}",
-            view.other_components
-        );
-        let onnx = view
-            .other_components
-            .iter()
-            .find(|other| other.name == "ONNX Runtime")
-            .expect("onnx runtime is listed");
-        assert_eq!(onnx.version, "1.31.1");
-        assert_eq!(onnx.publisher, "Microsoft");
-        assert_eq!(onnx.license, "MIT");
+        if cfg!(windows) {
+            assert_eq!(
+                view.other_components.len(),
+                1,
+                "unexpected extra otherComponents: {:?}",
+                view.other_components
+            );
+            let onnx = view
+                .other_components
+                .iter()
+                .find(|other| other.name == "ONNX Runtime")
+                .expect("onnx runtime is listed");
+            assert_eq!(onnx.version, "1.31.1");
+            assert_eq!(onnx.publisher, "Microsoft");
+            assert_eq!(onnx.license, "MIT");
+        }
     }
 
+    /// Off Windows the download plan holds no archive yet (B-071). The view
+    /// must say so: no other components, no download bytes, not installed.
+    #[cfg(not(windows))]
+    #[test]
+    fn cuda_view_on_linux_holds_no_archives_no_other_components_and_no_download_bytes() {
+        let work = TempWorkspace::new("cuda-linux-view");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        assert!(
+            plan.archives.is_empty(),
+            "the Linux plan holds no archive until B-071"
+        );
+        assert!(
+            view.other_components.is_empty(),
+            "no archive means no other components: {:?}",
+            view.other_components
+        );
+        assert_eq!(view.download_bytes, Some(0), "nothing to download");
+        assert!(!view.installed, "nothing is installed");
+        assert_eq!(view.lib_dir, None);
+    }
+
+    #[cfg(windows)]
     #[test]
     fn cuda_view_download_bytes_subtracts_kept_archive_bytes() {
         let work = TempWorkspace::new("cuda-kept-bytes");

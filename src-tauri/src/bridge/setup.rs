@@ -804,8 +804,10 @@ mod tests {
     use crate::bridge::{BridgeService, CollectSink, EXPECTED_MODEL_SHA256};
     use melomae_core::inference::{
         BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
-        RestoreSettings, SystemRuntimeCheck, SystemRuntimeState,
+        RestoreSettings,
     };
+    #[cfg(windows)]
+    use melomae_core::inference::{SystemRuntimeCheck, SystemRuntimeState};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1834,6 +1836,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::RuntimeMissing);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_missing_or_old_system_runtime_stops_the_benchmark_before_work() {
         let work = TempDir::new("bench-system-runtime");
