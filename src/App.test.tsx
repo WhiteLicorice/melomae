@@ -1085,4 +1085,169 @@ describe("App", () => {
       expect(matches).toHaveLength(1);
     });
   });
+
+  function settingsHarness() {
+    const stateWithFolder = {
+      ...readyState,
+      settings: { ...readyState.settings, outputFolder: "D:\\Output" },
+    };
+    const settingsCalls: Array<{
+      patch: Record<string, unknown>;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") return Promise.resolve(stateWithFolder);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        return Promise.resolve([
+          {
+            path: "D:\\Music\\a-restore.mp3",
+            sizeBytes: 4000000,
+            modifiedAt: 1700000000,
+            container: "mp3",
+            codec: "mp3",
+            bitrateKbps: 128,
+            sampleRateHz: 44100,
+            bitDepth: null,
+            durationSeconds: 185,
+            spectralCutoffHz: 16200,
+            verdict: "restore",
+            reason: null,
+            scannedAt: 1700000100,
+          },
+        ]);
+      }
+      if (command === "validate_output_folder") {
+        return Promise.resolve({ path: "D:\\Output", ok: true });
+      }
+      if (command === "get_output_folder_status") {
+        return Promise.resolve({ path: "D:\\Output", ok: true, reason: null, message: "ok" });
+      }
+      if (command === "set_settings") {
+        const patch = (args as { patch?: Record<string, unknown> } | undefined)?.patch ?? {};
+        return new Promise<unknown>((resolve, reject) => {
+          settingsCalls.push({ patch, resolve, reject });
+        });
+      }
+      if (command === "start_batch") return Promise.resolve({ attemptId: 5 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    const resolveCall = (index: number) => {
+      const call = settingsCalls[index];
+      call.resolve({ ...stateWithFolder.settings, ...call.patch });
+    };
+    const startBatchCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "start_batch").length;
+    return { settingsCalls, resolveCall, startBatchCalls };
+  }
+
+  it("keeps Starting and Saving after returning to Restore while the pressed start waits", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall, startBatchCalls } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+
+    expect(
+      await screen.findByText("Saving", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Starting")).toBeInTheDocument();
+    const startBtn = screen.getByRole("button", { name: "Restore 1" });
+    expect(startBtn).toBeDisabled();
+    fireEvent.click(startBtn);
+    expect(startBatchCalls()).toBe(0);
+    expect(settingsCalls).toHaveLength(1);
+
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() => expect(startBatchCalls()).toBe(1));
+    expect(
+      screen.queryByRole("heading", { level: 1, name: "Queue" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the last chosen format when it changes again after returning to Restore", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await screen.findByRole("heading", { level: 1, name: "Restore" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "opus" },
+    });
+    expect(settingsCalls).toHaveLength(1);
+    expect(screen.getByRole("combobox", { name: "Output format" })).toHaveValue(
+      "opus",
+    );
+
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("combobox", { name: "Output format" })).toHaveValue(
+        "opus",
+      );
+    });
+  });
+
+  it("does not let a failed format save block the next save or the pending start", async () => {
+    window.location.hash = "#/restore";
+    const { settingsCalls, resolveCall, startBatchCalls } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    fireEvent.click(screen.getByRole("button", { name: "Restore" }));
+    await screen.findByRole("heading", { level: 1, name: "Restore" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "opus" },
+    });
+    expect(settingsCalls).toHaveLength(1);
+
+    await act(async () => {
+      settingsCalls[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() => expect(startBatchCalls()).toBe(1));
+    expect(screen.getByRole("combobox", { name: "Output format" })).toHaveValue(
+      "opus",
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
 });

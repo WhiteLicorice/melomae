@@ -294,6 +294,11 @@ export interface RestoreScreenViewProps {
   outputFolderCheckVisible?: boolean;
   onReportOutputFolderError?: (error: CommandError) => void;
   onClearOutputFolderError?: () => void;
+  pendingFormat?: OutputFormatView | null;
+  savingFormat?: boolean;
+  formatSaveError?: CommandError | null;
+  startPending?: boolean;
+  onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
 }
 
 export function RestoreScreenView({
@@ -317,6 +322,11 @@ export function RestoreScreenView({
   outputFolderCheckVisible = false,
   onReportOutputFolderError,
   onClearOutputFolderError,
+  pendingFormat = null,
+  savingFormat = false,
+  formatSaveError = null,
+  startPending = false,
+  onSaveOutputFormat,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
@@ -339,12 +349,7 @@ export function RestoreScreenView({
     () => appState?.settings.restoreDefault ?? true,
   );
   const [restoreTouched, setRestoreTouched] = useState(false);
-  const [startingBatch, setStartingBatch] = useState(false);
   const [batchStartAccepted, setBatchStartAccepted] = useState(false);
-  const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
-    null,
-  );
-  const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -352,11 +357,6 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
-  const savingFormatRef = useRef<boolean>(false);
-  const pendingFormatRef = useRef<OutputFormatView | null>(null);
-  const formatSavePromiseRef = useRef<Promise<CommandError | null> | null>(
-    null,
-  );
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -1028,49 +1028,11 @@ export function RestoreScreenView({
 
   const handleFormatChange = useCallback(
     (format: OutputFormatView): Promise<CommandError | null> => {
-      pendingFormatRef.current = format;
-      setPendingFormat(format);
       setActionError(null);
       onClearStartError?.();
-      if (savingFormatRef.current && formatSavePromiseRef.current !== null) {
-        return formatSavePromiseRef.current;
-      }
-      savingFormatRef.current = true;
-      setSavingFormat(true);
-      const savePromise = (async (): Promise<CommandError | null> => {
-        let failedError: CommandError | null = null;
-        try {
-          while (pendingFormatRef.current !== null) {
-            const nextFormat = pendingFormatRef.current;
-            pendingFormatRef.current = null;
-            failedError = null;
-            try {
-              await onSaveSettings({ outputFormat: nextFormat });
-              if (pendingFormatRef.current === null) {
-                setPendingFormat(null);
-              }
-            } catch (caught: unknown) {
-              if (pendingFormatRef.current === null) {
-                failedError = toCommandError(
-                  caught,
-                  "Melomae could not save the output format.",
-                );
-                setPendingFormat(null);
-                setActionError(failedError);
-              }
-            }
-          }
-          return failedError;
-        } finally {
-          savingFormatRef.current = false;
-          setSavingFormat(false);
-          formatSavePromiseRef.current = null;
-        }
-      })();
-      formatSavePromiseRef.current = savePromise;
-      return savePromise;
+      return onSaveOutputFormat?.(format) ?? Promise.resolve(null);
     },
-    [onSaveSettings, onClearStartError],
+    [onSaveOutputFormat, onClearStartError],
   );
 
   const handleCancelScan = useCallback(async () => {
@@ -1104,7 +1066,7 @@ export function RestoreScreenView({
     if (batchState.running) {
       return "Batch running";
     }
-    if (startingBatch) {
+    if (startPending) {
       return "Starting";
     }
     if (batchStartAccepted) {
@@ -1128,7 +1090,7 @@ export function RestoreScreenView({
     return null;
   }, [
     batchState.running,
-    startingBatch,
+    startPending,
     batchStartAccepted,
     outputFolder,
     activeFolderError,
@@ -1142,20 +1104,9 @@ export function RestoreScreenView({
       return;
     }
     startingBatchRef.current = true;
-    setStartingBatch(true);
     setActionError(null);
     onClearStartError?.();
     try {
-      const savePromise = formatSavePromiseRef.current;
-      if (savePromise !== null) {
-        const saveError = await savePromise;
-        if (saveError !== null) {
-          if (!mountedRef.current) {
-            onReportStartError?.(saveError);
-          }
-          return;
-        }
-      }
       const items = buildBatchItems(
         triageItems,
         selectedPaths,
@@ -1186,7 +1137,6 @@ export function RestoreScreenView({
       }
     } finally {
       startingBatchRef.current = false;
-      setStartingBatch(false);
     }
   }, [
     disabledReason,
@@ -1397,6 +1347,7 @@ export function RestoreScreenView({
 
       {actionError !== null ||
       startError !== null ||
+      formatSaveError !== null ||
       activeFolderError !== null ||
       scanState.error !== null ||
       batchState.report?.storeFailure ||
@@ -1409,6 +1360,9 @@ export function RestoreScreenView({
         >
           {actionError !== null ? <ErrorAlert error={actionError} /> : null}
           {startError !== null ? <ErrorAlert error={startError} /> : null}
+          {formatSaveError !== null ? (
+            <ErrorAlert error={formatSaveError} />
+          ) : null}
           {activeFolderError !== null ? (
             <ErrorAlert
               error={activeFolderError}
@@ -2016,8 +1970,13 @@ export function RestoreScreen() {
     outputFolderCheckVisible,
     reportOutputFolderError,
     clearOutputFolderError,
+    pendingOutputFormat,
+    savingOutputFormat,
+    formatSaveError,
+    saveOutputFormat,
+    restoreStartPending,
+    startBatchAfterSave,
     startScan,
-    startBatch,
     saveSettings,
     navigate,
     refreshTriage,
@@ -2042,8 +2001,13 @@ export function RestoreScreen() {
       triageError={triageError}
       onStartScan={startScan}
       onCancelScan={handleCancelScan}
-      onStartBatch={startBatch}
+      onStartBatch={startBatchAfterSave}
       onSaveSettings={saveSettings}
+      onSaveOutputFormat={saveOutputFormat}
+      pendingFormat={pendingOutputFormat}
+      savingFormat={savingOutputFormat}
+      formatSaveError={formatSaveError}
+      startPending={restoreStartPending}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
       onNavigateSettings={handleNavigateSettings}
