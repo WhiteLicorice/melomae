@@ -303,6 +303,15 @@ async function assertHistoryTextClear(browser, tag) {
           );
         }
       }
+      const fileCell = row.querySelector(".history-cell-file");
+      if (fileCell && visible(fileCell) && window.innerWidth >= 1000) {
+        const fr = fileCell.getBoundingClientRect();
+        if (fr.width < 280 - 0.5) {
+          found.push(
+            `file name column width ${fr.width.toFixed(1)} < 280 in ${window.innerWidth}px window`,
+          );
+        }
+      }
       const controls = Array.from(
         row.querySelectorAll("button, a[href], input, select, textarea"),
       ).filter(visible);
@@ -338,6 +347,296 @@ async function assertHistoryTextClear(browser, tag) {
   if (issues.length > 0) {
     throw new Error(
       `History heading/cell check failed for ${tag}: ${issues.join("; ")}`,
+    );
+  }
+  await assertHistoryViewportFit(browser, tag);
+}
+
+async function assertHistoryViewportFit(browser, tag, requireScrollbar = false) {
+  const issues = await browser.execute((needScrollbar) => {
+    const found = [];
+    const viewport = document.querySelector(".history-grid-viewport");
+    if (!viewport) {
+      return found;
+    }
+    const rect = viewport.getBoundingClientRect();
+    const scrollbar = viewport.offsetWidth - viewport.clientWidth;
+    const clientLeft = rect.left + viewport.clientLeft;
+    const clientRight = clientLeft + viewport.clientWidth;
+    if (needScrollbar && scrollbar <= 0) {
+      found.push(`expected a vertical scrollbar, got width ${scrollbar}`);
+    }
+    const visible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1 && style.position === "absolute") return false;
+      return r.width > 0 && r.height > 0;
+    };
+    const gridHeader = document.querySelector(".history-grid-header");
+    const headerShown = (() => {
+      if (!gridHeader) return false;
+      const style = getComputedStyle(gridHeader);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const hr = gridHeader.getBoundingClientRect();
+      return hr.width > 1 && hr.height > 1;
+    })();
+    if (gridHeader && headerShown) {
+      if (gridHeader.scrollWidth > gridHeader.clientWidth + 1) {
+        found.push(
+          `grid header scrollWidth ${gridHeader.scrollWidth} > clientWidth ${gridHeader.clientWidth}`,
+        );
+      }
+      const hr = gridHeader.getBoundingClientRect();
+      if (hr.right > clientRight + 0.5 || hr.left < clientLeft - 0.5) {
+        found.push(
+          `grid header spans ${hr.left.toFixed(1)}..${hr.right.toFixed(1)}, client area is ${clientLeft.toFixed(1)}..${clientRight.toFixed(1)}`,
+        );
+      }
+    }
+    const check = (el, kind) => {
+      if (!visible(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.right > clientRight + 0.5) {
+        found.push(
+          `${kind} "${(el.textContent ?? "").trim().slice(0, 40)}" right ${r.right.toFixed(1)} > client right ${clientRight.toFixed(1)} (scrollbar ${scrollbar})`,
+        );
+      }
+      if (r.left < clientLeft - 0.5) {
+        found.push(
+          `${kind} "${(el.textContent ?? "").trim().slice(0, 40)}" left ${r.left.toFixed(1)} < client left ${clientLeft.toFixed(1)}`,
+        );
+      }
+    };
+    if (headerShown) {
+      for (const heading of document.querySelectorAll(".history-col-header")) {
+        check(heading, "heading");
+      }
+    }
+    for (const row of document.querySelectorAll(".history-row")) {
+      check(row, "row");
+      for (const cell of row.querySelectorAll(".history-cell")) {
+        check(cell, "cell");
+      }
+    }
+    return found;
+  }, requireScrollbar);
+  if (issues.length > 0) {
+    throw new Error(
+      `History viewport fit check failed for ${tag}: ${issues.join("; ")}`,
+    );
+  }
+}
+
+async function assertHistoryStackedContent(browser, tag, expectedMode) {
+  const result = await browser.execute((mode) => {
+    const issues = [];
+    const wrap = document.querySelector(".history-table-wrap");
+    if (!wrap) {
+      // Empty and error states have no table.
+      return issues;
+    }
+    const classList = [...wrap.classList];
+    const isTiny = classList.includes("history-layout-tiny");
+    const isCompact = classList.includes("history-layout-compact");
+    const isStacked = classList.includes("history-layout-stacked");
+    const isWide = classList.includes("history-layout-wide");
+    const wrapWidth = wrap.clientWidth;
+    const widthMode =
+      wrapWidth <= 480
+        ? "tiny"
+        : wrapWidth <= 828
+          ? "compact"
+          : wrapWidth < 970
+            ? "stacked"
+            : "wide";
+    const actualMode = isTiny
+      ? "tiny"
+      : isCompact
+        ? "compact"
+        : isStacked
+          ? "stacked"
+          : isWide
+            ? "wide"
+            : "none";
+    if (actualMode !== widthMode) {
+      issues.push(
+        `layout ${actualMode} does not match wrap width ${wrapWidth} (${widthMode})`,
+      );
+    }
+    if (mode === "stacked" && widthMode !== "compact" && widthMode !== "tiny" && !isStacked) {
+      issues.push(`expected stacked layout, got ${classList.join(" ")}`);
+    }
+    if (mode === "wide" && !isWide) {
+      issues.push(`expected wide layout, got ${classList.join(" ")}`);
+    }
+    const headerShown = (() => {
+      const header = document.querySelector(".history-grid-header");
+      if (!header) return false;
+      const style = getComputedStyle(header);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = header.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    })();
+    const headers = headerShown
+      ? Array.from(document.querySelectorAll(".history-col-header")).map((h) =>
+          (h.textContent ?? "").trim(),
+        )
+      : [];
+    if (isStacked) {
+      if (headers.includes("Format") || headers.includes("Device")) {
+        issues.push(`Format or Device heading still present: ${headers.join(",")}`);
+      }
+      if (
+        headers.length !== 5 ||
+        headers.join(",") !== "Date,File,Verdict,Result,Compare"
+      ) {
+        issues.push(`unexpected stacked headings: ${headers.join(",")}`);
+      }
+    }
+    if (isWide) {
+      for (const name of ["Date", "File", "Verdict", "Format", "Device", "Result", "Compare"]) {
+        if (!headers.includes(name)) {
+          issues.push(`missing wide heading ${name}: ${headers.join(",")}`);
+        }
+      }
+      const formatSample = document.querySelector(".history-cell-format");
+      if (formatSample) {
+        const style = getComputedStyle(formatSample);
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const needed = ctx.measureText("Ogg 500").width;
+          const have = formatSample.getBoundingClientRect().width;
+          if (have + 0.5 < needed) {
+            issues.push(
+              `Format column ${have.toFixed(1)}px cannot hold Ogg 500 (${needed.toFixed(1)}px)`,
+            );
+          }
+        }
+      }
+    }
+    if (isStacked) {
+      const fileSample = document.querySelector(".history-cell-file");
+      if (fileSample) {
+        const metaSample = document.querySelector(".history-file-meta");
+        const style = metaSample
+          ? getComputedStyle(metaSample)
+          : getComputedStyle(fileSample);
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+          const needed = ctx.measureText("Ogg 500 · GPU").width;
+          const have = fileSample.getBoundingClientRect().width;
+          if (have + 0.5 < needed) {
+            issues.push(
+              `Stacked file column ${have.toFixed(1)}px cannot hold Ogg 500 · GPU (${needed.toFixed(1)}px)`,
+            );
+          }
+        }
+      }
+    }
+    const rows = Array.from(document.querySelectorAll(".history-row"));
+    if (rows.length > 0) {
+      const heights = rows.map((row) => row.getBoundingClientRect().height);
+      if (Math.max(...heights) - Math.min(...heights) > 1) {
+        issues.push(
+          `row heights differ: ${Math.min(...heights).toFixed(1)}..${Math.max(...heights).toFixed(1)}`,
+        );
+      }
+      if (isStacked && Math.abs(heights[0] - 52) > 1) {
+        issues.push(`stacked row height ${heights[0]} is not 52`);
+      }
+      if (isWide && Math.abs(heights[0] - 36) > 1) {
+        issues.push(`wide row height ${heights[0]} is not 36`);
+      }
+    }
+    for (const row of rows) {
+      const id = row.getAttribute("data-history-id");
+      const dateText =
+        row.querySelector(".history-cell-date")?.textContent?.trim() ?? "";
+      if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(dateText)) {
+        issues.push(`row ${id} date missing or malformed: "${dateText}"`);
+      }
+      const meta = row.querySelector(".history-file-meta");
+      const formatCell = row.querySelector(".history-cell-format");
+      const deviceCell = row.querySelector(".history-cell-device");
+      if (isStacked) {
+        if (formatCell || deviceCell) {
+          issues.push(`row ${id} still renders separate Format or Device cells`);
+        }
+        if (meta) {
+          const text = (meta.textContent ?? "").trim();
+          if (!text) issues.push(`row ${id} has an empty second line`);
+          if (text.includes("No format") || text.includes("No device")) {
+            issues.push(`row ${id} second line carries a hidden No-format or No-device label`);
+          }
+          const labels = Array.from(meta.querySelectorAll(".sr-only")).map((el) =>
+            (el.textContent ?? "").trim(),
+          );
+          const valueSpans = Array.from(meta.children).filter(
+            (el) =>
+              !el.classList.contains("sr-only") &&
+              el.getAttribute("aria-hidden") !== "true",
+          );
+          const separators = Array.from(meta.children).filter(
+            (el) => el.getAttribute("aria-hidden") === "true",
+          );
+          if (labels.length !== valueSpans.length) {
+            issues.push(
+              `row ${id} value names ${labels.length} do not match values ${valueSpans.length}`,
+            );
+          }
+          if (labels.length === 2) {
+            if (labels[0] !== "Format" || labels[1] !== "Device") {
+              issues.push(`row ${id} second line labels: ${labels.join(",")}`);
+            }
+            if (separators.length !== 1) {
+              issues.push(`row ${id} needs one separator, got ${separators.length}`);
+            }
+          }
+          if (labels.length === 1) {
+            if (!["Format", "Device"].includes(labels[0])) {
+              issues.push(`row ${id} single second-line label is ${labels[0]}`);
+            }
+            if (separators.length !== 0) {
+              issues.push(`row ${id} has a separator for one value`);
+            }
+          }
+          for (const span of valueSpans) {
+            const value = (span.textContent ?? "").trim();
+            if (!value) issues.push(`row ${id} second line has an empty value`);
+            if (value === "-" || value === "—") {
+              issues.push(`row ${id} second line shows a dash for a missing value`);
+            }
+          }
+        } else {
+          const fileCellText =
+            row.querySelector(".history-cell-file")?.textContent ?? "";
+          if (
+            fileCellText.includes("No format") ||
+            fileCellText.includes("No device") ||
+            fileCellText.includes("·")
+          ) {
+            issues.push(`row ${id} without values still says something in its second line`);
+          }
+        }
+      } else if (isWide) {
+        if (meta) {
+          issues.push(`row ${id} has stacked second line in the wide table`);
+        }
+        if (!formatCell || !deviceCell) {
+          issues.push(`row ${id} is missing Format or Device cell in the wide table`);
+        }
+      }
+    }
+    return issues;
+  }, expectedMode);
+  if (result.length > 0) {
+    throw new Error(
+      `History stacked content check failed for ${tag}: ${result.join("; ")}`,
     );
   }
 }
@@ -463,6 +762,11 @@ async function captureMatrix(browser, label, measurements, options = {}) {
         browser,
         `history-PH-${label}-${theme}-${size.name}`,
       );
+      await assertHistoryStackedContent(
+        browser,
+        `history-PH-${label}-${theme}-${size.name}`,
+        size.name === "1100x720" ? "stacked" : null,
+      );
       const file = join(SHOT_DIR, `history-PH-${label}-${theme}-${size.name}.png`);
       await browser.saveScreenshot(file);
       measurements.screenshots.push({ label, theme, size: size.name, layout, rowCheck, file });
@@ -501,6 +805,25 @@ if mode == "mixed":
         (4, long_in, sha_b, long_out, "low-benefit", "chunk 20s: reserve 1 bytes, predicted inference peak 2 bytes", prov.replace("gpu", "cpu"), "restored", 1767190400, 1, "cpu"),
         (5, restored_in, real_sha, restored_out, "restore", "chunk 20s: reserve 1 bytes, predicted video memory peak 2 bytes", prov, "restored", 1767190500, 1, "gpu"),
     ]
+    cur.executemany(
+        "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+elif mode == "1000":
+    rows = []
+    for i in range(1, 1001):
+        res = "restored" if i % 10 != 0 else "skipped"
+        if res == "skipped":
+            dev = None
+            ran = 0
+            out_p = None
+        else:
+            dev = ["gpu", "cpu", None][i % 3]
+            ran = 1 if dev is not None else 0
+            ext = ["flac", "wav", "opus"][i % 3]
+            out_p = f"D:\\\\Output\\\\song-{i:04d}.{ext}"
+        ver = ["restore", "low-benefit", "suspect-lossless", "lossless", "unreadable"][i % 5]
+        rows.append((i, f"D:\\\\Music\\\\song-{i:04d}.mp3", sha_a, out_p, ver, "chunk 20s", prov, res, 1767000000 + i * 25000, ran, dev))
     cur.executemany(
         "INSERT INTO history (id, input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
@@ -795,23 +1118,46 @@ async function run() {
     if (measurements.columnWidthsAfter["1100"].listCompareButtons !== 1) {
       throw new Error(`Expected exactly 1 Compare button in mixed list, got ${measurements.columnWidthsAfter["1100"].listCompareButtons}`);
     }
-    if (!measurements.columnWidthsAfter["1100"].emptyVisible) {
-      throw new Error("Expected '-' in wide table empty format/device cells");
+    if (measurements.columnWidthsAfter["1100"].emptyCount !== 0) {
+      throw new Error(
+        `Expected no format/device cells in stacked 1100 table, got ${measurements.columnWidthsAfter["1100"].emptyCount}`,
+      );
+    }
+    if (measurements.columnWidthsAfter["1100"].file < 280) {
+      throw new Error(
+        `Expected at least 280px file name width at 1100, got ${measurements.columnWidthsAfter["1100"].file}`,
+      );
+    }
+    if (!measurements.columnWidthsAfter["1280"].emptyVisible) {
+      throw new Error("Expected '-' in wide table empty format/device cells at 1280");
     }
     await captureMatrix(browser, "mixed", measurements, { expectedRows: 5 });
     await setWideFont(browser, true);
     measurements.wideFontChecks = [];
-    for (const size of SIZES) {
+    const wideSizes = [
+      { name: "1100x720", width: 1100, height: 720, mode: "stacked" },
+      { name: "1280x720", width: 1280, height: 720, mode: "wide" },
+      ...SIZES.filter((s) => s.name !== "1100x720").map((s) => ({
+        ...s,
+        mode: null,
+      })),
+    ];
+    for (const size of wideSizes) {
       await browser.setWindowSize(size.width, size.height);
       await sleep(250);
       await assertHistoryTextClear(
         browser,
         `history-PH-mixed-wide-${size.name}`,
       );
-      if (size.name === "1100x720") {
+      await assertHistoryStackedContent(
+        browser,
+        `history-PH-mixed-wide-${size.name}`,
+        size.mode,
+      );
+      if (size.mode === "stacked" || size.mode === "wide") {
         await assertRowLayout(
           browser,
-          "history-PH-mixed-wide-1100x720",
+          `history-PH-mixed-wide-${size.name}`,
           5,
         );
       }
@@ -1091,6 +1437,225 @@ async function run() {
     driver = null;
     await sleep(400);
 
+    // 3c. 1,000-row stacked table at 1100x720 (SX3): height, scroll, dates, keyboard, names.
+    seedDb(dbPath, "1000", silentInput, outFiles[0], restoredInput, restoredOutput);
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    await markSetupComplete(browser);
+    await navToHistory(browser);
+    await browser.setWindowSize(1100, 720);
+    await browser.waitUntil(
+      async () => (await browser.$$("[data-history-id]")).length > 0,
+      { timeout: 10000 },
+    );
+    await sleep(250);
+    const start1000 = Date.now();
+    const initial1000 = await browser.execute(() => {
+      const rows = [...document.querySelectorAll(".history-row")];
+      const heights = rows.map((row) => row.getBoundingClientRect().height);
+      const spacer = document.querySelector(".history-grid-spacer");
+      const dates = [
+        ...new Set(
+          rows.map(
+            (row) =>
+              row.querySelector(".history-cell-date")?.textContent?.trim() ?? "",
+          ),
+        ),
+      ];
+      return {
+        rendered: rows.length,
+        minHeight: heights.length > 0 ? Math.min(...heights) : 0,
+        maxHeight: heights.length > 0 ? Math.max(...heights) : 0,
+        spacerHeight: spacer ? spacer.style.height : "",
+        dates,
+      };
+    });
+    if (initial1000.rendered === 0 || initial1000.rendered >= 60) {
+      throw new Error(
+        `Expected virtualized 1,000-row count in 1..59, got ${initial1000.rendered}`,
+      );
+    }
+    if (
+      Math.abs(initial1000.minHeight - initial1000.maxHeight) > 1 ||
+      Math.abs(initial1000.minHeight - 52) > 1
+    ) {
+      throw new Error(
+        `Expected uniform 52px stacked rows, got ${JSON.stringify(initial1000)}`,
+      );
+    }
+    if (initial1000.spacerHeight !== "5200px") {
+      throw new Error(
+        `Expected first 100-row page spacer height 5200px, got ${initial1000.spacerHeight}`,
+      );
+    }
+    if (initial1000.dates.length < 2) {
+      throw new Error(
+        `Expected rows across more than one date, got ${JSON.stringify(initial1000.dates)}`,
+      );
+    }
+    await assertHistoryTextClear(browser, "history-PH-1000-stacked");
+    await assertHistoryStackedContent(browser, "history-PH-1000-stacked", "stacked");
+    await assertRowLayout(browser, "history-PH-1000-stacked", null);
+
+    const activeRow1000 = await browser.$("[data-history-id][tabindex='0']");
+    const startId1000 = await activeRow1000.getAttribute("data-history-id");
+    await browser.execute((el) => el.focus(), activeRow1000);
+    await browser.keys("ArrowDown");
+    await sleep(120);
+    const afterDown1000 = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("PageDown");
+    await sleep(120);
+    const afterPageDown1000 = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("PageUp");
+    await sleep(120);
+    const afterPageUp1000 = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    if (
+      afterDown1000 === startId1000 ||
+      afterPageDown1000 === afterDown1000 ||
+      afterPageUp1000 !== afterDown1000
+    ) {
+      throw new Error(
+        `1,000-row keyboard navigation failed: start=${startId1000} down=${afterDown1000} pageDown=${afterPageDown1000} pageUp=${afterPageUp1000}`,
+      );
+    }
+
+    // End loads every page and focuses oldest row id=1.
+    await browser.keys("End");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-history-id") ?? null,
+        )) === "1",
+      { timeout: 30000, timeoutMsg: "End jump on 1,000 rows did not focus oldest row id=1" },
+    );
+    await sleep(350);
+    const allLoaded1000 = await browser.execute(() => {
+      const rows = [...document.querySelectorAll(".history-row")];
+      const heights = rows.map((row) => row.getBoundingClientRect().height);
+      const spacer = document.querySelector(".history-grid-spacer");
+      return {
+        rendered: rows.length,
+        minHeight: heights.length > 0 ? Math.min(...heights) : 0,
+        maxHeight: heights.length > 0 ? Math.max(...heights) : 0,
+        spacerHeight: spacer ? spacer.style.height : "",
+      };
+    });
+    if (allLoaded1000.spacerHeight !== "52000px") {
+      throw new Error(
+        `Expected 1,000-row spacer height 52000px after End, got ${allLoaded1000.spacerHeight}`,
+      );
+    }
+    if (
+      allLoaded1000.rendered === 0 ||
+      allLoaded1000.rendered >= 60 ||
+      Math.abs(allLoaded1000.minHeight - 52) > 1 ||
+      Math.abs(allLoaded1000.maxHeight - 52) > 1
+    ) {
+      throw new Error(
+        `Expected virtualized 52px rows at oldest end, got ${JSON.stringify(allLoaded1000)}`,
+      );
+    }
+    await assertHistoryTextClear(browser, "history-PH-1000-end-stacked");
+    await assertHistoryStackedContent(browser, "history-PH-1000-end-stacked", "stacked");
+
+    await browser.execute(() => {
+      const viewport = document.querySelector(".history-grid-viewport");
+      if (viewport) {
+        viewport.scrollTop = 500 * 52;
+        viewport.dispatchEvent(new Event("scroll"));
+      }
+    });
+    await sleep(350);
+    const middle1000 = await browser.execute(() => {
+      const viewport = document.querySelector(".history-grid-viewport");
+      const rows = [...document.querySelectorAll(".history-row")];
+      const ids = rows.map((row) => Number(row.getAttribute("data-history-id")));
+      const heights = rows.map((row) => row.getBoundingClientRect().height);
+      const dates = [
+        ...new Set(
+          rows.map(
+            (row) =>
+              row.querySelector(".history-cell-date")?.textContent?.trim() ?? "",
+          ),
+        ),
+      ];
+      return {
+        scrollTop: viewport ? viewport.scrollTop : 0,
+        renderedCount: ids.length,
+        minId: ids.length > 0 ? Math.min(...ids) : 0,
+        maxId: ids.length > 0 ? Math.max(...ids) : 0,
+        minHeight: heights.length > 0 ? Math.min(...heights) : 0,
+        maxHeight: heights.length > 0 ? Math.max(...heights) : 0,
+        dates,
+      };
+    });
+    await sleep(250);
+    const middleStable1000 = await browser.execute(
+      () => document.querySelector(".history-grid-viewport")?.scrollTop ?? 0,
+    );
+    if (Math.abs(middleStable1000 - middle1000.scrollTop) > 1) {
+      throw new Error(
+        `1,000-row scroll jumped: ${middle1000.scrollTop} -> ${middleStable1000}`,
+      );
+    }
+    if (
+      middle1000.renderedCount === 0 ||
+      middle1000.renderedCount >= 60 ||
+      middle1000.minId > 500 ||
+      middle1000.maxId < 500 ||
+      Math.abs(middle1000.minHeight - 52) > 1 ||
+      Math.abs(middle1000.maxHeight - 52) > 1
+    ) {
+      throw new Error(
+        `1,000-row middle scroll landed wrong: ${JSON.stringify(middle1000)}`,
+      );
+    }
+    await assertHistoryTextClear(browser, "history-PH-1000-middle-stacked");
+    await assertHistoryStackedContent(browser, "history-PH-1000-middle-stacked", "stacked");
+    await browser.saveScreenshot(
+      join(SHOT_DIR, "history-PH-1000-middle-stacked-light-1100x720.png"),
+    );
+    measurements.virtual1000 = {
+      initial: initial1000,
+      allLoaded: allLoaded1000,
+      middle: middle1000,
+      middleStable: middleStable1000,
+      keyboard: {
+        startId: startId1000,
+        afterDown: afterDown1000,
+        afterPageDown: afterPageDown1000,
+        afterPageUp: afterPageUp1000,
+      },
+      elapsedMs: Date.now() - start1000,
+    };
+    measurements.longListViewportChecks = [];
+    for (const wide of [false, true]) {
+      await setWideFont(browser, wide);
+      for (const size of SIZES) {
+        await browser.setWindowSize(size.width, size.height);
+        await sleep(250);
+        const label = `history-PH-1000-${wide ? "wide" : "normal"}-${size.name}`;
+        await assertHistoryViewportFit(browser, label, true);
+        measurements.longListViewportChecks.push({
+          size: size.name,
+          font: wide ? "wide" : "normal",
+        });
+      }
+    }
+    await setWideFont(browser, false);
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(400);
+
     // 4. 5,000 rows virtualization + keyboard nav + Compare round-trip on far row id=4700.
     const farInput = join(WORK_DIR, "Midnight Far.wav");
     const farOutput = join(WORK_DIR, "Midnight Far.restored.wav");
@@ -1171,30 +1736,20 @@ async function run() {
     await browser.saveScreenshot(join(SHOT_DIR, "history-PH-5000-light-1100x720.png"));
 
     // Scroll far down (row 4700 = index 300, past 3 cursor pages) -> Compare -> Back to History.
-    for (let step = 0; step < 25; step++) {
-      const state = await browser.execute(() => {
-        const vp = document.querySelector(".history-grid-viewport");
-        const btn = document.querySelector("[data-compare-source='history:4700']");
-        if (btn && vp) {
-          return { found: true, scrollTop: vp.scrollTop };
-        }
-        if (vp) {
-          const nextY = Math.min(vp.scrollTop + 1800, vp.scrollHeight);
-          vp.scrollTop = nextY;
-          vp.dispatchEvent(new Event("scroll"));
-          return { found: false, scrollTop: vp.scrollTop, scrollHeight: vp.scrollHeight };
-        }
-        return { found: false, scrollTop: 0, scrollHeight: 0 };
-      });
-      if (state.found) break;
-      await sleep(300);
-    }
+    // The stacked 1100 table uses 52px rows; scroll the viewport within row 4700's band.
+    await browser.execute(() => {
+      const vp = document.querySelector(".history-grid-viewport");
+      if (vp) {
+        vp.scrollTop = 300 * 52 - 100;
+        vp.dispatchEvent(new Event("scroll"));
+      }
+    });
     await browser.waitUntil(
       async () =>
         (await browser.execute(
           () => document.querySelector("[data-compare-source='history:4700']") !== null,
         )),
-      { timeout: 10000, timeoutMsg: "Row 4700 did not load after scrolling down in 5,000 rows" },
+      { timeout: 10000, timeoutMsg: "Row 4700 did not render after scrolling to its band in 5,000 rows" },
     );
     await browser.execute(() => {
       const btn = document.querySelector("[data-compare-source='history:4700']");
