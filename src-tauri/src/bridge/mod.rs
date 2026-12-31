@@ -144,28 +144,55 @@ fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason
 }
 
 /// The one short message for one check answer. It names the folder.
+/// A waiting job keeps its folder. Its message therefore ends with
+/// an action on that folder and `then try again`. Nothing there can
+/// be picked. A save, a check, and a fresh start keep the advice to
+/// pick a folder instead.
 fn folder_check_message(
     path: &Path,
     reason: Option<OutputFolderReason>,
     probe_name: &str,
+    waiting: bool,
 ) -> String {
     let folder = path.display();
     match reason {
         None => format!("Melomae can write in {folder}."),
         Some(OutputFolderReason::Missing) => {
-            format!("The output folder {folder} does not exist. Create the folder, or pick an existing folder.")
+            if waiting {
+                format!(
+                    "The output folder {folder} does not exist. Create the folder, then try again."
+                )
+            } else {
+                format!("The output folder {folder} does not exist. Create the folder, or pick an existing folder.")
+            }
         }
         Some(OutputFolderReason::NotAFolder) => {
-            format!("The output folder {folder} is a file, not a folder. Pick a folder.")
+            if waiting {
+                format!("The output folder {folder} is a file, not a folder. Remove the file and create the folder, then try again.")
+            } else {
+                format!("The output folder {folder} is a file, not a folder. Pick a folder.")
+            }
         }
         Some(OutputFolderReason::NoWriteAccess) => {
-            format!("Melomae cannot write in the output folder {folder}. Pick a folder Melomae can write to, or fix the folder permissions.")
+            if waiting {
+                format!("Melomae cannot write in the output folder {folder}. Fix the folder permissions, then try again.")
+            } else {
+                format!("Melomae cannot write in the output folder {folder}. Pick a folder Melomae can write to, or fix the folder permissions.")
+            }
         }
         Some(OutputFolderReason::DriveMissing) => {
-            format!("The drive for the output folder {folder} is not there. Connect the drive, or pick a folder on a drive that exists.")
+            if waiting {
+                format!("The drive for the output folder {folder} is not there. Connect the drive, then try again.")
+            } else {
+                format!("The drive for the output folder {folder} is not there. Connect the drive, or pick a folder on a drive that exists.")
+            }
         }
         Some(OutputFolderReason::DiskFull) => {
-            format!("The disk that holds the output folder {folder} is full. Free space on the disk, or pick a folder on another disk.")
+            if waiting {
+                format!("The disk that holds the output folder {folder} is full. Free space on the disk, then try again.")
+            } else {
+                format!("The disk that holds the output folder {folder} is full. Free space on the disk, or pick a folder on another disk.")
+            }
         }
         Some(OutputFolderReason::CleanupFailed) => {
             format!("Melomae could not remove its test file {probe_name} from the output folder {folder}. Remove that file by hand, then try again.")
@@ -177,12 +204,13 @@ fn folder_view(
     path: &Path,
     reason: Option<OutputFolderReason>,
     probe_name: &str,
+    waiting: bool,
 ) -> OutputFolderView {
     OutputFolderView {
         path: display_path(path),
         ok: reason.is_none(),
         reason,
-        message: folder_check_message(path, reason, probe_name),
+        message: folder_check_message(path, reason, probe_name, waiting),
     }
 }
 
@@ -193,14 +221,24 @@ fn folder_view(
 /// folder never decide the answer; the probe write does. Ticket 41
 /// reuses this one check in settings, setup, and the batch start.
 pub fn check_output_folder(path: &Path) -> OutputFolderView {
+    check_output_folder_inner(path, false)
+}
+
+/// Check the output root of a waiting job. The answer carries the
+/// try-again endings, because the job keeps its folder.
+pub fn check_waiting_output_folder(path: &Path) -> OutputFolderView {
+    check_output_folder_inner(path, true)
+}
+
+fn check_output_folder_inner(path: &Path, waiting: bool) -> OutputFolderView {
     let base = probe_base(path);
     match fs::metadata(&base) {
         Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return folder_view(path, Some(OutputFolderReason::NotAFolder), ""),
+        Ok(_) => return folder_view(path, Some(OutputFolderReason::NotAFolder), "", waiting),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            return folder_view(path, Some(OutputFolderReason::NoWriteAccess), "");
+            return folder_view(path, Some(OutputFolderReason::NoWriteAccess), "", waiting);
         }
-        Err(_) => return folder_view(path, Some(missing_reason(path)), ""),
+        Err(_) => return folder_view(path, Some(missing_reason(path)), "", waiting),
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -223,11 +261,16 @@ pub fn check_output_folder(path: &Path) -> OutputFolderView {
     if let Err(error) = written {
         let _ = fs::remove_file(&probe);
         let reason = write_error_reason(&error, path);
-        return folder_view(path, Some(reason), &probe_name);
+        return folder_view(path, Some(reason), &probe_name, waiting);
     }
     match fs::remove_file(&probe) {
-        Ok(()) => folder_view(path, None, &probe_name),
-        Err(_) => folder_view(path, Some(OutputFolderReason::CleanupFailed), &probe_name),
+        Ok(()) => folder_view(path, None, &probe_name, waiting),
+        Err(_) => folder_view(
+            path,
+            Some(OutputFolderReason::CleanupFailed),
+            &probe_name,
+            waiting,
+        ),
     }
 }
 
@@ -1724,6 +1767,11 @@ mod tests {
             error.message
         );
         assert!(error.message.contains(&missing_text), "{}", error.message);
+        assert!(
+            error.message.contains("pick an existing folder"),
+            "a save keeps the pick advice: {}",
+            error.message
+        );
         assert!(error.detail.is_empty(), "{}", error.detail);
         let settings = service.get_settings().expect("settings read");
         assert_eq!(settings.output_folder, Some(good_text));
@@ -1852,6 +1900,11 @@ mod tests {
             error.message
         );
         assert!(
+            error.message.contains("pick an existing folder"),
+            "a start keeps the pick advice: {}",
+            error.message
+        );
+        assert!(
             error.message.contains(&*output_dir.to_string_lossy()),
             "{}",
             error.message
@@ -1905,6 +1958,16 @@ mod tests {
         assert!(
             error.message.contains("does not exist"),
             "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("Create the folder, then try again."),
+            "a resume ends with try again: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("pick"),
+            "a resume picks nothing: {}",
             error.message
         );
         assert!(
@@ -1975,6 +2038,16 @@ mod tests {
             error.message
         );
         assert!(
+            error.message.contains("Create the folder, then try again."),
+            "a retry ends with try again: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("pick"),
+            "a retry picks nothing: {}",
+            error.message
+        );
+        assert!(
             error.message.contains(&*output_dir.to_string_lossy()),
             "{}",
             error.message
@@ -2034,6 +2107,16 @@ mod tests {
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
         assert!(error.message.contains("is not there"), "{}", error.message);
         assert!(error.message.contains(&gone_root), "{}", error.message);
+        assert!(
+            error.message.contains("Connect the drive, then try again."),
+            "a resume ends with try again: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("pick"),
+            "a resume picks nothing: {}",
+            error.message
+        );
         assert!(error.detail.is_empty(), "{}", error.detail);
         for job_id in [here_id, gone_id] {
             let job = service
