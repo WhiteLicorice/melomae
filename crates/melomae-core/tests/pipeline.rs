@@ -1755,9 +1755,14 @@ fn pipeline_terminal_endings_clear_the_recorded_temp_path() {
     let restored_input = input_root.join("restored.wav");
     let cancelled_input = input_root.join("cancelled.wav");
     let skipped_input = input_root.join("skipped.wav");
+    let failed_input = input_root.join("failed.wav");
     write_tone_wav(&restored_input);
     write_tone_wav(&cancelled_input);
     write_tone_wav(&skipped_input);
+    // A NaN sample passes decode and the fake restore, then fails the
+    // encoder input check. The temp path is already recorded by then, and
+    // no temp file was created, so the failed ending clears the column.
+    write_wav_f32(&failed_input, 48_000, &[vec![0.0, f32::NAN, 0.0, 0.0]]);
     let restored_output = output_root.join("restored.flac");
     let skipped_output = output_root.join("skipped.flac");
     fs::create_dir_all(&output_root).expect("create the output folder");
@@ -1771,6 +1776,7 @@ fn pipeline_terminal_endings_clear_the_recorded_temp_path() {
         item(&input_root, restored_input.clone()),
         item(&input_root, cancelled_input.clone()),
         item(&input_root, skipped_input.clone()),
+        item(&input_root, failed_input.clone()),
     ];
     let planned = melomae_core::pipeline::plan_batch(
         &items,
@@ -1811,6 +1817,7 @@ fn pipeline_terminal_endings_clear_the_recorded_temp_path() {
     assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
     assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
     assert_eq!(report.count(JobResult::Skipped), 1, "{report:?}");
+    assert_eq!(report.count(JobResult::Failed), 1, "{report:?}");
     for job in store.jobs().expect("read the jobs") {
         assert_eq!(
             job.temp_path, None,
