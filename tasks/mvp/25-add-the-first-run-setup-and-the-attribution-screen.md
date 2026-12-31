@@ -7,7 +7,7 @@
 **Stack:** §A
 **Assigned to:** Agent
 **Started:** 2026-12-31 07:25
-**Outcome:** PARTIAL, lane BM. The Rust setup commands, setup state, benchmark, and fixed links are in `src-tauri/src/bridge/setup.rs` and registered in `src-tauri/src/lib.rs`. Unit tests with a fake backend and a fake opener pass (9 passed). Bindings are regenerated. Open: the real CPU and GPU release benchmark run in a heavy slot, the live URL status check, the FR CudaView download size fields, fmt, Clippy, and `pnpm verify`. The screen work is lane FR.
+**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR.
 
 ## Goal
 
