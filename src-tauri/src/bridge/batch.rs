@@ -492,16 +492,6 @@ impl BridgeService {
             waiting = self.waiting_snapshot(resume, retry)?;
             self.check_waiting_output_roots(&waiting)?;
         }
-        let kind = if resume {
-            BatchKind::Resume
-        } else if let Some(old_id) = retry {
-            BatchKind::Retry(old_id)
-        } else {
-            match self.prepare_batch_items(&items) {
-                Ok((prepared, _missing)) => BatchKind::Start(prepared),
-                Err(error) => return Err(error),
-            }
-        };
         loop {
             self.claim_run(attempt_id, ClaimKind::Batch)?;
             if !(resume || retry.is_some()) {
@@ -540,6 +530,22 @@ impl BridgeService {
                 ));
             }
         }
+        // Item preparation reads the store under the claim. It
+        // probes no folder. The claim refusal therefore still
+        // names its holder ahead of a preparation refusal.
+        let kind = if resume {
+            BatchKind::Resume
+        } else if let Some(old_id) = retry {
+            BatchKind::Retry(old_id)
+        } else {
+            match self.prepare_batch_items(&items) {
+                Ok((prepared, _missing)) => BatchKind::Start(prepared),
+                Err(error) => {
+                    self.release_run(attempt_id);
+                    return Err(error);
+                }
+            }
+        };
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
