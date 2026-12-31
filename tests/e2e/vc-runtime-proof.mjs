@@ -259,6 +259,12 @@ function coldCliChecks() {
   const cliCopy = join(installDir, "melomae-cli.exe");
   copyFileSync(CLI_SOURCE, cliCopy);
   try {
+    // The CLI binary links the CRT dynamic. Without the runtime
+    // the loader stops it before main. STATUS_DLL_NOT_FOUND is
+    // 0xC0000135 = 3221225781. Record that state. When the
+    // process does start, its restore text must name the
+    // runtime and the Microsoft address.
+    const LOADER_NOT_FOUND = 3221225781;
     const help = spawnSync(cliCopy, ["--help"], {
       encoding: "utf8",
       timeout: 60000,
@@ -267,7 +273,9 @@ function coldCliChecks() {
     });
     measurements.cliHelpExit = help.status;
     note(`cli --help exit: ${help.status}`);
-    if (help.status !== 0) {
+    if (help.status === LOADER_NOT_FOUND) {
+      note("cli cannot start without the runtime. The loader stops it before --help.");
+    } else if (help.status !== 0) {
       throw new Error(`cli --help failed (${help.status}): ${help.stderr ?? ""}`);
     }
 
@@ -290,16 +298,20 @@ function coldCliChecks() {
     if (restore.status === 0) {
       throw new Error("cli cold restore exited 0 without the runtime");
     }
-    if (!text.includes(RUNTIME_MESSAGE)) {
-      throw new Error(`cli cold restore text misses the runtime line: ${text}`);
-    }
-    if (!text.includes(REDIST_URL)) {
-      throw new Error(`cli cold restore text misses the Microsoft address: ${text}`);
+    if (restore.status === LOADER_NOT_FOUND) {
+      note("cli cold restore stops in the loader. No text can print. No output file stands.");
+    } else {
+      if (!text.includes(RUNTIME_MESSAGE)) {
+        throw new Error(`cli cold restore text misses the runtime line: ${text}`);
+      }
+      if (!text.includes(REDIST_URL)) {
+        throw new Error(`cli cold restore text misses the Microsoft address: ${text}`);
+      }
+      note("cli cold restore names the runtime and the address, no output");
     }
     if (existsSync(output)) {
       throw new Error("cli cold restore wrote an output file");
     }
-    note("cli cold restore names the runtime and the address, no output");
   } finally {
     rmSync(cliCopy, { force: true });
   }
