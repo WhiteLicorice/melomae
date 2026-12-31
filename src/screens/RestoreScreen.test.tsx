@@ -222,6 +222,7 @@ function renderScreen(overrides: {
   onNavigateQueue?: () => void;
   onRefreshTriage?: () => Promise<TriageView[]>;
   initialRoots?: string[];
+  triageError?: { code: "store_error"; message: string; detail: string } | null;
 } = {}) {
   const onStartScan =
     overrides.onStartScan ?? vi.fn().mockResolvedValue({ attemptId: 1 });
@@ -250,6 +251,7 @@ function renderScreen(overrides: {
       appState={overrides.appState === undefined ? makeAppState() : overrides.appState}
       bridge={overrides.bridge ?? createBridgeState()}
       triageItems={overrides.triageItems ?? []}
+      triageError={overrides.triageError ?? null}
       onStartScan={onStartScan}
       onCancelScan={onCancelScan}
       onStartBatch={onStartBatch}
@@ -708,6 +710,27 @@ describe("RestoreScreen", () => {
     expect(
       screen.queryByText(/unsupported feature: core \(probe\)/i),
     ).not.toBeInTheDocument();
+  });
+
+  it("renders triageError with shared ErrorAlert and retries via onRefreshTriage", () => {
+    const onRefreshTriage = vi.fn().mockResolvedValue([]);
+    renderScreen({
+      triageItems: [],
+      triageError: {
+        code: "store_error",
+        message: "Melomae could not read the scanned files. Try again.",
+        detail: "sqlite busy",
+      },
+      onRefreshTriage,
+    });
+
+    const alert = screen.getByRole("alert");
+    expect(alert.tagName).toBe("P");
+    expect(alert).toHaveTextContent("Melomae could not read the scanned files. Try again.");
+    expect(screen.getByText("sqlite busy")).toBeInTheDocument();
+    onRefreshTriage.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(onRefreshTriage).toHaveBeenCalledOnce();
   });
 
   it("virtualizes 5,000 rows, keeps selection on scroll, and enforces keyboard contract", async () => {

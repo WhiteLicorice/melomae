@@ -28,6 +28,7 @@ import type {
 import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
 import {
@@ -912,13 +913,14 @@ export function RestoreScreenView({
       </header>
 
       {displayError !== null ? (
-        <div className="panel error-banner" role="alert">
-          <p className="body-text">{displayError.message}</p>
-          <details className="disclosure">
-            <summary className="disclosure-summary">Details</summary>
-            <pre className="detail-pre mono">{displayError.detail}</pre>
-          </details>
-        </div>
+        <ErrorAlert
+          error={displayError}
+          onRetry={
+            actionError === null && folderError === null && triageError !== null
+              ? () => void onRefreshTriage().catch(() => {})
+              : undefined
+          }
+        />
       ) : null}
 
       {scanState.finishedReport?.cancelled ? (
