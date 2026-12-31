@@ -259,6 +259,7 @@ async function readFocus(browser) {
       role: el.getAttribute("role") || null,
       ariaLabel: el.getAttribute("aria-label") || null,
       ariaChecked: el.getAttribute("aria-checked") || null,
+      ariaDescribedBy: el.getAttribute("aria-describedby") || null,
       text: (el.textContent ?? "").trim().slice(0, 60),
       inNav: el.closest("nav[aria-label='Primary']") !== null,
       inMain: el.closest("#main-content") !== null,
@@ -315,6 +316,67 @@ async function recordStop(browser, keyboard, name) {
   return info;
 }
 
+async function shiftTabToShellLink(browser, keyboard, name, label) {
+  await pressShiftTab(browser);
+  const stop = await recordStop(browser, keyboard, name);
+  if (
+    stop.tag !== "button" ||
+    stop.ariaLabel !== label ||
+    stop.text !== "" ||
+    stop.inNav ||
+    stop.inMain
+  ) {
+    throw new Error(`Expected shell ${label} link outside the menu, got ${JSON.stringify(stop)}`);
+  }
+  const tipId = `tip-shell-${label.toLowerCase()}`;
+  const tip = await browser.execute((id) => {
+    const el = document.getElementById(id);
+    return {
+      hidden: el ? el.hidden : null,
+      text: el ? (el.textContent ?? "").trim() : null,
+    };
+  }, tipId);
+  keyboard.tooltips.push({ name: `${name}-focus-tooltip`, ...tip });
+  if (tip.hidden !== false || tip.text !== label) {
+    throw new Error(
+      `Expected open ${label} tooltip on focus, got ${JSON.stringify(tip)} (stop ${JSON.stringify(stop)})`,
+    );
+  }
+  if (stop.ariaDescribedBy !== tipId) {
+    throw new Error(`Expected ${label} aria-describedby ${tipId}, got ${JSON.stringify(stop)}`);
+  }
+  return stop;
+}
+
+async function pressShellLinkKeyWithoutOpening(browser, keyName, label) {
+  await browser.execute((label) => {
+    window.__shellLinkClick = null;
+    if (window.__shellLinkProbe) {
+      document.removeEventListener("click", window.__shellLinkProbe, true);
+      window.__shellLinkProbe = null;
+    }
+    const handler = (event) => {
+      const target = event.target instanceof Element ? event.target.closest("button") : null;
+      if (!target || target.getAttribute("aria-label") !== label) return;
+      window.__shellLinkClick = { label };
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      document.removeEventListener("click", handler, true);
+      window.__shellLinkProbe = null;
+    };
+    window.__shellLinkProbe = handler;
+    document.addEventListener("click", handler, true);
+  }, label);
+  await pressKey(browser, keyName);
+  const click = await browser.execute(() => window.__shellLinkClick);
+  if (!click || click.label !== label) {
+    throw new Error(`${keyName} did not activate the ${label} button: ${JSON.stringify(click)}`);
+  }
+  await browser.execute(() => {
+    window.__shellLinkClick = null;
+  });
+}
+
 async function readTooltip(browser, popupId, triggerSelector) {
   return browser.execute(
     (id, selector) => {
@@ -351,16 +413,18 @@ async function waitForSaved(browser) {
   try {
     await browser.waitUntil(
       async () =>
-        await browser.execute(() =>
-          [...document.querySelectorAll("header .status-chip")].some((el) =>
+        await browser.execute(() => {
+          const row = document.activeElement?.closest?.(".setting-row");
+          if (!row) return false;
+          return [...row.querySelectorAll(".status-chip")].some((el) =>
             (el.textContent ?? "").trim().includes("Saved"),
-          ),
-        ),
-      { timeout: 10000, timeoutMsg: "Settings did not show Saved status in header after keyboard change" },
+          );
+        }),
+      { timeout: 10000, timeoutMsg: "Settings did not show Saved status in the active row after keyboard change" },
     );
   } catch (error) {
     const state = await browser.execute(() => ({
-      chips: [...document.querySelectorAll("header .status-chip")].map((el) => (el.textContent ?? "").trim()),
+      chips: [...document.querySelectorAll(".setting-row .status-chip")].map((el) => (el.textContent ?? "").trim()),
       alert: document.querySelector(".error-banner[role='alert']")?.textContent ?? null,
       active: {
         tag: document.activeElement?.tagName,
@@ -730,6 +794,22 @@ async function runKeyboardShellJourney(browser, measurements) {
   keyboard.stops.push({ name: "skip-target", ...(await readFocus(browser)) });
 
   // 2. Walk sidebar and visit all 4 primary routes.
+  // The two shell links sit after the four menu items and before content.
+  for (const label of ["GitHub", "Website"]) {
+    await shiftTabToShellLink(
+      browser,
+      keyboard,
+      `shell-link-${label.toLowerCase()}`,
+      label,
+    );
+    if (label === "GitHub") {
+      await pressShellLinkKeyWithoutOpening(browser, "Space", label);
+      await pressShellLinkKeyWithoutOpening(browser, "Enter", label);
+    } else {
+      await pressShellLinkKeyWithoutOpening(browser, "Enter", label);
+      await pressShellLinkKeyWithoutOpening(browser, "Space", label);
+    }
+  }
   for (const expected of ["Settings", "History", "Queue", "Restore"]) {
     await pressShiftTab(browser);
     const stop = await recordStop(browser, keyboard, `nav-${expected.toLowerCase()}`);
@@ -753,6 +833,14 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on Queue did not focus its heading: ${JSON.stringify(queueHeading)}`);
   }
 
+  for (const label of ["GitHub", "Website"]) {
+    await shiftTabToShellLink(
+      browser,
+      keyboard,
+      `nav-to-history-shell-${label.toLowerCase()}`,
+      label,
+    );
+  }
   for (const expected of ["Settings", "History"]) {
     await pressShiftTab(browser);
     const stop = await recordStop(browser, keyboard, `nav-to-history-${expected.toLowerCase()}`);
@@ -767,6 +855,14 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on History did not focus its heading: ${JSON.stringify(historyHeading)}`);
   }
 
+  for (const label of ["GitHub", "Website"]) {
+    await shiftTabToShellLink(
+      browser,
+      keyboard,
+      `nav-to-settings-shell-${label.toLowerCase()}`,
+      label,
+    );
+  }
   await pressShiftTab(browser);
   const settingsNav = await recordStop(browser, keyboard, "nav-to-settings");
   if (!settingsNav.inNav || settingsNav.text !== "Settings") {
