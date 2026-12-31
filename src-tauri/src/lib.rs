@@ -14,10 +14,11 @@ use tauri::State;
 
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
-    BridgeService, CommandError, CompareAttachView, CompareEvent, CompareOpenAck, CompareSink,
-    CompareSource, CompareStateView, CompareVersion, CudaAck, CudaView, Envelope, ErrorCode,
-    EventSink, HistoryListView, HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView,
-    RetryAck, ScanAck, SettingsPatch, SettingsView, SetupStep, SetupView, TriageView,
+    BridgeService, CommandError, CompareAttachView, CompareBlindResult, CompareBlindSlot,
+    CompareEvent, CompareOpenAck, CompareSink, CompareSource, CompareStateView, CompareVersion,
+    CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryListView, HistoryPageView,
+    HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck, SettingsPatch,
+    SettingsView, SetupStep, SetupView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -365,6 +366,45 @@ async fn compare_set_volume_matching(
     blocking(move || service.compare_set_volume_matching(on)).await
 }
 
+/// Start a blind listening session on the open compare. The slot
+/// starts at X. The position and the play state stay.
+#[tauri::command]
+async fn compare_blind_start(
+    state: State<'_, AppBridge>,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_blind_start()).await
+}
+
+/// Play one blind slot at the current position.
+#[tauri::command]
+async fn compare_blind_select(
+    state: State<'_, AppBridge>,
+    slot: CompareBlindSlot,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_blind_select(slot)).await
+}
+
+/// Answer the current blind trial with slot A or slot B.
+#[tauri::command]
+async fn compare_blind_answer(
+    state: State<'_, AppBridge>,
+    slot: CompareBlindSlot,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_blind_answer(slot)).await
+}
+
+/// End the blind session and read its result.
+#[tauri::command]
+async fn compare_blind_end(
+    state: State<'_, AppBridge>,
+) -> Result<CompareBlindResult, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_blind_end()).await
+}
+
 /// One newest-first history page by cursor, with an optional name
 /// filter. The old offset page stays in `list_history`.
 #[tauri::command]
@@ -546,6 +586,10 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             compare_seek_by,
             compare_select_version,
             compare_set_volume_matching,
+            compare_blind_start,
+            compare_blind_select,
+            compare_blind_answer,
+            compare_blind_end,
             list_history_page,
             get_history_detail
         ])

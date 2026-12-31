@@ -922,7 +922,7 @@ export function CompareScreenView({
                         </span>
                       ))}
                     </div>
-                    {blindResult.pValue !== null ? (
+                    {blindResult.pValue != null ? (
                       <>
                         <p className="body-text">
                           {formatBlindResultSentence(blindResult.pValue)}

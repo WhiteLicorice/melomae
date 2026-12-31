@@ -87,6 +87,11 @@ pub enum ErrorCode {
     CompareNoDevice,
     /// No compare session is open.
     CompareNoSession,
+    /// A blind listening session is running. The normal version
+    /// select and the volume matching switch stay off until it ends.
+    CompareBlindActive,
+    /// No blind listening session is running.
+    CompareNotBlind,
     /// No history row has the requested ID.
     HistoryNotFound,
 }
@@ -198,6 +203,10 @@ fn message_for(code: ErrorCode) -> &'static str {
             "No output sound device is available. Connect a speaker or headphones and try again."
         }
         ErrorCode::CompareNoSession => "No compare is open. Open a compare first.",
+        ErrorCode::CompareBlindActive => {
+            "A blind test is running. End the blind test first."
+        }
+        ErrorCode::CompareNotBlind => "No blind test is running. Start a blind test first.",
         ErrorCode::HistoryNotFound => {
             "Melomae cannot find that history row. Refresh the history and try again."
         }
