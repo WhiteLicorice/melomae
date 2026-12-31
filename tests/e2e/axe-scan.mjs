@@ -109,11 +109,27 @@ export async function scanPageAxe(browser, label) {
   const results = payload.results;
   assertAxeGate(label, results);
   const violations = results?.violations ?? [];
+  const incompleteContrast = (results?.incomplete ?? [])
+    .filter((item) => item.id === "color-contrast")
+    .flatMap((item) =>
+      (item.nodes ?? []).map((node) => {
+        const anyData = node.any?.[0]?.data ?? null;
+        return {
+          target: (node.target ?? [])
+            .map((part) => (Array.isArray(part) ? part.join(" ") : String(part)))
+            .join(" "),
+          html: node.html ?? "",
+          failureSummary: String(node.failureSummary ?? "").replace(/\s+/g, " ").trim(),
+          data: anyData,
+        };
+      }),
+    );
   return {
     label,
     violations: violations.filter(isAxeGateViolation).length,
     passes: results?.passes?.length ?? 0,
     incomplete: results?.incomplete?.length ?? 0,
+    incompleteContrast,
     checkedRules: [...(results?.passes ?? []), ...violations, ...(results?.incomplete ?? [])]
       .map((item) => item.id)
       .filter((id) => id === "color-contrast" || id === "target-size"),
