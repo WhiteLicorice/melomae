@@ -331,6 +331,7 @@ export function RestoreScreenView({
   const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
     null,
   );
+  const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -1005,6 +1006,7 @@ export function RestoreScreenView({
         return formatSavePromiseRef.current;
       }
       savingFormatRef.current = true;
+      setSavingFormat(true);
       const savePromise = (async (): Promise<CommandError | null> => {
         let failedError: CommandError | null = null;
         try {
@@ -1031,6 +1033,7 @@ export function RestoreScreenView({
           return failedError;
         } finally {
           savingFormatRef.current = false;
+          setSavingFormat(false);
           formatSavePromiseRef.current = null;
         }
       })();
@@ -1067,7 +1070,13 @@ export function RestoreScreenView({
   const modelState = appState?.model.state ?? "ready";
 
   const disabledReason = useMemo(() => {
-    if (batchState.running || startingBatch || batchStartAccepted) {
+    if (batchState.running) {
+      return "Batch running";
+    }
+    if (startingBatch) {
+      return "Starting";
+    }
+    if (batchStartAccepted) {
       return "Batch running";
     }
     if (!outputFolder) {
@@ -1862,6 +1871,9 @@ export function RestoreScreenView({
 
               <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
+                {savingFormat ? (
+                  <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                ) : null}
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"

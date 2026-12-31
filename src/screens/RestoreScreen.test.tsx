@@ -916,7 +916,7 @@ describe("RestoreScreen", () => {
     const startBtn = screen.getByRole("button", { name: "Restore 3" });
     fireEvent.click(startBtn);
     expect(startBtn).toBeDisabled();
-    expect(screen.getByText("Batch running")).toBeInTheDocument();
+    expect(screen.getByText("Starting")).toBeInTheDocument();
 
     fireEvent.click(startBtn);
     expect(onStartBatch).toHaveBeenCalledOnce();
@@ -2467,5 +2467,83 @@ describe("RestoreScreen", () => {
       expect.objectContaining({ message: "Start failed" }),
     );
     expect(onNavigateQueue).not.toHaveBeenCalled();
+  });
+
+  it("shows a Saving chip beside Format while the format save runs and removes it after", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    expect(
+      screen.getByText("Saving", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+    });
+  });
+
+  it("shows Starting after the press and Batch running only after the batch starts", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    let resolveStart!: (value: { attemptId: number }) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    expect(screen.getByText("Starting")).toBeInTheDocument();
+    expect(screen.queryByText("Batch running")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Saving", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(screen.getByText("Starting")).toBeInTheDocument();
+    expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveStart({ attemptId: 3 });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Batch running")).toBeInTheDocument();
+    });
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
 });
