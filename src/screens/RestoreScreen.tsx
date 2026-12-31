@@ -1313,7 +1313,12 @@ export function RestoreScreenView({
       scanState.error !== null ||
       batchState.report?.storeFailure ||
       triageError !== null ? (
-        <div className="restore-alerts">
+        <div
+          className="restore-alerts"
+          role="region"
+          aria-label="Alerts"
+          tabIndex={0}
+        >
           {actionError !== null ? <ErrorAlert error={actionError} /> : null}
           {folderError !== null ? <ErrorAlert error={folderError} /> : null}
           {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
