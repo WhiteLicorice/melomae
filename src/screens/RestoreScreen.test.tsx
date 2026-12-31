@@ -280,6 +280,21 @@ function renderScreen(overrides: {
   };
 }
 
+function makeRestoreProps(items: TriageView[]) {
+  return {
+    appState: makeAppState(),
+    bridge: createBridgeState(),
+    triageItems: items,
+    onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+    onCancelScan: vi.fn().mockResolvedValue(null),
+    onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+    onSaveSettings: vi.fn(),
+    onValidateOutputFolder: vi.fn(),
+    onNavigateQueue: vi.fn(),
+    onRefreshTriage: vi.fn().mockResolvedValue(items),
+  };
+}
+
 describe("triageModel helpers", () => {
   it("matches SRS §4.5 default selection by verdict", () => {
     expect(defaultSelectedForVerdict("restore")).toBe(true);
@@ -1108,7 +1123,7 @@ describe("RestoreScreen", () => {
       expect(activeIdx).toBeGreaterThan(50);
     });
 
-    // 3. Filter leaving zero matching rows -> focus moves to the header checkbox.
+    // 3. Filter leaving zero matching rows -> focus moves to the heading (header checkbox is aria-disabled).
     const restoreSingle = [makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" })];
     rerender(
       <RestoreScreenView
@@ -1143,11 +1158,9 @@ describe("RestoreScreen", () => {
         onRefreshTriage={vi.fn().mockResolvedValue([])}
       />,
     );
-    const headerBox = screen.getByRole("checkbox", {
-      name: "Select visible files",
-    });
+    const heading = screen.getByRole("heading", { level: 1, name: "Restore" });
     await waitFor(() => {
-      expect(document.activeElement).toBe(headerBox);
+      expect(document.activeElement).toBe(heading);
     });
   });
 
@@ -1372,6 +1385,108 @@ describe("RestoreScreen", () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(addFolderBtn);
     });
+  });
+
+  it("does not steal focus to Add folder on rescan to zero rows while a dialog is open", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([only])} />);
+    const row0 = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(<RestoreScreenView {...makeRestoreProps([])} />);
+    const addFolderBtn = screen.getByRole("button", { name: "Add folder" });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter).not.toBe(addFolderBtn);
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the header checkbox on filter to zero rows while a dialog is open", async () => {
+    const only = makeRow({ path: "D:\\Music\\only.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([only])} />);
+    const onlyRow = screen
+      .getByRole("checkbox", { name: "Select only.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      onlyRow.focus();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Can restore/ }));
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(
+      <RestoreScreenView
+        {...makeRestoreProps([
+          makeRow({ path: "D:\\Music\\other.flac", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const headerBox = screen.getByRole("checkbox", {
+      name: "Select visible files",
+    });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter).not.toBe(headerBox);
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the current row on rescan while a dialog is open", async () => {
+    const a = makeRow({ path: "D:\\Music\\a.mp3", verdict: "restore" });
+    const b = makeRow({ path: "D:\\Music\\b.mp3", verdict: "restore" });
+    const c = makeRow({ path: "D:\\Music\\c.mp3", verdict: "restore" });
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps([a, b])} />);
+    const rowA = screen
+      .getByRole("checkbox", { name: "Select a.mp3" })
+      .closest("[role='row']") as HTMLElement;
+    act(() => {
+      rowA.focus();
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    rerender(<RestoreScreenView {...makeRestoreProps([b, c])} />);
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter?.getAttribute("role")).not.toBe("row");
+    expect(activeAfter).toBe(document.body);
+  });
+
+  it("does not steal focus to the nearest row on scroll-out while a dialog is open", async () => {
+    const rows = Array.from({ length: 200 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(3, "0")}.mp3`,
+        verdict: idx === 1 ? "restore" : "lossless",
+      }),
+    );
+    const { rerender } = render(<RestoreScreenView {...makeRestoreProps(rows)} />);
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row1 = grid.querySelector("[data-row-index='1']") as HTMLElement;
+    act(() => {
+      row1.focus();
+    });
+    const withoutRow1 = rows.filter((r) => r.path !== rows[1].path);
+    rerender(<RestoreScreenView {...makeRestoreProps(withoutRow1)} />);
+    await waitFor(() => {
+      const active = document.activeElement as HTMLElement | null;
+      expect(active?.getAttribute("role")).toBe("row");
+    });
+    const dialog = document.createElement("dialog");
+    dialog.setAttribute("open", "");
+    document.body.appendChild(dialog);
+    const viewport = grid.querySelector(
+      ".restore-grid-viewport",
+    ) as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 120 * 36 } });
+    const activeAfter = document.activeElement;
+    dialog.remove();
+    expect(activeAfter?.getAttribute("role")).not.toBe("row");
+    expect(activeAfter).toBe(document.body);
   });
 
   it("keeps Details buttons out of tab order with unique names, Enter to open, and Escape returning focus (F3)", () => {

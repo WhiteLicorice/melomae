@@ -453,6 +453,37 @@ describe("FirstRunScreen", () => {
     expect(document.activeElement).toBe(retryBtn);
   });
 
+  it("does not steal focus to Retry when the Cancelling run ends after focus moved to Back", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
+    );
+    render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Cancelling", { selector: ".status-chip" })).toBeInTheDocument();
+
+    const backBtn = screen.getByRole("button", { name: "Back" });
+    act(() => {
+      backBtn.focus();
+    });
+    expect(document.activeElement).toBe(backBtn);
+
+    act(() => {
+      rejectBench({
+        code: "cancelled",
+        message: "Speed test cancelled.",
+        detail: "Cancelled by user.",
+      });
+    });
+
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
+    expect(document.activeElement).toBe(backBtn);
+  });
+
   it("keeps Cancelling and hides Retry across leaving step 3 and returning until the run ends", async () => {
     let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
@@ -484,7 +515,8 @@ describe("FirstRunScreen", () => {
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
 
-    // Once the first run settles, Cancelled and Retry appear and focus lands on Retry.
+    // Once the first run settles, Cancelled and Retry appear. Focus stays on the
+    // step heading (set by returning via Continue) and is not stolen to Retry.
     act(() => {
       rejectBench({
         code: "cancelled",
@@ -495,7 +527,9 @@ describe("FirstRunScreen", () => {
 
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     expect(retryBtn).toBeEnabled();
-    await waitFor(() => expect(document.activeElement).toBe(retryBtn));
+    expect(document.activeElement).toBe(
+      screen.getByRole("heading", { level: 1, name: "How fast" }),
+    );
     expect(screen.getByText("Cancelled", { selector: ".status-chip" })).toBeInTheDocument();
   });
 

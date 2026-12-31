@@ -16,7 +16,7 @@ import {
   type SetupView,
 } from "../bridge/setupClient";
 import { ErrorAlert } from "../components/ErrorAlert";
-import { restoreFocus } from "../components/focus";
+import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { StatusChip } from "../components/StatusChip";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./FirstRunScreen.css";
@@ -432,7 +432,7 @@ export function FirstRunScreen({
       step === "benchmark" &&
       benchResult === null
     ) {
-      restoreFocus(retryBenchBtnRef.current);
+      restoreFocusIfLost(retryBenchBtnRef.current);
     }
     wasBenchBusyRef.current = isBenchBusy;
   }, [isBenchBusy, step, benchResult]);

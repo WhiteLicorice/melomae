@@ -29,6 +29,7 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ListErrorAlert } from "../components/ListErrorAlert";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
@@ -1186,8 +1187,7 @@ export function RestoreScreenView({
     if (pendingFocusPath !== null || !gridRowFocusedRef.current) {
       return;
     }
-    const active = document.activeElement;
-    if (active && active !== document.body) {
+    if (!isFocusLost()) {
       return;
     }
     if (visibleRows.length === 0) {
@@ -1195,9 +1195,9 @@ export function RestoreScreenView({
       focusedPathRef.current = null;
       setFocusedPath(null);
       if (triageItems.length === 0) {
-        addFolderBtnRef.current?.focus();
+        restoreFocusIfLost(addFolderBtnRef.current);
       } else {
-        headerCheckboxRef.current?.focus();
+        restoreFocusIfLost(headerCheckboxRef.current);
       }
       return;
     }
@@ -1208,7 +1208,7 @@ export function RestoreScreenView({
     if (currentEl) {
       if (focusedPathRef.current !== visibleRows[currentIndex]?.path) {
         focusedPathRef.current = visibleRows[currentIndex]?.path ?? null;
-        currentEl.focus();
+        restoreFocusIfLost(currentEl);
       }
       return;
     }
@@ -1226,7 +1226,7 @@ export function RestoreScreenView({
       );
       if (nearestEl) {
         setFocusedRow(nearestIdx);
-        nearestEl.focus();
+        restoreFocusIfLost(nearestEl);
       }
     }
   }, [
