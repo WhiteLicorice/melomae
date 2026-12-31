@@ -181,7 +181,9 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | 35 | [Settle the license terms of the shipped app](mvp/35-settle-the-license-terms-of-the-shipped-app.md) | DONE | 26 |
 | 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | DONE | 08 |
 | 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | TODO | 67 |
-| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32 |
+| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32, 72, 73 |
+| 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | TODO | — |
+| 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | TODO | 72 |
 
 ## Cancelled by the 2026-10-10 pivot
 
