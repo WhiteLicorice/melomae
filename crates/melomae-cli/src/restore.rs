@@ -27,9 +27,10 @@ use melomae_core::inference::resume::{
     ResumeRequest,
 };
 use melomae_core::inference::{
-    chunk_choice, chunk_override_error, restore_on_device_with_resume, vram_bytes, BackendOpener,
-    Device as CoreDevice, Fallback, InferenceError, OnnxOpener, RestoreOutcome, RestoreProgress,
-    RestoreSettings, CHUNK_PAD_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE,
+    check_system_runtime, chunk_choice, chunk_override_error, restore_on_device_with_resume,
+    vram_bytes, BackendOpener, Device as CoreDevice, Fallback, InferenceError, OnnxOpener,
+    RestoreOutcome, RestoreProgress, RestoreSettings, CHUNK_PAD_SECONDS, OVERLAP_SECONDS,
+    SAMPLE_RATE, VC_REDIST_URL,
 };
 use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -268,6 +269,10 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     )
     .map_err(Failure::Message)?;
 
+    // The Microsoft Visual C++ runtime check runs before any input is decoded,
+    // so a missing or old runtime reports the cause and its address at once.
+    ensure_system_runtime().map_err(Failure::Message)?;
+
     // Decode first, so a bad input reports before the model is loaded. The decode
     // also hashes the input file, and the hash keys the resume file (ticket 71).
     let (audio, input_hash) = decode_file_with_sha256_cancel(&args.input, &CANCELLED)
@@ -379,7 +384,7 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     // The restore call returned, so the job is over for the CLI. A kill inside the
     // restore never reaches this line, and the next start resumes from the file.
     let _ = std::fs::remove_file(&resume_request.file);
-    let report = report.map_err(|error| Failure::Message(error.to_string()))?;
+    let report = report.map_err(inference_failure)?;
     check_cancelled()?;
 
     eprintln!("melomae-cli: ran on device {}", report.device.label());
@@ -429,6 +434,35 @@ fn check_cancelled() -> Result<(), Failure> {
         Err(Failure::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+/// The command line text for a missing or old Microsoft Visual C++ runtime.
+fn system_runtime_message() -> String {
+    format!(
+        "the Microsoft Visual C++ runtime is missing or too old. \
+         Install it from Microsoft: {VC_REDIST_URL}"
+    )
+}
+
+/// Refuse the restore before decode when the Microsoft Visual C++ runtime is
+/// missing or too old.
+fn ensure_system_runtime() -> Result<(), String> {
+    let check = check_system_runtime();
+    if check.is_present() {
+        return Ok(());
+    }
+    Err(system_runtime_message())
+}
+
+/// Turn a restore failure into the plain command line failure. A missing or
+/// old Microsoft Visual C++ runtime names the cause and its address, also
+/// when it sits inside a both-failed error from a GPU fallback.
+fn inference_failure(error: InferenceError) -> Failure {
+    if error.is_system_runtime_missing() {
+        Failure::Message(system_runtime_message())
+    } else {
+        Failure::Message(error.to_string())
     }
 }
 
@@ -832,6 +866,28 @@ mod tests {
             message.ends_with("Pick a different folder."),
             "the fallback refusal ends with what to do: {message}"
         );
+    }
+
+    #[test]
+    fn a_system_runtime_failure_names_the_cause_and_the_address() {
+        let direct = inference_failure(InferenceError::SystemRuntimeMissing("missing".into()));
+        let wrapped = inference_failure(InferenceError::BothFailed {
+            gpu: Box::new(InferenceError::ProviderStart("no provider".into())),
+            cpu: Box::new(InferenceError::SystemRuntimeMissing("missing".into())),
+        });
+        for failure in [direct, wrapped] {
+            match failure {
+                Failure::Message(text) => {
+                    assert!(text.contains("Microsoft Visual C++ runtime is missing or too old"));
+                    assert!(text.contains("https://aka.ms/vc14/vc_redist.x64.exe"));
+                }
+                Failure::Cancelled => panic!("must be a message"),
+            }
+        }
+        match inference_failure(InferenceError::Runtime("boom".into())) {
+            Failure::Message(text) => assert!(text.contains("boom")),
+            Failure::Cancelled => panic!("must be a message"),
+        }
     }
 
     #[test]

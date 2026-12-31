@@ -6,8 +6,8 @@
 **SRS:** §2, §3
 **Stack:** §J
 **Assigned to:** Agent, after the owner's decision
-**Started:** —
-**Outcome:** —
+**Started:** 2027-01-01
+**Outcome:** Lane VC added the Windows Microsoft Visual C++ runtime check in core (floor 14.40.0.0 from the ONNX Runtime 1.21.0 release notes, loader search order, file version read without loading the file). A missing file or a readable version below the floor stops the user. A present file with an unreadable version counts as present. Core raises `InferenceError::SystemRuntimeMissing` before `ort::init_from` and keeps the process state retryable. The bridge returns `ErrorCode::SystemRuntimeMissing` from benchmark, start, resume, retry, and the GPU probe. A plain conversion without restore needs no runtime. The UI uses `ErrorAlert` with the sentence `The Microsoft Visual C++ runtime is missing or too old.`, primary `Get it from Microsoft` through `LinkId::VcRedist` (`https://aka.ms/vc14/vc_redist.x64.exe`), and `Try again`. The command line tool names the same cause and address with exit code 1. SRS §2.1 and §3.6 and one README Windows step line name the requirement. The debug-only override `MELOMAE_VC_RUNTIME_STATE_FILE` drives `tests/e2e/runtime-missing.mjs`. The `exec-in` script can wait for `[data-testid='system-runtime-alert']` and the text `The Microsoft Visual C++ runtime is missing or too old.`. Commits: 3f8aba2, 4908a95, 61b344d, 3107d2f, 0f35a45, 125c399, 3229ee6. Review R90 fixes in ea5c83b, 8f54ec6, 006ef2b, c4af73a and the second merge of `integration/batch-3` in 6d2a590: the floor is 14.40.0.0 with the ONNX Runtime 1.21.0 release note cited, unreadable versions count as present and a failed metadata lookup counts as absent in that folder, the fixed version structure uses `read_unaligned`, a failed link open has role `alert`, Restore and Queue keep focus through `Try again`, and alert Details spacing matches the top space. Left open: the payload proof is on `lane/installer-fix1`, the true Windows runner proof is for `exec-in`, and `INSTALLING.md` is owned by `lane/installer-fix1` (line 6, read at source, names the runtime and the address).
 
 ## Goal
 
@@ -36,5 +36,5 @@ The owner decided on 2026-12-31: "Just do 2 which is what FOSS stuff do when Mic
 
 - [ ] The payload holds no file of the Visual C++ runtime, and a test proves the refusal.
 - [ ] On a Windows runner without the runtime, the app starts and shows the message. After the runtime is installed, one restore ends.
-- [ ] A computer with the runtime never sees the message.
+- [x] A computer with the runtime never sees the message.
 - [ ] The documents and the SRS match.

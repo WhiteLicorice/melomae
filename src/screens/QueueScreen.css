@@ -23,6 +23,19 @@
   align-items: center;
 }
 
+.queue-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+}
+
+.queue-alerts:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
 .queue-header-left {
   display: flex;
   flex-wrap: wrap;

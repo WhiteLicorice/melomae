@@ -519,6 +519,8 @@ pub struct BridgeService {
     test_nvidia_gpu: Mutex<Option<bool>>,
     #[cfg(test)]
     folder_check_seam: Mutex<Option<FolderCheckSeam>>,
+    #[cfg(test)]
+    system_runtime_seam: Mutex<Option<melomae_core::inference::SystemRuntimeCheck>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -638,6 +640,8 @@ impl BridgeService {
             test_nvidia_gpu: Mutex::new(None),
             #[cfg(test)]
             folder_check_seam: Mutex::new(None),
+            #[cfg(test)]
+            system_runtime_seam: Mutex::new(None),
         })
     }
 
@@ -940,6 +944,44 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner()) = Some(seam);
     }
 
+    /// Install the system runtime check seam for tests. Production calls
+    /// read the real files.
+    #[cfg(test)]
+    pub fn set_system_runtime_for_test(&self, check: melomae_core::inference::SystemRuntimeCheck) {
+        *self
+            .system_runtime_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(check);
+    }
+
+    /// The Microsoft Visual C++ runtime state of this computer.
+    pub(crate) fn system_runtime_check(&self) -> melomae_core::inference::SystemRuntimeCheck {
+        #[cfg(test)]
+        if let Some(check) = self
+            .system_runtime_seam
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return check;
+        }
+        melomae_core::inference::check_system_runtime()
+    }
+
+    /// Refuse work that loads ONNX Runtime when the Microsoft Visual C++
+    /// runtime is missing or too old. The detail carries the technical check
+    /// text for the Details disclosure.
+    pub(crate) fn ensure_system_runtime(&self) -> Result<(), CommandError> {
+        let check = self.system_runtime_check();
+        if check.is_present() {
+            return Ok(());
+        }
+        Err(CommandError::new(
+            ErrorCode::SystemRuntimeMissing,
+            check.detail,
+        ))
+    }
+
     fn gpu_available(&self) -> bool {
         let seam = self
             .gpu_availability_seam
@@ -956,6 +998,9 @@ impl BridgeService {
     /// The GPU probe answer for one opener, cached under the model and
     /// runtime paths and fingerprints. Tests pass a fake opener seam.
     fn gpu_available_with(&self, opener: &dyn BackendOpener) -> bool {
+        if !self.system_runtime_check().is_present() {
+            return false;
+        }
         let model_path = self.resolve_model_path();
         let model_key = (model_path.clone(), file_fingerprint(&model_path));
         let runtime = self.batch_runtime_path();
@@ -1163,7 +1208,7 @@ mod tests {
     use super::*;
     use melomae_core::inference::{
         BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
-        RestoreSettings,
+        RestoreSettings, SystemRuntimeCheck, SystemRuntimeState,
     };
     use melomae_core::pipeline::resume_file_for_db;
     use melomae_core::store::{HistoryResult, HistoryRow, Store, TriageItem, Verdict};
@@ -1222,6 +1267,22 @@ mod tests {
         service.set_test_chunk_seconds(4.0);
         service.set_test_nvidia_gpu(true);
         service
+    }
+
+    /// Put the two Melomae files in the exe folder, so the file existence
+    /// checks pass and the system runtime check is reached.
+    fn seed_prerequisite_files(service: &BridgeService) {
+        fs::write(service.resolve_model_path(), b"model placeholder")
+            .expect("model placeholder writes");
+        fs::write(service.resolve_runtime_path(), b"runtime placeholder")
+            .expect("runtime placeholder writes");
+    }
+
+    fn missing_system_runtime(detail: &str) -> SystemRuntimeCheck {
+        SystemRuntimeCheck {
+            state: SystemRuntimeState::Missing,
+            detail: detail.to_string(),
+        }
     }
 
     fn slow_channels(
@@ -2743,6 +2804,7 @@ mod tests {
             ErrorCode::NoNvidiaGpu,
             ErrorCode::NotScanned,
             ErrorCode::RuntimeMissing,
+            ErrorCode::SystemRuntimeMissing,
             ErrorCode::WorkerFailed,
             ErrorCode::Cancelled,
             ErrorCode::Internal,
@@ -5325,6 +5387,133 @@ mod tests {
             .expect_err("no NVIDIA GPU, no download");
         assert_eq!(error.code, ErrorCode::NoNvidiaGpu);
         assert!(!entered.load(Ordering::SeqCst), "the probe never runs");
+    }
+
+    #[test]
+    fn restore_on_start_reports_missing_system_runtime_and_creates_no_job() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("start-vc-missing");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        seed_prerequisite_files(&service);
+        service.set_system_runtime_for_test(missing_system_runtime("detail: missing files"));
+        let item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
+        let sink = Arc::new(CollectSink::default());
+        let error = service
+            .start_batch(vec![item], sink.clone())
+            .expect_err("restore start needs the Microsoft runtime");
+        assert_eq!(error.code, ErrorCode::SystemRuntimeMissing);
+        assert_eq!(
+            error.message,
+            "The Microsoft Visual C++ runtime is missing or too old."
+        );
+        assert!(error.detail.contains("detail: missing files"));
+        assert!(
+            !error.message.to_lowercase().contains(".dll"),
+            "the message names no DLL: {}",
+            error.message
+        );
+        let jobs = service.list_jobs().expect("jobs list");
+        assert!(jobs.is_empty(), "no job row is created: {jobs:?}");
+        assert!(sink.events().is_empty(), "no event is emitted");
+    }
+
+    #[test]
+    fn restore_on_resume_reports_missing_system_runtime_and_keeps_the_waiting_job() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("resume-vc-missing");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let job_id = insert_queued_job(&service, &input_dir, &input_path, &output_dir, true);
+        seed_prerequisite_files(&service);
+        service.set_system_runtime_for_test(missing_system_runtime("resume detail"));
+        let sink = Arc::new(CollectSink::default());
+        let error = service
+            .resume_batch(sink.clone())
+            .expect_err("restore resume needs the Microsoft runtime");
+        assert_eq!(error.code, ErrorCode::SystemRuntimeMissing);
+        let jobs = service.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 1, "the waiting job row stays: {jobs:?}");
+        assert_eq!(jobs[0].id, job_id);
+        assert_eq!(
+            jobs[0].state,
+            JobStateView::Queued,
+            "a waiting job stays waiting"
+        );
+        assert!(sink.events().is_empty(), "no event is emitted");
+    }
+
+    #[test]
+    fn restore_on_retry_reports_missing_system_runtime_and_leaves_the_job_rows() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("retry-vc-missing");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let input_path = input_dir.join("song.wav");
+        let job_id = insert_queued_job(&service, &input_dir, &input_path, &output_dir, true);
+        service
+            .store_retry(|store| store.transition_job(job_id, JobState::Failed))
+            .expect("job fails");
+        seed_prerequisite_files(&service);
+        service.set_system_runtime_for_test(missing_system_runtime("retry detail"));
+        let sink = Arc::new(CollectSink::default());
+        let error = service
+            .retry_job(job_id, sink.clone())
+            .expect_err("restore retry needs the Microsoft runtime");
+        assert_eq!(error.code, ErrorCode::SystemRuntimeMissing);
+        let jobs = service.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 1, "retry creates no new job row: {jobs:?}");
+        assert_eq!(jobs[0].id, job_id);
+        assert_eq!(jobs[0].state, JobStateView::Failed);
+        assert!(sink.events().is_empty(), "no event is emitted");
+    }
+
+    #[test]
+    fn restore_off_start_ignores_the_missing_system_runtime() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("restore-off-vc-missing");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        service.set_system_runtime_for_test(missing_system_runtime("plain conversion detail"));
+        let mut item = batch_item(&service, &input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("a plain conversion needs no Microsoft runtime");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+    }
+
+    #[test]
+    fn the_gpu_probe_does_not_cache_a_missing_system_runtime() {
+        let work = TempWorkspace::new("gpu-vc-missing");
+        let service = service_in(&work);
+        fs::write(service.resolve_runtime_path(), b"runtime placeholder")
+            .expect("runtime placeholder writes");
+        service.set_system_runtime_for_test(missing_system_runtime("gpu probe detail"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fake = CountingOpener {
+            calls: calls.clone(),
+        };
+        assert!(
+            !service.gpu_available_with(&fake),
+            "the GPU probe answers unavailable while the system runtime is missing"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the GPU probe touches no ONNX Runtime while the system runtime is missing"
+        );
+        assert!(
+            service.gpu_cache.lock().expect("gpu cache").is_none(),
+            "the unavailable answer is not cached"
+        );
+        service.set_system_runtime_for_test(SystemRuntimeCheck::present());
+        assert!(
+            service.gpu_available_with(&fake),
+            "after the runtime comes present the probe runs again"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
