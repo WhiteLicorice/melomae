@@ -29,6 +29,7 @@ import type {
   TriageView,
 } from "../bindings";
 import { commands, loadAppState, makeEventChannel } from "./client";
+import { toCommandError } from "./errors";
 import {
   applyEnvelope,
   applySnapshot,
@@ -54,29 +55,6 @@ const ROUTE_LABELS: Record<RouteId, string> = {
   "nvidia-setup": "NVIDIA GPU setup",
   about: "About",
 };
-
-function isCommandError(value: unknown): value is CommandError {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "code" in value &&
-    "message" in value &&
-    typeof (value as { message: unknown }).message === "string" &&
-    "detail" in value &&
-    typeof (value as { detail: unknown }).detail === "string"
-  );
-}
-
-function toCommandError(caught: unknown, fallbackMessage: string): CommandError {
-  if (isCommandError(caught)) {
-    return caught;
-  }
-  return {
-    code: "internal",
-    message: fallbackMessage,
-    detail: String(caught),
-  };
-}
 
 function isTerminalPayload(event: Envelope): boolean {
   const kind = event.payload.kind;
@@ -134,6 +112,7 @@ export interface AppContextValue {
   resumeBatch: () => Promise<BatchAck>;
   retryJob: (jobId: number) => Promise<RetryAck>;
   attachBatch: () => Promise<number | null>;
+  reattachBatch: () => Promise<number | null>;
   startCudaDownload: () => Promise<CudaAck>;
   cancelCudaDownload: () => Promise<void>;
   attachCudaDownload: () => Promise<number | null>;
@@ -683,6 +662,14 @@ export function AppStateProvider({
 
   const attachScan = useCallback(() => attachRun("scan"), [attachRun]);
   const attachBatch = useCallback(() => attachRun("batch"), [attachRun]);
+  const reattachBatch = useCallback((): Promise<number | null> => {
+    const existing = activeRunsRef.current.batch;
+    if (existing) {
+      existing.channel.onmessage = () => {};
+      delete activeRunsRef.current.batch;
+    }
+    return attachRun("batch");
+  }, [attachRun]);
   const attachCudaDownload = useCallback(() => attachRun("cuda"), [attachRun]);
 
   const saveSettings = useCallback(
@@ -735,6 +722,7 @@ export function AppStateProvider({
       resumeBatch,
       retryJob,
       attachBatch,
+      reattachBatch,
       startCudaDownload,
       cancelCudaDownload,
       attachCudaDownload,
@@ -772,6 +760,7 @@ export function AppStateProvider({
       resumeBatch,
       retryJob,
       attachBatch,
+      reattachBatch,
       startCudaDownload,
       cancelCudaDownload,
       attachCudaDownload,
