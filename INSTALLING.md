@@ -16,7 +16,7 @@ Melomae needs the Microsoft WebView2 runtime. Windows 11 has it, and most Window
 
 ## Update
 
-Download the new `setup.exe` file. Run it over the current install. Do not uninstall first. Your history, your settings, and your output files stay.
+Close Melomae first. Then run the new `setup.exe` file over the current install. Your history, settings, stopped restores, and graphics card files stay. Both choices of the wizard keep them.
 
 ## Uninstall
 
