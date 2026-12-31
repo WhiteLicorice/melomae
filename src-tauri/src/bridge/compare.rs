@@ -713,7 +713,10 @@ fn send_state(shared: &CompareShared, view: &CompareStateView, force: bool) -> b
 /// Drop the session of one generation, when it is still installed.
 fn clear_slot(shared: &CompareShared, session_id: i64) {
     let mut slot = shared.slot.lock().unwrap_or_else(|p| p.into_inner());
-    if slot.as_ref().is_some_and(|slot| slot.session_id == session_id) {
+    if slot
+        .as_ref()
+        .is_some_and(|slot| slot.session_id == session_id)
+    {
         *slot = None;
     }
 }
@@ -936,10 +939,7 @@ impl BridgeService {
     /// Attach a new sink to the open session after a page reload. The
     /// sink receives the current state at once. Returns the session
     /// ID, or `None` when no session is open.
-    pub fn attach_compare(
-        &self,
-        sink: Arc<dyn CompareSink>,
-    ) -> Result<Option<i64>, CommandError> {
+    pub fn attach_compare(&self, sink: Arc<dyn CompareSink>) -> Result<Option<i64>, CommandError> {
         let attached = {
             let mut slot = self
                 .compare
@@ -1029,9 +1029,7 @@ impl BridgeService {
     /// the current default device first.
     pub fn compare_play(&self) -> Result<CompareStateView, CommandError> {
         self.run_session_command(|slot, shared| {
-            if slot.device_state != CompareDeviceState::Ready
-                || slot.session.state().device_error
-            {
+            if slot.device_state != CompareDeviceState::Ready || slot.session.state().device_error {
                 match shared.attach(&mut slot.session, true) {
                     Ok(info) => {
                         slot.device_state = CompareDeviceState::Ready;
@@ -1145,9 +1143,7 @@ pub(crate) mod test_support {
     use melomae_core::playback::{DeviceInfo, Session};
     use melomae_core::store::{HistoryResult, HistoryRow, JobState, Verdict};
 
-    use super::{
-        CompareAttachSeam, CompareEvent, CompareStateView, CollectCompareSink,
-    };
+    use super::{CollectCompareSink, CompareAttachSeam, CompareEvent, CompareStateView};
     use crate::bridge::BridgeService;
 
     /// A temporary workspace that deletes itself on drop.
@@ -1331,7 +1327,11 @@ pub(crate) mod test_support {
         let start = Instant::now();
         loop {
             for event in sink.events() {
-                if let CompareEvent::Failed { session_id: id, error } = event {
+                if let CompareEvent::Failed {
+                    session_id: id,
+                    error,
+                } = event
+                {
                     if id == session_id {
                         return error;
                     }
@@ -1371,11 +1371,16 @@ mod tests {
     use super::*;
     use crate::bridge::types::ErrorCode;
 
-    const CPU_LINE: &str = "chunk 8s: reserve 1 bytes, predicted inference peak 2 bytes, total 3 bytes";
+    const CPU_LINE: &str =
+        "chunk 8s: reserve 1 bytes, predicted inference peak 2 bytes, total 3 bytes";
     const GPU_LINE: &str =
         "chunk 8s: reserve 1 bytes, predicted video memory peak 2 bytes, host total 3 bytes";
 
-    fn pair_files(work: &TestWorkspace, name: &str, amplitude: f32) -> (std::path::PathBuf, std::path::PathBuf) {
+    fn pair_files(
+        work: &TestWorkspace,
+        name: &str,
+        amplitude: f32,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
         let dir = work.dir(name);
         let input = dir.join("song.wav");
         let output = dir.join("song_restored.wav");
@@ -1390,7 +1395,8 @@ mod tests {
         let service = test_service(&work);
         service.set_compare_attach_seam(Some(null_attach_seam()));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
 
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
@@ -1419,7 +1425,11 @@ mod tests {
         assert!(!state.playing);
         assert_eq!(state.version, CompareVersion::A);
         assert!(state.volume_matching);
-        assert!((1900..=2100).contains(&state.length_ms), "length {}", state.length_ms);
+        assert!(
+            (1900..=2100).contains(&state.length_ms),
+            "length {}",
+            state.length_ms
+        );
         assert_eq!(state.position_ms, 0);
         assert_eq!(state.device.state, CompareDeviceState::Ready);
         assert_eq!(state.device.sample_rate_hz, Some(44_100));
@@ -1454,7 +1464,9 @@ mod tests {
 
         let missing_history = service
             .open_compare(
-                CompareSource::History { history_id: 999_999 },
+                CompareSource::History {
+                    history_id: 999_999,
+                },
                 Arc::new(CollectCompareSink::default()),
             )
             .expect_err("an unknown history row fails");
@@ -1472,7 +1484,8 @@ mod tests {
         let service = test_service(&work);
         service.set_compare_attach_seam(Some(null_attach_seam()));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
 
         // Input missing.
@@ -1544,7 +1557,9 @@ mod tests {
         let skipped_id = seed_history_row(&service, &skipped);
         let error = service
             .open_compare(
-                CompareSource::History { history_id: skipped_id },
+                CompareSource::History {
+                    history_id: skipped_id,
+                },
                 Arc::new(CollectCompareSink::default()),
             )
             .expect_err("a skipped row refuses");
@@ -1557,7 +1572,8 @@ mod tests {
         let service = test_service(&work);
         service.set_compare_attach_seam(Some(null_attach_seam()));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
 
         // A file that cannot be read as audio.
         std::fs::write(&output, b"not audio at all").expect("corrupt the output");
@@ -1584,7 +1600,11 @@ mod tests {
             .expect("the load starts");
         let failed = wait_for_failed(&sink2, ack.session_id);
         assert_eq!(failed.code, ErrorCode::CompareTooLong);
-        assert!(failed.message.contains("minute"), "message: {}", failed.message);
+        assert!(
+            failed.message.contains("minute"),
+            "message: {}",
+            failed.message
+        );
         service.set_compare_load_seam(None);
 
         // No output device.
@@ -1606,7 +1626,8 @@ mod tests {
         let service = test_service(&work);
         service.set_compare_attach_seam(Some(null_attach_seam()));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -1623,12 +1644,20 @@ mod tests {
         assert_eq!(state_events(&sink).len(), 2);
 
         let sought = service.compare_seek_to(500).expect("seek to");
-        assert!((480..=520).contains(&sought.position_ms), "position {}", sought.position_ms);
+        assert!(
+            (480..=520).contains(&sought.position_ms),
+            "position {}",
+            sought.position_ms
+        );
 
-        let clamped_low = service.compare_seek_by(-10_000).expect("seek by clamps low");
+        let clamped_low = service
+            .compare_seek_by(-10_000)
+            .expect("seek by clamps low");
         assert_eq!(clamped_low.position_ms, 0);
 
-        let clamped_high = service.compare_seek_by(60_000).expect("seek by clamps high");
+        let clamped_high = service
+            .compare_seek_by(60_000)
+            .expect("seek by clamps high");
         assert!(
             (1900..=2100).contains(&clamped_high.position_ms),
             "position {}",
@@ -1654,7 +1683,8 @@ mod tests {
         let output = dir.join("quiet.wav");
         write_stereo_wav(&input, 2.0, 0.8);
         write_stereo_wav(&output, 2.0, 0.2);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -1670,7 +1700,9 @@ mod tests {
         );
         assert_eq!(state.gain_b_db, 0.0);
 
-        let off = service.compare_set_volume_matching(false).expect("matching off");
+        let off = service
+            .compare_set_volume_matching(false)
+            .expect("matching off");
         assert!(!off.volume_matching);
         assert_eq!(off.gain_a_db, 0.0);
         assert_eq!(off.gain_b_db, 0.0);
@@ -1719,7 +1751,9 @@ mod tests {
                 .code,
             ErrorCode::CompareNoSession
         );
-        service.close_compare().expect("a close with no session passes");
+        service
+            .close_compare()
+            .expect("a close with no session passes");
         service.close_compare().expect("a second close also passes");
     }
 
@@ -1797,7 +1831,8 @@ mod tests {
         let service = test_service(&work);
         service.set_compare_attach_seam(Some(null_attach_seam()));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let gate = LoadGate::new();
         let seam_gate = gate.clone();
         service.set_compare_load_seam(Some(Arc::new(
@@ -1823,10 +1858,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert!(service.get_compare_state().is_none());
         assert!(
-            !sink
-                .events()
-                .iter()
-                .any(|event| matches!(event, CompareEvent::State { .. } | CompareEvent::Failed { .. })),
+            !sink.events().iter().any(|event| matches!(
+                event,
+                CompareEvent::State { .. } | CompareEvent::Failed { .. }
+            )),
             "events after the cancel: {:?}",
             sink.events()
         );
@@ -1869,7 +1904,9 @@ mod tests {
 
         gate.release();
         std::thread::sleep(Duration::from_millis(500));
-        let current = service.get_compare_state().expect("the newer session is open");
+        let current = service
+            .get_compare_state()
+            .expect("the newer session is open");
         assert_eq!(current.session_id, ack2.session_id);
         assert!(
             !sink1
@@ -1914,7 +1951,8 @@ mod tests {
             },
         )));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -1926,14 +1964,20 @@ mod tests {
         wait_until("three advancing positions", || {
             let states = state_events(&sink);
             states.len() >= 3
-                && states.windows(3).any(|w| w[0].position_ms < w[1].position_ms && w[1].position_ms < w[2].position_ms)
+                && states.windows(3).any(|w| {
+                    w[0].position_ms < w[1].position_ms && w[1].position_ms < w[2].position_ms
+                })
         });
 
         service.compare_pause().expect("pause");
         std::thread::sleep(Duration::from_millis(350));
         let settled = sink.events().len();
         std::thread::sleep(Duration::from_millis(350));
-        assert_eq!(sink.events().len(), settled, "events while paused must not grow");
+        assert_eq!(
+            sink.events().len(),
+            settled,
+            "events while paused must not grow"
+        );
         service.close_compare().expect("close");
     }
 
@@ -1961,7 +2005,8 @@ mod tests {
             },
         )));
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -1980,14 +2025,19 @@ mod tests {
         assert_eq!(error.code, ErrorCode::CompareNoDevice);
         assert!(saw_reconnect.load(Ordering::Relaxed));
         let states = state_events(&sink);
-        assert_eq!(states.last().expect("a state event").device.state, CompareDeviceState::Error);
+        assert_eq!(
+            states.last().expect("a state event").device.state,
+            CompareDeviceState::Error
+        );
         assert_eq!(
             service.get_compare_state().expect("state").device.state,
             CompareDeviceState::Error
         );
 
         fail_reconnect.store(false, Ordering::Relaxed);
-        let played = service.compare_play().expect("play retries the default device");
+        let played = service
+            .compare_play()
+            .expect("play retries the default device");
         assert!(played.playing);
         assert_eq!(played.device.state, CompareDeviceState::Ready);
         service.close_compare().expect("close");
@@ -2011,7 +2061,8 @@ mod tests {
             });
         }
         let (input, output) = pair_files(&work, "pair", 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -2030,7 +2081,10 @@ mod tests {
         let mut system = sysinfo::System::new();
         system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let pid = sysinfo::Pid::from_u32(std::process::id());
-        system.process(pid).map(|process| process.memory()).unwrap_or(0)
+        system
+            .process(pid)
+            .map(|process| process.memory())
+            .unwrap_or(0)
     }
 
     #[test]
@@ -2044,7 +2098,8 @@ mod tests {
         // One minute of stereo audio holds 42,336,000 bytes as a pair.
         write_stereo_wav(&input, 60.0, 0.5);
         write_stereo_wav(&output, 60.0, 0.5);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
 
         let before = process_rss_bytes();
         let sink = Arc::new(CollectCompareSink::default());
@@ -2052,7 +2107,11 @@ mod tests {
             .open_compare(CompareSource::Job { job_id }, sink.clone())
             .expect("open a one-minute pair");
         let state = wait_for_state(&sink, ack.session_id);
-        assert!((59_000..=61_000).contains(&state.length_ms), "length {}", state.length_ms);
+        assert!(
+            (59_000..=61_000).contains(&state.length_ms),
+            "length {}",
+            state.length_ms
+        );
         let during = process_rss_bytes();
         service.close_compare().expect("close");
         let mut after = process_rss_bytes();
@@ -2082,7 +2141,8 @@ mod tests {
         let output = dir.join("silent_restored.wav");
         write_stereo_wav(&input, 2.0, 0.0);
         write_stereo_wav(&output, 2.0, 0.0);
-        let (job_id, _history_id) = seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
         let sink = Arc::new(CollectCompareSink::default());
         let ack = service
             .open_compare(CompareSource::Job { job_id }, sink.clone())
@@ -2099,7 +2159,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(400));
                 let callbacks = {
                     let slot = service.compare.slot.lock().expect("slot lock");
-                    slot.as_ref().expect("session open").session.callback_count()
+                    slot.as_ref()
+                        .expect("session open")
+                        .session
+                        .callback_count()
                 };
                 assert!(callbacks > 0, "the device callback must have run");
                 service.compare_pause().expect("pause");
@@ -2116,4 +2179,3 @@ mod tests {
         eprintln!("no device to smoke: {failed:?}");
     }
 }
-

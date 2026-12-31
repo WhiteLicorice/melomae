@@ -216,7 +216,12 @@ mod tests {
     const GPU_LINE: &str =
         "chunk 8s: reserve 1 bytes, predicted video memory peak 2 bytes, host total 3 bytes";
 
-    fn row(input_path: &str, output_path: Option<&str>, settings: Option<&str>, result: HistoryResult) -> HistoryRow {
+    fn row(
+        input_path: &str,
+        output_path: Option<&str>,
+        settings: Option<&str>,
+        result: HistoryResult,
+    ) -> HistoryRow {
         HistoryRow {
             input_path: input_path.to_string(),
             input_sha256: Some("abc123".to_string()),
@@ -242,8 +247,10 @@ mod tests {
         write_stereo_wav(&output1, 1.0, 0.5);
         write_stereo_wav(&input2, 1.0, 0.5);
         write_stereo_wav(&output2, 1.0, 0.5);
-        let (_job1, history1) = seed_finished_job(&service, &input1, &output1, true, Some(CPU_LINE));
-        let (_job2, history2) = seed_finished_job(&service, &input2, &output2, true, Some(GPU_LINE));
+        let (_job1, history1) =
+            seed_finished_job(&service, &input1, &output1, true, Some(CPU_LINE));
+        let (_job2, history2) =
+            seed_finished_job(&service, &input2, &output2, true, Some(GPU_LINE));
 
         let page = service
             .list_history_page(10, None, None)
@@ -287,7 +294,12 @@ mod tests {
 
         let ok_id = seed_history_row(
             &service,
-            &row(&input_text, Some(&output_text), Some(CPU_LINE), HistoryResult::Restored),
+            &row(
+                &input_text,
+                Some(&output_text),
+                Some(CPU_LINE),
+                HistoryResult::Restored,
+            ),
         );
         let ok = service.get_history_detail(ok_id).expect("detail");
         assert!(ok.compare_possible);
@@ -304,7 +316,10 @@ mod tests {
         );
         let gone_input = service.get_history_detail(gone_input_id).expect("detail");
         assert!(!gone_input.compare_possible);
-        assert_eq!(gone_input.compare_reason, Some(CompareUnavailableReason::InputMissing));
+        assert_eq!(
+            gone_input.compare_reason,
+            Some(CompareUnavailableReason::InputMissing)
+        );
 
         let gone_output_id = seed_history_row(
             &service,
@@ -316,31 +331,55 @@ mod tests {
             ),
         );
         let gone_output = service.get_history_detail(gone_output_id).expect("detail");
-        assert_eq!(gone_output.compare_reason, Some(CompareUnavailableReason::OutputMissing));
+        assert_eq!(
+            gone_output.compare_reason,
+            Some(CompareUnavailableReason::OutputMissing)
+        );
 
         let no_output_id = seed_history_row(
             &service,
             &row(&input_text, None, Some(CPU_LINE), HistoryResult::Restored),
         );
         let no_output = service.get_history_detail(no_output_id).expect("detail");
-        assert_eq!(no_output.compare_reason, Some(CompareUnavailableReason::OutputMissing));
+        assert_eq!(
+            no_output.compare_reason,
+            Some(CompareUnavailableReason::OutputMissing)
+        );
 
         let skipped_id = seed_history_row(
             &service,
-            &row(&input_text, Some(&output_text), Some(CPU_LINE), HistoryResult::Skipped),
+            &row(
+                &input_text,
+                Some(&output_text),
+                Some(CPU_LINE),
+                HistoryResult::Skipped,
+            ),
         );
         let skipped = service.get_history_detail(skipped_id).expect("detail");
-        assert_eq!(skipped.compare_reason, Some(CompareUnavailableReason::NotRestored));
+        assert_eq!(
+            skipped.compare_reason,
+            Some(CompareUnavailableReason::NotRestored)
+        );
 
         let encode_only_id = seed_history_row(
             &service,
-            &row(&input_text, Some(&output_text), None, HistoryResult::Restored),
+            &row(
+                &input_text,
+                Some(&output_text),
+                None,
+                HistoryResult::Restored,
+            ),
         );
         let encode_only = service.get_history_detail(encode_only_id).expect("detail");
-        assert_eq!(encode_only.compare_reason, Some(CompareUnavailableReason::EncodeOnly));
+        assert_eq!(
+            encode_only.compare_reason,
+            Some(CompareUnavailableReason::EncodeOnly)
+        );
         assert_eq!(encode_only.device, None);
 
-        let missing = service.get_history_detail(999_999).expect_err("an unknown row");
+        let missing = service
+            .get_history_detail(999_999)
+            .expect_err("an unknown row");
         assert_eq!(missing.code, ErrorCode::HistoryNotFound);
     }
 
@@ -350,42 +389,75 @@ mod tests {
         let service = test_service(&work);
         let id1 = seed_history_row(
             &service,
-            &row("C:\\music\\Änderung.wav", None, Some(CPU_LINE), HistoryResult::Restored),
+            &row(
+                "C:\\music\\Änderung.wav",
+                None,
+                Some(CPU_LINE),
+                HistoryResult::Restored,
+            ),
         );
         let id2 = seed_history_row(
             &service,
-            &row("C:\\music\\plain.wav", None, Some(CPU_LINE), HistoryResult::Restored),
+            &row(
+                "C:\\music\\plain.wav",
+                None,
+                Some(CPU_LINE),
+                HistoryResult::Restored,
+            ),
         );
         let id3 = seed_history_row(
             &service,
-            &row("C:\\music\\third.wav", None, Some(CPU_LINE), HistoryResult::Restored),
+            &row(
+                "C:\\music\\third.wav",
+                None,
+                Some(CPU_LINE),
+                HistoryResult::Restored,
+            ),
         );
         assert!(id1 < id2 && id2 < id3);
 
-        let first = service.list_history_page(2, None, None).expect("first page");
-        assert_eq!(first.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id3, id2]);
+        let first = service
+            .list_history_page(2, None, None)
+            .expect("first page");
+        assert_eq!(
+            first.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![id3, id2]
+        );
         assert_eq!(first.next_cursor, Some(id2));
         assert_eq!(first.total, 3);
 
         // A row that arrives between the pages does not shift the second page.
         let late = seed_history_row(
             &service,
-            &row("C:\\music\\late.wav", None, Some(CPU_LINE), HistoryResult::Restored),
+            &row(
+                "C:\\music\\late.wav",
+                None,
+                Some(CPU_LINE),
+                HistoryResult::Restored,
+            ),
         );
         let second = service
             .list_history_page(2, first.next_cursor, None)
             .expect("second page");
-        assert_eq!(second.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id1]);
+        assert_eq!(
+            second.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![id1]
+        );
         assert!(!second.rows.iter().any(|r| r.id == late));
         assert_eq!(second.next_cursor, None);
 
         let filtered = service
             .list_history_page(10, None, Some("ä".to_string()))
             .expect("filtered page");
-        assert_eq!(filtered.rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![id1]);
+        assert_eq!(
+            filtered.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![id1]
+        );
         assert_eq!(filtered.total, 1);
 
-        let clamped = service.list_history_page(0, None, None).expect("clamped page");
+        let clamped = service
+            .list_history_page(0, None, None)
+            .expect("clamped page");
         assert_eq!(clamped.rows.len(), 1);
     }
 }

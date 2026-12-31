@@ -19,9 +19,9 @@ pub use self::compare::{
     CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage,
     CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
 };
-pub use self::history::{CompareUnavailableReason, HistoryListView, HistoryRowView};
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};
+pub use self::history::{CompareUnavailableReason, HistoryListView, HistoryRowView};
 pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 

@@ -87,6 +87,43 @@ export const commands = {
 	openCudaAgreement: (index: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_agreement", { index }, options),
 	/** Open the licenses folder of the installed CUDA library set. */
 	openCudaLicenses: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_licenses", undefined, options),
+	/**
+	 * Open a compare by job ID or history ID. The page sends an ID
+	 * only. The load runs on a bridge thread and reports its stages
+	 * and its state on the Channel.
+	 */
+	openCompare: (source: CompareSource, onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<CompareOpenAck>("open_compare", { source, onEvent }, options),
+	/** Close the compare session and free its buffers and device. */
+	closeCompare: (options?: InvokeOptions) => __TAURI_INVOKE<null>("close_compare", undefined, options),
+	/**
+	 * Attach a new Channel to the open compare after a page reload.
+	 * Returns the session ID, or null when no compare is open.
+	 */
+	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_compare", { onEvent }, options),
+	/** The current compare state, or null when no compare is open. */
+	getCompareState: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView | null>("get_compare_state", undefined, options),
+	/** Play the open compare. */
+	comparePlay: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_play", undefined, options),
+	/** Pause the open compare. */
+	comparePause: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_pause", undefined, options),
+	/** Seek the open compare to a position in milliseconds. */
+	compareSeekTo: (positionMs: number, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_seek_to", { positionMs }, options),
+	/** Seek the open compare by a signed step in milliseconds. */
+	compareSeekBy: (deltaMs: number, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_seek_by", { deltaMs }, options),
+	/** Select one version of the open compare. */
+	compareSelectVersion: (version: CompareVersion, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_select_version", { version }, options),
+	/**
+	 * Turn volume matching of the open compare on or off. The value
+	 * persists through the settings.
+	 */
+	compareSetVolumeMatching: (on: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_set_volume_matching", { on }, options),
+	/**
+	 * One newest-first history page by cursor, with an optional name
+	 * filter. The old offset page stays in `list_history`.
+	 */
+	listHistoryPage: (limit: number, cursor: number | null, nameFilter: string | null, options?: InvokeOptions) => __TAURI_INVOKE<HistoryListView>("list_history_page", { limit, cursor, nameFilter }, options),
+	/** One history row with its detail fields and compare availability. */
+	getHistoryDetail: (historyId: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryRowView>("get_history_detail", { historyId }, options),
 };
 
 /** Built-in Tauri events */
@@ -259,6 +296,157 @@ export type CommandError = {
 	/**  The raw technical text, for a details disclosure only. */
 	detail: string,
 };
+
+/**  Why a compare session ended. */
+export type CompareClosedReason = 
+/**  A new open replaced the session. */
+"replaced" | 
+/**  The page closed the session. */
+"closed";
+
+/**  The state of the output sound device of a compare session. */
+export type CompareDeviceState = 
+/**  A stream plays on the current default device. */
+"ready" | 
+/**
+ *  No stream is open. The session opened without sound or the
+ *  last open of the device failed before any stream ran.
+ */
+"unavailable" | 
+/**
+ *  The device went away or its stream failed. A play command
+ *  tries the current default device again.
+ */
+"error";
+
+/**  The output sound device a compare session plays on. */
+export type CompareDeviceView = {
+	/**  The device state. */
+	state: CompareDeviceState,
+	/**  The device sample rate in hertz, when a stream is open. */
+	sampleRateHz?: number | null,
+	/**  The device channel count, when a stream is open. */
+	channels?: number | null,
+	/**  The device sample format name, when a stream is open. */
+	sampleFormat?: string | null,
+};
+
+/**  One compare event. The `kind` tag picks the variant. */
+export type CompareEvent = 
+/**  One load stage. Stages arrive in load order. */
+{ kind: "loading"; 
+/**  The session ID of the loading session. */
+sessionId: number; 
+/**  The stage that started. */
+stage: CompareLoadStage } | 
+/**
+ *  The state after the load, after each command, and about ten
+ *  times per second while the position changes during playback.
+ */
+{ kind: "state"; 
+/**  The full session state. */
+state: CompareStateView } | 
+/**  The load or the device open failed. No session stays open. */
+{ kind: "failed"; 
+/**  The session ID that failed. */
+sessionId: number; 
+/**  The typed command error with a short user message. */
+error: CommandError } | 
+/**
+ *  The session ended. The page receives this on the channel of
+ *  the session it replaced or closed.
+ */
+{ kind: "closed"; 
+/**  The session ID that ended. */
+sessionId: number; 
+/**  Why the session ended. */
+reason: CompareClosedReason };
+
+/**  One stage of a compare load, in the order the load runs it. */
+export type CompareLoadStage = 
+/**  Existence, hash, and header budget checks. */
+"checking_files" | 
+/**  Decode the input file. */
+"decoding_input" | 
+/**  Decode the output file. */
+"decoding_output" | 
+/**  Measure the integrated loudness of both versions. */
+"measuring_loudness";
+
+/**
+ *  The acknowledgement of a compare open. The load runs on its own
+ *  thread. Its stages and its result arrive as events.
+ */
+export type CompareOpenAck = {
+	/**  The session ID of the new session. */
+	sessionId: number,
+};
+
+/**  What the page names to open a compare. The page sends an ID only. */
+export type CompareSource = 
+/**  A job row ID. The job must have finished with a restore. */
+{ kind: "job"; 
+/**  The job row ID. */
+job_id: number } | 
+/**  A history row ID. */
+{ kind: "history"; 
+/**  The history row ID. */
+history_id: number };
+
+/**  The full state of a compare session, as the page reads it. */
+export type CompareStateView = {
+	/**  The session ID. It rises with every open in one process. */
+	sessionId: number,
+	/**  Whether playback runs. */
+	playing: boolean,
+	/**  Whether playback reached the end of the longer version. */
+	ended: boolean,
+	/**  The position on the common timeline, in milliseconds. */
+	positionMs: number,
+	/**  The session length, in milliseconds. It is the longer version. */
+	lengthMs: number,
+	/**  The selected version. */
+	version: CompareVersion,
+	/**  Whether volume matching is on. */
+	volumeMatching: boolean,
+	/**
+	 *  The gain the player applies to version A, in decibels. The
+	 *  louder version carries the negative offset while matching is
+	 *  on. Both values are zero while matching is off.
+	 */
+	gainADb: number | null,
+	/**  The gain the player applies to version B, in decibels. */
+	gainBDb: number | null,
+	/**  The integrated loudness of version A in LUFS, when measured. */
+	loudnessADb?: number | null,
+	/**  The integrated loudness of version B in LUFS, when measured. */
+	loudnessBDb?: number | null,
+	/**  The output sound device state. */
+	device: CompareDeviceView,
+};
+
+/**
+ *  Why a compare is not possible for one history row. The cheap
+ *  check behind the history views finds these reasons. The load
+ *  finds the rest: a changed input, a pair past the budget, a file
+ *  that does not decode, and a missing sound device.
+ */
+export type CompareUnavailableReason = 
+/**  The input file is gone. */
+"input_missing" | 
+/**  The row holds no output path, or the output file is gone. */
+"output_missing" | 
+/**  The job only encoded the file. It has no restored version. */
+"encode_only" | 
+/**  The row is not a restored ending. */
+"not_restored";
+
+/**  One version of a compare pair. A is the input. B is the restored output. */
+export type CompareVersion = 
+/**  The decoded input file. */
+"a" | 
+/**  The restored output file. */
+"b";
 
 /**  The CUDA consent word of the store. */
 export type ConsentView = 
@@ -454,7 +642,34 @@ export type ErrorCode =
 /**  No NVIDIA GPU reports a CUDA device on this computer. */
 "no_nvidia_gpu" | 
 /**  An unexpected failure with no narrower code. */
-"internal";
+"internal" | 
+/**  The input file of a compare is missing. */
+"compare_input_missing" | 
+/**  The input file changed since the restore the compare belongs to. */
+"compare_input_changed" | 
+/**  The output file of a compare is missing. */
+"compare_output_missing" | 
+/**  The output file changed since the restore the compare belongs to. */
+"compare_output_changed" | 
+/**
+ *  The compare pair is too long for the memory budget. The message
+ *  names the longest compare this machine holds.
+ */
+"compare_too_long" | 
+/**  One file of a compare pair cannot be decoded. */
+"compare_decode_failed" | 
+/**  The job only encoded the file. It holds no restored version. */
+"compare_encode_only" | 
+/**  The job of a compare has not finished. */
+"compare_not_finished" | 
+/**  The history row of a compare holds no restored version. */
+"compare_not_restored" | 
+/**  No output sound device is available for the compare player. */
+"compare_no_device" | 
+/**  No compare session is open. */
+"compare_no_session" | 
+/**  No history row has the requested ID. */
+"history_not_found";
 
 /**
  *  The stage word of one event. Pipeline stages and run endings share
@@ -484,6 +699,19 @@ export type EventStage =
 /**  The CUDA download runs. */
 "downloading";
 
+/**  One newest-first page of history rows with its cursor. */
+export type HistoryListView = {
+	/**  The rows of this page, newest first. */
+	rows: HistoryRowView[],
+	/**
+	 *  The ID of the last row of this page, or null at the oldest
+	 *  row. The page sends it as the cursor of the next page.
+	 */
+	nextCursor?: number | null,
+	/**  The total number of rows the filter matches. */
+	total: number,
+};
+
 /**  One newest-first page of history with the full row count. */
 export type HistoryPageView = {
 	/**  The rows of this page, newest first. */
@@ -500,6 +728,61 @@ export type HistoryResultView =
 "skipped" | 
 /**  The job failed. */
 "failed";
+
+/**
+ *  One history row as the history screen reads it. The list rows and
+ *  the detail view carry the same fields.
+ */
+export type HistoryRowView = {
+	/**
+	 *  The history row ID. The page sends it for the detail view and
+	 *  for a compare open.
+	 */
+	id: number,
+	/**  Seconds since the Unix epoch when the row was recorded. */
+	recordedAt: number,
+	/**  The file name of the input path. */
+	fileName: string,
+	/**
+	 *  The triage verdict word, when the row carries one. The page
+	 *  maps it to a plain label.
+	 */
+	verdict?: VerdictView | null,
+	/**
+	 *  The output format from the output path extension, when the
+	 *  extension names one.
+	 */
+	outputFormat?: OutputFormatView | null,
+	/**
+	 *  The device that ran the restore, read from the settings text:
+	 *  a video memory line ran on the GPU. `None` when the settings
+	 *  text names no device.
+	 */
+	device?: DeviceSetting | null,
+	/**  One of restored, skipped, or failed. */
+	result: HistoryResultView,
+	/**  The input path text. */
+	inputPath: string,
+	/**  The output path text, when the row has one. */
+	outputPath?: string | null,
+	/**
+	 *  The SHA-256 hex of the input, or null on a failed row with no
+	 *  readable hash.
+	 */
+	inputSha256?: string | null,
+	/**  The settings text the pipeline recorded. */
+	settings?: string | null,
+	/**  The provenance value stamped into the output. */
+	provenance?: string | null,
+	/**
+	 *  Whether a compare open can pass the cheap check. A pass here
+	 *  still can fail the load with a changed input, a pair past
+	 *  the budget, a decode failure, or a missing sound device.
+	 */
+	comparePossible: boolean,
+	/**  The reason a compare is not possible, when it is not. */
+	compareReason?: CompareUnavailableReason | null,
+};
 
 /**  One history row as the history screen reads it (task 42). */
 export type HistoryView = {

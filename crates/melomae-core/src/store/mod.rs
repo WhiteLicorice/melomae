@@ -2179,10 +2179,18 @@ mod tests {
 
         let mut walked: Vec<String> = Vec::new();
         for page in [&first, &second, &third] {
-            walked.extend(page.entries.iter().map(|entry| entry.row.input_path.clone()));
+            walked.extend(
+                page.entries
+                    .iter()
+                    .map(|entry| entry.row.input_path.clone()),
+            );
         }
-        let mut full: Vec<String> =
-            store.history().unwrap().iter().map(|row| row.input_path.clone()).collect();
+        let mut full: Vec<String> = store
+            .history()
+            .unwrap()
+            .iter()
+            .map(|row| row.input_path.clone())
+            .collect();
         full.reverse();
         assert_eq!(walked, full);
     }
@@ -2248,7 +2256,10 @@ mod tests {
         let store = Store::open(db.path()).unwrap();
         let ids = seed_page_rows(&store, &["one.wav", "two.wav"]);
 
-        let entry = store.history_entry(ids[1]).unwrap().expect("the row exists");
+        let entry = store
+            .history_entry(ids[1])
+            .unwrap()
+            .expect("the row exists");
         assert_eq!(entry.id, ids[1]);
         assert_eq!(entry.row.input_path, "two.wav");
         assert_eq!(entry.row.output_path.as_deref(), Some("C:\\out\\song.flac"));

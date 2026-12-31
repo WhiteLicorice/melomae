@@ -14,9 +14,10 @@ use tauri::State;
 
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
-    BridgeService, CommandError, CudaAck, CudaView, Envelope, ErrorCode, EventSink,
-    HistoryPageView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck, SettingsPatch,
-    SettingsView, SetupStep, SetupView, TriageView,
+    BridgeService, CommandError, CompareEvent, CompareOpenAck, CompareSink, CompareSource,
+    CompareStateView, CompareVersion, CudaAck, CudaView, Envelope, ErrorCode, EventSink,
+    HistoryListView, HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck,
+    ScanAck, SettingsPatch, SettingsView, SetupStep, SetupView, TriageView,
 };
 
 /// The managed bridge service. One instance serves every window.
@@ -35,6 +36,21 @@ impl EventSink for ChannelSink {
 
 fn channel_sink(channel: Channel<Envelope>) -> Arc<dyn EventSink> {
     Arc::new(ChannelSink { channel })
+}
+
+/// Forwards compare events to one Tauri Channel.
+struct CompareChannelSink {
+    channel: Channel<CompareEvent>,
+}
+
+impl CompareSink for CompareChannelSink {
+    fn send(&self, event: CompareEvent) -> bool {
+        self.channel.send(event).is_ok()
+    }
+}
+
+fn compare_sink(channel: Channel<CompareEvent>) -> Arc<dyn CompareSink> {
+    Arc::new(CompareChannelSink { channel })
 }
 
 /// Opens links and notice files through the Tauri opener plugin.
@@ -240,6 +256,127 @@ async fn attach_batch(
     blocking(move || service.attach_batch(channel_sink(on_event))).await
 }
 
+/// Open a compare by job ID or history ID. The page sends an ID
+/// only. The load runs on a bridge thread and reports its stages
+/// and its state on the Channel.
+#[tauri::command]
+async fn open_compare(
+    state: State<'_, AppBridge>,
+    source: CompareSource,
+    on_event: Channel<CompareEvent>,
+) -> Result<CompareOpenAck, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.open_compare(source, compare_sink(on_event))).await
+}
+
+/// Close the compare session and free its buffers and device.
+#[tauri::command]
+async fn close_compare(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.close_compare()).await
+}
+
+/// Attach a new Channel to the open compare after a page reload.
+/// Returns the session ID, or null when no compare is open.
+#[tauri::command]
+async fn attach_compare(
+    state: State<'_, AppBridge>,
+    on_event: Channel<CompareEvent>,
+) -> Result<Option<i64>, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.attach_compare(compare_sink(on_event))).await
+}
+
+/// The current compare state, or null when no compare is open.
+#[tauri::command]
+async fn get_compare_state(
+    state: State<'_, AppBridge>,
+) -> Result<Option<CompareStateView>, CommandError> {
+    let service = state.0.clone();
+    blocking(move || -> Result<Option<CompareStateView>, CommandError> {
+        Ok(service.get_compare_state())
+    })
+    .await
+}
+
+/// Play the open compare.
+#[tauri::command]
+async fn compare_play(state: State<'_, AppBridge>) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_play()).await
+}
+
+/// Pause the open compare.
+#[tauri::command]
+async fn compare_pause(state: State<'_, AppBridge>) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_pause()).await
+}
+
+/// Seek the open compare to a position in milliseconds.
+#[tauri::command]
+async fn compare_seek_to(
+    state: State<'_, AppBridge>,
+    position_ms: i64,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_seek_to(position_ms)).await
+}
+
+/// Seek the open compare by a signed step in milliseconds.
+#[tauri::command]
+async fn compare_seek_by(
+    state: State<'_, AppBridge>,
+    delta_ms: i64,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_seek_by(delta_ms)).await
+}
+
+/// Select one version of the open compare.
+#[tauri::command]
+async fn compare_select_version(
+    state: State<'_, AppBridge>,
+    version: CompareVersion,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_select_version(version)).await
+}
+
+/// Turn volume matching of the open compare on or off. The value
+/// persists through the settings.
+#[tauri::command]
+async fn compare_set_volume_matching(
+    state: State<'_, AppBridge>,
+    on: bool,
+) -> Result<CompareStateView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.compare_set_volume_matching(on)).await
+}
+
+/// One newest-first history page by cursor, with an optional name
+/// filter. The old offset page stays in `list_history`.
+#[tauri::command]
+async fn list_history_page(
+    state: State<'_, AppBridge>,
+    limit: i64,
+    cursor: Option<i64>,
+    name_filter: Option<String>,
+) -> Result<HistoryListView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.list_history_page(limit, cursor, name_filter)).await
+}
+
+/// One history row with its detail fields and compare availability.
+#[tauri::command]
+async fn get_history_detail(
+    state: State<'_, AppBridge>,
+    history_id: i64,
+) -> Result<HistoryRowView, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.get_history_detail(history_id)).await
+}
+
 /// Read the CUDA consent, agreements, and installed state.
 #[tauri::command]
 async fn get_cuda_state(state: State<'_, AppBridge>) -> Result<CudaView, CommandError> {
@@ -386,7 +523,19 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             cancel_benchmark,
             open_link,
             open_cuda_agreement,
-            open_cuda_licenses
+            open_cuda_licenses,
+            open_compare,
+            close_compare,
+            attach_compare,
+            get_compare_state,
+            compare_play,
+            compare_pause,
+            compare_seek_to,
+            compare_seek_by,
+            compare_select_version,
+            compare_set_volume_matching,
+            list_history_page,
+            get_history_detail
         ])
 }
 
