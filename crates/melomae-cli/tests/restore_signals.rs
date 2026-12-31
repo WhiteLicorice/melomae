@@ -32,6 +32,15 @@ use setup::TempDir;
 /// three at once (task 46).
 const TEST_CHUNK_SECONDS: &str = "4";
 
+/// The longest wait for the child to reach a point or to exit.
+///
+/// This is a safety net only: it stops a hung child from blocking the test binary, and
+/// no passing run depends on it. The 18 s input at the 4 s chunk took about 206 s on the
+/// Ubuntu runner, and the encode wait covers the whole restore. A machine half that speed
+/// needs about twice that. The earlier 300 s and 120 s limits broke on the runner under
+/// load.
+const WAIT_LIMIT: Duration = Duration::from_secs(900);
+
 /// The repository root, from the CLI crate's manifest directory.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -268,7 +277,7 @@ fn e2e_restore_cancel_exits_130_and_leaves_no_output() {
 
     // Skip the preamble and wait for the first chunk line, so the signal lands during
     // inference.
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + WAIT_LIMIT;
     let mut first = None;
     while Instant::now() < deadline {
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -288,8 +297,8 @@ fn e2e_restore_cancel_exits_130_and_leaves_no_output() {
 
     send_interrupt(&child);
 
-    let status = wait_with_timeout(&mut child, Duration::from_secs(120))
-        .expect("the CLI must exit after the interrupt");
+    let status =
+        wait_with_timeout(&mut child, WAIT_LIMIT).expect("the CLI must exit after the interrupt");
     let _ = reader.join();
 
     assert_eq!(status.code(), Some(130), "a cancelled restore exits 130");
@@ -323,7 +332,7 @@ fn e2e_restore_early_cancel_exits_130_and_leaves_no_output() {
     let receiver = drain_stderr(&mut child);
 
     // The start line is printed before the model runs, so the interrupt lands before inference.
-    let first = wait_for_line(&receiver, Duration::from_secs(300), |line| {
+    let first = wait_for_line(&receiver, WAIT_LIMIT, |line| {
         line.starts_with("melomae-cli:")
     });
     assert!(
@@ -334,7 +343,7 @@ fn e2e_restore_early_cancel_exits_130_and_leaves_no_output() {
     send_interrupt(&child);
     send_interrupt_quietly(&child);
 
-    let status = wait_with_timeout(&mut child, Duration::from_secs(120));
+    let status = wait_with_timeout(&mut child, WAIT_LIMIT);
     let stderr = received_lines(&receiver);
     let status = status
         .unwrap_or_else(|| panic!("the CLI must exit after the interrupt; stderr: {stderr:?}"));
@@ -359,11 +368,16 @@ fn e2e_restore_early_cancel_exits_130_and_leaves_no_output() {
 /// until the encoder's temporary file exists, then interrupts. The final rename is the completion
 /// boundary, so a cancel before it exits 130 and leaves no output and no temporary file. A second
 /// interrupt does nothing harmful.
+///
+/// The input is one 6 s tile, not the 18 s of the other cancel tests. The restore must finish
+/// before the encode starts, so a shorter input is the shorter test: 4 model calls at the 4 s
+/// chunk instead of 12, which took about 70 s on the Ubuntu runner against 206 s for 18 s. The
+/// FLAC encode of 6 s still takes long enough for the 5 ms poll to see the temporary file.
 #[test]
 fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
     require_lfs(&model_path());
     let dir = TempDir::new("melomae-cli-encode-cancel");
-    let input = build_tiled_input(&dir, 3, "input_18s.wav");
+    let input = build_tiled_input(&dir, 1, "input_6s.wav");
     let output = dir.join("restored.flac");
 
     let mut child = spawn_restore(&input, &output);
@@ -371,7 +385,7 @@ fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
 
     // Wait until the encoder has created its temporary file, so the interrupt lands mid-encode.
     // Stop early if the child exits first, so a failure reports the exit and its stderr.
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + WAIT_LIMIT;
     let mut temporary = None;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("the CLI") {
@@ -382,7 +396,7 @@ fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
             temporary = Some(name);
             break;
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
     let temporary = temporary.expect("the encoder temporary file must appear during the encode");
     assert!(
@@ -393,7 +407,7 @@ fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
     send_interrupt(&child);
     send_interrupt_quietly(&child);
 
-    let status = wait_with_timeout(&mut child, Duration::from_secs(120));
+    let status = wait_with_timeout(&mut child, WAIT_LIMIT);
     let stderr = received_lines(&receiver);
     let status = status
         .unwrap_or_else(|| panic!("the CLI must exit after the interrupt; stderr: {stderr:?}"));
@@ -408,7 +422,7 @@ fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
         "a cancelled encode must not publish the output"
     );
     assert_eq!(
-        stray_files(dir.path(), "input_18s.wav"),
+        stray_files(dir.path(), "input_6s.wav"),
         Vec::<String>::new(),
         "a cancelled encode leaves no temporary file"
     );
