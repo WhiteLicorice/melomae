@@ -310,6 +310,60 @@ describe("FirstRunScreen", () => {
     }
   });
 
+  it("shows the system runtime alert with Microsoft and Try again buttons and retries in place", async () => {
+    const missing = {
+      code: "system_runtime_missing",
+      message: "The Microsoft Visual C++ runtime is missing or too old.",
+      detail:
+        "Missing Microsoft Visual C++ runtime files: vcruntime140.dll at C:\\Windows\\System32",
+    } satisfies SetupCommandError;
+    const runBenchmark = vi
+      .fn()
+      .mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce({
+        cpuMinutes: 9.5,
+        gpuMinutes: null,
+        gpuFailed: null,
+        measuredAt: "2027-01-01T00:00:00Z",
+      } satisfies BenchmarkView);
+    const onOpenLink = vi.fn(async () => {});
+    const props = makeProps({
+      initialStep: "benchmark",
+      runBenchmark,
+      onOpenLink,
+    });
+    render(<FirstRunScreen {...props} />);
+
+    expect(await screen.findByTestId("system-runtime-alert")).toBeInTheDocument();
+    const announcement = screen.getByRole("alert");
+    expect(announcement).toHaveTextContent(
+      "The Microsoft Visual C++ runtime is missing or too old.",
+    );
+    expect(announcement).not.toHaveTextContent(".dll");
+    expect(screen.getByText("Details")).toBeInTheDocument();
+    expect(screen.getByText(missing.detail)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+    const getBtn = screen.getByRole("button", {
+      name: "Get it from Microsoft",
+    });
+    const tryBtn = screen.getByRole("button", { name: "Try again" });
+    expect(getBtn).toHaveClass("btn", "btn-primary");
+    expect(tryBtn).toHaveClass("btn");
+    expect(tryBtn).not.toHaveClass("btn-primary");
+    await waitFor(() => expect(document.activeElement).toBe(getBtn));
+
+    fireEvent.click(getBtn);
+    await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith("vcRedist"));
+    fireEvent.click(tryBtn);
+    expect(runBenchmark).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText("9.5 min")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("system-runtime-alert"),
+    ).not.toBeInTheDocument();
+  });
+
   it("moves focus to each step heading and announces the step change once during keyboard flow", async () => {
     let resolveBench!: (value: BenchmarkView) => void;
     const runBenchmark = vi.fn(

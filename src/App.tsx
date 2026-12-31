@@ -135,6 +135,7 @@ function AppContent() {
         }}
         runBenchmark={runBenchmark}
         cancelBenchmark={cancelBenchmark}
+        onOpenLink={openLink}
         refreshError={refreshError}
         onRetryRefresh={() => void refresh()}
         onFinished={() => navigate("restore")}

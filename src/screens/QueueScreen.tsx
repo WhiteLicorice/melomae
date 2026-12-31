@@ -63,6 +63,7 @@ export function QueueScreen() {
     openCompare,
     pendingCompareOpener,
     consumeCompareOpener,
+    openLink,
   } = useApp();
 
   const [filter, setFilter] = useState<QueueBucket | null>(null);
@@ -914,6 +915,7 @@ export function QueueScreen() {
           }
           retryLabel="Try again"
           retryVariant="secondary"
+          onOpenLink={openLink}
         />
       ) : null}
       <ListErrorAlert

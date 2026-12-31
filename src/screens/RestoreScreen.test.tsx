@@ -17,6 +17,7 @@ import type {
   CommandError,
   Envelope,
   JobOutcomeView,
+  LinkId,
   OutputFormatView,
   ScanAck,
   SettingsPatch,
@@ -237,6 +238,7 @@ function renderScreen(overrides: {
   formatSaveError?: CommandError | null;
   startPending?: boolean;
   onSaveOutputFormat?: (format: OutputFormatView) => Promise<CommandError | null>;
+  onOpenLink?: (link: LinkId) => Promise<void>;
 } = {}) {
   const onStartScan =
     overrides.onStartScan ?? vi.fn().mockResolvedValue({ attemptId: 1 });
@@ -345,6 +347,7 @@ function renderScreen(overrides: {
         formatSaveError={overrides.formatSaveError ?? formatSaveError}
         startPending={overrides.startPending ?? startPending}
         onSaveOutputFormat={overrides.onSaveOutputFormat ?? saveOutputFormat}
+        onOpenLink={overrides.onOpenLink ?? vi.fn(async () => {})}
       />
     );
   }
@@ -1003,6 +1006,53 @@ describe("RestoreScreen", () => {
       await pending;
     });
     expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("shows the system runtime alert with Microsoft and Try again on Start", async () => {
+    const missing: CommandError = {
+      code: "system_runtime_missing",
+      message: "The Microsoft Visual C++ runtime is missing or too old.",
+      detail:
+        "Missing Microsoft Visual C++ runtime files: vcruntime140.dll at C:\\Windows\\System32",
+    };
+    const onStartBatch = vi
+      .fn()
+      .mockRejectedValueOnce(missing)
+      .mockResolvedValueOnce({ attemptId: 7 });
+    const onNavigateQueue = vi.fn();
+    const onOpenLink = vi.fn(async () => {});
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES,
+      initialRoots: ["D:\\Music"],
+      onStartBatch,
+      onNavigateQueue,
+      onOpenLink,
+    });
+
+    const startBtn = screen.getByRole("button", { name: "Restore 3" });
+    startBtn.focus();
+    fireEvent.click(startBtn);
+    expect(await screen.findByTestId("system-runtime-alert")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(missing.message);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(".dll");
+    expect(screen.getByText("Details")).toBeInTheDocument();
+    expect(screen.getByText(missing.detail)).toBeInTheDocument();
+    const getBtn = screen.getByRole("button", {
+      name: "Get it from Microsoft",
+    });
+    const tryBtn = screen.getByRole("button", { name: "Try again" });
+    expect(getBtn).toHaveClass("btn", "btn-primary");
+    expect(tryBtn).toHaveClass("btn");
+    expect(tryBtn).not.toHaveClass("btn-primary");
+
+    fireEvent.click(getBtn);
+    await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith("vcRedist"));
+    fireEvent.click(tryBtn);
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(onNavigateQueue).toHaveBeenCalledOnce());
+    expect(
+      screen.queryByTestId("system-runtime-alert"),
+    ).not.toBeInTheDocument();
   });
 
   it("disables Start for missing and wrong_hash models with Settings link buttons only when Restore switch is on", () => {

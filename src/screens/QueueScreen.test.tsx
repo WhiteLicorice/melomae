@@ -202,6 +202,9 @@ function setupInvoke(opts: {
     if (command === "reveal_job_output") {
       return Promise.resolve(null);
     }
+    if (command === "open_link") {
+      return Promise.resolve(null);
+    }
     return Promise.reject(new Error(`Unexpected command: ${command}`));
   });
   return jobsRef;
@@ -880,6 +883,92 @@ describe("QueueScreen", () => {
       expect(resumeSpy).toHaveBeenCalledTimes(2);
       expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument();
     });
+  });
+
+  it("shows the system runtime alert with Microsoft and Try again on resume and retry", async () => {
+    const missing = {
+      code: "system_runtime_missing",
+      message: "The Microsoft Visual C++ runtime is missing or too old.",
+      detail:
+        "Missing Microsoft Visual C++ runtime files: msvcp140.dll at C:\\Windows\\System32",
+    };
+    let resumeCalls = 0;
+    const resumeSpy = vi.fn(async () => {
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
+        throw missing;
+      }
+      return { attemptId: 43 };
+    });
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\waiting.mp3", state: "queued" }),
+      ],
+      resumeBatch: resumeSpy,
+    });
+    const first = render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    expect(await screen.findByTestId("system-runtime-alert")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(missing.message);
+    expect(screen.getByRole("alert")).not.toHaveTextContent("msvcp140.dll");
+    expect(screen.getByText("Details")).toBeInTheDocument();
+    expect(screen.getByText(missing.detail)).toBeInTheDocument();
+    const getBtn = screen.getByRole("button", {
+      name: "Get it from Microsoft",
+    });
+    const tryBtn = screen.getByRole("button", { name: "Try again" });
+    expect(getBtn).toHaveClass("btn", "btn-primary");
+    expect(tryBtn).toHaveClass("btn");
+    expect(tryBtn).not.toHaveClass("btn-primary");
+    fireEvent.click(getBtn);
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "open_link",
+        { link: "vcRedist" },
+        undefined,
+      ),
+    );
+    fireEvent.click(tryBtn);
+    await waitFor(() => expect(resumeSpy).toHaveBeenCalledTimes(2));
+    first.unmount();
+
+    let retryCalls = 0;
+    const retrySpy = vi.fn(async () => {
+      retryCalls += 1;
+      if (retryCalls === 1) {
+        throw missing;
+      }
+      return { attemptId: 44, oldJobId: 2 };
+    });
+    setupInvoke({
+      appState: makeAppState({ running: [] }),
+      jobs: [
+        makeJob({
+          id: 2,
+          inputPath: "D:\\Music\\failed.mp3",
+          state: "failed",
+          error: "boom",
+        }),
+      ],
+      retryJob: retrySpy,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByTestId("system-runtime-alert")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Get it from Microsoft" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(retrySpy).toHaveBeenCalledTimes(2));
   });
 
   it("renders jobsError with ErrorAlert and retries list_jobs on Try again", async () => {
