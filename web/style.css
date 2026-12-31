@@ -68,6 +68,7 @@ a:hover { text-decoration-thickness: 3px; }
 .switch { display: inline-flex; border: 2px solid var(--cream); border-radius: 6px; }
 .switch-btn:first-child { border-radius: 4px 0 0 4px; }
 .switch-btn:last-child { border-radius: 0 4px 4px 0; }
+.switch-btn:focus-visible { position: relative; z-index: 1; }
 .switch-btn { min-height: 48px; padding: 0 22px; border: 0; cursor: pointer; font: 700 18px/1 'Texturina', Georgia, serif; background: var(--green); color: var(--cream); }
 .switch-btn[aria-pressed="true"] { background: var(--cream); color: var(--green); }
 .cta-row { display: flex; flex-wrap: wrap; gap: 14px; }
