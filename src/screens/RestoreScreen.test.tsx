@@ -13,6 +13,7 @@ import type {
   AppStateView,
   BatchAck,
   BatchItemInput,
+  CommandError,
   Envelope,
   JobOutcomeView,
   ScanAck,
@@ -225,6 +226,9 @@ function renderScreen(overrides: {
   onRefreshTriage?: () => Promise<TriageView[]>;
   initialRoots?: string[];
   triageError?: { code: "store_error"; message: string; detail: string } | null;
+  startError?: CommandError | null;
+  onReportStartError?: (error: CommandError) => void;
+  onClearStartError?: () => void;
 } = {}) {
   const onStartScan =
     overrides.onStartScan ?? vi.fn().mockResolvedValue({ attemptId: 1 });
@@ -264,6 +268,9 @@ function renderScreen(overrides: {
       onNavigateSettings={onNavigateSettings}
       onRefreshTriage={onRefreshTriage}
       initialRoots={overrides.initialRoots}
+      startError={overrides.startError ?? null}
+      onReportStartError={overrides.onReportStartError}
+      onClearStartError={overrides.onClearStartError}
     />,
   );
 
@@ -909,7 +916,7 @@ describe("RestoreScreen", () => {
     const startBtn = screen.getByRole("button", { name: "Restore 3" });
     fireEvent.click(startBtn);
     expect(startBtn).toBeDisabled();
-    expect(screen.getByText("Batch running")).toBeInTheDocument();
+    expect(screen.getByText("Starting")).toBeInTheDocument();
 
     fireEvent.click(startBtn);
     expect(onStartBatch).toHaveBeenCalledOnce();
@@ -2148,6 +2155,72 @@ describe("RestoreScreen", () => {
     expect(screen.getByText("Scan cancelled")).toBeInTheDocument();
   });
 
+  it("keeps a finished scan report when the scan finishes after Cancel was pressed", async () => {
+    const onCancelScan = vi.fn().mockResolvedValue(null);
+    const { rerender } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 2),
+      bridge: makeScanBridge(10, 20),
+      onCancelScan,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      screen.getByText("Cancelling", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    const finished: Envelope = {
+      jobId: null,
+      runKind: "scan",
+      attemptId: 1,
+      seq: 3,
+      stage: "finished",
+      payload: {
+        kind: "scanFinished",
+        report: {
+          scanned: 2,
+          skipped: 0,
+          removed: 0,
+          unreadable: 0,
+          skips: [
+            { path: "D:\\Gone", reason: "The system cannot find the path specified.", notFound: true },
+          ],
+          cancelled: false,
+        },
+      },
+    };
+    rerender(
+      <RestoreScreenView
+        appState={makeAppState()}
+        bridge={{
+          processStartId: 1,
+          streams: {
+            scan: {
+              key: "scan",
+              jobId: null,
+              attemptId: 1,
+              lastSeq: 3,
+              latest: finished,
+              latestByStage: { finished },
+              fallbackMessage: null,
+            },
+          },
+        }}
+        triageItems={FIVE_VERDICT_FIXTURES.slice(0, 2)}
+        triageError={null}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={onCancelScan}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue([])}
+        initialRoots={["D:\\Music"]}
+      />,
+    );
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+    expect(screen.queryByText("Scan cancelled")).not.toBeInTheDocument();
+    expect(screen.getByText(/path\(s\) could not be opened/)).toBeInTheDocument();
+  });
+
   it("keeps the format select focusable without aria-disabled while saving", async () => {
     let resolveSave!: (value: SettingsView) => void;
     const onSaveSettings = vi.fn(
@@ -2346,6 +2419,197 @@ describe("RestoreScreen", () => {
       deferred[1].resolve(makeSettings({ outputFormat: "opus" }));
     });
     await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).toHaveBeenCalledOnce();
+  });
+
+  it("starts the batch after the save when the user left Restore and does not navigate", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    expect(onStartBatch).not.toHaveBeenCalled();
+
+    unmount();
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+    expect(onReportStartError).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed format save once when the user left Restore and starts no batch", async () => {
+    let rejectSave!: (err: unknown) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((_, reject) => {
+          rejectSave = reject;
+        }),
+    );
+    const onStartBatch = vi.fn().mockResolvedValue({ attemptId: 3 });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    unmount();
+    await act(async () => {
+      rejectSave({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+
+    await waitFor(() => expect(onReportStartError).toHaveBeenCalledOnce());
+    expect(onReportStartError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Disk full" }),
+    );
+    expect(onStartBatch).not.toHaveBeenCalled();
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed batch start once when the user left Restore and does not navigate", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    const onStartBatch = vi.fn().mockRejectedValue({
+      code: "io_error",
+      message: "Start failed",
+      detail: "batch refused",
+    });
+    const onNavigateQueue = vi.fn();
+    const onReportStartError = vi.fn();
+    const { unmount } = renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+      onReportStartError,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    unmount();
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+
+    await waitFor(() => expect(onReportStartError).toHaveBeenCalledOnce());
+    expect(onReportStartError).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "Start failed" }),
+    );
+    expect(onNavigateQueue).not.toHaveBeenCalled();
+  });
+
+  it("shows a Saving chip beside Format while the format save runs and removes it after", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    expect(
+      screen.getByText("Saving", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+    });
+  });
+
+  it("shows Starting after the press and Batch running only after the batch starts", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    let resolveStart!: (value: { attemptId: number }) => void;
+    const onStartBatch = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const onNavigateQueue = vi.fn();
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+      onStartBatch,
+      onNavigateQueue,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Output format" }), {
+      target: { value: "wav" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+
+    expect(screen.getByText("Starting")).toBeInTheDocument();
+    expect(screen.queryByText("Batch running")).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Saving", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledOnce());
+    expect(screen.getByText("Starting")).toBeInTheDocument();
+    expect(screen.queryByText("Saving")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveStart({ attemptId: 3 });
+    });
+    await waitFor(() => {
+      expect(screen.getByText("Batch running")).toBeInTheDocument();
+    });
     expect(onNavigateQueue).toHaveBeenCalledOnce();
   });
 });

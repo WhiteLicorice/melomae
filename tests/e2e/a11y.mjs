@@ -286,8 +286,30 @@ function assertFocusRing(name, info) {
   }
 }
 
+async function readFocusSettled(browser) {
+  const deadline = Date.now() + 2000;
+  let info = await readFocus(browser);
+  while (
+    !(
+      info &&
+      !info.isBody &&
+      info.matchesFocusVisible &&
+      info.outlineStyle !== "none" &&
+      info.outlineWidth === "2px" &&
+      info.outlineOffset === "2px"
+    ) &&
+    Date.now() < deadline
+  ) {
+    await sleep(100);
+    const next = await readFocus(browser);
+    if (!next) break;
+    info = next;
+  }
+  return info;
+}
+
 async function recordStop(browser, keyboard, name) {
-  const info = await readFocus(browser);
+  const info = await readFocusSettled(browser);
   keyboard.stops.push({ name, ...info });
   assertFocusRing(name, info);
   return info;

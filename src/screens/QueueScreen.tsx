@@ -222,6 +222,7 @@ export function QueueScreen() {
           event.etaSeconds,
           now,
           resetEta,
+          resetEta ? undefined : prevEta?.lastReportNowMs,
         );
         const exactZero =
           event.etaSeconds === 0
@@ -232,6 +233,7 @@ export function QueueScreen() {
         etaByJobRef.current.set(jobId, {
           attemptId: stream.attemptId,
           endTimeMs: nextEndTimeMs,
+          lastReportNowMs: now,
           exactZero,
           hadFallback,
         });
@@ -246,7 +248,7 @@ export function QueueScreen() {
       return;
     }
     const knownIds = new Set(jobs.map((job) => job.id));
-    const missingKeys: string[] = [];
+    const missing: Array<{ key: string; jobId: number }> = [];
     for (const [key, stream] of Object.entries(bridge.streams)) {
       if (!key.startsWith("batch:") || stream.jobId === null) {
         continue;
@@ -259,14 +261,23 @@ export function QueueScreen() {
         continue;
       }
       refreshedMissingJobsRef.current.add(refreshKey);
-      missingKeys.push(refreshKey);
+      missing.push({ key: refreshKey, jobId: stream.jobId });
     }
-    if (missingKeys.length > 0) {
-      void refreshJobs().catch(() => {
-        for (const key of missingKeys) {
-          refreshedMissingJobsRef.current.delete(key);
-        }
-      });
+    if (missing.length > 0) {
+      void refreshJobs()
+        .then((fetched) => {
+          const fetchedIds = new Set(fetched.map((job) => job.id));
+          for (const entry of missing) {
+            if (!fetchedIds.has(entry.jobId)) {
+              refreshedMissingJobsRef.current.delete(entry.key);
+            }
+          }
+        })
+        .catch(() => {
+          for (const entry of missing) {
+            refreshedMissingJobsRef.current.delete(entry.key);
+          }
+        });
     }
   }, [bridge.streams, jobs, jobsLoaded, refreshJobs]);
 

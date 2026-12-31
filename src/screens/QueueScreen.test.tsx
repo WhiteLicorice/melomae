@@ -1254,7 +1254,9 @@ describe("QueueScreen", () => {
       expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
     });
-    expect(document.activeElement).toBe(waitingChip);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(waitingChip);
+    });
   });
 
   it("moves focus to the next and previous row on arrow keys from a row button", async () => {
@@ -1792,7 +1794,9 @@ describe("QueueScreen", () => {
     fireEvent.click(cont);
     fireEvent.click(cancelAll);
     const keepRunning = await screen.findByRole("button", { name: "Keep running" });
-    expect(document.activeElement).toBe(keepRunning);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(keepRunning);
+    });
 
     await act(async () => {
       resolveResume({ attemptId: 77 });
@@ -1927,7 +1931,9 @@ describe("QueueScreen", () => {
     fireEvent.click(retryBtn);
     fireEvent.click(cancelAll);
     const keepRunning = await screen.findByRole("button", { name: "Keep running" });
-    expect(document.activeElement).toBe(keepRunning);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(keepRunning);
+    });
 
     await act(async () => {
       resolveRetry({ attemptId: 99, oldJobId: 1 });
@@ -2033,5 +2039,147 @@ describe("QueueScreen", () => {
         document.querySelector("article.queue-active-card[data-job-id='1']"),
       ).toBeNull();
     });
+  });
+
+  it("keeps a done outcome when the job finishes after Cancel was pressed", async () => {
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\cpu.mp3", state: "restoring" })],
+      cancelJob: async () => null,
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 5, 1, "restoring", {
+          chunk: 0,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+          etaSeconds: 60,
+        }),
+      );
+    });
+    const card = await screen.findByRole("article", { name: "cpu.mp3" });
+    fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(
+        within(card).getByText("Cancelling", { selector: ".status-chip" }),
+      ).toBeInTheDocument();
+    });
+
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 5, 2, "done", {
+          chunk: 3,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+        }),
+      );
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector("article.queue-active-card[data-job-id='1']"),
+      ).toBeNull();
+    });
+    const row = await screen.findByRole("article", { name: "cpu.mp3" });
+    expect(within(row).getByText("Done", { selector: ".status-chip" })).toBeInTheDocument();
+    expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
+  });
+
+  it("retries the missing-job refresh on the next progress event when the refresh still lacked the job", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\one.mp3", state: "done" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "one.mp3" });
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 5, 1, "restoring", {
+          chunk: 0,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+          etaSeconds: 60,
+        }),
+      );
+    });
+    await waitFor(() => expect(listJobsCalls()).toBe(baseline + 1));
+    expect(screen.queryByRole("article", { name: "two.mp3" })).not.toBeInTheDocument();
+
+    jobsRef.current = [
+      makeJob({ id: 1, inputPath: "D:\\Music\\one.mp3", state: "done" }),
+      makeJob({ id: 2, inputPath: "D:\\Music\\two.mp3", state: "restoring" }),
+    ];
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 5, 2, "restoring", {
+          chunk: 1,
+          chunks: 4,
+          channel: 0,
+          channels: 1,
+          etaSeconds: 55,
+        }),
+      );
+    });
+    expect(await screen.findByRole("article", { name: "two.mp3" })).toBeInTheDocument();
+  });
+
+  it("bounds missing-job refreshes to one per progress event when the job never appears", async () => {
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 5, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\one.mp3", state: "done" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "one.mp3" });
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+
+    for (let seq = 1; seq <= 3; seq += 1) {
+      act(() => {
+        createdChannels[0].onmessage?.(
+          progressEvent(99, 5, seq, "restoring", {
+            chunk: 0,
+            chunks: 4,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+          }),
+        );
+      });
+      await waitFor(() => expect(listJobsCalls()).toBe(baseline + seq));
+    }
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    expect(listJobsCalls()).toBe(baseline + 3);
   });
 });

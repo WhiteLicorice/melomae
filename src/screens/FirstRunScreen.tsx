@@ -335,17 +335,12 @@ export function FirstRunScreen({
           return;
         }
         activeBenchRunIdRef.current = null;
-        if (benchCancelRequestedRef.current) {
-          benchCancelRequestedRef.current = false;
-          writeBenchCancelled(true);
-          setBenchCancelling(false);
-          setBenchRunning(false);
-          setBenchCancelled(true);
-          setAnnouncement("Cancelled");
-          return;
-        }
+        benchCancelRequestedRef.current = false;
+        setBenchCancelling(false);
         setBenchResult(result);
         setBenchRunning(false);
+        writeBenchCancelled(false);
+        setBenchCancelled(false);
         setAnnouncement("Result ready");
       })
       .catch((caught: unknown) => {
@@ -353,13 +348,12 @@ export function FirstRunScreen({
           return;
         }
         activeBenchRunIdRef.current = null;
-        const wasCancelling = benchCancelRequestedRef.current;
         benchCancelRequestedRef.current = false;
         const err = toSetupError(
           caught,
           "The speed test failed. Retry or continue.",
         );
-        if (wasCancelling || err.code === "cancelled") {
+        if (err.code === "cancelled") {
           writeBenchCancelled(true);
           setBenchCancelled(true);
           setBenchError(null);

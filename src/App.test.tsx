@@ -937,4 +937,154 @@ describe("App", () => {
       expect(document.activeElement).toBe(restoreHeading);
     });
   });
+
+  it("starts the pressed batch after a format save when the user left Restore and stays on the chosen screen", async () => {
+    window.location.hash = "#/restore";
+    let resolveSettings!: (value: unknown) => void;
+    const settingsPromise = new Promise<unknown>((resolve) => {
+      resolveSettings = resolve;
+    });
+    const stateWithFolder = {
+      ...readyState,
+      settings: { ...readyState.settings, outputFolder: "D:\\Output" },
+    };
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(stateWithFolder);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        return Promise.resolve([
+          {
+            path: "D:\\Music\\a-restore.mp3",
+            sizeBytes: 4000000,
+            modifiedAt: 1700000000,
+            container: "mp3",
+            codec: "mp3",
+            bitrateKbps: 128,
+            sampleRateHz: 44100,
+            bitDepth: null,
+            durationSeconds: 185,
+            spectralCutoffHz: 16200,
+            verdict: "restore",
+            reason: null,
+            scannedAt: 1700000100,
+          },
+        ]);
+      }
+      if (command === "validate_output_folder") {
+        return Promise.resolve({ path: "D:\\Output", ok: true });
+      }
+      if (command === "set_settings") return settingsPromise;
+      if (command === "start_batch") return Promise.resolve({ attemptId: 5 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSettings({
+        ...stateWithFolder.settings,
+        outputFormat: "wav",
+      });
+    });
+
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.filter((call) => call[0] === "start_batch"),
+      ).toHaveLength(1);
+    });
+    expect(
+      screen.getByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { level: 1, name: "Queue" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows a failed format save once on the chosen screen after the user left Restore", async () => {
+    window.location.hash = "#/restore";
+    let rejectSettings!: (err: unknown) => void;
+    const settingsPromise = new Promise<unknown>((_, reject) => {
+      rejectSettings = reject;
+    });
+    const stateWithFolder = {
+      ...readyState,
+      settings: { ...readyState.settings, outputFolder: "D:\\Output" },
+    };
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(stateWithFolder);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        return Promise.resolve([
+          {
+            path: "D:\\Music\\a-restore.mp3",
+            sizeBytes: 4000000,
+            modifiedAt: 1700000000,
+            container: "mp3",
+            codec: "mp3",
+            bitrateKbps: 128,
+            sampleRateHz: 44100,
+            bitDepth: null,
+            durationSeconds: 185,
+            spectralCutoffHz: 16200,
+            verdict: "restore",
+            reason: null,
+            scannedAt: 1700000100,
+          },
+        ]);
+      }
+      if (command === "validate_output_folder") {
+        return Promise.resolve({ path: "D:\\Output", ok: true });
+      }
+      if (command === "set_settings") return settingsPromise;
+      if (command === "start_batch") return Promise.resolve({ attemptId: 5 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    fireEvent.change(
+      await screen.findByRole("combobox", { name: "Output format" }),
+      { target: { value: "wav" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      rejectSettings({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches).toHaveLength(1);
+    });
+    expect(
+      invokeMock.mock.calls.filter((call) => call[0] === "start_batch"),
+    ).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Restore" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches).toHaveLength(1);
+    });
+  });
 });

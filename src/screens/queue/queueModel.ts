@@ -90,9 +90,16 @@ export const MIN_ETA_STEP_SECONDS = 5;
 /** Ignore upward rate jitter within this fraction of the previous remaining time. */
 const UPWARD_JITTER_FRACTION = 0.15;
 
+/** A report time more than this far ahead of now means the wall clock moved back. */
+const CLOCK_BACK_TOLERANCE_MS = 5_000;
+
+/** An expected end this far in the past with a large new report means the wall clock jumped forward (sleep or a manual change). */
+const STALE_END_TOLERANCE_MS = 60_000;
+
 export interface EtaRecord {
   attemptId: number;
   endTimeMs: number | null;
+  lastReportNowMs?: number;
   exactZero: boolean;
   hadFallback: boolean;
 }
@@ -130,18 +137,39 @@ export function formatEta(seconds: number | null | undefined): string {
  * - Real slowdowns (> 15%) blend with alpha 0.65 so they show within two reports.
  * - Faster reports (<= previous end time) blend with alpha 0.5, and an explicit
  *   etaSeconds === 0 adopts nowMs immediately.
+ * - A wall clock jump adopts the report at once. The jump cases are a clock moved
+ *   back past the last report time, and a previous end long in the past beside a
+ *   large remaining report (sleep or a forward clock change). A monotonic clock
+ *   (performance.now) does not jump on wall changes, but ETA reports and the
+ *   one-second display tick in QueueScreen both run on Date.now, and a frozen
+ *   monotonic remaining after sleep would blend instead of adopting the fresh
+ *   backend report. The jump rules keep the lane fake-clock tests valid.
  */
 export function smoothEtaEndMs(
   prevEndMs: number | null,
   etaSeconds: number | null | undefined,
   nowMs: number,
   reset: boolean,
+  prevReportNowMs?: number,
 ): number | null {
   if (typeof etaSeconds !== "number" || !Number.isFinite(etaSeconds) || etaSeconds < 0) {
     return reset ? null : prevEndMs;
   }
   const reportedEndMs = nowMs + etaSeconds * 1000;
   if (reset || prevEndMs === null || !Number.isFinite(prevEndMs) || etaSeconds === 0) {
+    return reportedEndMs;
+  }
+  if (
+    prevReportNowMs !== undefined &&
+    Number.isFinite(prevReportNowMs) &&
+    nowMs < prevReportNowMs - CLOCK_BACK_TOLERANCE_MS
+  ) {
+    return reportedEndMs;
+  }
+  if (
+    prevEndMs < nowMs - STALE_END_TOLERANCE_MS &&
+    etaSeconds > 60
+  ) {
     return reportedEndMs;
   }
   if (reportedEndMs > prevEndMs) {
@@ -158,14 +186,31 @@ export function smoothEtaEndMs(
   return prevEndMs * 0.5 + reportedEndMs * 0.5;
 }
 
-/** Remaining seconds from a smoothed expected end time, clamped to the smallest step while running. */
+/**
+ * Remaining seconds from a smoothed expected end time, clamped to the smallest
+ * step while running. Returns null (the dash) in the gap after a wall clock
+ * jump and before the next report, instead of a wrong number.
+ */
 export function remainingSecondsFromEnd(
   endTimeMs: number | null | undefined,
   nowMs: number,
   exactZero = false,
+  lastReportNowMs?: number,
 ): number | null {
   if (typeof endTimeMs !== "number" || !Number.isFinite(endTimeMs)) {
     return null;
+  }
+  if (!exactZero) {
+    if (
+      lastReportNowMs !== undefined &&
+      Number.isFinite(lastReportNowMs) &&
+      nowMs < lastReportNowMs - CLOCK_BACK_TOLERANCE_MS
+    ) {
+      return null;
+    }
+    if (endTimeMs < nowMs - STALE_END_TOLERANCE_MS) {
+      return null;
+    }
   }
   const remaining = (endTimeMs - nowMs) / 1000;
   if (remaining <= 0) {
@@ -430,7 +475,12 @@ export function deriveQueueItems(params: {
     const etaSeconds =
       effectiveStage === "restoring"
         ? (etaRec !== undefined && etaRec.endTimeMs !== null
-            ? remainingSecondsFromEnd(etaRec.endTimeMs, nowMs, etaRec.exactZero)
+            ? remainingSecondsFromEnd(
+                etaRec.endTimeMs,
+                nowMs,
+                etaRec.exactZero,
+                etaRec.lastReportNowMs,
+              )
             : (progress?.etaSeconds ?? null))
         : null;
 

@@ -282,6 +282,9 @@ export interface RestoreScreenViewProps {
   onNavigateSettings?: () => void;
   onRefreshTriage: () => Promise<TriageView[]>;
   initialRoots?: string[];
+  startError?: CommandError | null;
+  onReportStartError?: (error: CommandError) => void;
+  onClearStartError?: () => void;
 }
 
 export function RestoreScreenView({
@@ -298,6 +301,9 @@ export function RestoreScreenView({
   onNavigateSettings,
   onRefreshTriage,
   initialRoots = [],
+  startError = null,
+  onReportStartError,
+  onClearStartError,
 }: RestoreScreenViewProps) {
   const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
@@ -325,6 +331,7 @@ export function RestoreScreenView({
   const [pendingFormat, setPendingFormat] = useState<OutputFormatView | null>(
     null,
   );
+  const [savingFormat, setSavingFormat] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
@@ -334,7 +341,17 @@ export function RestoreScreenView({
   const cancellingScanRef = useRef<boolean>(false);
   const savingFormatRef = useRef<boolean>(false);
   const pendingFormatRef = useRef<OutputFormatView | null>(null);
-  const formatSavePromiseRef = useRef<Promise<boolean> | null>(null);
+  const formatSavePromiseRef = useRef<Promise<CommandError | null> | null>(
+    null,
+  );
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const startingBatchRef = useRef<boolean>(false);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
@@ -980,21 +997,23 @@ export function RestoreScreenView({
   }, [appState?.settings.outputFolder, onSaveSettings, onValidateOutputFolder]);
 
   const handleFormatChange = useCallback(
-    (format: OutputFormatView): Promise<boolean> => {
+    (format: OutputFormatView): Promise<CommandError | null> => {
       pendingFormatRef.current = format;
       setPendingFormat(format);
       setActionError(null);
+      onClearStartError?.();
       if (savingFormatRef.current && formatSavePromiseRef.current !== null) {
         return formatSavePromiseRef.current;
       }
       savingFormatRef.current = true;
-      const savePromise = (async (): Promise<boolean> => {
-        let failed = false;
+      setSavingFormat(true);
+      const savePromise = (async (): Promise<CommandError | null> => {
+        let failedError: CommandError | null = null;
         try {
           while (pendingFormatRef.current !== null) {
             const nextFormat = pendingFormatRef.current;
             pendingFormatRef.current = null;
-            failed = false;
+            failedError = null;
             try {
               await onSaveSettings({ outputFormat: nextFormat });
               if (pendingFormatRef.current === null) {
@@ -1002,27 +1021,26 @@ export function RestoreScreenView({
               }
             } catch (caught: unknown) {
               if (pendingFormatRef.current === null) {
-                failed = true;
-                setPendingFormat(null);
-                setActionError(
-                  toCommandError(
-                    caught,
-                    "Melomae could not save the output format.",
-                  ),
+                failedError = toCommandError(
+                  caught,
+                  "Melomae could not save the output format.",
                 );
+                setPendingFormat(null);
+                setActionError(failedError);
               }
             }
           }
-          return !failed;
+          return failedError;
         } finally {
           savingFormatRef.current = false;
+          setSavingFormat(false);
           formatSavePromiseRef.current = null;
         }
       })();
       formatSavePromiseRef.current = savePromise;
       return savePromise;
     },
-    [onSaveSettings],
+    [onSaveSettings, onClearStartError],
   );
 
   const handleCancelScan = useCallback(async () => {
@@ -1052,7 +1070,13 @@ export function RestoreScreenView({
   const modelState = appState?.model.state ?? "ready";
 
   const disabledReason = useMemo(() => {
-    if (batchState.running || startingBatch || batchStartAccepted) {
+    if (batchState.running) {
+      return "Batch running";
+    }
+    if (startingBatch) {
+      return "Starting";
+    }
+    if (batchStartAccepted) {
       return "Batch running";
     }
     if (!outputFolder) {
@@ -1089,11 +1113,15 @@ export function RestoreScreenView({
     startingBatchRef.current = true;
     setStartingBatch(true);
     setActionError(null);
+    onClearStartError?.();
     try {
       const savePromise = formatSavePromiseRef.current;
       if (savePromise !== null) {
-        const saved = await savePromise;
-        if (!saved) {
+        const saveError = await savePromise;
+        if (saveError !== null) {
+          if (!mountedRef.current) {
+            onReportStartError?.(saveError);
+          }
           return;
         }
       }
@@ -1105,11 +1133,19 @@ export function RestoreScreenView({
       );
       await onStartBatch(items);
       setBatchStartAccepted(true);
-      onNavigateQueue();
+      if (mountedRef.current) {
+        onNavigateQueue();
+      }
     } catch (caught: unknown) {
-      setActionError(
-        toCommandError(caught, "Melomae could not start the batch."),
+      const startError = toCommandError(
+        caught,
+        "Melomae could not start the batch.",
       );
+      if (mountedRef.current) {
+        setActionError(startError);
+      } else {
+        onReportStartError?.(startError);
+      }
     } finally {
       startingBatchRef.current = false;
       setStartingBatch(false);
@@ -1122,6 +1158,8 @@ export function RestoreScreenView({
     restoreEnabled,
     onStartBatch,
     onNavigateQueue,
+    onClearStartError,
+    onReportStartError,
   ]);
 
   useEffect(() => {
@@ -1319,6 +1357,7 @@ export function RestoreScreenView({
       </header>
 
       {actionError !== null ||
+      startError !== null ||
       folderError !== null ||
       scanState.error !== null ||
       batchState.report?.storeFailure ||
@@ -1330,6 +1369,7 @@ export function RestoreScreenView({
           tabIndex={0}
         >
           {actionError !== null ? <ErrorAlert error={actionError} /> : null}
+          {startError !== null ? <ErrorAlert error={startError} /> : null}
           {folderError !== null ? <ErrorAlert error={folderError} /> : null}
           {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
           {batchState.report?.storeFailure ? (
@@ -1831,6 +1871,9 @@ export function RestoreScreenView({
 
               <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
+                {savingFormat ? (
+                  <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                ) : null}
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
@@ -1918,6 +1961,9 @@ export function RestoreScreen() {
     bridge,
     triageItems,
     triageError,
+    restoreStartError,
+    reportRestoreStartError,
+    clearRestoreStartError,
     startScan,
     startBatch,
     saveSettings,
@@ -1950,6 +1996,9 @@ export function RestoreScreen() {
       onNavigateQueue={handleNavigateQueue}
       onNavigateSettings={handleNavigateSettings}
       onRefreshTriage={refreshTriage}
+      startError={restoreStartError}
+      onReportStartError={reportRestoreStartError}
+      onClearStartError={clearRestoreStartError}
     />
   );
 }
