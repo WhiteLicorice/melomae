@@ -28,6 +28,7 @@ Produce a Windows installer that a non-technical user can run, and prove it work
 4. Build `apollo.onnx` in the release path from the pinned checkpoint with `tools/export`. Verify the checkpoint SHA-256.
 5. Keep the installer at 150 MB or less.
 6. Ship the first Windows release unsigned (bootstrap item 4, decided 2026-12-31). Publish a SHA-256 checksum for the installer beside the download. The release docs tell the user that Windows shows a warning for an unsigned installer and how to verify the checksum before they continue.
+7. Put the database and its `resume` folder outside the install folder, in the per-user app data folder, so an update keeps queued jobs and their resume files. The uninstaller deletes the `resume` folder beside the database and the `melomae-resume` temp folder (ticket 71). An update keeps both folders. The privacy of the resume folder follows the database folder. No extra permission code belongs to the resume store.
 
 ## Out of scope
 
@@ -44,6 +45,7 @@ Add a build check that fails when the installer exceeds 150 MB or when `apollo.o
 - [ ] The installer ships unsigned. A SHA-256 checksum for the installer stands published beside the download. The release docs name the Windows warning and the checksum check.
 - [ ] `python tools/check_no_nvidia.py <extracted installer payload>` passes. The payload holds no NVIDIA file by name pattern or by company name. The same check passes on the extracted payload of each GitHub release asset before it is published.
 - [ ] The proof on the extracted NSIS payload passes with the real `uninstall.exe` in it. The uninstaller passes as an NSIS stub (firstheader uninstall flag, no data block). The proof reads extracted bytes only. It starts no installer and no uninstaller. This proof stays open until the real installer exists.
+- [ ] The uninstaller deletes the `resume` folder beside the database and the `melomae-resume` temp folder. An update keeps both folders and the database outside the install folder.
 - [ ] A clean VM run is optional and human-owned. Record whether it happened.
 - [ ] The new check failed first for the expected reason.
 - [ ] `pnpm verify` passes.

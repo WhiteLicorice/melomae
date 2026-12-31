@@ -171,7 +171,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 
 1. **Parity.** Compared with stock Apollo on the same input and the same chunk settings: max absolute difference ≤ 1e-3 and RMSE ≤ 1e-4. Reference: stock torch CUDA vs CPU differ by max abs 7.2e-4 and RMSE 6.4e-5 on the 6 s fixture.
 2. **CPU speed.** ONNX Runtime CPU runs at no more than 1.2 × the torch CPU real-time factor (RTF) on the same machine. Baseline: torch CPU RTF 2.70 on a Ryzen 7 6800H.
-3. **Memory.** Peak restore memory stays within 50% of the RAM available at job start.
+3. **Memory.** Peak restore memory stays within 50% of the RAM available at job start. One exception covers a resumed restore (ticket 71): a recorded chunk may exceed the half budget by at most one chooser step of predicted peak when it leaves at least 1 GiB of host memory free (256 MiB of video memory on the GPU pool), so one step of free memory noise at a restart keeps the stored chunks.
 4. **Installer size.** The Windows installer is 150 MB or smaller.
 5. **Compare switch.** 50 ms or less (§10.2), in normal and blind mode.
 6. **Tag preservation.** For the task 15 fixture, every source field and picture reads back from each output format, or the job report lists it (§5.5).
