@@ -2,10 +2,40 @@ name: verify
 
 on:
   push:
+    branches-ignore:
+      - "build/**"
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Detect code changes
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/changed_code.py
+
   verify:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -92,3 +122,45 @@ jobs:
       - run: pnpm verify
         env:
           UV_NO_GROUP: export
+
+  docs:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate the task board
+        run: python tasks/validate_board.py
+
+      - name: Test the task board validator
+        run: python -m unittest discover -s tasks -p "test_*.py"
+
+      # eslint parses web/script.js even with no rules matched. Run it for the
+      # landing page only.
+      - name: Lint the landing page
+        run: pnpm exec eslint web
+
+      # test_web.py reads web/ and README.md. test_license_exception.py reads
+      # README.md.
+      - name: Test Markdown and landing page readers
+        env:
+          UV_NO_GROUP: export
+        run: uv run --project tools pytest tools/tests/test_web.py tools/tests/test_license_exception.py

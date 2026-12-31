@@ -215,13 +215,17 @@ def main() -> int:
     pr_base_sha = os.environ.get("PR_BASE_SHA", "")
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
 
-    code = decide(
-        repo,
-        event_name,
-        head_sha,
-        pr_base_sha,
-        lambda: fetch_successful_push_shas(repo_slug),
-    )
+    try:
+        code = decide(
+            repo,
+            event_name,
+            head_sha,
+            pr_base_sha,
+            lambda: fetch_successful_push_shas(repo_slug),
+        )
+    except Exception as exc:
+        print(f"Unexpected error: {exc}. Run the full check.")
+        code = True
     line = f"code={'true' if code else 'false'}\n"
     output_path = os.environ.get("GITHUB_OUTPUT")
     if output_path:
