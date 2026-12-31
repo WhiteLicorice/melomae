@@ -6,6 +6,8 @@ Brighter, fuller versions of the songs you already own. Melomae restores your mu
 
 <a href="https://whitelicorice.github.io/melomae/#hear"><img src="docs/images/sound.jpg" alt="Sound pictures of the same 25 seconds. As it is: the top half is empty. Restrung: the top half is full of new detail." width="840"></a>
 
+*Click this. Go on.*
+
 “Tell My Ma” by Hanging Stones · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) · [archive.org](https://archive.org/details/HangingStonesDemoCuts) · [Excerpt, changed](web/audio/LICENSES.md).
 
 ## Why you want it
