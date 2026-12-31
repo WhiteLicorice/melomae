@@ -1131,6 +1131,33 @@ mod tests {
     }
 
     #[test]
+    fn restoring_progress_carries_the_channel_count() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("progress-channels");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let progress_channels: Vec<i64> = sink
+            .events()
+            .iter()
+            .filter_map(|envelope| match &envelope.payload {
+                BridgeEventPayload::BatchProgress { event } => event.channels,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress_channels, vec![2], "the screen needs the total");
+    }
+
+    #[test]
     fn job_view_carries_the_outcome_fields_after_a_restart() {
         let (work, input_dir, output_dir) = setup_batch_workspace("job-view-fields");
         let service = service_in(&work);
