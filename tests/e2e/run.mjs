@@ -1037,11 +1037,57 @@ async function run() {
         await sleep(180);
         const layout = await browser.execute(() => {
           const doc = document.documentElement;
+          const fSeg = document.querySelector("#setting-output-format");
+          const bSeg = document.querySelector("#setting-bitrate");
+          const bUnit = document.querySelector("#setting-bitrate-unit");
+          const visible = (el) => {
+            if (!el) return false;
+            const s = getComputedStyle(el);
+            if (s.display === "none" || s.visibility === "hidden") return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 1 && r.height <= 1 && s.position === "absolute") return false;
+            return r.width > 0 && r.height > 0;
+          };
+          const rows = (opts) => {
+            const centers = [];
+            for (const o of opts) {
+              const r = o.getBoundingClientRect();
+              const cy = r.top + r.height / 2;
+              if (!centers.some((c) => Math.abs(c - cy) <= 8)) centers.push(cy);
+            }
+            return centers.length;
+          };
+          const pad = (opts) =>
+            opts.length
+              ? {
+                  left: getComputedStyle(opts[0]).paddingLeft,
+                  right: getComputedStyle(opts[0]).paddingRight,
+                }
+              : null;
+          let controls = null;
+          if (fSeg && bSeg) {
+            const fOpts = [...fSeg.querySelectorAll(".segmented-option")];
+            const bOpts = [...bSeg.querySelectorAll(".segmented-option")];
+            const unitVisible = visible(bUnit);
+            controls = {
+              formatRight: fSeg.getBoundingClientRect().right,
+              bitrateRight: unitVisible
+                ? bUnit.getBoundingClientRect().right
+                : bSeg.getBoundingClientRect().right,
+              unitVisible,
+              formatRows: rows(fOpts),
+              bitrateRows: rows(bOpts),
+              formatPad: pad(fOpts),
+              bitratePad: pad(bOpts),
+              bitrateOptionWidths: bOpts.map((o) => o.getBoundingClientRect().width),
+            };
+          }
           return {
             scrollHeight: doc.scrollHeight,
             clientHeight: doc.clientHeight,
             scrollWidth: doc.scrollWidth,
             clientWidth: doc.clientWidth,
+            controls,
           };
         });
         settingsFormatScroll.push({ format, size: size.name, ...layout });
@@ -1054,6 +1100,36 @@ async function run() {
           throw new Error(
             `Horizontal overflow on Settings ${format} (${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
           );
+        }
+        if (["MP3", "Ogg", "Opus"].includes(format) && layout.controls) {
+          const c = layout.controls;
+          if (Math.abs(c.formatRight - c.bitrateRight) > 1.5) {
+            throw new Error(
+              `Settings controls right edges differ on ${format} (${size.name}): format=${c.formatRight.toFixed(2)} bitrate=${c.bitrateRight.toFixed(2)}`,
+            );
+          }
+          if (c.bitrateRows !== 1) {
+            throw new Error(
+              `Settings bitrate choices wrap on ${format} (${size.name}): rows=${c.bitrateRows}`,
+            );
+          }
+          if (
+            !c.formatPad ||
+            !c.bitratePad ||
+            c.formatPad.left !== c.bitratePad.left ||
+            c.formatPad.right !== c.bitratePad.right
+          ) {
+            throw new Error(
+              `Settings bitrate padding differs from format padding on ${format} (${size.name}): format=${JSON.stringify(c.formatPad)} bitrate=${JSON.stringify(c.bitratePad)}`,
+            );
+          }
+          const minWidth = Math.min(...c.bitrateOptionWidths);
+          const maxWidth = Math.max(...c.bitrateOptionWidths);
+          if (minWidth > 0 && maxWidth > minWidth * 1.6) {
+            throw new Error(
+              `Settings bitrate has a stretched option on ${format} (${size.name}): widths=${JSON.stringify(c.bitrateOptionWidths)}`,
+            );
+          }
         }
       }
     }

@@ -88,76 +88,17 @@
   flex: 1 1 0;
 }
 
-.setting-control-format {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  column-gap: var(--space-xs);
-  justify-content: stretch;
-}
-
-.setting-control-format > .setting-format-meta {
-  justify-self: end;
-}
-
-.setting-control-bitrate {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  column-gap: var(--space-xs);
-  justify-content: stretch;
-}
-
-.setting-control-bitrate > .segmented {
-  justify-self: end;
-}
-
-.setting-control-bitrate > .setting-bitrate-unit {
-  justify-self: start;
-}
-
-.setting-control-format .segmented-option,
-.setting-control-bitrate .segmented-option {
-  padding-left: var(--space-2xs);
-  padding-right: var(--space-2xs);
-}
-
-@media (min-width: 900px) {
+@media (max-width: 639px) {
   .setting-control-format .segmented-option,
   .setting-control-bitrate .segmented-option {
-    padding-left: var(--space-sm);
-    padding-right: var(--space-sm);
-  }
-}
-
-@media (max-width: 639px) {
-  .setting-control-format .segmented-option {
     padding-left: var(--space-2xs);
     padding-right: var(--space-2xs);
   }
 
-  .setting-control-format {
-    grid-template-columns: auto auto;
-    justify-content: start;
-  }
-
-  .setting-control-format > .setting-format-meta {
-    grid-column: 1 / -1;
-    justify-self: start;
-  }
-
+  /* Both controls end at the same right edge, the row right edge. */
+  .setting-control-format,
   .setting-control-bitrate {
-    grid-template-columns: auto auto;
-    justify-content: start;
-  }
-
-  .setting-control-bitrate > .segmented {
-    grid-column: 1 / -1;
-    justify-self: start;
-  }
-
-  .setting-control-bitrate > .setting-bitrate-unit {
-    grid-column: 1;
+    justify-content: flex-end;
   }
 }
 
@@ -174,6 +115,16 @@
 .setting-control-format > [aria-live="polite"]:empty,
 .setting-control-bitrate > [aria-live="polite"]:empty {
   display: inline-flex;
+}
+
+/* Below 960 px the Saved chip moves to its own line in both rows, so the
+   format and bitrate controls keep the same right edge when the chip does
+   not fit beside them. */
+@media (max-width: 960px) {
+  .setting-control-format > [aria-live="polite"],
+  .setting-control-bitrate > [aria-live="polite"] {
+    flex-basis: 100%;
+  }
 }
 
 .setting-format-meta {

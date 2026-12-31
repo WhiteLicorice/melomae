@@ -2064,71 +2064,67 @@ export function RestoreScreenView({
 
               <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
-                <span className="restore-select-wrap">
-                  <select
-                    aria-label="Output format"
-                    className="field-select restore-bar-select"
-                    value={displayOutputFormat}
-                    onChange={(event) => {
-                      void handleFormatChange(
-                        event.target.value as OutputFormatView,
-                      );
-                    }}
-                  >
-                    <option value="flac">{FORMAT_LABEL.flac}</option>
-                    <option value="mp3">{FORMAT_LABEL.mp3}</option>
-                    <option value="ogg">{FORMAT_LABEL.ogg}</option>
-                    <option value="opus">{FORMAT_LABEL.opus}</option>
-                    <option value="wav">{FORMAT_LABEL.wav}</option>
-                  </select>
-                  <span className="restore-field-saving" aria-live="polite">
-                    {savingFormat ? (
-                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                    ) : null}
-                  </span>
+                <select
+                  aria-label="Output format"
+                  className="field-select restore-bar-select"
+                  value={displayOutputFormat}
+                  onChange={(event) => {
+                    void handleFormatChange(
+                      event.target.value as OutputFormatView,
+                    );
+                  }}
+                >
+                  <option value="flac">{FORMAT_LABEL.flac}</option>
+                  <option value="mp3">{FORMAT_LABEL.mp3}</option>
+                  <option value="ogg">{FORMAT_LABEL.ogg}</option>
+                  <option value="opus">{FORMAT_LABEL.opus}</option>
+                  <option value="wav">{FORMAT_LABEL.wav}</option>
+                </select>
+                <span className="restore-field-saving" aria-live="polite">
+                  {savingFormat ? (
+                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                  ) : null}
                 </span>
               </label>
 
               {isLossyFormat(displayOutputFormat) && activeBitrate !== null ? (
                 <label className="restore-bar-field restore-bar-field-bitrate">
                   <span className="label-text">Bitrate</span>
-                  <span className="restore-select-wrap">
-                    <select
-                      aria-label="Bitrate kb/s"
-                      className="field-select restore-bar-select"
-                      value={String(activeBitrate)}
-                      onChange={(event) => {
-                        if (isLossyFormat(displayOutputFormat)) {
-                          void handleBitrateChange(
-                            displayOutputFormat,
-                            Number(event.target.value),
-                          );
-                        }
-                      }}
-                    >
-                      {BITRATE_CHOICES[displayOutputFormat].map((kbps) => (
-                        <option
-                          key={kbps}
-                          value={String(kbps)}
-                          aria-label={bitrateChoiceAriaLabel(
-                            displayOutputFormat as LossyFormat,
-                            kbps,
-                          )}
-                        >
-                          {bitrateChoiceLabel(
-                            displayOutputFormat as LossyFormat,
-                            kbps,
-                          )}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="restore-field-saving" aria-live="polite">
-                      {savingBitrate ? (
-                        <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                      ) : null}
-                    </span>
-                  </span>
+                  <select
+                    aria-label="Bitrate kb/s"
+                    className="field-select restore-bar-select"
+                    value={String(activeBitrate)}
+                    onChange={(event) => {
+                      if (isLossyFormat(displayOutputFormat)) {
+                        void handleBitrateChange(
+                          displayOutputFormat,
+                          Number(event.target.value),
+                        );
+                      }
+                    }}
+                  >
+                    {BITRATE_CHOICES[displayOutputFormat].map((kbps) => (
+                      <option
+                        key={kbps}
+                        value={String(kbps)}
+                        aria-label={bitrateChoiceAriaLabel(
+                          displayOutputFormat as LossyFormat,
+                          kbps,
+                        )}
+                      >
+                        {bitrateChoiceLabel(
+                          displayOutputFormat as LossyFormat,
+                          kbps,
+                        )}
+                      </option>
+                    ))}
+                  </select>
                   <span className="muted-text mono setting-meta">kb/s</span>
+                  <span className="restore-field-saving" aria-live="polite">
+                    {savingBitrate && !savingFormat ? (
+                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                    ) : null}
+                  </span>
                 </label>
               ) : null}
 

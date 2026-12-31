@@ -756,15 +756,9 @@
   line-height: 30px;
 }
 
-/* The Saving chip sits over the right end of its own select. It takes no
-   layout space, so the controls never move while a save is in flight. */
-.restore-select-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-}
-
+/* The Saving chip sits over the right end of its own field. It takes no
+   layout space, so the controls never move while a save is in flight, and
+   it stays inside the field so it covers no neighbour. */
 .restore-field-saving {
   position: absolute;
   top: 50%;
@@ -782,6 +776,8 @@
 
 .restore-field-saving .status-chip {
   background-color: var(--color-surface);
+  gap: 2px;
+  padding: 2px var(--space-2xs);
 }
 
 .restore-bottom-bar .restore-output-btn {
@@ -917,10 +913,6 @@
     font-size: 12px;
   }
 
-  .restore-bar-field {
-    gap: var(--space-2xs);
-  }
-
   .restore-bar-field-format .label-text,
   .restore-bar-field-bitrate .label-text {
     position: absolute;
@@ -951,12 +943,13 @@
 /* From 640 px the bar fits one row with the Format and Bitrate labels shown.
    The labels hide again below 640 px, where the bar wraps. */
 @media (min-width: 640px) and (max-width: 960px) {
-  .restore-bottom-group {
-    gap: 4px;
+  .restore-bottom-bar {
+    gap: 2px;
+    padding: var(--space-2xs);
   }
 
-  .restore-bar-field {
-    gap: var(--space-2xs);
+  .restore-bottom-group {
+    gap: 2px;
   }
 
   .restore-bar-field-format .label-text,
@@ -969,9 +962,17 @@
     white-space: nowrap;
   }
 
+  .restore-bar-select {
+    padding: 0 2px;
+  }
+
+  .restore-bar-field-bitrate .setting-meta {
+    margin-left: -4px;
+  }
+
   .restore-bottom-bar .restore-output-btn {
-    padding-left: var(--space-2xs);
-    padding-right: var(--space-2xs);
+    padding-left: 2px;
+    padding-right: 2px;
   }
 }
 
@@ -1094,7 +1095,7 @@
   .restore-bottom-group {
     flex: 0 0 auto;
     flex-wrap: wrap;
-    justify-content: space-between;
+    justify-content: flex-start;
   }
 
   .restore-bottom-bar .restore-output-btn {

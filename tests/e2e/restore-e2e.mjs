@@ -379,6 +379,65 @@ async function checkLayout(browser, label, options = {}) {
     const startGroup = document.querySelector(".restore-start-group");
     const startRect = startGroup ? startGroup.getBoundingClientRect().toJSON() : null;
 
+    const barNeighbourGaps = [];
+    const barRows = [];
+    const collectBarItems = (container, groupName) => {
+      if (!container) return [];
+      const items = [...container.children].filter((el) => {
+        const s = getComputedStyle(el);
+        if (s.display === "none" || s.visibility === "hidden") return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      });
+      return items.map((el) => ({
+        group: groupName,
+        name: (el.getAttribute("aria-label") ?? el.textContent ?? el.className ?? "")
+          .trim()
+          .slice(0, 40),
+        rect: el.getBoundingClientRect(),
+      }));
+    };
+    const bottomItems = collectBarItems(
+      document.querySelector(".restore-bottom-group"),
+      "bottom",
+    );
+    const startItems = collectBarItems(startGroup, "start");
+    const barItems = [...bottomItems, ...startItems];
+    for (const item of barItems) {
+      const cy = item.rect.top + item.rect.height / 2;
+      if (!barRows.some((c) => Math.abs(c - cy) <= 8)) barRows.push(cy);
+    }
+    for (const groupItems of [bottomItems, startItems]) {
+      for (let i = 1; i < groupItems.length; i++) {
+        const prev = groupItems[i - 1];
+        const next = groupItems[i];
+        const prevCy = prev.rect.top + prev.rect.height / 2;
+        const nextCy = next.rect.top + next.rect.height / 2;
+        const sameRow = Math.abs(prevCy - nextCy) <= 8;
+        barNeighbourGaps.push({
+          from: prev.name,
+          to: next.name,
+          sameRow,
+          gap: sameRow
+            ? Number((next.rect.left - prev.rect.right).toFixed(2))
+            : null,
+        });
+      }
+    }
+    const barItemDebug = barItems.map((i) => ({
+      name: i.name,
+      left: Number(i.rect.left.toFixed(2)),
+      right: Number(i.rect.right.toFixed(2)),
+      top: Number(i.rect.top.toFixed(2)),
+      bottom: Number(i.rect.bottom.toFixed(2)),
+    }));
+    const barLabelsVisible = [...document.querySelectorAll(".restore-bar-field .label-text")]
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 1 && r.height > 1;
+      })
+      .map((el) => (el.textContent ?? "").trim());
+
     const textIssues = [];
     const isVisible = (el) => {
       const style = getComputedStyle(el);
@@ -579,6 +638,10 @@ async function checkLayout(browser, label, options = {}) {
           ? Math.abs(formatSelectHeight - outputBtnHeight)
           : null,
       fieldGaps,
+      barNeighbourGaps,
+      barRows,
+      barItemDebug,
+      barLabelsVisible,
       markerCount: markers.length,
       markersAllInTrack: markers.every((m) => m.inTrack),
       tableTop: document.querySelector(".restore-table-wrap")?.getBoundingClientRect().top ?? null,
@@ -611,6 +674,29 @@ async function checkLayout(browser, label, options = {}) {
   }
   if (info.innerWidth >= 640 && info.viewportOverflowX) {
     throw new Error(`Horizontal table overflow on ${label}: ${info.viewportScrollWidth} > ${info.viewportClientWidth}`);
+  }
+  const wideBarGaps = info.barNeighbourGaps.filter(
+    (g) => g.sameRow && g.gap !== null && g.gap > 24,
+  );
+  if (wideBarGaps.length > 0) {
+    throw new Error(
+      `Restore bar neighbour gap above 24 px on ${label}: ${JSON.stringify(wideBarGaps)}`,
+    );
+  }
+  if (label.includes("format-sweep-mp3-800x600")) {
+    if (info.barRows.length !== 1) {
+      throw new Error(
+        `Restore bar is not one row for MP3 at 800x600 on ${label}: rows=${info.barRows.length} items=${JSON.stringify(info.barItemDebug)}`,
+      );
+    }
+    if (
+      !info.barLabelsVisible.includes("Format") ||
+      !info.barLabelsVisible.includes("Bitrate")
+    ) {
+      throw new Error(
+        `Restore bar hides Format or Bitrate labels for MP3 at 800x600 on ${label}: visible=${JSON.stringify(info.barLabelsVisible)}`,
+      );
+    }
   }
   if (!info.markersAllInTrack) {
     throw new Error(`Cutoff marker escaped track on ${label}`);
