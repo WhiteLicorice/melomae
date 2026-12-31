@@ -18,6 +18,7 @@
     "test:e2e:history": "node tests/e2e/history.mjs",
     "test:e2e:compare": "node tests/e2e/compare.mjs",
     "bindings:generate": "cargo run --quiet -p melomae --example export-bindings -- src/bindings.ts",
+    "release:windows": "python tools/release_windows.py",
     "bindings:check": "node tools/check-bindings.mjs",
     "verify": "python tools/fetch_ffmpeg.py && python tools/fetch_onnxruntime.py && python tasks/validate_board.py && python -m unittest discover -s tasks -p \"test_*.py\" && tsc --noEmit && eslint . && vitest run && vite build && pnpm bindings:check && cargo fmt --check && cargo clippy --workspace -- -D warnings && cargo test --workspace --no-fail-fast && python tools/generate_notices.py --check && python tools/cargo_deny.py check licenses && uv run --project tools pytest"
   },

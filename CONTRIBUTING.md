@@ -45,6 +45,7 @@ pnpm install
 | `pnpm test` | Run the frontend tests. |
 | `pnpm verify` | Run the full gate. |
 | `pnpm tauri build` | Build the desktop installer. |
+| `pnpm release:windows` | Build the Windows installer and run its checks. |
 
 ## The verify gate
 
@@ -60,6 +61,8 @@ pnpm install
 8. `python tools/generate_notices.py --check`
 9. `python tools/cargo_deny.py check licenses`
 10. `uv run --project tools pytest`
+
+The gate builds no installer. Build the Windows installer and run its checks with `pnpm release:windows`. The command builds, extracts the payload, runs both checkers, verifies the Visual C++ runtime files, and writes the SHA-256 file beside the installer. It starts no installer.
 
 ## Repository layout
 
