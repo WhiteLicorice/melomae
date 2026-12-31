@@ -227,7 +227,16 @@ def nsis_is_container(data: bytes) -> bool:
 
 def closed_kind(data: bytes) -> str | None:
     """The container kind from the first bytes, or None for a plain file."""
+    if data[:8] == b"!<arch>\n":
+        # A .deb and a static library archive share the ar form.
+        # The first member name separates them. A .deb starts
+        # with the debian-binary member. A static archive starts
+        # with a symbol table or an object member.
+        first = data[8:24].decode("ascii", errors="ignore").strip().rstrip("/")
+        return "deb" if first == "debian-binary" else None
     for kind, signature in CLOSED_SIGNATURES:
+        if kind == "deb":
+            continue
         if data[: len(signature)] == signature:
             return kind
     if len(data) >= 262 and data[257:262] == b"ustar":

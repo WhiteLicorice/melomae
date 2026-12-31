@@ -84,7 +84,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # The cache key names the path remap of the build step. A
+      # cache entry from a build without the remap must not serve
+      # this build.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: remap-home-v1
 
       - uses: astral-sh/setup-uv@v5
         with:
@@ -208,6 +213,7 @@ jobs:
             ls -l "$f"
             sha256sum "$f"
             readelf -d "$f" | grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || true
+            readelf -S "$f" | grep -E 'symtab|strtab|dynamic' || true
           done
           cmp "$src" "$debf" && echo "deb copy matches the source" || echo "deb copy differs"
           cmp "$src" "$appf" && echo "appimage copy matches the source" || echo "appimage copy differs"
@@ -303,9 +309,16 @@ jobs:
       - name: Prepare the ${{ matrix.form }} binary
         run: |
           set -eu
+          native=$(command -v WebKitWebDriver || true)
+          if [ -z "$native" ]; then
+            native=$(find /usr -name WebKitWebDriver -type f 2>/dev/null | head -n 1)
+          fi
+          test -n "$native"
+          ls -l "$native"
+          echo "E2E_NATIVE_DRIVER=$native" >> "$GITHUB_ENV"
           if [ "${{ matrix.form }}" = "deb" ]; then
             deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
-            sudo apt-get install -y "$deb"
+            sudo apt-get install -y "$PWD/$deb"
             echo "E2E_APP_BINARY=/usr/bin/melomae" >> "$GITHUB_ENV"
           else
             appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)

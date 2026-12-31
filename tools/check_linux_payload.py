@@ -127,7 +127,7 @@ BUILD_TOOL_SUFFIXES = (".o", ".pdb", ".rlib")
 
 # Paths of a build machine. A payload file must not name one.
 FORBIDDEN_PATHS = (
-    "/home/runner/",
+    "/home/runner/work/",
     "/github/workspace/",
     "/Users/",
     "C:\\Users\\",

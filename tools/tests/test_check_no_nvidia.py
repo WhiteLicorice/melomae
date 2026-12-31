@@ -79,7 +79,7 @@ def closed_bytes(kind: str) -> bytes:
     if kind == "nsis":
         return b"MZ" + b"\x00" * 128 + b"Nullsoft Install System v3 forgotten bytes"
     if kind == "deb":
-        return b"!<arch>\n" + b"\x00" * 64
+        return b"!<arch>\n" + b"debian-binary/  " + b"\x00" * 64
     if kind == "appimage":
         return b"\x7fELF" + b"\x02\x01\x01\x00" + b"AI\x02" + b"\x00" * 64
     if kind == "squashfs":
@@ -107,6 +107,14 @@ def test_closed_formats_fail_closed(tmp_path: Path):
         assert hit, f"{kind}: no finding for the planted closed file"
         assert "Extract it first" in hit[0], f"{kind}: finding must say Extract it first: {hit[0]}"
         planted.unlink()
+
+
+def test_static_archive_is_not_a_deb_container(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "io-wmf.a"
+    planted.write_bytes(b"!<arch>\n" + b"/SYM64/         " + b"\x00" * 64)
+    findings = module.find_nvidia_files(tmp_path)
+    assert not any("Extract it first" in item for item in findings), findings
 
 
 def test_a_zip_with_a_planted_member_fails(tmp_path: Path):

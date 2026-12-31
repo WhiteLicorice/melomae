@@ -181,7 +181,7 @@ def test_linux_config_matches_checker_deb_depends():
             encoding="utf-8"
         )
     )
-    assert conf["bundle"]["deb"]["depends"] == list(checker.DEB_DEPENDS)
+    assert conf["bundle"]["linux"]["deb"]["depends"] == list(checker.DEB_DEPENDS)
     assert "libasound2" in checker.DEB_DEPENDS
 
 
