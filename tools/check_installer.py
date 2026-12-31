@@ -84,6 +84,12 @@ VC_RUNTIME_FILES = (
 SYSTEM_DLLS = {
     "advapi32.dll",
     "bcrypt.dll",
+    "bcryptprimitives.dll",
+    "dbghelp.dll",
+    "dxgi.dll",
+    "mmdevapi.dll",
+    "msimg32.dll",
+    "pdh.dll",
     "comctl32.dll",
     "comdlg32.dll",
     "crypt32.dll",

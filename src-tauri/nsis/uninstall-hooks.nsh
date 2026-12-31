@@ -25,7 +25,30 @@ Var MelomaeKeepFiles
 Var MelomaeWorkDepth
 Var MelomaeRmdirDepth
 
-Function MelomaeDeleteTree
+Function un.MelomaeTrimSlash
+  ; $R0 in and out. Removes trailing backslashes. Keeps one char.
+  ${While} $R0 != ""
+    StrCpy $R3 "0"
+    ${Do}
+      StrCpy $R2 $R0 1 $R3
+      ${If} $R2 == ""
+        ${Break}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+    ${If} $R3 <= 1
+      ${Break}
+    ${EndIf}
+    StrCpy $R2 $R0 1 -1
+    ${If} $R2 != "\"
+      ${Break}
+    ${EndIf}
+    IntOp $R3 $R3 - 1
+    StrCpy $R0 $R0 $R3
+  ${EndWhile}
+FunctionEnd
+
+Function un.MelomaeDeleteTree
   ; $R0 holds the exact folder. The caller checked it is no link.
   StrCpy $MelomaeWorkDepth "0"
   StrCpy $MelomaeRmdirDepth "0"
@@ -35,10 +58,11 @@ Function MelomaeDeleteTree
     Pop $R0
     IntOp $MelomaeWorkDepth $MelomaeWorkDepth - 1
     ClearErrors
-    FindFirst $R1 "$R0\*.*"
+    FindFirst $R1 $R2 "$R0\*.*"
     ${IfNot} ${Errors}
       ${Do}
-        ${If} $R2 != "." ${AndIf} $R2 != ".."
+        ${If} $R2 != "."
+        ${AndIf} $R2 != ".."
           System::Call 'kernel32::GetFileAttributesW(w "$R0\$R2") i .r3'
           ${If} $R3 <> -1
             IntOp $R4 $R3 & 1024
@@ -74,7 +98,7 @@ FunctionEnd
     IntOp $1 $0 & 1024
     ${If} $1 = 0
       StrCpy $R0 "${path}"
-      Call MelomaeDeleteTree
+      Call un.MelomaeDeleteTree
     ${EndIf}
   ${EndIf}
 !macroend
@@ -82,29 +106,27 @@ FunctionEnd
 !macro NSIS_HOOK_POSTUNINSTALL
   StrCpy $MelomaeKeepFiles "1"
   ${If} $UpdateMode <> 1
-    ${If} $EXEDIR != "" ${AndIf} $INSTDIR != ""
-      ${StrCase} $R0 $EXEDIR "L"
-      ${StrCase} $R1 $INSTDIR "L"
-      ${StrLen} $R3 $R0
-      ${While} $R3 > 1
-        StrCpy $R2 $R0 1 -1
-        ${If} $R2 != "\"
-          ${Break}
-        ${EndIf}
-        IntOp $R3 $R3 - 1
-        StrCpy $R0 $R0 $R3
-      ${EndWhile}
-      ${StrLen} $R3 $R1
-      ${While} $R3 > 1
-        StrCpy $R2 $R1 1 -1
-        ${If} $R2 != "\"
-          ${Break}
-        ${EndIf}
-        IntOp $R3 $R3 - 1
-        StrCpy $R1 $R1 $R3
-      ${EndWhile}
+    ${If} $EXEDIR != ""
+    ${AndIf} $INSTDIR != ""
+      StrCpy $R0 $EXEDIR
+      Call un.MelomaeTrimSlash
+      StrCpy $R5 $R0
+      StrCpy $R0 $INSTDIR
+      Call un.MelomaeTrimSlash
+      StrCpy $R1 $R0
+      StrCpy $R0 $R5
       ${If} $R0 != $R1
-        StrCpy $MelomaeKeepFiles "0"
+        System::Call 'user32::CharLowerBuffW(w $R0, i -1) w .r2'
+        ${If} $R2 != ""
+          StrCpy $R0 $R2
+          System::Call 'user32::CharLowerBuffW(w $R1, i -1) w .r2'
+          ${If} $R2 != ""
+            StrCpy $R1 $R2
+            ${If} $R0 != $R1
+              StrCpy $MelomaeKeepFiles "0"
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   ${EndIf}
