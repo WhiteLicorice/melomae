@@ -72,8 +72,6 @@ pub enum ErrorCode {
     CompareInputChanged,
     /// The output file of a compare is missing.
     CompareOutputMissing,
-    /// The output file changed since the restore the compare belongs to.
-    CompareOutputChanged,
     /// The compare pair is too long for the memory budget. The message
     /// names the longest compare this machine holds.
     CompareTooLong,
@@ -182,9 +180,6 @@ fn message_for(code: ErrorCode) -> &'static str {
         }
         ErrorCode::CompareOutputMissing => {
             "The restored file of that restore is gone. Run the restore again to compare."
-        }
-        ErrorCode::CompareOutputChanged => {
-            "The restored file changed since that restore. Run the restore again to compare."
         }
         ErrorCode::CompareTooLong => "That recording is too long to compare here.",
         ErrorCode::CompareDecodeFailed => {

@@ -618,17 +618,6 @@ fn load_error_to_command(error: LoadError) -> CommandError {
                 display_path(&path)
             ),
         ),
-        LoadError::OutputChanged {
-            path,
-            expected,
-            actual,
-        } => CommandError::new(
-            ErrorCode::CompareOutputChanged,
-            format!(
-                "output file changed: {} (expected {expected}, found {actual})",
-                display_path(&path)
-            ),
-        ),
         LoadError::TooLong {
             path: _,
             estimated_bytes,
@@ -990,7 +979,6 @@ impl BridgeService {
             input_path: resolved.input_path,
             output_path: resolved.output_path,
             expected_input_sha256: resolved.expected_input_sha256,
-            expected_output_sha256: None,
             volume_matching,
             memory_budget_bytes,
             label_a: None,
@@ -1895,6 +1883,30 @@ mod tests {
             )
             .expect_err("a skipped row refuses");
         assert_eq!(error.code, ErrorCode::CompareNotRestored);
+    }
+
+    #[test]
+    fn compare_plays_a_changed_output_as_it_is() {
+        let work = TestWorkspace::new("changed-output");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        // The user retagged or replaced the output after the restore.
+        // The compare plays the file at the output path as it is.
+        write_stereo_wav(&output, 2.0, 0.25);
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open with a changed output");
+        let state = wait_for_state(&sink, ack.session_id);
+        assert!(
+            (1900..=2100).contains(&state.length_ms),
+            "length {}",
+            state.length_ms
+        );
+        service.close_compare().expect("close");
     }
 
     #[test]

@@ -83,15 +83,6 @@ pub enum LoadError {
         expected: String,
         actual: String,
     },
-    /// The output SHA-256 differs from the hash the caller supplied.
-    ///
-    /// The history row holds no output hash today. This variant fires only when a caller
-    /// supplies one to prove the output with.
-    OutputChanged {
-        path: PathBuf,
-        expected: String,
-        actual: String,
-    },
     /// The pair of buffers would exceed the memory budget.
     TooLong {
         path: PathBuf,
@@ -122,15 +113,6 @@ impl fmt::Display for LoadError {
             } => write!(
                 formatter,
                 "input file changed: {} (expected {expected}, found {actual})",
-                path.display()
-            ),
-            LoadError::OutputChanged {
-                path,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "output file changed: {} (expected {expected}, found {actual})",
                 path.display()
             ),
             LoadError::TooLong {
@@ -225,9 +207,9 @@ pub struct LoadRequest {
     /// The restored output file.
     pub output_path: PathBuf,
     /// The input SHA-256 from the history row. `None` skips the changed check.
+    /// The output file at its path plays as it is. A changed output
+    /// has no refusal, because the user may edit its tags.
     pub expected_input_sha256: Option<String>,
-    /// The output SHA-256, when a caller can prove one. `None` skips the changed check.
-    pub expected_output_sha256: Option<String>,
     /// Whether volume matching starts on.
     pub volume_matching: bool,
     /// The memory budget in bytes. `None` reads the default for this machine.
@@ -247,7 +229,6 @@ impl LoadRequest {
             input_path: input_path.into(),
             output_path: output_path.into(),
             expected_input_sha256: None,
-            expected_output_sha256: None,
             volume_matching: true,
             memory_budget_bytes: None,
             label_a: None,
@@ -414,7 +395,6 @@ impl Session {
             cancel,
             stage: LoadStage::DecodingInput,
             expected_sha256: request.expected_input_sha256.as_deref(),
-            input_file: true,
             frame_limit: frame_limit_for_budget(budget, input_channels),
             channels: input_channels,
             budget_bytes: budget,
@@ -429,8 +409,7 @@ impl Session {
             path: &request.output_path,
             cancel,
             stage: LoadStage::DecodingOutput,
-            expected_sha256: request.expected_output_sha256.as_deref(),
-            input_file: false,
+            expected_sha256: None,
             frame_limit: frame_limit_for_budget(remaining, output_channels),
             channels: output_channels,
             budget_bytes: budget,
@@ -739,7 +718,6 @@ struct DecodeOne<'a> {
     cancel: &'a AtomicBool,
     stage: LoadStage,
     expected_sha256: Option<&'a str>,
-    input_file: bool,
     frame_limit: u64,
     channels: usize,
     budget_bytes: u64,
@@ -771,18 +749,10 @@ fn decode_one(task: DecodeOne) -> Result<AudioBuffer, LoadError> {
     }
     if let Some(expected) = task.expected_sha256 {
         if !actual.eq_ignore_ascii_case(expected) {
-            return Err(if task.input_file {
-                LoadError::InputChanged {
-                    path: task.path.to_path_buf(),
-                    expected: expected.to_string(),
-                    actual,
-                }
-            } else {
-                LoadError::OutputChanged {
-                    path: task.path.to_path_buf(),
-                    expected: expected.to_string(),
-                    actual,
-                }
+            return Err(LoadError::InputChanged {
+                path: task.path.to_path_buf(),
+                expected: expected.to_string(),
+                actual,
             });
         }
     }

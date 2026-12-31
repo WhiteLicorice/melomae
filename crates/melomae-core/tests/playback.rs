@@ -636,7 +636,6 @@ fn load_reports_each_stage_and_never_changes_a_file() {
     let cancel = AtomicBool::new(false);
     let mut request = LoadRequest::new(input.clone(), output.clone());
     request.expected_input_sha256 = Some(before.0.clone());
-    request.expected_output_sha256 = Some(before.1.clone());
     let session = Session::load(&request, &cancel, &|stage| {
         stages.lock().unwrap().push(stage)
     })
@@ -679,10 +678,17 @@ fn load_refuses_each_unavailable_case_with_its_typed_reason() {
     let error = Session::load(&changed_input, &cancel, &no_stage).expect_err("changed input");
     assert!(matches!(error, LoadError::InputChanged { .. }), "{error}");
 
-    let mut changed_output = LoadRequest::new(input.clone(), output.clone());
-    changed_output.expected_output_sha256 = Some(wrong);
-    let error = Session::load(&changed_output, &cancel, &no_stage).expect_err("changed output");
-    assert!(matches!(error, LoadError::OutputChanged { .. }), "{error}");
+    // A changed output plays as it is. The user may edit its tags,
+    // so no hash refusal stands between the row and the file.
+    write_wav_f32(
+        &output,
+        TARGET_SAMPLE_RATE,
+        &sine_stereo(440.0, 0.1, 44_100 * 2).into_channels(),
+    );
+    let changed_output = LoadRequest::new(input.clone(), output.clone());
+    let session =
+        Session::load(&changed_output, &cancel, &no_stage).expect("a changed output still loads");
+    assert_eq!(session.lengths().1, 88_200);
 
     let bad_input = dir.join("bad.wav");
     fs::write(&bad_input, b"this is not audio").expect("write the bad fixture");

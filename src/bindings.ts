@@ -649,8 +649,6 @@ export type ErrorCode =
 "compare_input_changed" | 
 /**  The output file of a compare is missing. */
 "compare_output_missing" | 
-/**  The output file changed since the restore the compare belongs to. */
-"compare_output_changed" | 
 /**
  *  The compare pair is too long for the memory budget. The message
  *  names the longest compare this machine holds.
@@ -754,9 +752,9 @@ export type HistoryRowView = {
 	 */
 	outputFormat?: OutputFormatView | null,
 	/**
-	 *  The device that ran the restore, read from the settings text:
-	 *  a video memory line ran on the GPU. `None` when the settings
-	 *  text names no device.
+	 *  The device that produced the output, recorded on the row at
+	 *  the ending. `None` on a failed or skipped row, and on an
+	 *  older restored row whose settings name no device.
 	 */
 	device?: DeviceSetting | null,
 	/**  One of restored, skipped, or failed. */
