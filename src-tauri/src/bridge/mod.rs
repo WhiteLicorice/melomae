@@ -263,6 +263,9 @@ fn job_view(job: &Job) -> JobView {
         verdict: job.verdict.map(verdict_view),
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
+        skip_reason: None,
+        unsupported_fields: Vec::new(),
+        clamped: 0,
     }
 }
 

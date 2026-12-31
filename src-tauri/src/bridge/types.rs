@@ -476,6 +476,15 @@ pub struct JobView {
     pub settings: Option<String>,
     /// The provenance value stamped into the output, when recorded.
     pub provenance: Option<String>,
+    /// Why the job skipped, when it skipped. The store holds no skip
+    /// reason. A restarted app reads none here.
+    pub skip_reason: Option<String>,
+    /// Tag fields the output format could not hold. The store holds no
+    /// unsupported field list. A restarted app reads none here.
+    pub unsupported_fields: Vec<String>,
+    /// Samples the integer format clamped. The store holds no clamp
+    /// count. A restarted app reads zero here.
+    pub clamped: usize,
 }
 
 /// One triage row as the restore screen reads it.

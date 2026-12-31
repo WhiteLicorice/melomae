@@ -530,6 +530,21 @@ export type JobView = {
 	settings?: string | null,
 	/**  The provenance value stamped into the output, when recorded. */
 	provenance?: string | null,
+	/**
+	 *  Why the job skipped, when it skipped. The store holds no skip
+	 *  reason. A restarted app reads none here.
+	 */
+	skipReason?: string | null,
+	/**
+	 *  Tag fields the output format could not hold. The store holds no
+	 *  unsupported field list. A restarted app reads none here.
+	 */
+	unsupportedFields: string[],
+	/**
+	 *  Samples the integer format clamped. The store holds no clamp
+	 *  count. A restarted app reads zero here.
+	 */
+	clamped: number,
 };
 
 /**  The model file state: ready, missing, or wrong hash. */
