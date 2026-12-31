@@ -1,0 +1,800 @@
+import { spawn, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { remote } from "webdriverio";
+
+import { assertE2eBinary, assertWebView2MatchesDriver } from "./preflight.mjs";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, "..", "..");
+const claygoRoot = resolve(repoRoot, "..");
+
+const BASE_DRIVER_PORT = Number(process.env.E2E_DRIVER_PORT ?? "4466");
+const BASE_NATIVE_PORT = Number(process.env.E2E_NATIVE_PORT ?? "4467");
+let driverPort = BASE_DRIVER_PORT;
+let nativePort = BASE_NATIVE_PORT;
+let driverLaunchCount = 0;
+
+const HOST = "127.0.0.1";
+const APP_ID = "io.github.whitelicorice.melomae";
+const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
+
+const TARGET_DIR = process.env.E2E_TARGET_DIR
+  ? resolve(process.env.E2E_TARGET_DIR)
+  : join(claygoRoot, "tPH");
+const APP_BINARY = process.env.E2E_APP_BINARY
+  ? resolve(process.env.E2E_APP_BINARY)
+  : join(TARGET_DIR, "debug", process.platform === "win32" ? "melomae.exe" : "melomae");
+
+function resolveDriver(relParts) {
+  const candidates = [
+    join(repoRoot, ".cache", ...relParts),
+    join(claygoRoot, "wAX", ".cache", ...relParts),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[0];
+}
+
+const TAURI_DRIVER =
+  process.env.E2E_TAURI_DRIVER ??
+  resolveDriver(["tauri-driver", "2.2.0", "bin", "tauri-driver.exe"]);
+const NATIVE_DRIVER =
+  process.env.E2E_NATIVE_DRIVER ??
+  resolveDriver(["msedgedriver", PINNED_EDGE_DRIVER_VERSION, "msedgedriver.exe"]);
+
+const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
+const SHOT_DIR = process.env.E2E_SHOT_DIR
+  ? resolve(process.env.E2E_SHOT_DIR)
+  : join(claygoRoot, "rep");
+const WORK_DIR = join(TARGET_DIR, "history-e2e-work");
+const REPORT_FILE = join(SHOT_DIR, "PH-e2e-measurements.json");
+
+const SIZES = [
+  { name: "1100x720", width: 1100, height: 720 },
+  { name: "800x600", width: 800, height: 600 },
+  { name: "800x600-200pct", width: 400, height: 300 },
+];
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function writeSilentWav(filePath, seconds, sampleRate = 44100, channels = 2) {
+  const numFrames = Math.floor(seconds * sampleRate);
+  const bytesPerSample = 2;
+  const dataSize = numFrames * channels * bytesPerSample;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * channels * bytesPerSample, 28);
+  buf.writeUInt16LE(channels * bytesPerSample, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataSize, 40);
+  writeFileSync(filePath, buf);
+}
+
+function listFilesRecursive(dir) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listFilesRecursive(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function snapshotDirectory(dir) {
+  if (!existsSync(dir)) return new Map();
+  const entries = new Map();
+  for (const full of listFilesRecursive(dir)) {
+    const info = statSync(full);
+    entries.set(full.slice(dir.length), `${info.size}:${info.mtimeMs}`);
+  }
+  return entries;
+}
+
+function mapsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+function realAppDataDirs() {
+  if (process.platform === "win32") {
+    return [
+      process.env.APPDATA ? join(process.env.APPDATA, APP_ID) : null,
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, APP_ID) : null,
+    ].filter(Boolean);
+  }
+  const home = process.env.HOME ?? "";
+  return [join(home, ".local", "share", APP_ID), join(home, ".cache", APP_ID)];
+}
+
+function readInstalledWebView2Version() {
+  if (process.platform !== "win32") return null;
+  const result = spawnSync(
+    "pwsh",
+    [
+      "-NoProfile",
+      "-Command",
+      "Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -Name pv -ErrorAction SilentlyContinue | Select-Object -ExpandProperty pv",
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return result.status === 0 ? result.stdout.trim() || null : null;
+}
+
+async function waitForDriver(url, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${url}/status`);
+      if (response.ok) return;
+    } catch {
+      // Wait for tauri-driver.
+    }
+    await sleep(150);
+  }
+  throw new Error(`tauri-driver did not answer at ${url}/status`);
+}
+
+async function waitForFile(filePath, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return;
+    await sleep(150);
+  }
+  throw new Error(`Missing DB file: ${filePath}`);
+}
+
+async function stopProcessTree(child) {
+  if (!child || child.exitCode !== null || child.pid === undefined) return;
+  if (process.platform === "win32") {
+    await new Promise((r) => {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("close", () => r());
+      killer.on("error", () => r());
+    });
+  } else {
+    child.kill("SIGTERM");
+  }
+}
+
+async function setEmulatedMedia(browser, features) {
+  for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+    const res = await fetch(
+      `http://${HOST}:${driverPort}/session/${browser.sessionId}/${endpoint}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          cmd: "Emulation.setEmulatedMedia",
+          params: { features },
+        }),
+      },
+    );
+    if (res.ok) {
+      await sleep(200);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function markSetupComplete(browser) {
+  await browser.waitUntil(
+    async () =>
+      browser.execute(() => typeof window.__TAURI_INTERNALS__?.invoke === "function"),
+    { timeout: 15000, timeoutMsg: "Tauri invoke did not initialize" },
+  );
+  await browser.execute(async () => {
+    for (const step of ["caveat", "outputFolder", "benchmark"]) {
+      await window.__TAURI_INTERNALS__.invoke("complete_setup_step", { step });
+    }
+  });
+  await browser.refresh();
+  await browser.waitUntil(
+    async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+    { timeout: 15000 },
+  );
+}
+
+async function navToHistory(browser) {
+  const btn = await browser.$("//nav[@aria-label='Primary']//button[normalize-space(.)='History']");
+  await btn.click();
+  await browser.waitUntil(
+    async () => (await browser.$("#heading-history")).isDisplayed(),
+    { timeout: 10000 },
+  );
+  await sleep(200);
+}
+
+async function assertRowLayout(browser, tag, expectedCount) {
+  const result = await browser.execute((expected) => {
+    const rowEls = Array.from(document.querySelectorAll("[data-history-id]"));
+    const rows = rowEls.map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.getAttribute("data-history-id"),
+        top: r.top,
+        bottom: r.bottom,
+        left: r.left,
+        right: r.right,
+        height: r.height,
+        width: r.width,
+        el,
+      };
+    });
+    rows.sort((a, b) => a.top - b.top);
+    const issues = [];
+    if (expected !== null && rows.length !== expected) {
+      issues.push(`expected ${expected} rows, got ${rows.length}`);
+    }
+    if (rows.length > 0) {
+      const heights = rows.map((r) => r.height);
+      const minH = Math.min(...heights);
+      const maxH = Math.max(...heights);
+      if (maxH - minH > 1) {
+        issues.push(`non-uniform row heights: min=${minH.toFixed(1)} max=${maxH.toFixed(1)}`);
+      }
+      for (let i = 1; i < rows.length; i++) {
+        const prev = rows[i - 1];
+        const curr = rows[i];
+        if (prev.bottom > curr.top + 0.5) {
+          issues.push(`row overlap: id=${prev.id} bottom=${prev.bottom.toFixed(1)} > id=${curr.id} top=${curr.top.toFixed(1)}`);
+        }
+        if (curr.top - prev.bottom > 1.5) {
+          issues.push(`row gap: id=${prev.id} bottom=${prev.bottom.toFixed(1)} to id=${curr.id} top=${curr.top.toFixed(1)}`);
+        }
+      }
+      for (const row of rows) {
+        const checkSelectors = [
+          ".history-cell-date",
+          ".history-cell-verdict",
+          ".history-cell-format",
+          ".history-cell-device",
+          ".history-cell-result",
+          ".history-cell-compare",
+          ".history-compare-reason",
+          ".history-compare-btn",
+          ".history-state-text",
+        ];
+        for (const sel of checkSelectors) {
+          for (const cell of Array.from(row.el.querySelectorAll(sel))) {
+            const cr = cell.getBoundingClientRect();
+            if (cell.scrollWidth > cell.clientWidth + 1) {
+              issues.push(`cut text horizontally in row ${row.id} ${sel}: scroll=${cell.scrollWidth} client=${cell.clientWidth} text="${cell.textContent?.trim()}"`);
+            }
+            if (cr.top < row.top - 1 || cr.bottom > row.bottom + 1 || cr.left < row.left - 1 || cr.right > row.right + 1) {
+              issues.push(`clipped cell in row ${row.id} ${sel}: cell=[${cr.left.toFixed(1)},${cr.top.toFixed(1)},${cr.right.toFixed(1)},${cr.bottom.toFixed(1)}] row=[${row.left.toFixed(1)},${row.top.toFixed(1)},${row.right.toFixed(1)},${row.bottom.toFixed(1)}]`);
+            }
+          }
+        }
+        const fileCell = row.el.querySelector(".history-cell-file");
+        if (fileCell) {
+          const fr = fileCell.getBoundingClientRect();
+          if (fr.top < row.top - 1 || fr.bottom > row.bottom + 1 || fr.left < row.left - 1 || fr.right > row.right + 1) {
+            issues.push(`clipped file cell in row ${row.id}: cell=[${fr.left.toFixed(1)},${fr.top.toFixed(1)},${fr.right.toFixed(1)},${fr.bottom.toFixed(1)}] row=[${row.left.toFixed(1)},${row.top.toFixed(1)},${row.right.toFixed(1)},${row.bottom.toFixed(1)}]`);
+          }
+        }
+      }
+    }
+    return {
+      count: rows.length,
+      heights: rows.map((r) => Number(r.height.toFixed(1))),
+      tops: rows.map((r) => Number(r.top.toFixed(1))),
+      issues,
+    };
+  }, expectedCount);
+  if (result.issues.length > 0) {
+    throw new Error(`Row layout check failed for ${tag}: ${result.issues.join("; ")}`);
+  }
+  return result;
+}
+
+async function captureMatrix(browser, label, measurements, options = {}) {
+  const { expectedRows = null } = options;
+  for (const theme of ["light", "dark"]) {
+    const ok = await setEmulatedMedia(browser, [
+      { name: "prefers-color-scheme", value: theme },
+      { name: "forced-colors", value: "none" },
+    ]);
+    if (!ok) throw new Error(`Failed to set color scheme ${theme}`);
+    for (const size of SIZES) {
+      await browser.setWindowSize(size.width, size.height);
+      await sleep(300);
+      const layout = await browser.execute(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        virtualRows: document.querySelectorAll("[data-history-id]").length,
+      }));
+      if (layout.scrollWidth > layout.clientWidth) {
+        throw new Error(
+          `Horizontal overflow in history-PH-${label}-${theme}-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      let rowCheck = null;
+      if (expectedRows !== null) {
+        rowCheck = await assertRowLayout(
+          browser,
+          `history-PH-${label}-${theme}-${size.name}`,
+          expectedRows,
+        );
+      }
+      const file = join(SHOT_DIR, `history-PH-${label}-${theme}-${size.name}.png`);
+      await browser.saveScreenshot(file);
+      measurements.screenshots.push({ label, theme, size: size.name, layout, rowCheck, file });
+    }
+  }
+  await setEmulatedMedia(browser, [
+    { name: "prefers-color-scheme", value: "light" },
+    { name: "forced-colors", value: "none" },
+  ]);
+}
+
+function seedDb(dbPath, mode, existingInput, existingOutput, restoredInput = existingInput, restoredOutput = existingOutput) {
+  const script = `
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+cur.execute("DELETE FROM history")
+mode = sys.argv[2]
+in_ok = sys.argv[3]
+out_ok = sys.argv[4]
+sha_a = "a" * 64
+sha_b = "b" * 64
+prov = "melomae=0.1.0 model=apollo sha256=deadbeef0123456789abcdef device=gpu chunk=20s"
+if mode == "mixed":
+    long_in = r"D:\\Music\\Very Long Folder Name\\01 - An Extremely Long Track Title With Extra Words To Test Truncation And Wrapping Without Overflow.mp3"
+    long_out = r"D:\\Output\\Very Long Folder Name\\01 - An Extremely Long Track Title With Extra Words To Test Truncation And Wrapping Without Overflow.flac"
+    # Insert oldest-first so id DESC matches recorded_at DESC (newest on top).
+    rows = [
+        (r"D:\\Music\\Corrupt Track.mp3", None, None, "unreadable", None, None, "failed", 1767190100, 0, None),
+        (r"D:\\Music\\Already Full.flac", sha_b, None, "lossless", None, None, "skipped", 1767190200, 0, None),
+        (in_ok, sha_a, out_ok, "suspect-lossless", None, "melomae=0.1.0 model=none", "restored", 1767190300, 0, None),
+        (long_in, sha_b, long_out, "low-benefit", "chunk 20s: reserve 1 bytes, predicted inference peak 2 bytes", prov.replace("gpu", "cpu"), "restored", 1767190400, 1, "cpu"),
+        (sys.argv[5], sha_a, sys.argv[6], "restore", "chunk 20s: reserve 1 bytes, predicted video memory peak 2 bytes", prov, "restored", 1767190500, 1, "gpu"),
+    ]
+    cur.executemany(
+        "INSERT INTO history (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+elif mode == "5000":
+    rows = []
+    for i in range(1, 5001):
+        dev = "gpu" if i % 3 == 0 else ("cpu" if i % 3 == 1 else None)
+        ran = 1 if dev is not None else 0
+        res = "restored" if i % 10 != 0 else "skipped"
+        ver = ["restore", "low-benefit", "suspect-lossless", "lossless", "unreadable"][i % 5]
+        ext = ["flac", "wav", "opus"][i % 3]
+        out_p = f"D:\\\\Output\\\\track-{i:04d}.{ext}" if res == "restored" else None
+        rows.append((f"D:\\\\Music\\\\track-{i:04d}.mp3", sha_a, out_p, ver, "chunk 20s", prov, res, 1767100000 + i, ran, dev))
+    cur.executemany(
+        "INSERT INTO history (input_path, input_sha256, output_path, verdict, settings, provenance, result, recorded_at, restore_ran, device) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+conn.commit()
+conn.close()
+`;
+  const res = spawnSync("python", ["-c", script, dbPath, mode, existingInput, existingOutput, restoredInput, restoredOutput], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (res.status !== 0) {
+    throw new Error(`seedDb(${mode}) failed: ${res.stderr}`);
+  }
+}
+
+function spawnDriver() {
+  driverPort = BASE_DRIVER_PORT + driverLaunchCount * 2;
+  nativePort = BASE_NATIVE_PORT + driverLaunchCount * 2;
+  driverLaunchCount += 1;
+  return spawn(
+    TAURI_DRIVER,
+    [
+      "--port",
+      String(driverPort),
+      "--native-port",
+      String(nativePort),
+      "--native-driver",
+      NATIVE_DRIVER,
+    ],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+  );
+}
+
+async function startSession() {
+  return remote({
+    hostname: HOST,
+    port: driverPort,
+    path: "/",
+    logLevel: "error",
+    capabilities: { "tauri:options": { application: APP_BINARY } },
+  });
+}
+
+async function run() {
+  assertE2eBinary(APP_BINARY);
+  if (!existsSync(TAURI_DRIVER)) throw new Error(`Missing tauri-driver: ${TAURI_DRIVER}`);
+  if (!existsSync(NATIVE_DRIVER)) throw new Error(`Missing msedgedriver: ${NATIVE_DRIVER}`);
+  assertWebView2MatchesDriver(readInstalledWebView2Version(), PINNED_EDGE_DRIVER_VERSION);
+
+  mkdirSync(SHOT_DIR, { recursive: true });
+  const realDirs = realAppDataDirs();
+  const beforeReal = realDirs.map((dir) => ({ dir, snap: snapshotDirectory(dir) }));
+
+  if (existsSync(E2E_DATA_DIR)) rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  mkdirSync(E2E_DATA_DIR, { recursive: true });
+  if (existsSync(WORK_DIR)) rmSync(WORK_DIR, { recursive: true, force: true });
+  const inDir = join(WORK_DIR, "in");
+  const outDir = join(WORK_DIR, "out");
+  mkdirSync(inDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+
+  const silentInput = join(inDir, "silent-probe.wav");
+  writeSilentWav(silentInput, 1.0);
+
+  const measurements = {
+    appBinary: APP_BINARY,
+    e2eDataDir: E2E_DATA_DIR,
+    liveArrivalTest: null,
+    filterTest: null,
+    detailAndCopyTest: null,
+    virtual5000RowsRendered: null,
+    virtual5000KeyboardNav: null,
+    screenshots: [],
+  };
+
+  let driver = spawnDriver();
+  let browser = null;
+  let driverStderr = "";
+  let runError = null;
+  driver.stderr.on("data", (chunk) => {
+    driverStderr += chunk.toString();
+  });
+
+  try {
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    const dbPath = join(E2E_DATA_DIR, "melomae.db");
+    await waitForFile(dbPath);
+    await markSetupComplete(browser);
+
+    // 1. Empty state + Open Restore link + matrix screenshots.
+    await navToHistory(browser);
+    const emptyText = await browser.$(".history-empty").getText();
+    if (!emptyText.includes("No restores yet.")) {
+      throw new Error(`Expected empty status line, got: ${emptyText}`);
+    }
+    await captureMatrix(browser, "empty", measurements);
+    const openRestoreBtn = await browser.$("//button[normalize-space(.)='Open Restore']");
+    await openRestoreBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-restore")).isDisplayed(),
+      { timeout: 10000 },
+    );
+
+    // 2. Real encode-only job runs via the UI -> row appears in History without restart.
+    await browser.execute(
+      async (folder, rootDir) => {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        await invoke("set_settings", {
+          patch: { outputFolder: folder, outputFormat: "opus", restoreDefault: false },
+        });
+        await new Promise((resolveDone, rejectDone) => {
+          const scanCb = window.__TAURI_INTERNALS__.transformCallback((raw) => {
+            const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+            if (event?.payload?.kind === "scanFinished") resolveDone();
+            else if (event?.payload?.kind === "failed") rejectDone(new Error(JSON.stringify(event.payload.error)));
+          });
+          invoke("start_scan", { roots: [rootDir], onEvent: `__CHANNEL__:${scanCb}` }).catch(rejectDone);
+        });
+      },
+      outDir,
+      inDir,
+    );
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000 },
+    );
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(() => document.body.textContent ?? "")).includes("silent-probe.wav"),
+      { timeout: 10000 },
+    );
+    // Select silent WAV (silent files may default to unchecked full-bandwidth verdict).
+    const selectAllBox = await browser.$("input[aria-label='Select visible files']");
+    if (!(await selectAllBox.isSelected())) {
+      await selectAllBox.click();
+    }
+    const startBtn = await browser.$(".restore-start-group button.btn-primary");
+    await startBtn.waitForEnabled({ timeout: 10000 });
+    await startBtn.click();
+    await navToHistory(browser);
+
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".history-screen")?.textContent ?? "",
+        );
+        return text.includes("silent-probe.wav") && text.includes("Encoded only");
+      },
+      { timeout: 25000, timeoutMsg: "Finished encode-only job did not appear in History without restart" },
+    );
+    const outFiles = listFilesRecursive(outDir);
+    if (outFiles.length !== 1) {
+      throw new Error(`Expected 1 silent Opus output file, got ${outFiles.length}`);
+    }
+    const liveRowCheck = await browser.execute(() => {
+      const btn = document.querySelector("button[data-compare-btn='true']");
+      return {
+        ariaDisabled: btn?.getAttribute("aria-disabled") ?? null,
+        describedByText: btn?.getAttribute("aria-describedby")
+          ? document.getElementById(btn.getAttribute("aria-describedby"))?.textContent ?? null
+          : null,
+        hasNoDeviceSr: document.body.textContent?.includes("No device") ?? false,
+      };
+    });
+    measurements.liveArrivalTest = { outFile: outFiles[0], liveRowCheck };
+    if (liveRowCheck.ariaDisabled !== "true" || !liveRowCheck.describedByText?.includes("Encode only")) {
+      throw new Error(`Unexpected encode-only Compare button state: ${JSON.stringify(liveRowCheck)}`);
+    }
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(400);
+
+    // 3. Mixed rows (matrix, details side-by-side & overlay, copy confirmation, Esc focus return, filter, forced colors).
+    const restoredInput = join(WORK_DIR, "Midnight Tape.wav");
+    const restoredOutput = join(WORK_DIR, "Midnight Tape.restored.wav");
+    writeSilentWav(restoredInput, 1.0);
+    writeSilentWav(restoredOutput, 1.0);
+    seedDb(dbPath, "mixed", silentInput, outFiles[0], restoredInput, restoredOutput);
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    await markSetupComplete(browser);
+    await navToHistory(browser);
+    await browser.waitUntil(
+      async () => (await browser.$$("[data-history-id]")).length === 5,
+      { timeout: 10000 },
+    );
+    const mixedHeader = await browser.execute(
+      () => document.querySelector(".history-header")?.textContent ?? "",
+    );
+    if (!mixedHeader.includes("5 songs")) {
+      throw new Error(`Expected '5 songs' in header, got: ${mixedHeader}`);
+    }
+    const filterMeta = await browser.execute(() => {
+      const label = document.querySelector("label[for='history-filter']");
+      const input = document.querySelector("#history-filter");
+      return {
+        label: label?.textContent?.trim() ?? null,
+        type: input?.getAttribute("type") ?? null,
+      };
+    });
+    if (filterMeta.label !== "Find" || filterMeta.type !== "search") {
+      throw new Error(`Unexpected filter field metadata: ${JSON.stringify(filterMeta)}`);
+    }
+    await captureMatrix(browser, "mixed", measurements, { expectedRows: 5 });
+
+    // Forced-colors check
+    await browser.setWindowSize(1100, 720);
+    await setEmulatedMedia(browser, [
+      { name: "prefers-color-scheme", value: "light" },
+      { name: "forced-colors", value: "active" },
+    ]);
+    await sleep(200);
+    await assertRowLayout(browser, "history-PH-forced-colors-1100x720", 5);
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-forced-colors-1100x720.png"));
+    await setEmulatedMedia(browser, [
+      { name: "prefers-color-scheme", value: "light" },
+      { name: "forced-colors", value: "none" },
+    ]);
+
+    // Open details on first row and capture side-by-side (1100x720) + overlay (800x600 & 400x300).
+    const firstRow = (await browser.$$("[data-history-id]"))[0];
+    const firstRowId = await firstRow.getAttribute("data-history-id");
+    await firstRow.click();
+    const detailPanel = await browser.$(".history-detail-panel");
+    await detailPanel.waitForDisplayed({ timeout: 5000 });
+    await captureMatrix(browser, "detail", measurements, { expectedRows: 5 });
+
+    // Copy provenance & verify confirmation label.
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    const copyBtn = await detailPanel.$(".history-copy-btn");
+    await copyBtn.click();
+    await browser.waitUntil(
+      async () => (await copyBtn.getText()).trim() === "Copied",
+      { timeout: 5000, timeoutMsg: "Copy button did not change label to 'Copied'" },
+    );
+    // Close details with Escape and confirm focus returned to row.
+    await browser.keys(["Escape"]);
+    await browser.waitUntil(
+      async () => (await browser.$$(".history-detail-panel")).length === 0,
+      { timeout: 5000 },
+    );
+    const focusedAfterEsc = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    measurements.detailAndCopyTest = { firstRowId, focusedAfterEsc, copyConfirmed: true };
+    if (focusedAfterEsc !== firstRowId) {
+      throw new Error(`Expected focus to return to row ${firstRowId}, got ${focusedAfterEsc}`);
+    }
+
+    // Filter test: match + no match + clear.
+    const filterInput = await browser.$("#history-filter");
+    await filterInput.setValue("Already");
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".history-header")?.textContent ?? "",
+        );
+        return text.includes("1 of 5");
+      },
+      { timeout: 5000 },
+    );
+    await filterInput.setValue("no-such-file-xyz");
+    await browser.waitUntil(
+      async () => {
+        const text = await browser.execute(
+          () => document.querySelector(".history-screen")?.textContent ?? "",
+        );
+        return text.includes("No matching files.") && text.includes("0 of 5");
+      },
+      { timeout: 5000 },
+    );
+    await captureMatrix(browser, "nomatch", measurements);
+    const clearBtn = await browser.$("//button[normalize-space(.)='Clear filter']");
+    await clearBtn.click();
+    await browser.waitUntil(
+      async () => (await browser.$$("[data-history-id]")).length === 5,
+      { timeout: 5000 },
+    );
+    measurements.filterTest = { passed: true, filterMeta };
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(400);
+
+    // 4. 5,000 rows virtualization + keyboard nav.
+    seedDb(dbPath, "5000", silentInput, outFiles[0]);
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    await markSetupComplete(browser);
+    await navToHistory(browser);
+    await browser.setWindowSize(1100, 720);
+    await browser.waitUntil(
+      async () => (await browser.$$("[data-history-id]")).length > 0,
+      { timeout: 10000 },
+    );
+    const rendered5000 = await browser.execute(
+      () => document.querySelectorAll("[data-history-id]").length,
+    );
+    measurements.virtual5000RowsRendered = rendered5000;
+    if (rendered5000 === 0 || rendered5000 >= 50) {
+      throw new Error(`Expected virtualized 5,000-row count in 1..49, got ${rendered5000}`);
+    }
+
+    const activeRow = await browser.$("[data-history-id][tabindex='0']");
+    const startId = await activeRow.getAttribute("data-history-id");
+    await browser.execute((el) => el.focus(), activeRow);
+    await browser.keys("ArrowDown");
+    await sleep(100);
+    const afterDown = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("PageDown");
+    await sleep(100);
+    const afterPageDown = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("PageUp");
+    await sleep(100);
+    const afterPageUp = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("End");
+    await sleep(250);
+    const afterEnd = await browser.execute(
+      () => document.activeElement?.getAttribute("data-history-id") ?? null,
+    );
+    await browser.keys("Home");
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-history-id") ?? null,
+        )) === startId,
+      { timeout: 10000 },
+    );
+    measurements.virtual5000KeyboardNav = {
+      startId,
+      afterDown,
+      afterPageDown,
+      afterPageUp,
+      afterEnd,
+    };
+    if (afterDown === startId || afterPageDown === afterDown || afterEnd === startId) {
+      throw new Error(
+        `Keyboard nav failed on 5,000-row list: ${JSON.stringify(measurements.virtual5000KeyboardNav)}`,
+      );
+    }
+    await browser.saveScreenshot(join(SHOT_DIR, "history-PH-5000-light-1100x720.png"));
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(400);
+
+    // 5. Error state: drop the history table in the temp E2E DB and capture ErrorAlert.
+    const dropRes = spawnSync(
+      "python",
+      ["-c", "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('DROP TABLE history'); c.commit(); c.close()", dbPath],
+      { encoding: "utf8", windowsHide: true },
+    );
+    if (dropRes.status !== 0) {
+      throw new Error(`Failed to drop history table for error screenshot: ${dropRes.stderr}`);
+    }
+    driver = spawnDriver();
+    await waitForDriver(`http://${HOST}:${driverPort}`);
+    browser = await startSession();
+    await markSetupComplete(browser);
+    await navToHistory(browser);
+    await browser.waitUntil(
+      async () => (await browser.$$("[role='alert']")).length > 0,
+      { timeout: 10000, timeoutMsg: "Expected ErrorAlert after dropping history table" },
+    );
+    await captureMatrix(browser, "error", measurements);
+    measurements.errorStateTest = { passed: true };
+  } catch (err) {
+    runError = err;
+  } finally {
+    if (browser) await browser.deleteSession().catch(() => {});
+    if (driver) await stopProcessTree(driver);
+    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`);
+    const afterReal = realDirs.map((dir) => ({ dir, snap: snapshotDirectory(dir) }));
+    for (let i = 0; i < realDirs.length; i++) {
+      if (!mapsEqual(beforeReal[i].snap, afterReal[i].snap)) {
+        const msg = `E2E touched real app data directory: ${realDirs[i]}`;
+        if (!runError) runError = new Error(msg);
+        else console.error(msg);
+      }
+    }
+    if (runError) {
+      console.error("history e2e failed:", runError);
+      if (driverStderr) console.error("driver stderr:", driverStderr.slice(-2000));
+      process.exit(1);
+    }
+  }
+  console.log(`history e2e ok: ${REPORT_FILE}`);
+}
+
+void run();

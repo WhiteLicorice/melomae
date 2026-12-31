@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CudaView } from "../bindings";
 import { AboutView } from "./AboutScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
+import { HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 
 const BANNED_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
@@ -128,5 +129,57 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
       />,
     );
     checkText("About", about.container.textContent ?? "");
+  });
+
+  it("keeps History free of banned claims, tool names, and punctuation", async () => {
+    const sampleRows = [
+      {
+        id: 2,
+        recordedAt: 1_767_189_900,
+        fileName: "song-a.mp3",
+        verdict: "restore" as const,
+        outputFormat: "flac" as const,
+        device: "cpu" as const,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\song-a.mp3",
+        outputPath: "D:\\Output\\song-a.flac",
+        inputSha256: "a".repeat(64),
+        settings: "chunk=20s device=cpu",
+        provenance: "melomae=0.1.0 model=apollo device=cpu",
+        comparePossible: true,
+        compareReason: null,
+      },
+      {
+        id: 1,
+        recordedAt: 1_767_189_800,
+        fileName: "song-b.flac",
+        verdict: "lossless" as const,
+        outputFormat: "opus" as const,
+        device: null,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\song-b.flac",
+        outputPath: "D:\\Output\\song-b.opus",
+        inputSha256: "b".repeat(64),
+        settings: null,
+        provenance: "melomae=0.1.0 model=none",
+        comparePossible: false,
+        compareReason: "encode_only" as const,
+      },
+    ];
+    const history = render(
+      <HistoryScreenView
+        listHistoryPage={async () => ({ rows: sampleRows, nextCursor: null, total: 2 })}
+        getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+        onOpenCompare={vi.fn()}
+        onNavigateRestore={vi.fn()}
+        persistState={false}
+      />,
+    );
+    await history.findByText("song-a.mp3");
+    checkText("History:list", history.container.textContent ?? "");
+
+    history.getByText("song-b.flac").click();
+    await history.findByRole("region", { name: "Details for song-b.flac" });
+    checkText("History:detail", history.container.textContent ?? "");
   });
 });

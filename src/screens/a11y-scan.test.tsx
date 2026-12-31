@@ -31,7 +31,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { scanScreen } from "../test/a11y";
 import { AboutView } from "./AboutScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
-import { HistoryScreen } from "./HistoryScreen";
+import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 import { QueueScreen } from "./QueueScreen";
 import { RestoreScreenView } from "./RestoreScreen";
@@ -270,6 +270,9 @@ function mockReadyInvoke(opts?: {
     if (command === "list_triage_items") {
       return Promise.resolve(opts?.triage ?? []);
     }
+    if (command === "list_history_page") {
+      return Promise.resolve({ rows: [], nextCursor: null, total: 0 });
+    }
     if (command === "set_settings") {
       return Promise.resolve(appState.settings);
     }
@@ -307,6 +310,7 @@ describe("accessibility scans of all screens and states", () => {
       get(this: HTMLElement) {
         if (this.classList?.contains("restore-grid-viewport")) return 460;
         if (this.classList?.contains("queue-list-viewport")) return 480;
+        if (this.classList?.contains("history-grid-viewport")) return 460;
         return 0;
       },
     });
@@ -315,6 +319,7 @@ describe("accessibility scans of all screens and states", () => {
       get(this: HTMLElement) {
         if (this.classList?.contains("restore-grid-viewport")) return 800;
         if (this.classList?.contains("queue-list-viewport")) return 800;
+        if (this.classList?.contains("history-grid-viewport")) return 820;
         return 0;
       },
     });
@@ -784,12 +789,70 @@ describe("accessibility scans of all screens and states", () => {
   });
 
   it("scans History", async () => {
-    render(
-      <AppShell route="history" onNavigate={() => {}}>
-        <HistoryScreen />
-      </AppShell>,
+    const { unmount } = render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="history" onNavigate={() => {}}>
+          <HistoryScreen />
+        </AppShell>
+      </AppStateProvider>,
     );
     expect(screen.getByRole("heading", { level: 1, name: "History" })).toBeInTheDocument();
+    expect(await screen.findByText("No restores yet.")).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount();
+
+    const sampleRows = [
+      {
+        id: 2,
+        recordedAt: 1_767_189_900,
+        fileName: "restored-track.mp3",
+        verdict: "restore" as const,
+        outputFormat: "flac" as const,
+        device: "cpu" as const,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\restored-track.mp3",
+        outputPath: "D:\\Output\\restored-track.flac",
+        inputSha256: "a".repeat(64),
+        settings: "chunk=20s device=cpu",
+        provenance: "melomae=0.1.0 model=apollo device=cpu",
+        comparePossible: true,
+        compareReason: null,
+      },
+      {
+        id: 1,
+        recordedAt: 1_767_189_800,
+        fileName: "encoded-track.flac",
+        verdict: "lossless" as const,
+        outputFormat: "opus" as const,
+        device: null,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\encoded-track.flac",
+        outputPath: "D:\\Output\\encoded-track.opus",
+        inputSha256: "b".repeat(64),
+        settings: null,
+        provenance: "melomae=0.1.0 model=none",
+        comparePossible: false,
+        compareReason: "encode_only" as const,
+      },
+    ];
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => ({ rows: sampleRows, nextCursor: null, total: 2 })}
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByText("restored-track.mp3")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    fireEvent.click(screen.getByText("restored-track.mp3"));
+    expect(
+      await screen.findByRole("region", { name: "Details for restored-track.mp3" }),
+    ).toBeInTheDocument();
     await scanScreen(document.body);
   });
 
