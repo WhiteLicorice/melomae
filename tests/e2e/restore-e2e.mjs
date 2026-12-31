@@ -217,7 +217,8 @@ async function checkLayout(browser, label) {
     const firstRow = document.querySelector(".restore-row");
     const bar = document.querySelector(".restore-bottom-bar");
     const formatSelect = document.querySelector(".restore-bar-select");
-    const outputBtn = document.querySelector(".restore-output-folder .btn");
+    const outputBtn = document.querySelector(".restore-output-btn");
+    const outputBtnText = outputBtn?.textContent?.trim() ?? null;
     const markers = [...document.querySelectorAll(".cutoff-meter-marker")].map((el) => {
       const parent = el.parentElement;
       const r = el.getBoundingClientRect();
@@ -285,6 +286,11 @@ async function checkLayout(browser, label) {
       : null;
 
     const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
+    const viewport = document.querySelector(".restore-grid-viewport");
+    const viewportOverflowX =
+      viewport ? viewport.scrollWidth > viewport.clientWidth + 1 : false;
+    const viewportScrollWidth = viewport ? viewport.scrollWidth : null;
+    const viewportClientWidth = viewport ? viewport.clientWidth : null;
     const startGroup = document.querySelector(".restore-start-group");
     const startRect = startGroup ? startGroup.getBoundingClientRect().toJSON() : null;
     return {
@@ -293,6 +299,9 @@ async function checkLayout(browser, label) {
       innerWidth: window.innerWidth,
       innerHeight: window.innerHeight,
       overflowX: doc.scrollWidth > doc.clientWidth,
+      viewportOverflowX,
+      viewportScrollWidth,
+      viewportClientWidth,
       h1Text: h1?.textContent ?? null,
       hasGrid: Boolean(grid),
       headerRect: header ? header.getBoundingClientRect().toJSON() : null,
@@ -306,6 +315,8 @@ async function checkLayout(browser, label) {
       zeroCountChips,
       formatSelectHeight,
       outputBtnHeight,
+      outputBtnText,
+      outputBtnWidth: outputBtn ? outputBtn.getBoundingClientRect().width : null,
       formatSelectHeightDiff:
         formatSelectHeight !== null && outputBtnHeight !== null
           ? Math.abs(formatSelectHeight - outputBtnHeight)
@@ -318,6 +329,9 @@ async function checkLayout(browser, label) {
   });
   if (info.overflowX) {
     throw new Error(`Horizontal page overflow on ${label}: ${info.scrollWidth} > ${info.clientWidth}`);
+  }
+  if (info.innerWidth >= 640 && info.viewportOverflowX) {
+    throw new Error(`Horizontal table overflow on ${label}: ${info.viewportScrollWidth} > ${info.viewportClientWidth}`);
   }
   if (!info.markersAllInTrack) {
     throw new Error(`Cutoff marker escaped track on ${label}`);
@@ -336,6 +350,12 @@ async function checkLayout(browser, label) {
   }
   if (info.formatSelectHeightDiff !== null && info.formatSelectHeightDiff > 1.5) {
     throw new Error(`Format select height mismatch on ${label}: ${info.formatSelectHeight} vs ${info.outputBtnHeight}`);
+  }
+  if (info.outputBtnText !== null && !info.outputBtnText.startsWith("Output")) {
+    throw new Error(`Unexpected output button text on ${label}: ${info.outputBtnText}`);
+  }
+  if (info.innerWidth >= 640 && info.outputBtnWidth !== null && info.outputBtnWidth < 40) {
+    throw new Error(`Output button collapsed on ${label}: width=${info.outputBtnWidth}`);
   }
   if (info.innerWidth >= 640 && !info.bottomBarInView) {
     throw new Error(`Bottom action bar below viewport on ${label}: bottom=${info.barRect?.bottom} innerHeight=${info.innerHeight}`);
@@ -445,15 +465,12 @@ async function run() {
     });
 
     await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
-    // Mark FirstRun mock setup steps complete (lane/first-run merge opens FirstRun on fresh profiles).
-    await browser.execute(() => {
-      window.localStorage.setItem(
-        "melomae:mock-setup:v1",
-        JSON.stringify({
-          completedSteps: ["caveat", "outputFolder", "benchmark"],
-          benchmark: null,
-        }),
-      );
+    // Mark real FirstRun setup steps complete in e2e-data/melomae.db so Restore opens on launch.
+    await browser.execute(async () => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      for (const step of ["caveat", "outputFolder", "benchmark"]) {
+        await invoke("complete_setup_step", { step });
+      }
     });
     await browser.refresh();
     await browser.waitUntil(
@@ -735,6 +752,14 @@ async function run() {
     await browser.setWindowSize(800, 600);
     await sleep(150);
     await saveShot(browser, "5000-long-dark-800x600.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.focus();
+    });
+    await sleep(150);
+    await saveShot(browser, "5000-long-focused-dark-800x600.png", measurements);
+    await browser.execute(() => {
+      document.querySelector(".restore-row[data-row-index='0']")?.blur();
+    });
     await browser.setWindowSize(400, 300);
     await sleep(150);
     await saveShot(browser, "5000-long-dark-400x300.png", measurements);

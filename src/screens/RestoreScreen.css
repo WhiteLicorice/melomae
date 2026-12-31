@@ -386,6 +386,7 @@
 
 .restore-cell-name {
   position: relative;
+  align-self: stretch;
   flex-direction: column;
   align-items: flex-start;
   justify-content: center;
@@ -785,6 +786,8 @@
   .restore-name-duration {
     display: inline;
     position: absolute;
+    top: 0;
+    left: 0;
     width: 1px;
     height: 1px;
     overflow: hidden;

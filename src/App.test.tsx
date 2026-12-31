@@ -445,9 +445,10 @@ describe("App", () => {
     });
   });
 
-  it("renders jobsError and triageError via ListErrorAlert with retry actions (R44 F1)", async () => {
+  it("renders jobsError in shell and triageError inside Restore via ListErrorAlert with retry actions (R44 F1)", async () => {
     let jobsCalls = 0;
     let triageCalls = 0;
+    let triageShouldFail = true;
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "list_jobs") {
@@ -463,7 +464,7 @@ describe("App", () => {
       }
       if (command === "list_triage_items") {
         triageCalls++;
-        if (triageCalls === 1) {
+        if (triageShouldFail) {
           return Promise.reject({
             code: "store_error",
             message: "Melomae could not read the scanned files. Try again.",
@@ -480,18 +481,39 @@ describe("App", () => {
       await screen.findByRole("heading", { level: 1, name: "Restore" }),
     ).toBeInTheDocument();
 
+    const restoreSection = document.querySelector(".restore-screen") as HTMLElement;
     const alerts = await screen.findAllByRole("alert");
     expect(alerts).toHaveLength(2);
     expect(alerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+    expect(restoreSection.contains(alerts[0])).toBe(false);
     expect(alerts[1]).toHaveTextContent("Melomae could not read the scanned files. Try again.");
+    expect(restoreSection.contains(alerts[1])).toBe(true);
 
-    const retryButtons = screen.getAllByRole("button", { name: "Try again" });
+    // Navigating away removes the Restore-owned triageError from the shell.
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Settings" }),
+    ).toBeInTheDocument();
+    const settingsAlerts = screen.getAllByRole("alert");
+    expect(settingsAlerts).toHaveLength(1);
+    expect(settingsAlerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+
+    // Returning to Restore shows triageError again and both retries work.
+    fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+    triageShouldFail = false;
+    const triageBeforeRetry = triageCalls;
+    const retryButtons = await screen.findAllByRole("button", { name: "Try again" });
+    expect(retryButtons).toHaveLength(2);
     fireEvent.click(retryButtons[0]);
     fireEvent.click(retryButtons[1]);
     await waitFor(() => {
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(jobsCalls).toBe(2);
-      expect(triageCalls).toBe(2);
+      expect(triageCalls).toBeGreaterThan(triageBeforeRetry);
     });
   });
 

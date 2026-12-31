@@ -29,6 +29,7 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { ListErrorAlert } from "../components/ListErrorAlert";
 import { CutoffMeter } from "./restore/CutoffMeter";
 import { EstimateLegendTip } from "./restore/EstimateLegendTip";
 import {
@@ -947,10 +948,9 @@ export function RestoreScreenView({
       ? Math.min(100, Math.round((scanState.done / scanState.total) * 100))
       : null;
 
-  const displayError =
+  const otherError =
     actionError ??
     folderError ??
-    triageError ??
     scanState.error ??
     batchState.report?.storeFailure ??
     null;
@@ -1070,16 +1070,14 @@ export function RestoreScreenView({
         ) : null}
       </header>
 
-      {displayError !== null ? (
-        <ErrorAlert
-          error={displayError}
-          onRetry={
-            actionError === null && folderError === null && triageError !== null
-              ? () => void onRefreshTriage().catch(() => {})
-              : undefined
-          }
+      {otherError !== null ? (
+        <ErrorAlert error={otherError} />
+      ) : (
+        <ListErrorAlert
+          error={triageError}
+          onRetry={() => void onRefreshTriage().catch(() => {})}
         />
-      ) : null}
+      )}
 
       {scanState.finishedReport?.cancelled ? (
         <div className="panel warn-banner" role="status">
