@@ -214,15 +214,25 @@ def main() -> int:
     head_sha = os.environ.get("HEAD_SHA", "")
     pr_base_sha = os.environ.get("PR_BASE_SHA", "")
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
+    proof_base = os.environ.get("PROOF_BASE_SHA", "")
 
     try:
-        code = decide(
-            repo,
-            event_name,
-            head_sha,
-            pr_base_sha,
-            lambda: fetch_successful_push_shas(repo_slug),
-        )
+        if event_name == "workflow_dispatch" and proof_base:
+            code = decide(
+                repo,
+                "push",
+                head_sha,
+                pr_base_sha,
+                lambda: [proof_base],
+            )
+        else:
+            code = decide(
+                repo,
+                event_name,
+                head_sha,
+                pr_base_sha,
+                lambda: fetch_successful_push_shas(repo_slug),
+            )
     except Exception as exc:
         print(f"Unexpected error: {exc}. Run the full check.")
         code = True

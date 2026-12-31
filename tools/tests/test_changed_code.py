@@ -177,6 +177,13 @@ def test_uppercase_MD_is_code(changed_code, tmp_path):
     assert decide_push(changed_code, repo, head, [base]) is True
 
 
+def test_design_md_is_not_code(changed_code, tmp_path):
+    repo = Repo(tmp_path)
+    base = repo.commit({"DESIGN.md": "colors:\n"})
+    head = repo.commit({"DESIGN.md": "colors:\nmore:\n"})
+    assert decide_push(changed_code, repo, head, [base]) is False
+
+
 def test_only_web_is_not_code(changed_code, tmp_path):
     repo = Repo(tmp_path)
     base = repo.commit({"web/index.html": "<html></html>\n", "web/script.js": "console.log(1);\n"})
