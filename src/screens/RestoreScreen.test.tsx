@@ -79,6 +79,7 @@ function makeAppState(overrides: Partial<AppStateView> = {}): AppStateView {
     cuda: {
       consent: "not_asked",
       agreements: [],
+      otherComponents: [],
       installed: false,
       libDir: null,
     },

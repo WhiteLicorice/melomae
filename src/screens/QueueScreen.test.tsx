@@ -60,6 +60,7 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
     cuda: {
       consent: "accepted",
       agreements: [],
+      otherComponents: [],
       installed: true,
       libDir: "C:\\cuda",
     },
@@ -79,6 +80,8 @@ function makeJob(overrides: Partial<JobView>): JobView {
     verdict: "restore",
     settings: null,
     provenance: null,
+    unsupportedFields: [],
+    clamped: 0,
     ...overrides,
   };
 }
