@@ -2827,6 +2827,100 @@ mod tests {
         );
     }
 
+    /// A sink that blocks inside its first send until the test
+    /// releases it. It records every event before it blocks.
+    struct BlockingSink {
+        inner: CollectSink,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        blocked_once: AtomicBool,
+    }
+
+    impl EventSink for BlockingSink {
+        fn send(&self, event: Envelope) -> bool {
+            let open = self.inner.send(event);
+            if self.blocked_once.swap(true, Ordering::SeqCst) {
+                return open;
+            }
+            let _ = self.entered.send(());
+            if let Ok(rx) = self.release.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            open
+        }
+    }
+
+    #[test]
+    fn a_sink_that_attaches_during_a_blocked_send_keeps_later_events() {
+        let hub = Arc::new(EventHub::new_with_window(
+            9,
+            RunKind::Batch,
+            Duration::from_secs(3600),
+        ));
+        let dead = Arc::new(ClosingSink {
+            open: Arc::new(AtomicBool::new(false)),
+            received: Mutex::new(Vec::new()),
+        });
+        hub.add_sink(dead.clone());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocking = Arc::new(BlockingSink {
+            inner: CollectSink::default(),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            blocked_once: AtomicBool::new(false),
+        });
+        hub.add_sink(blocking.clone());
+
+        let hub_emit = hub.clone();
+        let emitter = std::thread::spawn(move || {
+            hub_emit.emit(
+                None,
+                EventStage::Finished,
+                BridgeEventPayload::Failed {
+                    error: CommandError::new(ErrorCode::Internal, "first"),
+                },
+            );
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the blocking sink holds the first send");
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed: Vec<i64> = late.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            replayed,
+            vec![1],
+            "the late sink replays the blocked event once"
+        );
+
+        let _ = release_tx.send(());
+        emitter.join().expect("the first emit finishes");
+
+        hub.emit(
+            None,
+            EventStage::Finished,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "second"),
+            },
+        );
+        let late_seqs: Vec<i64> = late.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            late_seqs,
+            vec![1, 2],
+            "the late sink gets the replay and every later event once, in order"
+        );
+        let blocking_seqs: Vec<i64> = blocking
+            .inner
+            .events()
+            .iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(blocking_seqs, vec![1, 2]);
+        assert_eq!(hub.sink_count(), 2, "only the dead sink leaves the hub");
+    }
+
     #[test]
     fn a_sink_closed_before_attach_gets_no_replay_and_no_slot() {
         let hub = EventHub::new_with_window(9, RunKind::Batch, Duration::from_secs(3600));
