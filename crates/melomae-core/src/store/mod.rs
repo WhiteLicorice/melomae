@@ -740,6 +740,24 @@ impl Store {
         Ok(())
     }
 
+    /// Sets or clears the recorded encode temporary path of a job.
+    ///
+    /// `finish_job` clears the column in its transaction. Recovery and the pipeline
+    /// endings call this to clear a stale path after a successful sweep, or to record
+    /// the path again when the temporary file could not be removed, so the next start
+    /// still knows that file (R46 F5). An unknown job id returns
+    /// [`StoreError::JobNotFound`].
+    pub fn set_job_temp_path(&self, id: JobId, temp_path: Option<&str>) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
+            params![temp_path, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
     /// Records the planned output path of a job.
     ///
     /// The pipeline writes the path at batch start, before any stage runs. Recovery reads it
@@ -766,7 +784,10 @@ impl Store {
     /// [`Store::insert_history`]. When the rule fails, nothing is written. The job row error
     /// becomes `error` in the same commit, so a failed job always carries its reason beside
     /// its state. A crash cannot split the row from the state, and no rerun writes a second
-    /// row for the same ending.
+    /// row for the same ending. The transaction also clears `temp_path` (R46 F5): a finished
+    /// row never makes a later start touch its old temporary path again. A caller whose
+    /// temporary removal failed re-records the path with [`Store::set_job_temp_path`], so
+    /// the next start still knows that one file.
     ///
     /// The history row must agree with the final state. `Done` carries a
     /// `Restored` or `Skipped` row. `Failed` carries a `Failed` row.
@@ -841,6 +862,10 @@ impl Store {
         transaction.execute(
             "UPDATE jobs SET error = ?1 WHERE id = ?2",
             params![error, id],
+        )?;
+        transaction.execute(
+            "UPDATE jobs SET temp_path = NULL WHERE id = ?1",
+            params![id],
         )?;
         if let Some(row) = history {
             insert_history_row(&transaction, row)?;
