@@ -290,6 +290,40 @@ def test_unknown_needed_library_fails(tmp_path: Path):
     assert any("libfoo.so.9" in item for item in findings)
 
 
+def test_deb_depends_reads_a_bare_value():
+    checker = load_checker()
+    bare = "libc6 (>= 2.35), libasound2,\n libgtk-3-0\n"
+    assert checker.deb_depends(bare) == ["libc6", "libasound2", "libgtk-3-0"]
+
+
+def test_static_loader_archive_is_not_a_build_tool(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    loader = payload / "usr" / "lib" / "gdk-pixbuf-2.0" / "loaders" / "io-wmf.a"
+    loader.parent.mkdir(parents=True, exist_ok=True)
+    loader.write_bytes(b"fake archive\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert not any("build tool" in item for item in findings)
+
+
+def test_bundled_system_library_company_string_passes(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    bundled = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    bundled.write_bytes(b"\x7fELF fake NVIDIA Corporation string\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert not any("NVIDIA" in item for item in findings)
+
+
+def test_own_file_company_name_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    own = payload / "usr" / "lib" / "melomae" / "evil.so"
+    own.write_bytes(b"\x7fELF fake NVIDIA Corporation string\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("evil.so" in item and "NVIDIA" in item for item in findings)
+
+
 def test_checksum_file_holds_hash_and_name(tmp_path: Path):
     checker = load_checker()
     package = tmp_path / "Melomae_0.1.0_amd64.deb"

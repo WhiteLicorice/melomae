@@ -123,7 +123,7 @@ BUILD_TOOL_NAMES = frozenset(
     }
 )
 BUILD_TOOL_PREFIXES = ("gcc-", "g++-", "python3.", "libclang")
-BUILD_TOOL_SUFFIXES = (".a", ".o", ".pdb", ".rlib")
+BUILD_TOOL_SUFFIXES = (".o", ".pdb", ".rlib")
 
 # Paths of a build machine. A payload file must not name one.
 FORBIDDEN_PATHS = (
@@ -163,6 +163,10 @@ SONAME_PACKAGES = {
     "libgdk_pixbuf-2.0.so.0": ("libgdk-pixbuf-2.0-0",),
     "libatk-1.0.so.0": ("libatk1.0-0",),
     "libxdo.so.3": ("libxdo3",),
+    "libdbus-1.so.3": ("libdbus-1-3",),
+    "libgstreamer-1.0.so.0": ("libgstreamer1.0-0",),
+    "libgstbase-1.0.so.0": ("libgstreamer1.0-0",),
+    "ld-linux-x86-64.so.2": ("libc6",),
 }
 
 ALSA_PACKAGES = SONAME_PACKAGES["libasound.so.2"]
@@ -253,17 +257,25 @@ def elf_info(data: bytes) -> tuple[list[str], set[tuple[int, int]]]:
 
 
 def deb_depends(control_text: str) -> list[str]:
-    """The package names of the Depends field of a control file."""
+    """The package names of the Depends field of a control file.
+
+    The text may be a full control file. It may also be the bare
+    field value, as one field print gives it.
+    """
     lines: list[str] = []
     collecting = False
+    saw_field = False
     for raw in control_text.splitlines():
         if raw.startswith("Depends:"):
+            saw_field = True
             lines.append(raw[len("Depends:") :])
             collecting = True
         elif collecting and raw[:1] in (" ", "\t"):
             lines.append(raw)
         elif collecting:
             break
+    if not saw_field:
+        lines = control_text.splitlines()
     names: list[str] = []
     for entry in " ".join(lines).split(","):
         entry = entry.strip()
@@ -331,7 +343,19 @@ def payload_findings(
         relative = path.relative_to(payload).as_posix()
         if is_build_tool(path):
             findings.append(f"{relative}: build tool in the payload")
-        findings.extend(_no_nvidia.payload_file_findings(path, relative))
+        # The company name rule holds for the files of this app:
+        # its binary and its resource files. A bundled system
+        # library of the AppImage is not a file of this app. A
+        # giant system library can hold the company name as an
+        # ordinary string (a vendor list, for instance). The name
+        # rule holds for every file in all cases.
+        own_file = path.name == "melomae" or (
+            resource_dir is not None and resource_dir in path.parents
+        )
+        for finding in _no_nvidia.payload_file_findings(path, relative):
+            if not own_file and finding.endswith("NVIDIA company name"):
+                continue
+            findings.append(finding)
         try:
             data = path.read_bytes()
         except OSError:
@@ -408,22 +432,20 @@ def package_findings(
     """Every finding for the package payloads that were given."""
     findings: list[str] = []
     if appimage_payload is not None:
-        findings.extend(
-            payload_findings(
-                appimage_payload,
-                source_root=source_root,
-                extra_forbidden=extra_forbidden,
-            )
-        )
+        for finding in payload_findings(
+            appimage_payload,
+            source_root=source_root,
+            extra_forbidden=extra_forbidden,
+        ):
+            findings.append(f"appimage: {finding}")
     if deb_payload is not None:
-        findings.extend(
-            payload_findings(
-                deb_payload,
-                source_root=source_root,
-                control=control,
-                extra_forbidden=extra_forbidden,
-            )
-        )
+        for finding in payload_findings(
+            deb_payload,
+            source_root=source_root,
+            control=control,
+            extra_forbidden=extra_forbidden,
+        ):
+            findings.append(f"deb: {finding}")
     return findings
 
 

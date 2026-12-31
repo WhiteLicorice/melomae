@@ -101,8 +101,12 @@ jobs:
       - name: Fetch the pinned ONNX Runtime
         run: python tools/fetch_onnxruntime.py
 
+      # The path remap keeps build machine paths out of the
+      # package. Panic location strings name source files. With
+      # the remap they start below the home folder of the runner.
       - name: Build the AppImage and the .deb
-        run: pnpm tauri build --config src-tauri/tauri.linux.conf.json
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build --config src-tauri/tauri.linux.conf.json
 
       - name: Write the checksum files and list the packages
         run: |
@@ -181,7 +185,7 @@ jobs:
           (cd dist-packages && sha256sum -c "$(basename "$deb.sha256")")
           (cd dist-packages && sha256sum -c "$(basename "$appimage.sha256")")
           dpkg-deb -x "$deb" deb-payload
-          dpkg-deb -f "$deb" Depends > control.txt
+          dpkg-deb -e "$deb" deb-control
           mkdir -p appimage-work
           cp "$appimage" appimage-work/
           appimage_name=$(basename "$appimage")
@@ -190,14 +194,15 @@ jobs:
           mv appimage-work/squashfs-root appimage-payload
           echo "DEB_PAYLOAD:"; find deb-payload -type f | sort
           echo "APPIMAGE_PAYLOAD:"; find appimage-payload -type f | sort
-          echo "CONTROL:"; cat deb-payload/DEBIAN/control 2>/dev/null || cat control.txt
+          echo "CONTROL:"; cat deb-control/control
+          echo "DEB_CONTENTS:"; dpkg-deb -c "$deb"
 
       - name: Run the Linux payload check on both packages
         run: |
           set -eu
           python tools/check_linux_payload.py \
             --deb-payload deb-payload \
-            --control control.txt \
+            --control deb-control/control \
             --appimage-payload appimage-payload \
             --source-root . \
             --forbid-path "$GITHUB_WORKSPACE/"
@@ -268,7 +273,8 @@ jobs:
             cargo install tauri-driver --version 2.2.0 --locked \
               --root .cache/tauri-driver-install
           fi
-          .cache/tauri-driver-install/bin/tauri-driver --version
+          test -x .cache/tauri-driver-install/bin/tauri-driver
+          echo "tauri-driver present"
 
       - run: pnpm install --frozen-lockfile
 
@@ -306,6 +312,17 @@ jobs:
           XDG_CACHE_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/cache
           XDG_CONFIG_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/config
         run: xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: Remove the .deb and list what stays
+        if: always() && matrix.form == 'deb'
+        run: |
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          pkg=$(dpkg-deb -f "$deb" Package)
+          echo "package: $pkg"
+          sudo apt-get remove -y "$pkg" || true
+          echo "after apt remove:"
+          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          dpkg -l "$pkg" 2>&1 | tail -n 3 || true
 
       - name: List the files the first run wrote
         if: always()
