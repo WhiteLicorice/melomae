@@ -1,0 +1,14 @@
+@font-face {
+  font-family: 'Texturina';
+  src: url('fonts/Texturina.ttf') format('truetype');
+  font-weight: 500 800;
+  font-style: normal;
+  font-display: swap;
+}
+body{margin:0}a{color:#F4B942}a:hover{text-decoration-thickness:3px}
+::selection{background:#F4B942;color:#2A120A}:focus-visible{outline:3px solid #8FD3BF;outline-offset:3px}
+.stage{position:relative;margin-top:40px;padding:22px 0}.lute{position:absolute;right:-3%;top:50%;width:min(58%,800px);height:auto;transform:translateY(-50%)}
+.string{position:relative;display:block;width:100%;height:50px;border:0;padding:0;background:transparent;cursor:pointer}
+.hz{position:absolute;left:28px;top:2px;font:600 14px/1 system-ui,sans-serif;color:#FBF0D2}
+@media(max-width:700px){.lute{width:120%;right:-50%}.string{height:46px}}
+@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
