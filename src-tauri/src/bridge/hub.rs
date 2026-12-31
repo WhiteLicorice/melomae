@@ -56,6 +56,7 @@ pub struct EventHub {
     seq: AtomicI64,
     sinks: Mutex<Vec<Arc<dyn EventSink>>>,
     latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
+    latest_message: Mutex<HashMap<i64, Envelope>>,
     last_progress_at: Mutex<HashMap<i64, Instant>>,
     last_progress_stage: Mutex<HashMap<i64, EventStage>>,
     held: Mutex<HashMap<i64, Envelope>>,
@@ -77,6 +78,7 @@ impl EventHub {
             seq: AtomicI64::new(0),
             sinks: Mutex::new(Vec::new()),
             latest: Mutex::new(HashMap::new()),
+            latest_message: Mutex::new(HashMap::new()),
             last_progress_at: Mutex::new(HashMap::new()),
             last_progress_stage: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
@@ -106,6 +108,18 @@ impl EventHub {
             .values()
             .cloned()
             .collect();
+        // A fallback message can sit behind later progress of the same
+        // stage. Keep the last message of each job in the replay too.
+        for message in self
+            .latest_message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+        {
+            if !replay.iter().any(|event| event.seq == message.seq) {
+                replay.push(message.clone());
+            }
+        }
         replay.sort_by_key(|event| event.seq);
         for event in replay {
             sink.send(event);
@@ -213,6 +227,18 @@ impl EventHub {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((job_id, stage), event.clone());
+        let carries_message = matches!(
+            &event.payload,
+            BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+        );
+        if carries_message {
+            if let Some(id) = job_id {
+                self.latest_message
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(id, event.clone());
+            }
+        }
         let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for sink in sinks {
             sink.send(event.clone());
