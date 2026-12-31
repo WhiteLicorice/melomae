@@ -73,7 +73,7 @@ describe("queueModel", () => {
     expect(parseProvenanceDevice("melomae=0.1.0 model=none device=cpu")).toBe("cpu");
     expect(parseProvenanceDevice(null)).toBeNull();
 
-    expect(formatBitrateCodec("mp3", 128)).toBe("MP3 128 kb/s");
+    expect(formatBitrateCodec("mp3", 128)).toBe("MP3 · 128 kb/s");
     expect(formatBitrateCodec("flac", null)).toBe("FLAC");
     expect(formatBitrateCodec(null, null)).toBeNull();
 

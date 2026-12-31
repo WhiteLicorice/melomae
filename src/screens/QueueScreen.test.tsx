@@ -318,7 +318,7 @@ describe("QueueScreen", () => {
     expect(barReading).toHaveAttribute("aria-valuetext", "Reading");
     const activeCard = screen.getByRole("article", { name: "track-01.mp3" });
     expect(within(activeCard).getAllByText("Reading")).toHaveLength(1);
-    expect(screen.getByText("MP3 128 kb/s")).toBeInTheDocument();
+    expect(screen.getByText("MP3 · 128 kb/s")).toBeInTheDocument();
     expect(screen.getByText("Can restore")).toBeInTheDocument();
 
     const live = screen.getByRole("status", { hidden: false }).closest("[aria-live='polite']")

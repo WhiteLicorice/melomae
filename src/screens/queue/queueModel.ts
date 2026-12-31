@@ -12,7 +12,7 @@ import type {
 } from "../../bindings";
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
-import { VERDICT_META } from "../restore/triageModel";
+import { VERDICT_META, formatCodecBitrate } from "../restore/triageModel";
 
 /**
  * Stall timeout for a running job with no incoming event.
@@ -192,15 +192,7 @@ export function formatBitrateCodec(
   codec: string | null | undefined,
   bitrateKbps: number | null | undefined,
 ): string | null {
-  const cleanCodec = codec?.trim() ? codec.trim().toUpperCase() : null;
-  const cleanBitrate =
-    typeof bitrateKbps === "number" && Number.isFinite(bitrateKbps) && bitrateKbps > 0
-      ? `${Math.round(bitrateKbps)} kb/s`
-      : null;
-  if (cleanCodec && cleanBitrate) {
-    return `${cleanCodec} ${cleanBitrate}`;
-  }
-  return cleanCodec ?? cleanBitrate;
+  return formatCodecBitrate(codec, bitrateKbps);
 }
 
 export function verdictDisplay(verdict: VerdictView): VerdictInfo {

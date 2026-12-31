@@ -181,21 +181,27 @@ export function formatDuration(seconds: number | null | undefined): string {
   return `${minutes}:${paddedSecs}`;
 }
 
+export function formatCodecBitrate(
+  codec: string | null | undefined,
+  bitrateKbps: number | null | undefined,
+): string | null {
+  const cleanCodec = codec?.trim() ? codec.trim().toUpperCase() : null;
+  const cleanBitrate =
+    typeof bitrateKbps === "number" &&
+    Number.isFinite(bitrateKbps) &&
+    bitrateKbps > 0
+      ? `${Math.round(bitrateKbps)} kb/s`
+      : null;
+  if (cleanCodec && cleanBitrate) {
+    return `${cleanCodec} · ${cleanBitrate}`;
+  }
+  return cleanCodec ?? cleanBitrate;
+}
+
 export function formatAudioFormat(
   item: Pick<TriageView, "codec" | "container" | "bitrateKbps">,
 ): string {
-  const codecRaw = item.codec ?? item.container ?? null;
-  const label = codecRaw ? codecRaw.toUpperCase() : null;
-  const bitrate =
-    typeof item.bitrateKbps === "number" &&
-    Number.isFinite(item.bitrateKbps) &&
-    item.bitrateKbps > 0
-      ? `${Math.round(item.bitrateKbps)} kb/s`
-      : null;
-  if (label && bitrate) {
-    return `${label} · ${bitrate}`;
-  }
-  return label ?? bitrate ?? "—";
+  return formatCodecBitrate(item.codec ?? item.container ?? null, item.bitrateKbps) ?? "—";
 }
 
 export function fileNameOf(filePath: string): string {
