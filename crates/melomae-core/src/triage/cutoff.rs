@@ -75,13 +75,6 @@ const DROP_DB: f64 = 80.0;
 /// alternating signal and reads a cutoff of zero.
 const DC_FLOOR_RATIO: f64 = 1e-12;
 
-/// The share of in-band power in bins 2 to 8 that marks content beside DC only.
-/// Measured: a 3 Hz sine reads 0.9999 or more at each rate above, with its peak
-/// at bin 4. Brick-wall content that ends at 400 Hz reads at most 0.12 there.
-/// The pink calibration fixture reads 0.0031 with its peak at bin 47. A peak at
-/// bin 8 or under with at least this share in bins 2 to 8 reads a cutoff of zero.
-const LOW_BAND_SHARE: f64 = 0.9;
-
 /// The shortest run of above-threshold bins that counts as a signal band.
 const MIN_BAND_HZ: f64 = 200.0;
 
@@ -113,22 +106,8 @@ pub fn measure_cutoff_hz_at(audio: &AudioBuffer, drop_db: f64) -> f64 {
         .iter()
         .copied()
         .fold(0.0f64, f64::max);
-    let peak_bin = spectrum.smoothed[2..=top_bin]
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(index, _)| index + 2)
-        .unwrap_or(0);
     if peak <= spectrum.dc_power * DC_FLOOR_RATIO {
         return 0.0;
-    }
-    if peak_bin <= 8 {
-        let low_end = top_bin.min(8);
-        let low_sum: f64 = spectrum.smoothed[2..=low_end].iter().sum();
-        let total_sum: f64 = spectrum.smoothed[2..=top_bin].iter().sum();
-        if total_sum > 0.0 && low_sum / total_sum >= LOW_BAND_SHARE {
-            return 0.0;
-        }
     }
     if peak <= 0.0 {
         return 0.0;
@@ -492,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn a_three_hertz_sine_has_no_cutoff() {
+    fn a_three_hertz_sine_stays_under_1khz() {
         use std::f64::consts::PI;
 
         for rate in [8_000u32, 44_100, 48_000, 96_000, 192_000] {
@@ -501,11 +480,45 @@ mod tests {
                 .map(|index| (2.0 * PI * 3.0 * index as f64 / f64::from(rate)).sin() as f32 * 0.5)
                 .collect();
             let audio = AudioBuffer::new(rate, vec![samples]);
-            assert_eq!(
-                measure_cutoff_hz(&audio),
-                0.0,
-                "a 3 Hz sine at {rate} Hz reads no cutoff"
+            let cutoff = measure_cutoff_hz(&audio);
+            assert!(
+                cutoff < 1_000.0,
+                "a 3 Hz sine at {rate} Hz reads {cutoff} Hz"
             );
+        }
+    }
+
+    #[test]
+    fn sub_bass_over_quiet_noise_keeps_the_noise_cutoff() {
+        use std::f64::consts::PI;
+
+        for rate in [44_100u32, 48_000, 96_000] {
+            let frames = (rate * 2) as usize;
+            // Full-band noise 45 dB under the sub-bass sine peak amplitude.
+            let noise_peak = 0.7 * 10f32.powf(-45.0 / 20.0);
+            let clean_samples: Vec<f32> = noise(frames, 0x5eed_0007)
+                .iter()
+                .map(|sample| sample * (noise_peak / 0.3))
+                .collect();
+            let clean = AudioBuffer::new(rate, vec![clean_samples.clone()]);
+            let clean_cutoff = measure_cutoff_hz(&clean);
+            let bin_width = f64::from(rate) / window_for_rate(rate) as f64;
+            for freq in [35.0f64, 40.0] {
+                let dirty_samples: Vec<f32> = clean_samples
+                    .iter()
+                    .enumerate()
+                    .map(|(index, sample)| {
+                        sample
+                            + (2.0 * PI * freq * index as f64 / f64::from(rate)).sin() as f32 * 0.7
+                    })
+                    .collect();
+                let dirty = AudioBuffer::new(rate, vec![dirty_samples]);
+                let dirty_cutoff = measure_cutoff_hz(&dirty);
+                assert!(
+                    (dirty_cutoff - clean_cutoff).abs() <= 10.0 * bin_width,
+                    "at {rate} Hz a {freq} Hz sine moves the cutoff from {clean_cutoff} Hz to {dirty_cutoff} Hz"
+                );
+            }
         }
     }
 
