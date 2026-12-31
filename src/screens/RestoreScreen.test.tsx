@@ -1225,7 +1225,7 @@ describe("RestoreScreen", () => {
             runKind: "batch",
             attemptId: 9,
             seq: 1,
-            stage: "running",
+            stage: "decoding",
             payload: {
               kind: "batchProgress",
               done: 0,
