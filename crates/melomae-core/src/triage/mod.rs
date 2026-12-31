@@ -1508,11 +1508,47 @@ mod tests {
         ));
     }
 
+    /// A temporary folder that removes itself on drop.
+    ///
+    /// Tests declare this guard before the store. The store drops first and closes its
+    /// database, then this guard drops and removes the folder. An explicit removal during
+    /// a test can still fail on Windows while the database stands open. It stays harmless.
+    /// A failed removal on drop stays silent, so it never hides a test failure.
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = PathBuf;
+
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            // A just-closed database can hold its file lock for a moment on
+            // Windows. Retry briefly. A removal that still fails stays silent,
+            // so it never hides a test failure.
+            for _ in 0..20 {
+                if fs::remove_dir_all(&self.0).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
     /// A temporary folder that the test removes when it ends.
     ///
     /// The folder has the long path form. The scan stores paths in that form, so a helper that
     /// returns a short temp path makes a lookup miss the stored row on a short temp root.
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> TestDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1528,7 +1564,7 @@ mod tests {
             std::process::id()
         ));
         fs::create_dir_all(&path).expect("create the temporary folder");
-        path
+        TestDir(path)
     }
 
     /// Write a short tone WAV that triage decodes to a real verdict.
