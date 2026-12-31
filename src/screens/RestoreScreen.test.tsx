@@ -1516,4 +1516,111 @@ describe("RestoreScreen", () => {
     ).toBeInTheDocument();
     third.unmount();
   });
+
+  it("shows short outcome words instead of Cannot decode and keeps raw detail behind Details (F7)", () => {
+    const droppedRow = makeRow({
+      path: "D:\\Music\\dropped.mp3",
+      verdict: "restore",
+    });
+    const droppedManyRow = makeRow({
+      path: "D:\\Music\\dropped-many.mp3",
+      verdict: "restore",
+    });
+    const fallbackRow = makeRow({
+      path: "D:\\Music\\fallback.mp3",
+      verdict: "restore",
+    });
+    const tagWarnRow = makeRow({
+      path: "D:\\Music\\tagwarn.mp3",
+      verdict: "restore",
+    });
+    const outcomes: JobOutcomeView[] = [
+      {
+        jobId: 1,
+        inputPath: droppedRow.path,
+        outputPath: "D:\\Output\\dropped.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC"],
+        clamped: 0,
+        device: "cuda",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 2,
+        inputPath: droppedManyRow.path,
+        outputPath: "D:\\Output\\dropped-many.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: ["ISRC", "REPLAYGAIN_TRACK_GAIN", "MUSICBRAINZ_TRACKID"],
+        clamped: 0,
+        device: "cuda",
+        fallbackReason: null,
+        tagWarning: null,
+      },
+      {
+        jobId: 3,
+        inputPath: fallbackRow.path,
+        outputPath: "D:\\Output\\fallback.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: [],
+        clamped: 0,
+        device: "cpu",
+        fallbackReason: "CPU fallback: CUDA out of memory while loading weights",
+        tagWarning: null,
+      },
+      {
+        jobId: 4,
+        inputPath: tagWarnRow.path,
+        outputPath: "D:\\Output\\tagwarn.flac",
+        result: "restored",
+        error: null,
+        skipReason: null,
+        unsupportedFields: [],
+        clamped: 0,
+        device: "cuda",
+        fallbackReason: null,
+        tagWarning: "Could not copy embedded cover art frame from source header",
+      },
+    ];
+
+    renderScreen({
+      triageItems: [droppedRow, droppedManyRow, fallbackRow, tagWarnRow],
+      bridge: makeBatchFinishedBridge(outcomes),
+    });
+
+    expect(screen.queryByText("Cannot decode")).not.toBeInTheDocument();
+    expect(screen.getByText("Dropped tags: ISRC")).toBeInTheDocument();
+    expect(screen.getByText("Dropped 3 tags")).toBeInTheDocument();
+    expect(screen.getByText("Ran on CPU")).toBeInTheDocument();
+    expect(screen.getByText("Tag warning")).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for dropped-many.mp3" }),
+    );
+    expect(
+      screen.getByText("Dropped tags: ISRC, REPLAYGAIN_TRACK_GAIN, MUSICBRAINZ_TRACKID"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for fallback.mp3" }),
+    );
+    expect(
+      screen.getByText("CPU fallback: CUDA out of memory while loading weights"),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Details for tagwarn.mp3" }),
+    );
+    expect(
+      screen.getByText("Could not copy embedded cover art frame from source header"),
+    ).toBeInTheDocument();
+  });
 });

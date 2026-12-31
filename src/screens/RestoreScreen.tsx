@@ -81,24 +81,74 @@ function toCommandError(caught: unknown, fallback: string): CommandError {
   };
 }
 
-function outcomeReason(outcome: JobOutcomeView): string | null {
+function outcomeReasonInfo(outcome: JobOutcomeView): {
+  summary: string;
+  detail: string | null;
+} | null {
   if (outcome.result === "failed") {
-    return outcome.error ?? null;
+    const trimmed = outcome.error?.trim() ?? "";
+    if (!trimmed) {
+      return null;
+    }
+    return trimmed.length <= 36
+      ? { summary: trimmed, detail: null }
+      : { summary: "Failed", detail: trimmed };
   }
   if (outcome.result === "skipped") {
-    return outcome.skipReason ?? null;
+    const trimmed = outcome.skipReason?.trim() ?? "";
+    if (!trimmed) {
+      return null;
+    }
+    return trimmed.length <= 36
+      ? { summary: trimmed, detail: null }
+      : { summary: "Skipped", detail: trimmed };
   }
   if (outcome.fallbackReason) {
-    return outcome.fallbackReason;
+    const trimmed = outcome.fallbackReason.trim();
+    if (trimmed) {
+      if (trimmed.length <= 36 && !/[():]/.test(trimmed)) {
+        return { summary: trimmed, detail: null };
+      }
+      return {
+        summary: /cpu/i.test(trimmed) ? "Ran on CPU" : "Fallback used",
+        detail: trimmed,
+      };
+    }
   }
   if (outcome.unsupportedFields.length > 0) {
-    return `Dropped tags: ${outcome.unsupportedFields.join(", ")}`;
+    const raw = `Dropped tags: ${outcome.unsupportedFields.join(", ")}`;
+    if (raw.length <= 36) {
+      return { summary: raw, detail: null };
+    }
+    const count = outcome.unsupportedFields.length;
+    return {
+      summary: count === 1 ? "Dropped 1 tag" : `Dropped ${formatCount(count)} tags`,
+      detail: raw,
+    };
   }
   if (outcome.tagWarning) {
-    return outcome.tagWarning;
+    const trimmed = outcome.tagWarning.trim();
+    if (trimmed) {
+      return trimmed.length <= 36
+        ? { summary: trimmed, detail: null }
+        : { summary: "Tag warning", detail: trimmed };
+    }
   }
   if (outcome.clamped > 0) {
-    return `${formatCount(outcome.clamped)} clamped`;
+    return { summary: `${formatCount(outcome.clamped)} clamped`, detail: null };
+  }
+  return null;
+}
+
+function rowReasonInfo(
+  row: TriageView,
+  outcome: JobOutcomeView | undefined,
+): { summary: string; detail: string | null } | null {
+  if (row.verdict === "unreadable") {
+    return humanizeRowReason(row.reason ?? "Cannot decode");
+  }
+  if (outcome) {
+    return outcomeReasonInfo(outcome);
   }
   return null;
 }
@@ -763,14 +813,7 @@ export function RestoreScreenView({
         if (!row) {
           return;
         }
-        const outcome = outcomesByPath.get(row.path);
-        const rawReason =
-          row.verdict === "unreadable"
-            ? row.reason ?? "Cannot decode"
-            : outcome
-              ? outcomeReason(outcome)
-              : null;
-        const info = rawReason ? humanizeRowReason(rawReason) : null;
+        const info = rowReasonInfo(row, outcomesByPath.get(row.path));
         if (info?.detail) {
           event.preventDefault();
           setOpenDetailPath((prev) => (prev === row.path ? null : row.path));
@@ -1418,15 +1461,7 @@ export function RestoreScreenView({
                         const batchMeta = outcome
                           ? BATCH_RESULT_META[outcome.result]
                           : null;
-                        const rawReason =
-                          row.verdict === "unreadable"
-                            ? row.reason ?? "Cannot decode"
-                            : outcome
-                              ? outcomeReason(outcome)
-                              : null;
-                        const reasonInfo = rawReason
-                          ? humanizeRowReason(rawReason)
-                          : null;
+                        const reasonInfo = rowReasonInfo(row, outcome);
                         const isUnreadable = row.verdict === "unreadable";
                         const detailOpen =
                           reasonInfo?.detail != null &&
