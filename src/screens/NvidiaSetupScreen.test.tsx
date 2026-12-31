@@ -375,4 +375,39 @@ describe("NvidiaSetupView", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
   });
+
+  it("hides download size, disables Accept and download, shows Installed, and keeps Use CPU when installed (F6)", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        consent: "accepted",
+        installed: true,
+        libDir: "C:\\cuda\\lib",
+        downloadBytes: 0,
+        freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getByText("Installed")).toBeInTheDocument();
+    expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
+    expect(screen.getByText("Free 42.3 GB")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Use CPU" })).toBeEnabled();
+
+    // Also omit Download 0 B even when not installed.
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{
+          ...baseCuda,
+          installed: false,
+          downloadBytes: 0,
+          freeDiskBytes: null,
+        }}
+      />,
+    );
+    expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeEnabled();
+  });
 });

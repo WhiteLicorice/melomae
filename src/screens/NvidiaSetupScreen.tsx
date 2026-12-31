@@ -171,7 +171,7 @@ export function NvidiaSetupView({
       : null;
 
   const handleAccept = async () => {
-    if (busy || cuda.agreements.length === 0) {
+    if (busy || cuda.installed || cuda.agreements.length === 0) {
       return;
     }
     setBusy(true);
@@ -241,9 +241,10 @@ export function NvidiaSetupView({
   const activeError = actionError ?? streamError;
   const sizeParts: string[] = [];
   if (
+    !cuda.installed &&
     typeof cuda.downloadBytes === "number" &&
     Number.isFinite(cuda.downloadBytes) &&
-    cuda.downloadBytes >= 0
+    cuda.downloadBytes > 0
   ) {
     sizeParts.push(`Download ${formatBytes(cuda.downloadBytes)}`);
   }
@@ -412,7 +413,7 @@ export function NvidiaSetupView({
           <button
             type="button"
             className="btn"
-            disabled={busy || cuda.agreements.length === 0}
+            disabled={busy || cuda.installed || cuda.agreements.length === 0}
             onClick={() => void handleAccept()}
           >
             Accept and download
