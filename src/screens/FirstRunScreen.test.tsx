@@ -528,4 +528,33 @@ describe("FirstRunScreen", () => {
       expect(screen.getByLabelText("Output folder")).toHaveValue("E:\\Picked");
     });
   });
+
+  it("does not mark the folder input aria-invalid on completeStep failure or Browse dialog error (R58 F4)", async () => {
+    const completeStep = vi.fn().mockRejectedValueOnce({
+      code: "store_error",
+      message: "Melomae could not save setup progress. Try again.",
+      detail: "sqlite locked",
+    } satisfies SetupCommandError);
+    const props = makeProps({
+      initialStep: "outputFolder",
+      initialOutputFolder: "D:\\Music\\Out",
+      completeStep,
+    });
+    render(<FirstRunScreen {...props} />);
+
+    const input = screen.getByLabelText("Output folder");
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not save setup progress. Try again.",
+    );
+    expect(input).not.toHaveAttribute("aria-invalid");
+
+    mockOpenDialog.mockReset();
+    mockOpenDialog.mockRejectedValueOnce(new Error("dialog crashed"));
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not open the folder picker. Try again.",
+    );
+    expect(input).not.toHaveAttribute("aria-invalid");
+  });
 });

@@ -449,6 +449,50 @@ describe("SettingsForm", () => {
     });
   });
 
+  it("does not mark the folder input aria-invalid on Browse dialog error and keeps newer typed text (R58 F4)", async () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      outputFolder: patch.outputFolder ?? "D:\\Music\\Initial",
+    } as SettingsView));
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+
+    // Unchanged draft: dialog error appears in top alert, not on the folder input.
+    mockOpenDialog.mockRejectedValueOnce(new Error("dialog failed"));
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not open the folder picker. Try again.",
+    );
+    expect(input).not.toHaveAttribute("aria-invalid");
+
+    // Newer typed text while dialog is pending: keep text and do not mark invalid.
+    let rejectDialog!: (error: unknown) => void;
+    mockOpenDialog.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((_, reject) => {
+          rejectDialog = reject;
+        }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Browse" }));
+    fireEvent.change(input, { target: { value: "E:\\NewDraft" } });
+    rejectDialog(new Error("late dialog error"));
+
+    await waitFor(() => {
+      expect(mockOpenDialog).toHaveBeenCalledTimes(2);
+    });
+    expect(input).toHaveValue("E:\\NewDraft");
+    expect(input).not.toHaveAttribute("aria-invalid");
+  });
+
   it("renders GPU setup and About entry buttons with CUDA status chips", () => {
     const onSave = vi.fn(async (patch: SettingsPatch) => ({
       ...baseSettings,

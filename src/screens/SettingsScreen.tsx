@@ -198,6 +198,7 @@ export function SettingsForm({
     }
     pickerOpenRef.current = true;
     setPickingFolder(true);
+    const draftAtOpen = folderEditRef.current?.draft ?? null;
     try {
       const picked = await pickOutputFolder(folderDraft.trim() || null);
       if (picked === null) {
@@ -207,14 +208,16 @@ export function SettingsForm({
       setFolderError(null);
       void applyPatch({ outputFolder: picked });
     } catch (caught: unknown) {
-      const error: CommandError = isSaveError(caught)
-        ? caught
-        : {
-            code: "internal",
-            message: "Melomae could not open the folder picker. Try again.",
-            detail: String(caught),
-          };
-      setFolderError(error);
+      if ((folderEditRef.current?.draft ?? null) === draftAtOpen) {
+        const error: CommandError = isSaveError(caught)
+          ? caught
+          : {
+              code: "internal",
+              message: "Melomae could not open the folder picker. Try again.",
+              detail: String(caught),
+            };
+        setSaveStatus({ kind: "failed", error });
+      }
     } finally {
       pickerOpenRef.current = false;
       setPickingFolder(false);

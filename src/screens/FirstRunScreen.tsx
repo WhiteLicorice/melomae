@@ -235,6 +235,7 @@ export function FirstRunScreen({
   const [step, setStep] = useState<SetupStep>(initialStep);
   const [announcement, setAnnouncement] = useState("");
   const [folderDraft, setFolderDraft] = useState(initialOutputFolder);
+  const [folderInvalid, setFolderInvalid] = useState(false);
   const [stepError, setStepError] = useState<SetupCommandError | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -267,6 +268,7 @@ export function FirstRunScreen({
   const goToStep = useCallback((next: SetupStep) => {
     hasTransitionedRef.current = true;
     setStepError(null);
+    setFolderInvalid(false);
     setStep(next);
     const nextNum = SETUP_STEP_ORDER.indexOf(next) + 1;
     setAnnouncement(`Step ${nextNum} of 3: ${STEP_LABELS[next]}`);
@@ -429,6 +431,7 @@ export function FirstRunScreen({
       const picked = await pickOutputFolder(folderDraft.trim() || null);
       if (picked !== null) {
         setFolderDraft(picked);
+        setFolderInvalid(false);
         setStepError(null);
       }
     } catch (caught: unknown) {
@@ -451,6 +454,7 @@ export function FirstRunScreen({
     }
     const trimmed = folderDraft.trim();
     if (trimmed.length === 0) {
+      setFolderInvalid(true);
       setStepError({
         code: "output_folder_invalid",
         message: "Choose an output folder to continue.",
@@ -460,17 +464,25 @@ export function FirstRunScreen({
       return;
     }
     setSubmitting(true);
+    setFolderInvalid(false);
     setStepError(null);
+    let failedInFolder = true;
     try {
       await validateOutputFolder(trimmed);
       await saveOutputFolder(trimmed);
+      failedInFolder = false;
       await completeStep("outputFolder");
       goToStep("benchmark");
     } catch (caught: unknown) {
+      if (failedInFolder) {
+        setFolderInvalid(true);
+      }
       setStepError(
         toSetupError(
           caught,
-          "Melomae cannot use this folder. Choose another folder.",
+          failedInFolder
+            ? "Melomae cannot use this folder. Choose another folder."
+            : "Melomae could not save setup progress. Try again.",
         ),
       );
     } finally {
@@ -605,10 +617,13 @@ export function FirstRunScreen({
                       type="text"
                       className="field-input setup-folder-input mono"
                       value={folderDraft}
-                      aria-invalid={stepError !== null ? true : undefined}
+                      aria-invalid={folderInvalid ? true : undefined}
                       placeholder="D:\\Music\\Output"
                       onChange={(event) => {
                         setFolderDraft(event.target.value);
+                        if (folderInvalid) {
+                          setFolderInvalid(false);
+                        }
                         if (stepError !== null) {
                           setStepError(null);
                         }
