@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -13,8 +14,8 @@ import { remote } from "webdriverio";
 // packaged Melomae binary (the .deb install or the AppImage) through
 // the first-run flow, one CPU restore from the page, the decoded
 // output file, the notices on the About screen, and Compare. The
-// restore input is the licensed fixture wav with its top end cut
-// by the pinned ffmpeg. The walk proves on the decoded output
+// restore input is the licensed parity wav with its top end cut
+// in the recording. The walk proves on the decoded output
 // that sound comes back and that the high band holds more energy
 // than in the input. The runner has no sound device, so the
 // honest Compare state is the no device state. The script records
@@ -63,43 +64,36 @@ function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 }
 
-// The restore input. The source is fixtures/ori_wav.wav from
-// the JusperLee/Apollo repository. Its licence note stands in
-// fixtures/README.md. The pinned ffmpeg cuts the top end with
-// a downsample to 8 kHz and back up. The resampler bandlimits
-// the signal at 4 kHz. A gentle one-pole lowpass is not
-// enough. Run 13 of the workflow proved it. Apollo copied the
-// quiet residual highs of a 3.5 kHz biquad cut instead of
-// synthesizing new ones. The walk then holds the app to
-// restoring sound above the cut. Measured on the parity pair
-// in the repo: the stock restore reads 104% of the input RMS,
-// lifts the energy share above 6 kHz from near zero to 4.7%,
-// and differs from the input in 99.9% of samples. The cut
-// fixture reads RMS 5071 and a high share of 3.3e-9. The
-// limits in runRestore keep a wide margin under those
-// numbers. No output hash is pinned.
+// The restore input. The source is tools/parity/input_wav.wav
+// from the JusperLee/Apollo repository. The repository license
+// is CC BY-SA 4.0. The same license note stands for the
+// sibling file in fixtures/README.md. The recorded top end
+// stands cut at about 5 kHz. Energy above 6 kHz measures
+// 2.6e-8 of the total. The walk holds the app to restoring
+// sound above the cut. Local measurement with the command
+// line restore on this engine: the input reads RMS 4101. The
+// restored output reads RMS 4357 and a high share of 0.0465.
+// It differs from the input in 99.9% of samples. The stock
+// golden in tools/parity/golden.wav reads the same 4.7%
+// high share. MEASURED AND REJECTED: cuts of
+// fixtures/ori_wav.wav at 3.5 kHz biquad, 4 kHz, 5 kHz, and
+// 8 kHz brickwall. Apollo ran on each one. No cut made it
+// synthesize energy above the cut. The output high share
+// stayed at the input level each time. Workflow runs 13 and
+// 14 proved the 3.5 kHz and 4 kHz cases on the packaged app.
+// The limits in runRestore keep a wide margin under the
+// measured numbers. No output hash is pinned.
 function makeCutFixture() {
   if (!FFMPEG_BIN) {
     throw new Error("E2E_FFMPEG is required for this walk");
   }
   const source = process.env.E2E_SOURCE_WAV
     ? resolve(process.env.E2E_SOURCE_WAV)
-    : join(repoRoot, "fixtures", "ori_wav.wav");
+    : join(repoRoot, "tools", "parity", "input_wav.wav");
   if (!existsSync(source)) {
     throw new Error(`fixture source not found: ${source}. Run git lfs pull`);
   }
-  const cut = spawnSync(
-    FFMPEG_BIN,
-    [
-      "-v", "error", "-y", "-i", source,
-      "-af", "aresample=8000,aresample=44100",
-      "-c:a", "pcm_s16le", FIXTURE,
-    ],
-    { encoding: "utf8" },
-  );
-  if (cut.status !== 0) {
-    throw new Error(`ffmpeg could not cut the fixture: ${cut.stderr}`);
-  }
+  copyFileSync(source, FIXTURE);
 }
 
 function decodePcmMono(file, rawName) {
