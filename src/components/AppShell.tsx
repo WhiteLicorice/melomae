@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
 export type PrimaryRouteId = "restore" | "queue" | "history" | "settings";
-export type RouteId = PrimaryRouteId | "nvidia-setup" | "about";
+export type RouteId = PrimaryRouteId | "nvidia-setup" | "about" | "compare";
 
 const NAV_ITEMS: ReadonlyArray<{ id: PrimaryRouteId; label: string }> = [
   { id: "restore", label: "Restore" },
@@ -10,21 +10,33 @@ const NAV_ITEMS: ReadonlyArray<{ id: PrimaryRouteId; label: string }> = [
   { id: "settings", label: "Settings" },
 ];
 
-function navForRoute(route: RouteId): PrimaryRouteId {
+function navForRoute(
+  route: RouteId,
+  activeOrigin?: "queue" | "history",
+): PrimaryRouteId {
   if (route === "nvidia-setup" || route === "about") {
     return "settings";
+  }
+  if (route === "compare") {
+    return activeOrigin ?? "queue";
   }
   return route;
 }
 
 interface AppShellProps {
   route: RouteId;
+  activeOrigin?: "queue" | "history";
   onNavigate: (route: RouteId) => void;
   children: ReactNode;
 }
 
-export function AppShell({ route, onNavigate, children }: AppShellProps) {
-  const activeNav = navForRoute(route);
+export function AppShell({
+  route,
+  activeOrigin,
+  onNavigate,
+  children,
+}: AppShellProps) {
+  const activeNav = navForRoute(route, activeOrigin);
   return (
     <div className="app-frame">
       <a

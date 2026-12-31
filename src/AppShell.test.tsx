@@ -76,6 +76,9 @@ describe("App shell", () => {
       if (command === "list_jobs" || command === "list_triage_items") {
         return Promise.resolve([]);
       }
+      if (command === "list_history_page") {
+        return Promise.resolve({ rows: [], nextCursor: null, total: 0 });
+      }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
     window.location.hash = "";
@@ -144,17 +147,15 @@ describe("App shell", () => {
     expect(main).toHaveAttribute("id", "main-content");
   });
 
-  it("shows a plain sentence on each placeholder screen with no fake data", async () => {
+  it("shows empty states on Restore and History with no fake data", async () => {
     render(<App setupClient={completedSetup} />);
 
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     fireEvent.click(within(nav).getByRole("button", { name: "Restore" }));
     expect(screen.getByRole("main")).toHaveTextContent("Drop music here");
-    for (const label of ["History"] as const) {
-      fireEvent.click(within(nav).getByRole("button", { name: label }));
-      const main = screen.getByRole("main");
-      expect(main).toHaveTextContent(/not ready yet/i);
-    }
+    fireEvent.click(within(nav).getByRole("button", { name: "History" }));
+    expect(await screen.findByText("No restores yet.")).toBeInTheDocument();
+    expect(screen.getByRole("main")).not.toHaveTextContent(/not ready yet/i);
   });
 
   it("keeps the user on Settings and moves focus to main when activating the skip link", async () => {

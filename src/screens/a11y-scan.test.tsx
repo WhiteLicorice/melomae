@@ -30,8 +30,9 @@ import { AppShell } from "../components/AppShell";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { scanScreen } from "../test/a11y";
 import { AboutView } from "./AboutScreen";
+import { CompareScreenView } from "./CompareScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
-import { HistoryScreen } from "./HistoryScreen";
+import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 import { QueueScreen } from "./QueueScreen";
 import { RestoreScreenView } from "./RestoreScreen";
@@ -270,6 +271,9 @@ function mockReadyInvoke(opts?: {
     if (command === "list_triage_items") {
       return Promise.resolve(opts?.triage ?? []);
     }
+    if (command === "list_history_page") {
+      return Promise.resolve({ rows: [], nextCursor: null, total: 0 });
+    }
     if (command === "set_settings") {
       return Promise.resolve(appState.settings);
     }
@@ -307,6 +311,7 @@ describe("accessibility scans of all screens and states", () => {
       get(this: HTMLElement) {
         if (this.classList?.contains("restore-grid-viewport")) return 460;
         if (this.classList?.contains("queue-list-viewport")) return 480;
+        if (this.classList?.contains("history-grid-viewport")) return 460;
         return 0;
       },
     });
@@ -315,6 +320,7 @@ describe("accessibility scans of all screens and states", () => {
       get(this: HTMLElement) {
         if (this.classList?.contains("restore-grid-viewport")) return 800;
         if (this.classList?.contains("queue-list-viewport")) return 800;
+        if (this.classList?.contains("history-grid-viewport")) return 820;
         return 0;
       },
     });
@@ -784,12 +790,170 @@ describe("accessibility scans of all screens and states", () => {
   });
 
   it("scans History", async () => {
-    render(
-      <AppShell route="history" onNavigate={() => {}}>
-        <HistoryScreen />
-      </AppShell>,
+    const { unmount } = render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="history" onNavigate={() => {}}>
+          <HistoryScreen />
+        </AppShell>
+      </AppStateProvider>,
     );
     expect(screen.getByRole("heading", { level: 1, name: "History" })).toBeInTheDocument();
+    expect(await screen.findByText("No restores yet.")).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount();
+
+    const sampleRows = [
+      {
+        id: 2,
+        recordedAt: 1_767_189_900,
+        fileName: "restored-track.mp3",
+        verdict: "restore" as const,
+        outputFormat: "flac" as const,
+        device: "cpu" as const,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\restored-track.mp3",
+        outputPath: "D:\\Output\\restored-track.flac",
+        inputSha256: "a".repeat(64),
+        settings: "chunk=20s device=cpu",
+        provenance: "melomae=0.1.0 model=apollo device=cpu",
+        comparePossible: true,
+        compareReason: null,
+      },
+      {
+        id: 1,
+        recordedAt: 1_767_189_800,
+        fileName: "encoded-track.flac",
+        verdict: "lossless" as const,
+        outputFormat: "opus" as const,
+        device: null,
+        result: "restored" as const,
+        inputPath: "D:\\Music\\encoded-track.flac",
+        outputPath: "D:\\Output\\encoded-track.opus",
+        inputSha256: "b".repeat(64),
+        settings: null,
+        provenance: "melomae=0.1.0 model=none",
+        comparePossible: false,
+        compareReason: "encode_only" as const,
+      },
+    ];
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => ({ rows: sampleRows, nextCursor: null, total: 2 })}
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByText("restored-track.mp3")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    fireEvent.click(screen.getByText("restored-track.mp3"));
+    expect(
+      await screen.findByRole("region", { name: "Details for restored-track.mp3" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Blocked-compare details panel (aria-disabled Compare button + full reason).
+    fireEvent.click(screen.getByText("encoded-track.flac"));
+    expect(
+      await screen.findByRole("region", { name: "Details for encoded-track.flac" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // No-match state.
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async (_l, _c, filter) =>
+            filter ? { rows: [], nextCursor: null, total: 0 } : { rows: sampleRows, nextCursor: null, total: 2 }
+          }
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByText("restored-track.mp3")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Find"), { target: { value: "zzz" } });
+    expect(await screen.findByText("No matching files.")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Initial error state.
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => {
+            throw {
+              code: "store_error",
+              message: "Melomae could not read history. Try again.",
+              detail: "database unavailable",
+            };
+          }}
+          getHistoryDetail={async () => sampleRows[0]}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Load-more error state (existing rows stay visible with footer alert).
+    let pageCalls = 0;
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreenView
+          listHistoryPage={async () => {
+            pageCalls += 1;
+            if (pageCalls === 1) {
+              return { rows: sampleRows, nextCursor: 1, total: 3 };
+            }
+            throw {
+              code: "store_error",
+              message: "Melomae could not load more history. Try again.",
+              detail: "disk read error",
+            };
+          }}
+          getHistoryDetail={async (id) => sampleRows.find((r) => r.id === id)!}
+          onOpenCompare={vi.fn()}
+          onNavigateRestore={vi.fn()}
+          persistState={false}
+        />
+      </AppShell>,
+    );
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+    cleanup();
+
+    // Delayed loading state (> 1 s).
+    vi.useFakeTimers();
+    try {
+      render(
+        <AppShell route="history" onNavigate={() => {}}>
+          <HistoryScreenView
+            listHistoryPage={() => new Promise(() => {})}
+            getHistoryDetail={async () => sampleRows[0]}
+            onOpenCompare={vi.fn()}
+            onNavigateRestore={vi.fn()}
+            persistState={false}
+          />
+        </AppShell>,
+      );
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByRole("status")).toHaveTextContent("Loading");
+    } finally {
+      vi.useRealTimers();
+    }
     await scanScreen(document.body);
   });
 
@@ -1112,6 +1276,155 @@ describe("accessibility scans of all screens and states", () => {
     expect(
       await screen.findByText("Cancelling", { selector: ".status-chip" }),
     ).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans Compare states: ready, tooltip open, volume off, no device, device lost, loading, failed, too long, replaced", async () => {
+    const baseCompare = {
+      origin: "queue" as const,
+      meta: {
+        fileName: "Midnight Song.mp3",
+        outputFormat: "FLAC",
+        device: "GPU",
+        recordedAt: 1767052800,
+        inputPath: "D:\\Music\\Midnight Song.mp3",
+        outputPath: "D:\\Out\\Midnight Song.flac",
+      },
+      stage: null,
+      error: null,
+      commandError: null,
+      canRetry: true,
+      onBack: vi.fn(),
+      onRetry: vi.fn(),
+      onPlay: vi.fn(),
+      onPause: vi.fn(),
+      onSeekTo: vi.fn(),
+      onSeekBy: vi.fn(),
+      onSelectVersion: vi.fn(),
+      onSetVolumeMatching: vi.fn(),
+    };
+    const readyState = {
+      sessionId: 1,
+      revision: 1,
+      playing: false,
+      ended: false,
+      positionMs: 83_000,
+      lengthMs: 225_000,
+      version: "b" as const,
+      volumeMatching: true,
+      gainADb: 0,
+      gainBDb: -3.2,
+      loudnessADb: -14.0,
+      loudnessBDb: -10.8,
+      device: { state: "ready" as const, sampleRateHz: 44100, channels: 2, sampleFormat: "f32" },
+    };
+
+    const { rerender } = render(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="ready" state={readyState} />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "Midnight Song.mp3" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Generated detail tooltip open
+    fireEvent.click(screen.getByRole("button", { name: "Help: Generated detail" }));
+    expect(screen.getByRole("tooltip")).toBeVisible();
+    await scanScreen(document.body);
+
+    // Volume matching off + no sound device
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{
+            ...readyState,
+            volumeMatching: false,
+            gainADb: 0,
+            gainBDb: 0,
+            device: { state: "unavailable", sampleRateHz: null, channels: null, sampleFormat: null },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("No sound device")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Device lost
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="ready"
+          state={{
+            ...readyState,
+            device: { state: "error", sampleRateHz: null, channels: null, sampleFormat: null },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("Sound device lost")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Failed load
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="failed"
+          state={null}
+          error={{
+            code: "compare_decode_failed",
+            message: "Melomae cannot read one of those files. Open the file in another player to check it.",
+            detail: "decoder failed",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Too long
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView
+          {...baseCompare}
+          status="failed"
+          state={null}
+          canRetry={false}
+          error={{
+            code: "compare_too_long",
+            message: "That recording is too long to compare here. The longest compare is about 50 minutes.",
+            detail: "too long",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Replaced
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="replaced" state={null} />
+      </AppShell>,
+    );
+    expect(screen.getByText("Another compare replaced this one.", { selector: "p" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Loading after 1 s
+    vi.useFakeTimers();
+    rerender(
+      <AppShell route="compare" activeOrigin="queue" onNavigate={() => {}}>
+        <CompareScreenView {...baseCompare} status="loading" stage="measuring_loudness" state={null} />
+      </AppShell>,
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+    vi.useRealTimers();
+    expect(screen.getByRole("progressbar", { name: "Preparing compare" })).toBeInTheDocument();
     await scanScreen(document.body);
   });
 });

@@ -58,6 +58,9 @@ export function QueueScreen() {
     resumeBatch,
     retryJob,
     reattachBatch,
+    openCompare,
+    pendingCompareOpener,
+    consumeCompareOpener,
   } = useApp();
 
   const [filter, setFilter] = useState<QueueBucket | null>(null);
@@ -736,6 +739,55 @@ export function QueueScreen() {
     [setJobBusy],
   );
 
+  const handleCompare = useCallback(
+    (jobId: number) => {
+      openCompare({ kind: "job", job_id: jobId }, "queue");
+    },
+    [openCompare],
+  );
+
+  // Restore focus to the Compare button when returning from Compare to Queue.
+  useEffect(() => {
+    if (
+      !pendingCompareOpener ||
+      pendingCompareOpener.origin !== "queue" ||
+      pendingCompareOpener.source.kind !== "job" ||
+      !jobsLoaded
+    ) {
+      return;
+    }
+    const targetJobId = pendingCompareOpener.source.job_id;
+    const listIdx = listItems.findIndex((item) => item.id === targetJobId);
+    const focusButton = () => {
+      const btn = document.querySelector<HTMLElement>(
+        `[data-compare-source="job:${targetJobId}"]`,
+      );
+      if (btn && btn.isConnected) {
+        btn.focus();
+        consumeCompareOpener();
+        return true;
+      }
+      return false;
+    };
+    if (focusButton()) {
+      setFocusedJobId(targetJobId);
+      return;
+    }
+    if (listIdx >= 0) {
+      setFocusedJobId(targetJobId);
+      virtualizer.scrollToIndex(listIdx, { align: "auto" });
+      const timer = window.setTimeout(() => {
+        if (!focusButton()) {
+          consumeCompareOpener();
+          document.getElementById("heading-queue")?.focus();
+        }
+      }, 0);
+      return () => window.clearTimeout(timer);
+    }
+    consumeCompareOpener();
+    document.getElementById("heading-queue")?.focus();
+  }, [pendingCompareOpener, jobsLoaded, listItems, virtualizer, consumeCompareOpener]);
+
   const hasCancellable = counts.active + counts.waiting > 0;
   const canContinue = counts.waiting > 0 && !batchRunning && !continueStarted;
 
@@ -900,6 +952,7 @@ export function QueueScreen() {
                         onCancel={(id) => void handleCancelJob(id)}
                         onRetry={(id) => void handleRetry(id)}
                         onOpenLocation={(id) => void handleOpenLocation(id)}
+                        onCompare={handleCompare}
                         locationError={locationErrors[item.id] ?? null}
                       />
                     </div>

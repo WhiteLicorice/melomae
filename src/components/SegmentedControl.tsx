@@ -66,9 +66,15 @@ export function SegmentedControl<T extends string>({
 
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       event.preventDefault();
+      if (event.repeat) {
+        return;
+      }
       selectAt(enabledIndices[(currentPos + 1) % enabledIndices.length]);
     } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (event.repeat) {
+        return;
+      }
       selectAt(
         enabledIndices[
           (currentPos - 1 + enabledIndices.length) % enabledIndices.length
@@ -76,9 +82,15 @@ export function SegmentedControl<T extends string>({
       );
     } else if (event.key === "Home") {
       event.preventDefault();
+      if (event.repeat) {
+        return;
+      }
       selectAt(enabledIndices[0]);
     } else if (event.key === "End") {
       event.preventDefault();
+      if (event.repeat) {
+        return;
+      }
       selectAt(enabledIndices[enabledIndices.length - 1]);
     }
   };

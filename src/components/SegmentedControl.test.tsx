@@ -70,4 +70,30 @@ describe("SegmentedControl", () => {
     fireEvent.keyDown(group, { key: "Home" });
     expect(document.activeElement).toBe(auto);
   });
+
+  it("ignores repeated key presses while a key is held", () => {
+    const onChange = vi.fn();
+    render(
+      <SegmentedControl
+        ariaLabel="Version"
+        value="a"
+        options={[
+          { value: "a", label: "Source" },
+          { value: "b", label: "Restored" },
+        ]}
+        onChange={onChange}
+      />,
+    );
+
+    const group = screen.getByRole("radiogroup", { name: "Version" });
+    const source = screen.getByRole("radio", { name: "Source" });
+    source.focus();
+
+    fireEvent.keyDown(group, { key: "ArrowRight", repeat: true });
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(group, { key: "ArrowRight", repeat: false });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("b");
+  });
 });

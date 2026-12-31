@@ -21,6 +21,7 @@ interface QueueJobRowProps {
   onCancel: (jobId: number) => void;
   onRetry: (jobId: number) => void;
   onOpenLocation: (jobId: number) => void;
+  onCompare?: (jobId: number) => void;
   locationError: LocationErrorView | null;
 }
 
@@ -34,6 +35,7 @@ export function QueueJobRow({
   onCancel,
   onRetry,
   onOpenLocation,
+  onCompare,
   locationError,
 }: QueueJobRowProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -165,6 +167,17 @@ export function QueueJobRow({
             Cancel
           </button>
         ) : null}
+        {item.bucket === "done" && item.hasOutput && item.restoreEnabled && onCompare ? (
+          <button
+            type="button"
+            className="btn"
+            data-compare-source={`job:${item.id}`}
+            disabled={isBusy}
+            onClick={() => onCompare(item.id)}
+          >
+            Compare
+          </button>
+        ) : null}
         {item.bucket === "done" && item.hasOutput ? (
           <button
             type="button"
@@ -183,6 +196,9 @@ export function QueueJobRow({
             aria-controls={detailsId}
             onClick={() => setDetailsOpen((open) => !open)}
           >
+            <span className="disclosure-caret" aria-hidden="true">
+              {detailsOpen ? "▾" : "▸"}
+            </span>
             Details
           </button>
         ) : null}

@@ -10,6 +10,7 @@ import { AppShell, type RouteId } from "./components/AppShell";
 import { ErrorAlert } from "./components/ErrorAlert";
 import { ListErrorAlert } from "./components/ListErrorAlert";
 import { AboutScreen } from "./screens/AboutScreen";
+import { CompareScreen } from "./screens/CompareScreen";
 import { FirstRunScreen } from "./screens/FirstRunScreen";
 import { HistoryScreen } from "./screens/HistoryScreen";
 import { NvidiaSetupScreen } from "./screens/NvidiaSetupScreen";
@@ -32,12 +33,15 @@ function selectScreen(route: RouteId) {
       return <NvidiaSetupScreen />;
     case "about":
       return <AboutScreen />;
+    case "compare":
+      return <CompareScreen />;
   }
 }
 
 function AppContent() {
   const {
     route,
+    compare,
     navigate,
     appState,
     bridge,
@@ -137,7 +141,7 @@ function AppContent() {
   }
 
   return (
-    <AppShell route={route} onNavigate={navigate}>
+    <AppShell route={route} activeOrigin={compare.origin} onNavigate={navigate}>
       {error !== null && appState === null ? (
         <ErrorAlert
           title="Could not load"
