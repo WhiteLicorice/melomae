@@ -495,7 +495,7 @@ describe("FirstRunScreen", () => {
 
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     expect(retryBtn).toBeEnabled();
-    expect(document.activeElement).toBe(retryBtn);
+    await waitFor(() => expect(document.activeElement).toBe(retryBtn));
     expect(screen.getByText("Cancelled", { selector: ".status-chip" })).toBeInTheDocument();
   });
 
