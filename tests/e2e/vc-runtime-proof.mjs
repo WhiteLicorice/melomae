@@ -1,33 +1,45 @@
-// Missing-runtime proof for ticket 77 (IN-fix4 point 5).
+// Missing-runtime proof for ticket 77 (IN-fix4 point 5,
+// IN-fix5 cold start).
 //
 // The windows-installer workflow runs this driver against the
-// installed app on a throwaway GitHub runner. The session
-// starts with the Microsoft Visual C++ runtime present. The
-// script then uninstalls the runtime with the downloaded
-// installer, proves the four files are gone from System32,
-// starts a restore, and waits for the runtime alert. No job
-// row may change. The script installs the runtime again and
-// presses Try again in the same app process. The restore then
-// completes one song.
+// installed app on a throwaway GitHub runner. Phase one takes
+// the Microsoft Visual C++ runtime off the machine. The four
+// files leave System32. While they are gone, the script starts
+// the installed app cold with no driver and a PATH of only the
+// Windows folders. It must live 20 seconds with a visible main
+// window and no system error dialog. It runs the CLI help and
+// a cold CLI restore. The CLI text names the runtime and the
+// Microsoft address.
 //
-// The driver and the app start before the uninstall. Their
-// loaded modules stay mapped while the files leave the disk.
-// The app itself loads no runtime file before its check, so
-// the check sees the true missing state.
+// Phase two tries to start the driver in the same state. When
+// the driver starts, the script shows the runtime alert on the
+// Restore screen, proves no job row changed, installs the
+// runtime again, and presses Try again in the same app
+// process. The restore then completes one song. When the
+// driver cannot start without the runtime, the script says so
+// in its report and restores the files.
+//
+// The redistributable uninstall on this runner image exits 0
+// and leaves the files in place. They stand under Visual
+// Studio servicing there. The script moves what stays into a
+// quarantine folder on the system drive and puts the originals
+// back after the reinstall attempt.
 //
 // Environment: PAYLOAD_EXE, PAYLOAD_INPUT, PAYLOAD_OUT,
-// VC_REDIST_INSTALLER, TAURI_DRIVER_BIN, NATIVE_DRIVER_BIN,
-// PAYLOAD_REPORT, WV2_UDF.
+// VC_REDIST_INSTALLER, MELOMAE_CLI_EXE, TAURI_DRIVER_BIN,
+// NATIVE_DRIVER_BIN, PAYLOAD_REPORT, WV2_UDF.
 
 import { spawn, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { remote } from "webdriverio";
 
 const APP_BINARY = process.env.PAYLOAD_EXE;
@@ -35,12 +47,15 @@ const INPUT_DIR = process.env.PAYLOAD_INPUT;
 const TAURI_DRIVER = process.env.TAURI_DRIVER_BIN;
 const NATIVE_DRIVER = process.env.NATIVE_DRIVER_BIN;
 const REDIST = process.env.VC_REDIST_INSTALLER;
+const CLI_SOURCE = process.env.MELOMAE_CLI_EXE;
 const REPORT = process.env.PAYLOAD_REPORT;
 const DRIVER_PORT = 4492;
 const NATIVE_PORT = 4493;
 const HOST = "127.0.0.1";
+const MINIMAL_PATH = "C:\\Windows\\System32;C:\\Windows";
 const RUNTIME_MESSAGE =
   "The Microsoft Visual C++ runtime is missing or too old.";
+const REDIST_URL = "https://aka.ms/vc14/vc_redist.x64.exe";
 const RUNTIME_FILES = [
   "msvcp140.dll",
   "msvcp140_1.dll",
@@ -48,8 +63,9 @@ const RUNTIME_FILES = [
   "vcruntime140_1.dll",
 ];
 const SYSTEM32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+const QUARANTINE = join(process.env.SystemDrive ?? "C:", "vc-quarantine");
 
-const measurements = { appBinary: APP_BINARY, steps: [] };
+const measurements = { appBinary: APP_BINARY, steps: [], quarantined: [] };
 
 function note(step) {
   measurements.steps.push(step);
@@ -58,20 +74,6 @@ function note(step) {
 
 function sleep(ms) {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
-async function waitForDriver(url, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`${url}/status`);
-      if (response.ok) return;
-    } catch {
-      // Wait for tauri-driver.
-    }
-    await sleep(200);
-  }
-  throw new Error("tauri-driver did not answer");
 }
 
 async function stopProcessTree(child) {
@@ -117,21 +119,153 @@ function runRedist(mode) {
   }
 }
 
-async function run() {
-  if (!APP_BINARY || !existsSync(APP_BINARY)) {
-    throw new Error(`PAYLOAD_EXE missing or not a file: ${APP_BINARY}`);
-  }
-  if (!REDIST || !existsSync(REDIST)) {
-    throw new Error(`VC_REDIST_INSTALLER missing or not a file: ${REDIST}`);
-  }
-  for (const name of RUNTIME_FILES) {
-    if (!existsSync(join(SYSTEM32, name))) {
-      throw new Error(`runtime file present check failed: ${name} missing`);
+function restoreQuarantinedFiles() {
+  for (const name of measurements.quarantined) {
+    const target = join(SYSTEM32, name);
+    const held = join(QUARANTINE, name);
+    if (!existsSync(target) && existsSync(held)) {
+      renameSync(held, target);
+      note(`restored from quarantine: ${name}`);
     }
   }
-  note("all four runtime files present in System32 before the session");
+}
 
-  const driver = spawn(
+async function removeRuntimeFiles() {
+  runRedist("/uninstall");
+  const goneDeadline = Date.now() + 15000;
+  for (const name of RUNTIME_FILES) {
+    while (existsSync(join(SYSTEM32, name)) && Date.now() < goneDeadline) {
+      await sleep(500);
+    }
+    if (existsSync(join(SYSTEM32, name))) {
+      mkdirSync(QUARANTINE, { recursive: true });
+      renameSync(join(SYSTEM32, name), join(QUARANTINE, name));
+      measurements.quarantined.push(name);
+      note(`moved to quarantine after uninstall left it: ${name}`);
+    }
+  }
+  for (const name of RUNTIME_FILES) {
+    if (existsSync(join(SYSTEM32, name))) {
+      throw new Error(`runtime file still in System32 after uninstall: ${name}`);
+    }
+  }
+  note("all four runtime files gone from System32");
+}
+
+function printWhereResults() {
+  measurements.where = {};
+  for (const name of RUNTIME_FILES) {
+    const run = spawnSync("where.exe", [name], {
+      encoding: "utf8",
+      timeout: 30000,
+      windowsHide: true,
+      env: { ...process.env, PATH: MINIMAL_PATH },
+    });
+    const found = (run.stdout ?? "").trim();
+    measurements.where[name] = found === "" ? null : found;
+    note(`where ${name}: ${found === "" ? "not found" : found}`);
+  }
+}
+
+function coldAppCheck() {
+  const helper = join(process.cwd(), "tests", "e2e", "cold-start-check.ps1");
+  const run = spawnSync(
+    join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      helper,
+      "-Exe",
+      APP_BINARY,
+      "-Seconds",
+      "20",
+    ],
+    {
+      encoding: "utf8",
+      timeout: 120000,
+      windowsHide: true,
+      env: { ...process.env, PATH: MINIMAL_PATH },
+    },
+  );
+  const lines = (run.stdout ?? "").trim().split(/\r?\n/).filter(Boolean);
+  let parsed = null;
+  try {
+    parsed = JSON.parse(lines[lines.length - 1] ?? "");
+  } catch {
+    parsed = null;
+  }
+  measurements.coldApp = parsed;
+  note(`cold app check: ${JSON.stringify(parsed)}`);
+  if (!parsed || run.status !== 0) {
+    throw new Error(
+      `cold app check failed to run (${run.status}): ${run.stderr ?? ""}`,
+    );
+  }
+  if (!parsed.alive) throw new Error("cold app exited within 20 seconds");
+  if (!parsed.mainWindowHandle) {
+    throw new Error("cold app has no main window after 20 seconds");
+  }
+  if (parsed.hasDialog32770) {
+    throw new Error("cold app shows a #32770 system error dialog");
+  }
+  note("cold app alive 20 seconds with a main window, no error dialog");
+}
+
+function coldCliChecks() {
+  const installDir = dirname(APP_BINARY);
+  const cliCopy = join(installDir, "melomae-cli.exe");
+  copyFileSync(CLI_SOURCE, cliCopy);
+  try {
+    const help = spawnSync(cliCopy, ["--help"], {
+      encoding: "utf8",
+      timeout: 60000,
+      windowsHide: true,
+      env: { ...process.env, PATH: MINIMAL_PATH },
+    });
+    measurements.cliHelpExit = help.status;
+    note(`cli --help exit: ${help.status}`);
+    if (help.status !== 0) {
+      throw new Error(`cli --help failed (${help.status}): ${help.stderr ?? ""}`);
+    }
+
+    const input = join(INPUT_DIR, "proof-track.mp3");
+    const output = join(
+      process.env.TEMP ?? installDir,
+      "cold-restore-out.flac",
+    );
+    rmSync(output, { force: true });
+    const restore = spawnSync(cliCopy, ["restore", input, output], {
+      encoding: "utf8",
+      timeout: 120000,
+      windowsHide: true,
+      env: { ...process.env, PATH: MINIMAL_PATH },
+    });
+    const text = `${restore.stdout ?? ""}\n${restore.stderr ?? ""}`;
+    measurements.cliRestoreExit = restore.status;
+    measurements.cliRestoreText = text.trim();
+    note(`cli cold restore exit: ${restore.status}`);
+    if (restore.status === 0) {
+      throw new Error("cli cold restore exited 0 without the runtime");
+    }
+    if (!text.includes(RUNTIME_MESSAGE)) {
+      throw new Error(`cli cold restore text misses the runtime line: ${text}`);
+    }
+    if (!text.includes(REDIST_URL)) {
+      throw new Error(`cli cold restore text misses the Microsoft address: ${text}`);
+    }
+    if (existsSync(output)) {
+      throw new Error("cli cold restore wrote an output file");
+    }
+    note("cli cold restore names the runtime and the address, no output");
+  } finally {
+    rmSync(cliCopy, { force: true });
+  }
+}
+
+async function tryStartDriver() {
+  const child = spawn(
     TAURI_DRIVER,
     [
       "--port",
@@ -147,10 +281,56 @@ async function run() {
       env: { ...process.env, PATH: "C:\\Windows\\System32" },
     },
   );
+  const deadline = Date.now() + 20000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) return { started: false, child };
+    try {
+      const response = await fetch(`http://${HOST}:${DRIVER_PORT}/status`);
+      if (response.ok) return { started: true, child };
+    } catch {
+      // Wait for tauri-driver.
+    }
+    await sleep(250);
+  }
+  return { started: false, child };
+}
+
+async function run() {
+  if (!APP_BINARY || !existsSync(APP_BINARY)) {
+    throw new Error(`PAYLOAD_EXE missing or not a file: ${APP_BINARY}`);
+  }
+  if (!REDIST || !existsSync(REDIST)) {
+    throw new Error(`VC_REDIST_INSTALLER missing or not a file: ${REDIST}`);
+  }
+  if (!CLI_SOURCE || !existsSync(CLI_SOURCE)) {
+    throw new Error(`MELOMAE_CLI_EXE missing or not a file: ${CLI_SOURCE}`);
+  }
+  for (const name of RUNTIME_FILES) {
+    if (!existsSync(join(SYSTEM32, name))) {
+      throw new Error(`runtime file present check failed: ${name} missing`);
+    }
+  }
+  note("all four runtime files present in System32 before the removal");
+
+  await removeRuntimeFiles();
+  printWhereResults();
+  coldAppCheck();
+  coldCliChecks();
+
+  const driverTry = await tryStartDriver();
+  measurements.driverStartedWithoutRuntime = driverTry.started;
+  if (!driverTry.started) {
+    note("driver cannot start without the runtime; alert part skipped");
+    runRedist("/install");
+    restoreQuarantinedFiles();
+    await stopProcessTree(driverTry.child);
+    return measurements;
+  }
+  note("driver starts without the runtime");
+
+  const driver = driverTry.child;
   let browser = null;
   try {
-    await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
-    note("driver answered");
     const userDataFolder = process.env.WV2_UDF;
     browser = await remote({
       hostname: HOST,
@@ -168,7 +348,7 @@ async function run() {
           : {}),
       },
     });
-    note("session started");
+    note("session started on the cold app");
     await browser.waitUntil(
       async () =>
         await browser.execute(() => Boolean(window.__TAURI_INTERNALS__?.invoke)),
@@ -223,36 +403,6 @@ async function run() {
     }
     note("preview planned: 1");
 
-    runRedist("/uninstall");
-    // The runner image services the same files through Visual
-    // Studio. Its uninstall exits 0 and can leave the files in
-    // place. Wait briefly, then move what stays into quarantine
-    // on this throwaway runner. The loaded modules stay mapped.
-    // The reinstall below brings the files back.
-    const quarantine = join(
-      process.env.SystemDrive ?? "C:",
-      "vc-quarantine",
-    );
-    measurements.quarantined = [];
-    const goneDeadline = Date.now() + 15000;
-    for (const name of RUNTIME_FILES) {
-      while (existsSync(join(SYSTEM32, name)) && Date.now() < goneDeadline) {
-        await sleep(500);
-      }
-      if (existsSync(join(SYSTEM32, name))) {
-        mkdirSync(quarantine, { recursive: true });
-        renameSync(join(SYSTEM32, name), join(quarantine, name));
-        measurements.quarantined.push(name);
-        note(`moved to quarantine after uninstall left it: ${name}`);
-      }
-    }
-    for (const name of RUNTIME_FILES) {
-      if (existsSync(join(SYSTEM32, name))) {
-        throw new Error(`runtime file still in System32 after uninstall: ${name}`);
-      }
-    }
-    note("all four runtime files gone from System32");
-
     // Drive the restore through the page button. A direct
     // start_batch call bypasses the screen error state.
     await browser.refresh();
@@ -300,14 +450,7 @@ async function run() {
     note("no job row changed while the runtime was missing");
 
     runRedist("/install");
-    for (const name of measurements.quarantined) {
-      const target = join(SYSTEM32, name);
-      const held = join(quarantine, name);
-      if (!existsSync(target) && existsSync(held)) {
-        renameSync(held, target);
-        note(`restored from quarantine: ${name}`);
-      }
-    }
+    restoreQuarantinedFiles();
     for (const name of RUNTIME_FILES) {
       if (!existsSync(join(SYSTEM32, name))) {
         throw new Error(`runtime file missing after install: ${name}`);
@@ -361,6 +504,7 @@ async function run() {
     }
     await stopProcessTree(driver);
     note("driver stopped");
+    restoreQuarantinedFiles();
     if (REPORT) {
       writeFileSync(REPORT, JSON.stringify(measurements, null, 2));
     }
@@ -374,6 +518,11 @@ run().then(
   },
   (error) => {
     measurements.error = String(error);
+    try {
+      restoreQuarantinedFiles();
+    } catch {
+      // The report write below still stands.
+    }
     if (REPORT) writeFileSync(REPORT, JSON.stringify(measurements, null, 2));
     console.error(`VC PROOF FAIL: ${error}`);
     process.exit(1);

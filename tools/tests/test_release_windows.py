@@ -107,6 +107,36 @@ def test_appdata_block_shape_check(tmp_path: Path):
     assert tool.appdata_block_findings(nsi_dir) != []
 
 
+def test_debug_override_name_parses_from_core_source():
+    tool = load_tool()
+    source = (
+        REPO_ROOT
+        / "crates"
+        / "melomae-core"
+        / "src"
+        / "inference"
+        / "system_runtime.rs"
+    )
+    assert tool.debug_override_env_name(source) == "MELOMAE_VC_RUNTIME_STATE_FILE"
+
+
+def test_debug_override_scan_finds_ascii_and_utf16(tmp_path: Path):
+    tool = load_tool()
+    name = "MELOMAE_VC_RUNTIME_STATE_FILE"
+    ascii_exe = tmp_path / "a.exe"
+    ascii_exe.write_bytes(b"MZ" + name.encode("ascii") + b"\x00")
+    utf16_exe = tmp_path / "b.exe"
+    utf16_exe.write_bytes(b"MZ" + name.encode("utf-16le") + b"\x00")
+    clean_exe = tmp_path / "c.exe"
+    clean_exe.write_bytes(b"MZ clean body")
+    findings = tool.debug_override_findings(
+        [ascii_exe, utf16_exe, clean_exe], name
+    )
+    assert len(findings) == 2
+    assert "a.exe" in findings[0]
+    assert "b.exe" in findings[1]
+
+
 def test_encoded_rustflags_present_is_an_error():
     tool = load_tool()
     message = tool.encoded_rustflags_error({"CARGO_ENCODED_RUSTFLAGS": "-Cfoo"})

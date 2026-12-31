@@ -5,16 +5,17 @@ Run from the repository root:
 
     pnpm release:windows
 
-The tool does five things. It builds with `pnpm tauri build`. The
-build carries remap flags for the cargo home, the rustup home,
-the repository folder, and the user folder, so panic locations in
-the exe hold no machine path. It extracts the installer with
-7-Zip into the target folder and sets the installer plugin files
-aside. It checks the generated reinstall page for the command
-shape the uninstall hook relies on. It runs the content check and
-the NVIDIA check on the extracted payload. It writes the SHA-256
-checksum file beside the
-installer.
+The tool does six things. It builds with `pnpm tauri build` and
+builds the CLI binary. The build carries remap flags for the
+cargo home, the rustup home, the repository folder, and the user
+folder, so panic locations in the exe hold no machine path. It
+extracts the installer with 7-Zip into the target folder and sets
+the installer plugin files aside. It checks the generated
+reinstall page and the generated app data block for the shapes
+the uninstall hook relies on. It runs the content check and the
+NVIDIA check on the extracted payload. It scans the app and CLI
+binaries for the debug override variable name. It writes the
+SHA-256 checksum file beside the installer.
 
 The build uses the cargo cache of the ONNX Runtime package. Run
 `python tools/fetch_onnxruntime.py` first when the cache folder
@@ -203,6 +204,46 @@ def appdata_block_findings(nsi_dir: Path) -> list[str]:
     ]
 
 
+def debug_override_env_name(source: Path) -> str | None:
+    """The debug override variable name from the core source.
+
+    The name stands in system_runtime.rs behind a debug-only
+    gate. The release build must not carry it. This reads the
+    one constant the scan searches for.
+    """
+    if not source.is_file():
+        return None
+    match = re.search(
+        r'DEBUG_STATE_FILE_ENV\s*:\s*&str\s*=\s*"([^"]+)"',
+        source.read_text(encoding="utf-8", errors="ignore"),
+    )
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def debug_override_findings(exe_paths: list[Path], env_name: str) -> list[str]:
+    """Findings when a release binary holds the debug override name.
+
+    The name stands in the binary as ASCII and as UTF-16LE. A
+    release binary that holds it can take the debug state file
+    instead of the real runtime check. That fails the release.
+    """
+    needles = [env_name.encode("ascii"), env_name.encode("utf-16le")]
+    findings: list[str] = []
+    for path in exe_paths:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            findings.append(f"{path}: cannot read this file")
+            continue
+        if any(needle in data for needle in needles):
+            findings.append(
+                f"{path.name}: holds the debug override variable name {env_name}"
+            )
+    return findings
+
+
 def find_generated_nsi_dir(target_dir: Path) -> Path | None:
     """The generated NSIS folder of the newest build, if present."""
     base = target_dir / "release" / "nsis"
@@ -309,6 +350,15 @@ def main(argv: list[str] | None = None) -> int:
         if code != 0:
             print(f"tauri build failed with exit code {code}")
             return code
+        cargo = shutil.which("cargo") or str(
+            Path.home() / ".cargo" / "bin" / "cargo.exe"
+        )
+        code = run_step(
+            [cargo, "build", "--release", "-p", "melomae-cli"], root, env
+        )
+        if code != 0:
+            print(f"cli build failed with exit code {code}")
+            return code
 
     installer = newest_installer(target_dir)
     if installer is None:
@@ -399,6 +449,28 @@ def main(argv: list[str] | None = None) -> int:
     if code != 0:
         print("nvidia check failed")
         return code
+
+    env_name = debug_override_env_name(
+        root
+        / "crates"
+        / "melomae-core"
+        / "src"
+        / "inference"
+        / "system_runtime.rs"
+    )
+    if env_name is None:
+        print("debug override variable name not found in the core source")
+        return 1
+    cli_exe = target_dir / "release" / "melomae-cli.exe"
+    override = debug_override_findings(
+        [payload / "melomae.exe", cli_exe], env_name
+    )
+    for finding in override:
+        print(finding)
+    if override:
+        print("debug override scan failed")
+        return 1
+    print("no debug override name in melomae.exe or melomae-cli.exe")
 
     written = check_installer.write_checksum(installer)
     digest = check_installer.sha256_of(installer)
