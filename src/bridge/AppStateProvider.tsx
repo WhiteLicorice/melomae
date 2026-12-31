@@ -15,6 +15,7 @@ import type {
   BatchAck,
   BatchItemInput,
   CommandError,
+  CompareSource,
   CudaAck,
   CudaView,
   Envelope,
@@ -90,6 +91,7 @@ interface ActiveRun {
 export interface AppContextValue {
   route: RouteId;
   navigate: (next: RouteId) => void;
+  openCompare: (source: CompareSource, origin: "queue" | "history") => void;
   appState: AppStateView | null;
   error: CommandError | null;
   appStateError: CommandError | null;
@@ -246,6 +248,13 @@ export function AppStateProvider({
     setRoute(next);
     window.location.hash = `#/${next}`;
   }, []);
+
+  const openCompare = useCallback(
+    (_source: CompareSource, _origin: "queue" | "history") => {
+      // Stub replaced by lane PC (compare player) on merge.
+    },
+    [],
+  );
 
   const refreshJobs = useCallback(async (): Promise<JobView[]> => {
     const seq = ++jobsSeqRef.current;
@@ -706,6 +715,7 @@ export function AppStateProvider({
     () => ({
       route,
       navigate,
+      openCompare,
       appState,
       error,
       appStateError,
@@ -746,6 +756,7 @@ export function AppStateProvider({
     [
       route,
       navigate,
+      openCompare,
       appState,
       error,
       appStateError,
