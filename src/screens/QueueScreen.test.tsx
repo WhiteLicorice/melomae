@@ -1197,6 +1197,37 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("keeps focus on another chip that stays mounted when the selected filter resets (F24)", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 24, lastSeq: 0 }] }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\active.mp3", state: "restoring" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\waiting.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const activeChip = await screen.findByRole("button", { name: /Active\s*1/i });
+    const waitingChip = screen.getByRole("button", { name: /Waiting\s*1/i });
+    fireEvent.click(activeChip);
+    waitingChip.focus();
+    expect(document.activeElement).toBe(waitingChip);
+
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 24, 1, "done"));
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /Active/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Done\s*1/i })).toHaveAttribute("aria-pressed", "false");
+    });
+    expect(document.activeElement).toBe(waitingChip);
+  });
+
   it("moves focus to the next and previous row on arrow keys from a row button", async () => {
     setupInvoke({
       jobs: [

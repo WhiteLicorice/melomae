@@ -249,10 +249,15 @@ export function QueueScreen() {
   );
 
   // Reset an active filter when its count drops to 0 so the body never goes blank (F11).
-  // Move focus to the Queue heading when the reset unmounts a focused chip (F19).
+  // Move focus to the Queue heading only when the reset unmounts the focused chip (F19, F24).
   useEffect(() => {
     if (filter !== null && counts[filter] === 0) {
-      if (chipGroupRef.current?.contains(document.activeElement)) {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLElement &&
+        chipGroupRef.current?.contains(activeEl) &&
+        activeEl.getAttribute("aria-pressed") === "true"
+      ) {
         pendingChipResetFocusRef.current = true;
       }
       setFilter(null);
@@ -262,7 +267,10 @@ export function QueueScreen() {
   useEffect(() => {
     if (filter === null && pendingChipResetFocusRef.current) {
       pendingChipResetFocusRef.current = false;
-      restoreFocus(null, "#heading-queue");
+      const activeEl = document.activeElement;
+      if (!activeEl || activeEl === document.body || !activeEl.isConnected) {
+        restoreFocus(null, "#heading-queue");
+      }
     }
   }, [filter]);
 
