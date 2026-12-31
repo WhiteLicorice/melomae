@@ -235,8 +235,11 @@ is fluid and stops at 1280 px, so a long table stays readable on a wide display.
 Two widths govern the layout. 800 px is the floor, and every screen must work
 there without horizontal scrolling. 1280 px is the ceiling, where the work
 area stops growing. The stylesheet needs no other width breakpoint. No column
-is hidden and no control is dropped at the narrow end. A long file name
-truncates with an ellipsis and keeps the full name in its title.
+is hidden and no control is dropped at the narrow end, with one exception: on
+the Restore screen below 960 px, the Duration column is hidden so the file name
+keeps enough space to read, while the duration stays available inside the focus
+full-name popup and to screen readers. A long file name truncates with an
+ellipsis and keeps the full name in its title.
 
 The spacing rhythm is 4 px. Named steps run 4, 8, 12, 16, 24, 32, and 48 px.
 A table row is 36 px high. A control keeps a 44 px hit area, even where its

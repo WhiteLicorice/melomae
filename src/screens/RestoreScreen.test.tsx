@@ -474,6 +474,14 @@ describe("RestoreScreen", () => {
     expect(corruptCheckbox).not.toBeChecked();
     expect(screen.getByText("Invalid frame header at byte 0")).toBeInTheDocument();
 
+    // Name cell includes duration metadata for narrow-width focus popup and screen readers (F1).
+    const firstRow = screen.getByRole("checkbox", {
+      name: /Select a-restore\.mp3/,
+    }).closest("[role='row']") as HTMLElement;
+    expect(
+      firstRow.querySelector(".restore-file-name .restore-name-duration"),
+    ).toHaveTextContent("3:05");
+
     // Zero-count verdict chips are hidden.
     const single = renderScreen({
       triageItems: [makeRow({ verdict: "restore" })],

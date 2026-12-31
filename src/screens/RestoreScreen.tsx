@@ -1208,6 +1208,7 @@ export function RestoreScreenView({
                         const detailOpen =
                           reasonInfo?.detail != null &&
                           openDetailPath === row.path;
+                        const durationLabel = formatDuration(row.durationSeconds);
                         const isTabTarget = index === safeFocusedIndex;
 
                         return (
@@ -1268,6 +1269,11 @@ export function RestoreScreenView({
                             >
                               <span className="restore-file-name" title={row.path}>
                                 {name}
+                                {durationLabel !== "—" ? (
+                                  <span className="restore-name-duration">
+                                    {` · ${durationLabel}`}
+                                  </span>
+                                ) : null}
                               </span>
                               {reasonInfo ? (
                                 <span className="restore-row-reason-line">

@@ -398,6 +398,10 @@
   color: var(--color-ink);
 }
 
+.restore-name-duration {
+  display: none;
+}
+
 .restore-row-reason-line {
   position: relative;
   display: inline-flex;
@@ -726,8 +730,9 @@
   gap: 2px;
 }
 
-/* Narrow / 200% zoom reflow (same single 639 px breakpoint as App.css).
-   No column is hidden; the table container scrolls horizontally so the page never overflows. */
+/* Narrow / 200% zoom reflow. Exception recorded in DESIGN.md: below 960 px
+   Restore hides the Duration column so file names keep readable width; the
+   duration stays in the focus full-name popup and for screen readers. */
 
 @media (max-width: 960px) {
   .restore-grid-header,
@@ -741,6 +746,28 @@
   .restore-col-header-duration,
   .restore-cell-duration {
     display: none;
+  }
+
+  .restore-name-duration {
+    display: inline;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .restore-row:focus .restore-name-duration,
+  .restore-row:focus-visible .restore-name-duration {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    color: var(--color-ink-muted);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
   }
 
   .restore-cutoff-value,
