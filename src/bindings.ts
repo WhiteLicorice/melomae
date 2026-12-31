@@ -207,6 +207,11 @@ export type BenchmarkView = {
 	gpuMinutes?: number | null,
 	/**  A fixed user message when the GPU try failed. */
 	gpuFailed?: string | null,
+	/**
+	 *  A fixed user message when the CPU try failed. Null in stored
+	 *  results from before this field existed.
+	 */
+	cpuFailed?: string | null,
 	/**  ISO 8601 time of the measurement. */
 	measuredAt: string,
 };
@@ -316,6 +321,12 @@ export type DeviceView = {
 	configured: DeviceSetting,
 	/**  True when the runtime in use reports a CUDA provider. */
 	gpuAvailable: boolean,
+	/**
+	 *  True when the NVIDIA driver reports at least one CUDA device.
+	 *  It needs no downloaded library, so it answers before the CUDA
+	 *  setup runs.
+	 */
+	nvidiaGpu: boolean,
 };
 
 /**  One download progress report for the CUDA setup. */
@@ -396,6 +407,8 @@ export type ErrorCode =
 "cuda_consent_required" | 
 /**  The CUDA download failed for a download reason. */
 "cuda_failed" | 
+/**  A batch file has no triage row from a scan. */
+"not_scanned" | 
 /**  A path text is empty, holds a NUL byte, or names no existing file. */
 "invalid_path" | 
 /**  A settings key is unknown, or a value has the wrong type or word. */
@@ -432,10 +445,14 @@ export type ErrorCode =
 "cancelled" | 
 /**  The setup speed benchmark did not finish. */
 "benchmark_failed" | 
+/**  The model file does not match the pinned hash. */
+"model_hash_mismatch" | 
 /**  The setup speed benchmark already runs. */
 "benchmark_running" | 
 /**  The link or the notice file is not available. */
 "link_unavailable" | 
+/**  No NVIDIA GPU reports a CUDA device on this computer. */
+"no_nvidia_gpu" | 
 /**  An unexpected failure with no narrower code. */
 "internal";
 

@@ -5,23 +5,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use melomae_core::cuda_download::{
-    agreements as cuda_agreements, consent_from_store, default_plan, ensure_cuda_libraries,
-    free_space, record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe,
-    DownloadProgress, EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
+    agreements as cuda_agreements, consent_from_store, default_plan, download_dir,
+    ensure_cuda_libraries, free_space, record_consent, CudaConsent, CudaDevice, CudaDownloadError,
+    CudaProbe, DownloadPlan, DownloadProgress, EnsureOutcome, NvidiaSmiProbe, ProgressStage,
+    UseCpuReason,
 };
 use melomae_core::store::Store;
 
 use super::hub::EventHub;
 use super::types::{
     BridgeEventPayload, CommandError, ConsentView, CudaAck, CudaAgreementView, CudaView,
-    OtherComponentView,
     DownloadProgressView, DownloadStageView, EnsureKindView, EnsureOutcomeView, ErrorCode,
-    EventStage, RunKind, UseCpuReasonView,
+    EventStage, OtherComponentView, RunKind, UseCpuReasonView,
 };
 use super::{
     display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, ClaimKind,
-    EventSink,
-    RunningCuda,
+    EventSink, RunningCuda,
 };
 
 /// The plan archives that no agreement covers, named with publisher
@@ -74,6 +73,41 @@ fn split_component_version(component: &str) -> (String, String) {
         }
     }
     (name.join(" "), version)
+}
+
+/// Whether `tag_dir` holds a finished install for `plan`, by the
+/// core rule: the `.complete` marker matches the plan text and the
+/// library folder holds the runtime and the CUDA provider.
+fn core_installed(tag_dir: &Path, plan: &DownloadPlan) -> bool {
+    let Ok(marker) = std::fs::read_to_string(tag_dir.join(".complete")) else {
+        return false;
+    };
+    let expected: String = plan
+        .archives
+        .iter()
+        .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+        .collect();
+    if marker != expected {
+        return false;
+    }
+    let lib_dir = tag_dir.join("lib");
+    lib_dir.join(runtime_library_name()).is_file()
+        && lib_dir.join("onnxruntime_providers_cuda.dll").is_file()
+}
+
+/// The bytes the installer still fetches for `plan`: each archive
+/// size minus the kept bytes in the downloads folder.
+fn remaining_download_bytes(plan: &DownloadPlan, cache_dir: &Path) -> u64 {
+    let downloads = download_dir(cache_dir, &plan.tag);
+    plan.archives
+        .iter()
+        .map(|archive| {
+            let kept = std::fs::metadata(downloads.join(&archive.file_name))
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            archive.size.saturating_sub(kept.min(archive.size))
+        })
+        .sum()
 }
 
 fn download_progress_view(progress: DownloadProgress) -> DownloadProgressView {
@@ -135,18 +169,25 @@ impl BridgeService {
         }
     }
 
-    /// The CUDA consent, agreements, and installed state.
+    /// The CUDA consent, agreements, and installed state. Installed
+    /// means the core-complete set: the marker text of the plan plus
+    /// the runtime and provider libraries. The download count is what
+    /// the installer still fetches: kept archive bytes in the
+    /// downloads folder count as present.
     pub fn get_cuda_state(&self) -> Result<CudaView, CommandError> {
         let consent = self.store_retry(consent_from_store)?;
-        let lib_dir = self.installed_cuda_lib_dir();
-        let installed = lib_dir.is_some();
+        let plan = default_plan();
+        let tag_dir = self.cache_dir.join(&plan.tag);
+        let installed = core_installed(&tag_dir, &plan);
+        let lib_dir = if installed {
+            Some(tag_dir.join("lib"))
+        } else {
+            None
+        };
         let download_bytes = if installed {
             0
         } else {
-            default_plan()
-                .archives
-                .iter()
-                .fold(0u64, |total, archive| total.saturating_add(archive.size))
+            remaining_download_bytes(&plan, &self.cache_dir)
         };
         Ok(CudaView {
             consent: match consent {
@@ -238,6 +279,12 @@ impl BridgeService {
                 return Err(CommandError::new(
                     ErrorCode::CudaConsentRequired,
                     format!("stored consent is {word}"),
+                ));
+            }
+            if !self.nvidia_gpu_present() {
+                return Err(CommandError::new(
+                    ErrorCode::NoNvidiaGpu,
+                    "the NVIDIA driver reports no CUDA device",
                 ));
             }
             let attempt_id = self.mint_attempt();

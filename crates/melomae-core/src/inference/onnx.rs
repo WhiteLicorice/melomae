@@ -4,7 +4,7 @@
 //! and output are both `(batch, channels, samples)` with dynamic axes, from the
 //! task 01 export. This engine feeds one channel at a time.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ort::environment::Environment;
 use ort::session::builder::GraphOptimizationLevel;
@@ -258,6 +258,56 @@ const CUDA_COMPUTE_CAPABILITY_MAJOR_ATTR: i32 = 75;
 /// The `cudaDeviceAttr` value for the compute capability minor part.
 const CUDA_COMPUTE_CAPABILITY_MINOR_ATTR: i32 = 76;
 
+/// Whether the NVIDIA driver reports at least one CUDA device.
+///
+/// The check loads the driver library by its full system path and
+/// asks for the device count. It needs no downloaded library, so it
+/// answers before any CUDA setup. A missing library, a failed call,
+/// or a count of zero gives `false`. The answer caches for the
+/// process: a missing driver never slows the start or fails it.
+pub fn nvidia_gpu_present() -> bool {
+    static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRESENT.get_or_init(driver_reports_device)
+}
+
+fn driver_reports_device() -> bool {
+    let library = match unsafe { libloading::Library::new(driver_library_path()) } {
+        Ok(library) => library,
+        Err(_) => return false,
+    };
+    let init: libloading::Symbol<unsafe extern "C" fn(u32) -> i32> =
+        match unsafe { library.get(b"cuInit") } {
+            Ok(symbol) => symbol,
+            Err(_) => return false,
+        };
+    if unsafe { init(0) } != 0 {
+        return false;
+    }
+    let get_count: libloading::Symbol<unsafe extern "C" fn(*mut i32) -> i32> =
+        match unsafe { library.get(b"cuDeviceGetCount") } {
+            Ok(symbol) => symbol,
+            Err(_) => return false,
+        };
+    let mut count = 0i32;
+    if unsafe { get_count(&mut count) } != 0 {
+        return false;
+    }
+    count > 0
+}
+
+/// The full system path of the NVIDIA driver library.
+#[cfg(windows)]
+fn driver_library_path() -> PathBuf {
+    let root = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    PathBuf::from(root).join("System32").join("nvcuda.dll")
+}
+
+/// The full system path of the NVIDIA driver library.
+#[cfg(not(windows))]
+fn driver_library_path() -> PathBuf {
+    PathBuf::from("libcuda.so.1")
+}
+
 /// Read device 0 in CUDA order from the CUDA runtime library in `cuda_folder`.
 ///
 /// The query uses the runtime library the provider already preloads. It sets
@@ -454,6 +504,14 @@ fn failure_code(code: ort::error::ErrorCode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs an NVIDIA driver on this machine"]
+    fn nvidia_gpu_present_reads_the_real_driver() {
+        let present = nvidia_gpu_present();
+        eprintln!("nvidia_gpu_present on this machine: {present}");
+        assert!(present, "this machine has an NVIDIA GPU");
+    }
 
     #[test]
     fn cuda_dylibs_pin_cuda_12_libraries_in_dependency_order() {

@@ -28,8 +28,8 @@ struct ChannelSink {
 }
 
 impl EventSink for ChannelSink {
-    fn send(&self, event: Envelope) {
-        let _ = self.channel.send(event);
+    fn send(&self, event: Envelope) -> bool {
+        self.channel.send(event).is_ok()
     }
 }
 

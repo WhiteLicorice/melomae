@@ -56,3 +56,13 @@ pnpm verify
 ```
 
 Record the manual journey in `Outcome`.
+
+## Bundle resources (from R42 F10)
+
+The bundle must ship the notice files the setup screen opens, so a
+shipped build can open them: `THIRD_PARTY_NOTICES.md`,
+`models/NOTICE.md`, and `LICENSE-EXCEPTIONS` at the bundle resources
+root beside the executable folder the bridge reads. The model file
+`models/apollo.onnx` ships with them. Until this ticket adds the
+bundle resources list, those links return a typed error in a shipped
+build. The debug build reads the same files from the repository root.

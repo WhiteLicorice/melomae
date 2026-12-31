@@ -7,6 +7,9 @@ use std::sync::Arc;
 use melomae_core::store::Store;
 use melomae_core::triage::{scan_roots, ScanProgress, ScanReport, TriageError};
 
+/// The most scan roots one scan accepts.
+pub(crate) const MAX_SCAN_ROOTS: usize = 1_000;
+
 use super::hub::EventHub;
 use super::types::{
     BridgeEventPayload, CommandError, ErrorCode, EventStage, RunKind, ScanAck,
@@ -14,8 +17,7 @@ use super::types::{
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BridgeService, ClaimKind,
-    EventSink,
-    RunningScan,
+    EventSink, RunningScan,
 };
 
 fn scan_progress_view(progress: ScanProgress) -> ScanProgressView {
@@ -61,6 +63,17 @@ impl BridgeService {
         roots_text: Vec<String>,
         sink: Arc<dyn EventSink>,
     ) -> Result<ScanAck, CommandError> {
+        // The cap refuses before any per-root work. A real library
+        // stays far below it.
+        if roots_text.len() > MAX_SCAN_ROOTS {
+            return Err(CommandError::new(
+                ErrorCode::InvalidPath,
+                format!(
+                    "the scan holds {} folders, at most {MAX_SCAN_ROOTS} are allowed",
+                    roots_text.len()
+                ),
+            ));
+        }
         let mut roots = Vec::with_capacity(roots_text.len());
         for text in &roots_text {
             roots.push(parse_bridge_path(text)?);

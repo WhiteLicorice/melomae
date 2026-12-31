@@ -18,6 +18,8 @@ pub enum ErrorCode {
     CudaConsentRequired,
     /// The CUDA download failed for a download reason.
     CudaFailed,
+    /// A batch file has no triage row from a scan.
+    NotScanned,
     /// A path text is empty, holds a NUL byte, or names no existing file.
     InvalidPath,
     /// A settings key is unknown, or a value has the wrong type or word.
@@ -54,10 +56,14 @@ pub enum ErrorCode {
     Cancelled,
     /// The setup speed benchmark did not finish.
     BenchmarkFailed,
+    /// The model file does not match the pinned hash.
+    ModelHashMismatch,
     /// The setup speed benchmark already runs.
     BenchmarkRunning,
     /// The link or the notice file is not available.
     LinkUnavailable,
+    /// No NVIDIA GPU reports a CUDA device on this computer.
+    NoNvidiaGpu,
     /// An unexpected failure with no narrower code.
     Internal,
 }
@@ -77,6 +83,9 @@ fn message_for(code: ErrorCode) -> &'static str {
             "Melomae needs your answer on the NVIDIA terms first. Open the setup screen to accept or decline."
         }
         ErrorCode::CudaFailed => "The CUDA setup did not finish. Try the setup again.",
+        ErrorCode::NotScanned => {
+            "That file has not been scanned yet. Scan its folder first, then start the batch again."
+        }
         ErrorCode::InvalidPath => {
             "Melomae cannot use that path. Choose a file or folder on this computer again."
         }
@@ -98,8 +107,12 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotRunning => {
             "That job is not running now. Refresh the queue to see its state."
         }
-        ErrorCode::JobNoOutput => "That job has no output file to show.",
-        ErrorCode::JobOutputGone => "The output file of that job is gone.",
+        ErrorCode::JobNoOutput => {
+            "That job has no output file. Start a new batch for the file."
+        }
+        ErrorCode::JobOutputGone => {
+            "The output file of that job is gone. Start the batch again to write it again."
+        }
         ErrorCode::PlanInvalid => {
             "Melomae cannot plan that batch. Fix the folders and try again."
         }
@@ -126,8 +139,14 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::BenchmarkRunning => {
             "The speed benchmark is already running. Wait for it to finish or cancel it first."
         }
+        ErrorCode::ModelHashMismatch => {
+            "The model file does not match the pinned version. Download the model again, or reinstall Melomae."
+        }
+        ErrorCode::NoNvidiaGpu => {
+            "No NVIDIA GPU was found on this computer. Melomae cannot use the CUDA download here."
+        }
         ErrorCode::LinkUnavailable => {
-            "That link or file is not available. Reinstall Melomae to restore it."
+            "That link or file is not available. Check that a browser is installed, or reinstall Melomae to restore the file."
         }
         ErrorCode::Internal => "Something went wrong in Melomae. Try again.",
     }
@@ -641,6 +660,10 @@ pub struct DeviceView {
     pub configured: DeviceSetting,
     /// True when the runtime in use reports a CUDA provider.
     pub gpu_available: bool,
+    /// True when the NVIDIA driver reports at least one CUDA device.
+    /// It needs no downloaded library, so it answers before the CUDA
+    /// setup runs.
+    pub nvidia_gpu: bool,
 }
 
 /// The model file state: ready, missing, or wrong hash.
@@ -967,6 +990,10 @@ pub struct BenchmarkView {
     pub gpu_minutes: Option<f64>,
     /// A fixed user message when the GPU try failed.
     pub gpu_failed: Option<String>,
+    /// A fixed user message when the CPU try failed. Null in stored
+    /// results from before this field existed.
+    #[serde(default)]
+    pub cpu_failed: Option<String>,
     /// ISO 8601 time of the measurement.
     pub measured_at: String,
 }

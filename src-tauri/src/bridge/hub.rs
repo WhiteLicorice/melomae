@@ -9,8 +9,10 @@ use super::types::{BridgeEventPayload, CommandError, Envelope, EventStage, Recov
 
 /// Receives bridge events. Production wraps a Tauri Channel. Tests collect.
 pub trait EventSink: Send + Sync {
-    /// Send one envelope to the page. A closed sink drops the event.
-    fn send(&self, event: Envelope);
+    /// Send one envelope to the page. Returns `true` while the sink
+    /// stays open. A closed sink returns `false`, and the hub drops it
+    /// so a closed page channel never accumulates in the list.
+    fn send(&self, event: Envelope) -> bool;
 }
 
 /// A sink that collects events for tests.
@@ -30,11 +32,12 @@ impl CollectSink {
 }
 
 impl EventSink for CollectSink {
-    fn send(&self, event: Envelope) {
+    fn send(&self, event: Envelope) -> bool {
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(event);
+        true
     }
 }
 
@@ -121,9 +124,28 @@ impl EventHub {
             }
         }
         replay.sort_by_key(|event| event.seq);
+        let mut open = true;
         for event in replay {
-            sink.send(event);
+            if !sink.send(event) {
+                open = false;
+                break;
+            }
         }
+        if !open {
+            self.drop_sink(&sink);
+        }
+    }
+
+    /// Remove one sink from the list. Identity is the allocation.
+    fn drop_sink(&self, sink: &Arc<dyn EventSink>) {
+        let mut sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.retain(|candidate| !Arc::ptr_eq(candidate, sink));
+    }
+
+    /// The attached sink count. Tests use it to see pruning.
+    #[cfg(test)]
+    pub(crate) fn sink_count(&self) -> usize {
+        self.sinks.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     /// Emit one event under the rate bound. Terminal events flush held
@@ -240,8 +262,15 @@ impl EventHub {
             }
         }
         let sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut live: Vec<Arc<dyn EventSink>> = Vec::with_capacity(sinks.len());
         for sink in sinks {
-            sink.send(event.clone());
+            if sink.send(event.clone()) {
+                live.push(sink);
+            }
+        }
+        let mut held_sinks = self.sinks.lock().unwrap_or_else(|p| p.into_inner());
+        if live.len() != held_sinks.len() {
+            *held_sinks = live;
         }
     }
 }

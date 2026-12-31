@@ -13,7 +13,6 @@
 //! rebuilds for every frame. Nothing of the encoded stream is retained: peak memory is the
 //! audio buffer plus one batch. The bytes equal the former whole-stream writer.
 
-use std::fmt;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,6 +60,20 @@ enum EncodeThreadFailure {
     Message(String),
 }
 
+/// The failure for a panicked encoder thread, with its payload text when it has one (R46 F3).
+///
+/// A panic in the encoder is a normal encode error of the job. It must not crash the thread
+/// that runs the batch.
+fn thread_failure(payload: Box<dyn std::any::Any + Send>) -> EncodeThreadFailure {
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return EncodeThreadFailure::Message(format!("the encoder thread panicked: {text}"));
+    }
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return EncodeThreadFailure::Message(format!("the encoder thread panicked: {text}"));
+    }
+    EncodeThreadFailure::Message("the encoder thread panicked".to_string())
+}
+
 /// File offsets inside the STREAMINFO block the final patch writes. The block starts after the
 /// 4 byte magic and its own 4 byte header: minimum frame size (3 bytes) at 12, maximum frame
 /// size (3 bytes) at 15, and the MD5 (16 bytes) at 26. The block sizes stay at the fixed block
@@ -69,31 +82,10 @@ const OFFSET_MIN_FRAME_SIZE: u64 = 12;
 const OFFSET_MAX_FRAME_SIZE: u64 = 15;
 const OFFSET_MD5: u64 = 26;
 
-/// Why the streaming sink stopped. A cancel never appears here: the sink
-/// discards bits on a cancel instead of erroring, because the frame writer
-/// unwraps a destination error and would panic. The writer checks the flag
-/// itself between frames.
-#[derive(Debug)]
-enum FlacSinkError {
-    /// The output writer failed.
-    Io(std::io::Error),
-}
-
-impl fmt::Display for FlacSinkError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "{error}"),
-        }
-    }
-}
-
-impl std::error::Error for FlacSinkError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-        }
-    }
-}
+// The sink never errors (R46 F1). A cancel and a write failure both make
+// it discard bits, because the frame writer unwraps a destination error
+// and would panic. The writer reads the recorded state after each frame
+// and returns the failure itself.
 
 /// A bit sink that streams into the writer and checks the cancel flag per write.
 ///
@@ -110,26 +102,30 @@ struct StreamingSink<'w, 'a> {
     /// the frame writer finishes the current frame into the void. The
     /// caller checks the flag between frames and stops there.
     cancelled: bool,
+    /// The first write failure, with its original error. Bits after it are
+    /// discarded like a cancel. The caller returns it after the frame, so
+    /// the user reads the disk-full reason and the transaction removes the
+    /// temporary file. Only the first failure is kept.
+    write_error: Option<std::io::Error>,
 }
 
 impl<'w, 'a> StreamingSink<'w, 'a> {
-    fn check(&mut self) -> bool {
+    fn stopped(&mut self) -> bool {
         if self.cancel.load(Ordering::Relaxed) {
             self.cancelled = true;
         }
-        self.cancelled
+        self.cancelled || self.write_error.is_some()
     }
 
-    fn flush_aligned(&mut self) -> Result<(), FlacSinkError> {
+    fn flush_aligned(&mut self) {
         if self.buffer.len().is_multiple_of(8) && self.buffer.as_slice().len() >= FLUSH_BYTES {
-            if !self.cancelled {
-                self.writer
-                    .write_all(self.buffer.as_slice())
-                    .map_err(FlacSinkError::Io)?;
+            if self.write_error.is_none() && !self.cancelled {
+                if let Err(error) = self.writer.write_all(self.buffer.as_slice()) {
+                    self.write_error = Some(error);
+                }
             }
             self.buffer.clear();
         }
-        Ok(())
     }
 }
 
@@ -141,14 +137,14 @@ fn infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
 }
 
 impl BitSink for StreamingSink<'_, '_> {
-    type Error = FlacSinkError;
+    type Error = std::convert::Infallible;
 
     fn align_to_byte(&mut self) -> Result<usize, Self::Error> {
-        if self.check() {
+        if self.stopped() {
             return Ok(0);
         }
         let pads = infallible(self.buffer.align_to_byte());
-        self.flush_aligned()?;
+        self.flush_aligned();
         Ok(pads)
     }
 
@@ -157,7 +153,7 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        if !self.check() {
+        if !self.stopped() {
             infallible(self.buffer.write_lsbs(val, n));
         }
         Ok(())
@@ -168,14 +164,14 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        if !self.check() {
+        if !self.stopped() {
             infallible(self.buffer.write_msbs(val, n));
         }
         Ok(())
     }
 
     fn write<T: flacenc::bitsink::Bits>(&mut self, val: T) -> Result<(), Self::Error> {
-        if !self.check() {
+        if !self.stopped() {
             infallible(self.buffer.write(val));
         }
         Ok(())
@@ -184,7 +180,7 @@ impl BitSink for StreamingSink<'_, '_> {
 
 fn map_sink_error(error: OutputError<StreamingSink<'_, '_>>) -> EncodeFailure {
     match error {
-        OutputError::Sink(FlacSinkError::Io(io)) => EncodeFailure::Io(io),
+        OutputError::Sink(infallible) => match infallible {},
         other => EncodeFailure::Message(format!("the FLAC stream is malformed: {other}")),
     }
 }
@@ -242,6 +238,7 @@ pub(super) fn write<W: Write + Seek>(
             cancel,
             buffer: ByteSink::new(),
             cancelled: false,
+            write_error: None,
         };
         // The magic and the STREAMINFO block header. The sink buffer is empty, so the bytes go to
         // the writer directly. No metadata block follows, so STREAMINFO is the last block (0x80).
@@ -252,6 +249,9 @@ pub(super) fn write<W: Write + Seek>(
             .stream_info()
             .write(&mut sink)
             .map_err(map_sink_error)?;
+        if let Some(error) = sink.write_error.take() {
+            return Err(EncodeFailure::Io(error));
+        }
         let info = header.stream_info();
 
         let mut block_start = 0usize;
@@ -323,7 +323,11 @@ pub(super) fn write<W: Write + Seek>(
                         .collect();
                     handles
                         .into_iter()
-                        .map(|handle| handle.join().expect("the encoder thread panicked"))
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .unwrap_or_else(|payload| Err(thread_failure(payload)))
+                        })
                         .collect()
                 });
 
@@ -342,12 +346,15 @@ pub(super) fn write<W: Write + Seek>(
                     min_frame_size = min_frame_size.min(frame_bytes);
                     max_frame_size = max_frame_size.max(frame_bytes);
                     frame.write(&mut sink).map_err(map_sink_error)?;
+                    if let Some(error) = sink.write_error.take() {
+                        return Err(EncodeFailure::Io(error));
+                    }
                 }
             }
             block_start += window.len() * block_size;
         }
 
-        if !sink.cancelled {
+        if !sink.cancelled && sink.write_error.is_none() {
             sink.writer.write_all(sink.buffer.as_slice())?;
         }
     }
@@ -455,6 +462,102 @@ mod tests {
         );
     }
 
+    /// A writer that accepts a byte budget and then reports a full disk.
+    struct FullDiskWriter {
+        accepted: usize,
+        budget: usize,
+        position: u64,
+    }
+
+    impl std::io::Write for FullDiskWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.accepted >= self.budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated disk full",
+                ));
+            }
+            let taken = (self.budget - self.accepted).min(buf.len());
+            self.accepted += taken;
+            self.position += taken as u64;
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for FullDiskWriter {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.position = match pos {
+                SeekFrom::Start(offset) => offset,
+                SeekFrom::Current(delta) => (self.position as i64 + delta) as u64,
+                SeekFrom::End(delta) => (self.accepted as i64 + delta) as u64,
+            };
+            Ok(self.position)
+        }
+    }
+
+    #[test]
+    fn a_full_disk_mid_frame_returns_the_write_error_without_panicking() {
+        // R46 F1: the frame writer unwraps a destination error, so the sink
+        // must record the first write error, discard the rest, and let the
+        // caller return it after the frame.
+        let frames = 4096 * 24;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % 2_000_001) as i32 - 1_000_000
+        };
+        let left: Vec<f32> = (0..frames).map(|_| next() as f32 / 1_000_000.0).collect();
+        let right: Vec<f32> = (0..frames).map(|_| next() as f32 / 1_000_000.0).collect();
+        let source = AudioBuffer::new(44_100, vec![left, right]);
+        let mut writer = FullDiskWriter {
+            accepted: 0,
+            budget: 70_000,
+            position: 0,
+        };
+
+        let error = write(&mut writer, &source, &AtomicBool::new(false))
+            .expect_err("a full disk fails the write");
+        let EncodeFailure::Io(io) = error else {
+            panic!("a full disk is an io failure, got {error:?}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::StorageFull, "{io}");
+        assert!(io.to_string().contains("simulated disk full"), "{io}");
+        assert_eq!(
+            writer.accepted, 70_000,
+            "no byte is accepted after the disk fills"
+        );
+    }
+
+    #[test]
+    fn a_thread_panic_payload_becomes_an_encoder_failure_message() {
+        // R46 F3: a panic in an encode thread is a normal encode error of
+        // that job, with the payload text kept. The join site must not
+        // expect, because an expect would crash the batch worker.
+        let failure = thread_failure(Box::new("the window table broke".to_string()));
+        let EncodeThreadFailure::Message(text) = failure else {
+            panic!("a String payload is a message failure");
+        };
+        assert!(text.contains("the window table broke"), "{text}");
+
+        let failure = thread_failure(Box::new("static text"));
+        let EncodeThreadFailure::Message(text) = failure else {
+            panic!("a str payload is a message failure");
+        };
+        assert!(text.contains("static text"), "{text}");
+
+        let failure = thread_failure(Box::new(42i32));
+        assert!(
+            matches!(failure, EncodeThreadFailure::Message(_)),
+            "a payload without text still becomes a message failure"
+        );
+    }
+
     #[test]
     fn the_streaming_sink_discards_bits_when_the_flag_is_set() {
         let mut bytes = Vec::new();
@@ -463,6 +566,7 @@ mod tests {
             cancel: &AtomicBool::new(true),
             buffer: ByteSink::new(),
             cancelled: false,
+            write_error: None,
         };
         sink.write_lsbs(7u8, 3)
             .expect("a set flag discards instead of erroring, so the frame writer cannot panic");
