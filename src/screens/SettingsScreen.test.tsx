@@ -118,7 +118,7 @@ describe("SettingsForm", () => {
     const saveBtn = screen.getByRole("button", { name: "Save folder" });
     expect(saveBtn).toHaveClass("btn");
     expect(saveBtn).not.toHaveClass("btn-primary");
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
   });
 
   it("persists format, device, and switch changes and shows Saved in the header", async () => {
@@ -189,30 +189,30 @@ describe("SettingsForm", () => {
     const input = screen.getByLabelText("Default output folder");
     const saveBtn = screen.getByRole("button", { name: "Save folder" });
     expect(input).toHaveValue("D:\\Music\\Initial");
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
 
     // Edit then press Escape to restore old value without saving.
     fireEvent.change(input, { target: { value: "D:\\Music\\Temp" } });
-    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).not.toHaveAttribute("aria-disabled");
     fireEvent.keyDown(input, { key: "Escape" });
     expect(input).toHaveValue("D:\\Music\\Initial");
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
     expect(onSave).not.toHaveBeenCalled();
 
     // Edit then press Enter to save.
     fireEvent.change(input, { target: { value: "D:\\Music\\Restored" } });
-    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).not.toHaveAttribute("aria-disabled");
     fireEvent.submit(input.closest("form")!);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({
         outputFolder: "D:\\Music\\Restored",
       });
     });
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
 
     // Clear with whitespace and click Save folder.
     fireEvent.change(input, { target: { value: "   " } });
-    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).not.toHaveAttribute("aria-disabled");
     fireEvent.click(saveBtn);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledWith({ outputFolder: "" });
@@ -395,7 +395,9 @@ describe("SettingsForm", () => {
     );
 
     const input = screen.getByLabelText("Default output folder");
-    expect(screen.getByRole("button", { name: "Save folder" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Save folder" }),
+    ).toHaveAttribute("aria-disabled", "true");
 
     mockOpenDialog.mockResolvedValueOnce(null);
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
@@ -411,8 +413,10 @@ describe("SettingsForm", () => {
       expect(onSave).toHaveBeenCalledWith({ outputFolder: "E:\\Picked" });
     });
     expect(input).toHaveValue("E:\\Picked");
-    expect(await screen.findByText("Saved")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Save folder" })).toBeDisabled();
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Save folder" }),
+    ).toHaveAttribute("aria-disabled", "true");
   });
 
   it("ignores a second click on Browse while the dialog is open (R58 F3)", async () => {
@@ -702,6 +706,65 @@ describe("SettingsForm", () => {
     expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(opusRadio).not.toHaveAttribute("aria-disabled", "true");
     expect(wavRadio).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("keeps focus on Save folder after a save with aria-disabled and the dirty guard, and keeps a user who moved away in place (R91b-F2)", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const saveBtn = screen.getByRole("button", { name: "Save folder" });
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
+    expect(saveBtn).not.toBeDisabled();
+
+    // A second activation while not dirty does nothing.
+    fireEvent.click(saveBtn);
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "D:\\Music\\Next" } });
+    expect(saveBtn).not.toHaveAttribute("aria-disabled");
+    saveBtn.focus();
+    fireEvent.click(saveBtn);
+    // Saving marks the button busy, not disabled, so focus stays on it.
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveFocus();
+
+    resolveSave({ ...baseSettings, outputFolder: "D:\\Music\\Next" });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // A user who already tabbed elsewhere keeps their place.
+    fireEvent.change(input, { target: { value: "D:\\Music\\Third" } });
+    const volumeSwitch = screen.getByRole("switch", {
+      name: "Equal loudness when comparing",
+    });
+    volumeSwitch.focus();
+    fireEvent.click(saveBtn);
+    resolveSave({ ...baseSettings, outputFolder: "D:\\Music\\Third" });
+    await waitFor(() =>
+      expect(
+        within(saveBtn.closest(".setting-row-block") as HTMLElement).getByText("Saved"),
+      ).toBeInTheDocument(),
+    );
+    expect(volumeSwitch).toHaveFocus();
   });
 
   it("syncs with updated settings props without overwriting a dirty folder draft (F2)", () => {
