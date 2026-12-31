@@ -1864,9 +1864,12 @@ mod tests {
         let plan = melomae_core::cuda_download::default_plan();
         let agreements = melomae_core::cuda_download::agreements();
         for archive in &plan.archives {
-            let in_agreements = agreements
-                .iter()
-                .any(|agreement| agreement.component == archive.component);
+            let in_agreements = agreements.iter().any(|agreement| {
+                agreement.component == archive.component
+                    || agreement
+                        .component
+                        .starts_with(&format!("{} (", archive.component))
+            });
             let in_other = view.other_components.iter().any(|other| {
                 archive.component.starts_with(&other.name)
                     && archive.component.contains(&other.version)
@@ -1877,6 +1880,12 @@ mod tests {
                 archive.component
             );
         }
+        assert_eq!(
+            view.other_components.len(),
+            1,
+            "unexpected extra otherComponents: {:?}",
+            view.other_components
+        );
         let onnx = view
             .other_components
             .iter()

@@ -35,7 +35,12 @@ fn other_components() -> Vec<OtherComponentView> {
     default_plan()
         .archives
         .iter()
-        .filter(|archive| !covered.contains(&archive.component.as_str()))
+        .filter(|archive| {
+            let prefix = format!("{} (", archive.component);
+            !covered
+                .iter()
+                .any(|entry| *entry == archive.component || entry.starts_with(&prefix))
+        })
         .map(|archive| {
             let (name, version) = split_component_version(&archive.component);
             let (publisher, license) = match name.as_str() {
