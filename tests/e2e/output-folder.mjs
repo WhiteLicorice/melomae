@@ -448,14 +448,27 @@ async function run() {
     if (afterDenyVal !== goodDir) {
       throw new Error(`Expected field to keep ${goodDir} after deny error, got ${afterDenyVal}`);
     }
-    const noWriteDetails = await browser.execute(() =>
-      document.querySelector("#error-output-folder details") !== null,
-    );
-    if (noWriteDetails) {
-      throw new Error("Expected no Details disclosure on Settings no-write error");
+    const noWriteDetails = await browser.execute(() => {
+      const details = document.querySelector("#error-output-folder details");
+      return details ? (details.textContent?.trim() ?? "") : null;
+    });
+    if (noWriteDetails === null) {
+      throw new Error("Expected Details disclosure on Settings no-write error");
     }
-    measurements.checks.noWriteAccess = await browser.$("#error-output-folder [role='alert']").getText();
-    measurements.checks.noWriteHasDetails = noWriteDetails;
+    if (!noWriteDetails.includes("os error")) {
+      throw new Error(
+        `Expected Details on Settings no-write error to carry the system text, got: ${noWriteDetails}`,
+      );
+    }
+    const noWriteText = await browser.$("#error-output-folder [role='alert']").getText();
+    if (`${noWriteText}\n${noWriteDetails}`.includes(".melomae-write-check-")) {
+      throw new Error(
+        `Expected no probe file path in Settings no-write error: ${noWriteText} / ${noWriteDetails}`,
+      );
+    }
+    measurements.checks.noWriteAccess = noWriteText;
+    measurements.checks.noWriteHasDetails = true;
+    measurements.checks.noWriteDetail = noWriteDetails;
     await captureSet(browser, nativePort, "OP-settings-nowrite", measurements);
 
     // Verify no probe file left in goodDir.
