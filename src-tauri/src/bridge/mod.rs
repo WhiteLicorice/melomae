@@ -609,13 +609,15 @@ impl BridgeService {
     fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((holder, holder_kind)) = *held {
-            let code = match (kind, holder_kind) {
-                (ClaimKind::Batch, ClaimKind::Benchmark) => ErrorCode::BenchmarkRunning,
-                (ClaimKind::Benchmark, ClaimKind::Batch) => ErrorCode::BatchAlreadyRunning,
-                (ClaimKind::Benchmark, _) => ErrorCode::BenchmarkRunning,
-                (ClaimKind::Batch, _) => ErrorCode::BatchAlreadyRunning,
-                (ClaimKind::Scan, _) => ErrorCode::ScanAlreadyRunning,
-                (ClaimKind::Cuda, _) => ErrorCode::CudaAlreadyRunning,
+            // The refusal names the run that holds the claim, never the
+            // asking kind: the code and its message describe the holder,
+            // so the user can wait for or cancel the run that really is
+            // active.
+            let code = match holder_kind {
+                ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
+                ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
+                ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
+                ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
             };
             return Err(CommandError::new(
                 code,
@@ -2310,38 +2312,73 @@ mod tests {
     fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
         let work = TempWorkspace::new("run-claim");
         let service = service_in(&work);
+        // Every refusal names the run that holds the claim: the code is
+        // the holder kind code, the message names the holder kind, and
+        // the detail carries the holder attempt id. The table covers
+        // all twelve cross pairs and the four same-kind pairs.
+        let kinds: [(ClaimKind, ErrorCode, &str, &str); 4] = [
+            (
+                ClaimKind::Batch,
+                ErrorCode::BatchAlreadyRunning,
+                "batch",
+                "batch",
+            ),
+            (
+                ClaimKind::Benchmark,
+                ErrorCode::BenchmarkRunning,
+                "speed benchmark",
+                "benchmark",
+            ),
+            (
+                ClaimKind::Scan,
+                ErrorCode::ScanAlreadyRunning,
+                "scan",
+                "scan",
+            ),
+            (
+                ClaimKind::Cuda,
+                ErrorCode::CudaAlreadyRunning,
+                "CUDA setup",
+                "cuda",
+            ),
+        ];
+        for (index, (holder, holder_code, holder_word, holder_name)) in kinds.iter().enumerate() {
+            let holder_id = 100 + index as i64;
+            service
+                .claim_run(holder_id, *holder)
+                .expect("the holder claims the free slot");
+            for (asker_index, (asker, _, _, _)) in kinds.iter().enumerate() {
+                let error = service
+                    .claim_run(200 + asker_index as i64, *asker)
+                    .expect_err("a held claim refuses every other starter");
+                assert_eq!(
+                    error.code, *holder_code,
+                    "holder {holder_name} refuses asker index {asker_index}"
+                );
+                assert!(
+                    error.message.contains(holder_word),
+                    "the message names the holder ({holder_name}): {}",
+                    error.message
+                );
+                assert!(
+                    error
+                        .detail
+                        .contains(&format!("run attempt {holder_id} is running")),
+                    "the detail names the holder attempt: {}",
+                    error.detail
+                );
+            }
+            service.release_run(999);
+            let error = service
+                .claim_run(300, *holder)
+                .expect_err("a foreign release keeps the claim");
+            assert_eq!(error.code, *holder_code);
+            service.release_run(holder_id);
+        }
         service
-            .claim_run(10, ClaimKind::Batch)
-            .expect("batch claims");
-        let error = service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect_err("benchmark beside a batch");
-        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
-        let error = service
-            .claim_run(12, ClaimKind::Scan)
-            .expect_err("scan beside a batch");
-        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
-        let error = service
-            .claim_run(13, ClaimKind::Cuda)
-            .expect_err("cuda beside a batch");
-        assert_eq!(error.code, ErrorCode::CudaAlreadyRunning);
-        service.release_run(999);
-        let error = service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect_err("a foreign release keeps the claim");
-        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
-        service.release_run(10);
-
-        service
-            .claim_run(11, ClaimKind::Benchmark)
-            .expect("benchmark claims after release");
-        let error = service
-            .claim_run(12, ClaimKind::Batch)
-            .expect_err("batch beside a benchmark");
-        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
-        service.release_run(11);
-        service.claim_run(13, ClaimKind::Cuda).expect("cuda claims");
-        service.release_run(13);
+            .claim_run(400, ClaimKind::Scan)
+            .expect("a released slot claims again");
+        service.release_run(400);
     }
 
     #[test]
