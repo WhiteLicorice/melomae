@@ -1312,6 +1312,50 @@ describe("QueueScreen", () => {
     expect(document.activeElement).toBe(secondCancel);
   });
 
+  it("supports Home, End, PageDown, and PageUp from a row button (F27)", async () => {
+    const jobs = Array.from({ length: 12 }, (_, i) =>
+      makeJob({
+        id: i + 1,
+        inputPath: `D:\\Music\\row-${String(i + 1).padStart(2, "0")}.mp3`,
+        state: "queued",
+      }),
+    );
+    setupInvoke({ jobs });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const row1 = await screen.findByLabelText("row-01.mp3");
+    const row1Cancel = within(row1).getByRole("button", { name: "Cancel" });
+    row1Cancel.focus();
+    fireEvent.keyDown(row1Cancel, { key: "PageDown" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-09.mp3"));
+    });
+
+    const row9Cancel = within(screen.getByLabelText("row-09.mp3")).getByRole("button", { name: "Cancel" });
+    row9Cancel.focus();
+    fireEvent.keyDown(row9Cancel, { key: "PageUp" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-01.mp3"));
+    });
+
+    row1Cancel.focus();
+    fireEvent.keyDown(row1Cancel, { key: "End" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-12.mp3"));
+    });
+
+    const row12Cancel = within(screen.getByLabelText("row-12.mp3")).getByRole("button", { name: "Cancel" });
+    row12Cancel.focus();
+    fireEvent.keyDown(row12Cancel, { key: "Home" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("row-01.mp3"));
+    });
+  });
+
   it("virtualizes a 500-job stream and renders only the visible rows", async () => {
     const jobs = Array.from({ length: 500 }, (_, i) =>
       makeJob({

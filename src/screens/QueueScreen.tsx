@@ -436,10 +436,9 @@ export function QueueScreen() {
   const handleRowKeyDown = useCallback(
     (index: number, event: KeyboardEvent<HTMLElement>) => {
       const isRow = event.target === event.currentTarget;
-      const isArrowKey = event.key === "ArrowDown" || event.key === "ArrowUp";
       const isRowButton =
         event.target instanceof Element && event.target.closest("button") !== null;
-      if (listItems.length === 0 || (!isRow && !(isArrowKey && isRowButton))) {
+      if (listItems.length === 0 || (!isRow && !isRowButton)) {
         return;
       }
       const pageStep = 8;
