@@ -17,6 +17,7 @@
       "../models/NOTICE.md": "models/NOTICE.md"
     },
     "windows": {
+      "bundleVCRuntime": true,
       "webviewInstallMode": {
         "type": "downloadBootstrapper",
         "silent": true
