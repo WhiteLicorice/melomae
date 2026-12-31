@@ -62,6 +62,7 @@ describe("FirstRunScreen", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    window.localStorage.clear();
   });
 
   it("renders step 1 caveat with spectrum picture, Original and Generated labels, and no Skip button", async () => {
@@ -281,6 +282,71 @@ describe("FirstRunScreen", () => {
     await waitFor(() => {
       expect(props.onFinished).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("lets the user cancel a running speed test without a red banner and does not auto-start after restart (F3)", async () => {
+    const runBenchmark = vi.fn(
+      () => new Promise<BenchmarkView>(() => {}),
+    );
+    const props = makeProps({ initialStep: "benchmark", runBenchmark });
+    const { unmount } = render(<FirstRunScreen {...props} />);
+
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(cancelBtn).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+    fireEvent.click(cancelBtn);
+    expect(props.cancelBenchmark).toHaveBeenCalledTimes(1);
+
+    // Shows Retry and Continue with no red alert banner.
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Cancelled")).toBeInTheDocument();
+
+    // Simulate restart after cancel: must not auto-start again.
+    unmount();
+    const runBenchmarkAfterRestart = vi.fn(
+      () =>
+        Promise.resolve<BenchmarkView>({
+          cpuMinutes: 8.0,
+          gpuMinutes: null,
+          gpuFailed: null,
+          measuredAt: "2026-12-31T00:00:00Z",
+        }),
+    );
+    render(
+      <FirstRunScreen
+        {...makeProps({
+          initialStep: "benchmark",
+          runBenchmark: runBenchmarkAfterRestart,
+        })}
+      />,
+    );
+    expect(runBenchmarkAfterRestart).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Clicking Retry starts it explicitly.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(runBenchmarkAfterRestart).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("8.0 min")).toBeInTheDocument();
+  });
+
+  it("treats a cancelled benchmark rejection as no error (F3)", async () => {
+    const runBenchmark = vi.fn().mockRejectedValueOnce({
+      code: "cancelled",
+      message: "Speed test cancelled.",
+      detail: "Cancelled by user.",
+    } satisfies SetupCommandError);
+    const props = makeProps({ initialStep: "benchmark", runBenchmark });
+    render(<FirstRunScreen {...props} />);
+
+    expect(await screen.findByText("Cancelled")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
   });
 
   it("resumes on the first incomplete step after restart", () => {
