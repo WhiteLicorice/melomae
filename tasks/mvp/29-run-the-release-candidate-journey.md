@@ -2,7 +2,7 @@
 
 **Status:** TODO
 **Phase:** 5 — Packaging and release
-**Depends on:** 21, 23, 24, 27, 28, 32, 72, 73, 74
+**Depends on:** 21, 23, 24, 27, 28, 32, 72, 73, 74, 76
 **SRS:** §1, §2, §3, §4, §5, §6, §7, §8, §9, §10, §11, §12
 **Stack:** §J, §K
 **Assigned to:** Agent
@@ -31,7 +31,7 @@ Record the time for each step and compare it with SRS §12 and Stack §K. Repeat
 
 ## Blocking inputs
 
-This task cannot finish before bootstrap item 6 (the name check) is complete. If it is missing, follow the human-input protocol.
+None. The owner completed the name check (bootstrap item 6).
 
 ## Out of scope
 

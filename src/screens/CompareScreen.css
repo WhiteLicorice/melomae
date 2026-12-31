@@ -346,6 +346,98 @@
   line-height: 1;
 }
 
+/* Blind listening test (ticket 32) */
+
+.compare-blind-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.compare-blind-title-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.compare-blind-switch .segmented {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.compare-blind-switch .segmented-option:not(:first-child):not(:last-child) {
+  border-radius: 0;
+}
+
+.compare-blind-answer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background-color: var(--color-canvas);
+}
+
+.compare-blind-answer-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+.compare-blind-header .btn[aria-disabled="true"],
+.compare-blind-answer-buttons .btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.compare-blind-result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.compare-blind-score {
+  margin: 0;
+  font-size: var(--text-headline-size);
+  font-weight: 600;
+  line-height: var(--text-headline-line);
+  color: var(--color-ink);
+}
+
+.compare-result-marks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.compare-result-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  font-size: var(--text-body-size);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.compare-result-mark-ok {
+  border-color: var(--color-ok);
+  color: var(--color-ok);
+}
+
+.compare-result-mark-miss {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+
 /* Narrow / 200% zoom reflow driven by panel width */
 
 @container compare-player (max-width: 560px) {

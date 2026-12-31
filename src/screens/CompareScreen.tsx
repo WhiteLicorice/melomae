@@ -9,6 +9,8 @@ import {
 
 import type {
   CommandError,
+  CompareBlindResult,
+  CompareBlindSlot,
   CompareLoadStage,
   CompareStateView,
   CompareVersion,
@@ -33,6 +35,8 @@ import {
   SEEK_THROTTLE_MS,
   VOLUME_MATCHING_HELP,
   canRetryCompareError,
+  formatBlindResultSummary,
+  formatBlindVersionLabel,
   formatCompareDate,
   formatSliderValueText,
   formatTimeMs,
@@ -48,6 +52,12 @@ const VERSION_OPTIONS: ReadonlyArray<SegmentedOption<CompareVersion>> = [
   { value: "b", label: "Restored" },
 ];
 
+const BLIND_SLOT_OPTIONS: ReadonlyArray<SegmentedOption<CompareBlindSlot>> = [
+  { value: "a", label: "A" },
+  { value: "b", label: "B" },
+  { value: "x", label: "X" },
+];
+
 export interface CompareScreenViewProps {
   origin: CompareOrigin;
   meta: CompareMeta | null;
@@ -57,6 +67,9 @@ export interface CompareScreenViewProps {
   error: CommandError | null;
   commandError: CommandError | null;
   canRetry: boolean;
+  blindResult?: CompareBlindResult | null;
+  blindPending?: boolean;
+  blindRecordedTrial?: number | null;
   onBack: () => void;
   onRetry: () => void;
   onPlay: () => void;
@@ -65,6 +78,11 @@ export interface CompareScreenViewProps {
   onSeekBy: (deltaMs: number) => void;
   onSelectVersion: (version: CompareVersion) => void;
   onSetVolumeMatching: (on: boolean) => void;
+  onBlindStart?: () => void;
+  onBlindSelect?: (slot: CompareBlindSlot) => void;
+  onBlindAnswer?: (slot: "a" | "b") => void;
+  onBlindEnd?: () => void;
+  onBlindCloseResult?: () => void;
 }
 
 function CompareLoadingPanel({ stage }: { stage: CompareLoadStage | null }) {
@@ -145,6 +163,9 @@ export function CompareScreenView({
   error,
   commandError,
   canRetry,
+  blindResult = null,
+  blindPending = false,
+  blindRecordedTrial = null,
   onBack,
   onRetry,
   onPlay,
@@ -153,7 +174,31 @@ export function CompareScreenView({
   onSeekBy,
   onSelectVersion,
   onSetVolumeMatching,
+  onBlindStart,
+  onBlindSelect,
+  onBlindAnswer,
+  onBlindEnd,
+  onBlindCloseResult,
 }: CompareScreenViewProps) {
+  const blind = status === "ready" && state !== null ? (state.blind ?? null) : null;
+  const isBlind = blind !== null;
+  const showBlindResult = !isBlind && blindResult !== null;
+  const localBlindLockRef = useRef(false);
+  const [localBlindLocked, setLocalBlindLocked] = useState(false);
+  const blindResetKey = `${blindPending}:${blind?.trial ?? "none"}:${isBlind}:${commandError?.code ?? ""}:${commandError?.message ?? ""}`;
+  const [prevBlindResetKey, setPrevBlindResetKey] = useState(blindResetKey);
+  if (blindResetKey !== prevBlindResetKey) {
+    setPrevBlindResetKey(blindResetKey);
+    if (!blindPending) {
+      setLocalBlindLocked(false);
+    }
+  }
+  const isBlindBusy = blindPending || localBlindLocked;
+  useEffect(() => {
+    if (!blindPending) {
+      localBlindLockRef.current = false;
+    }
+  }, [blindPending, blind?.trial, isBlind, commandError]);
   const [dragMs, setDragMs] = useState<number | null>(null);
   const [hold, setHold] = useState<{
     ms: number;
@@ -169,13 +214,26 @@ export function CompareScreenView({
     setHold(null);
   }
   const [liveStatus, setLiveStatus] = useState("");
+  const [prevRecordedTrial, setPrevRecordedTrial] = useState<number | null>(blindRecordedTrial);
+  if (blindRecordedTrial !== prevRecordedTrial) {
+    setPrevRecordedTrial(blindRecordedTrial);
+    if (blindRecordedTrial !== null) {
+      setLiveStatus(`Trial ${blindRecordedTrial} recorded.`);
+    }
+  }
   const [prevTrack, setPrevTrack] = useState<{
     status: CompareStatus;
     stage: CompareLoadStage | null;
-  }>({ status, stage });
-  if (prevTrack.status !== status || prevTrack.stage !== stage) {
+    showBlindResult: boolean;
+  }>({ status, stage, showBlindResult });
+  if (
+    prevTrack.status !== status ||
+    prevTrack.stage !== stage ||
+    prevTrack.showBlindResult !== showBlindResult
+  ) {
     const prevStatus = prevTrack.status;
-    setPrevTrack({ status, stage });
+    const prevResult = prevTrack.showBlindResult;
+    setPrevTrack({ status, stage, showBlindResult });
     if (status === "loading") {
       setLiveStatus(stage ? LOAD_STAGE_LABELS[stage] : "Checking files");
     } else if (status === "replaced") {
@@ -184,6 +242,8 @@ export function CompareScreenView({
       setLiveStatus("Compare failed.");
     } else if (status === "ready" && prevStatus === "loading") {
       setLiveStatus("Compare ready.");
+    } else if (showBlindResult && !prevResult) {
+      setLiveStatus("Blind test ended.");
     } else if (prevStatus === "loading") {
       setLiveStatus("");
     }
@@ -208,6 +268,24 @@ export function CompareScreenView({
       restoreFocusIfLost(null, "#heading-compare");
     }
   }, [status, canRetry]);
+  const blindMode: "normal" | "blind" | "result" = showBlindResult
+    ? "result"
+    : isBlind
+      ? "blind"
+      : "normal";
+  const prevBlindModeRef = useRef<"normal" | "blind" | "result">(blindMode);
+  useEffect(() => {
+    const prevMode = prevBlindModeRef.current;
+    if (prevMode === blindMode) {
+      return;
+    }
+    prevBlindModeRef.current = blindMode;
+    if (blindMode === "result") {
+      document.getElementById("compare-blind-result-heading")?.focus();
+      return;
+    }
+    restoreFocusIfLost(null, "#heading-compare");
+  }, [blindMode]);
   const sliderRef = useRef<HTMLInputElement | null>(null);
   const dragRef = useRef<{
     active: boolean;
@@ -241,27 +319,57 @@ export function CompareScreenView({
     cancel: ((e: PointerEvent) => void) | null;
   }>({ up: null, cancel: null });
 
+  const triggerBlindAnswer = (slot: "a" | "b") => {
+    if (blind === null || !onBlindAnswer || blindPending || localBlindLockRef.current) {
+      return;
+    }
+    localBlindLockRef.current = true;
+    setLocalBlindLocked(true);
+    onBlindAnswer(slot);
+  };
+
+  const triggerBlindEnd = () => {
+    if (!onBlindEnd || blindPending || localBlindLockRef.current) {
+      return;
+    }
+    localBlindLockRef.current = true;
+    setLocalBlindLocked(true);
+    onBlindEnd();
+  };
+
   const actionsRef = useRef({
     status,
     state,
+    isBlind,
+    showBlindResult,
+    blindPending,
     onPlay,
     onPause,
     onSeekTo,
     onSeekBy,
     onSelectVersion,
+    onBlindStart,
+    onBlindSelect,
+    onBlindAnswer: triggerBlindAnswer,
   });
 
   useEffect(() => {
     actionsRef.current = {
       status,
       state,
+      isBlind,
+      showBlindResult,
+      blindPending,
       onPlay,
       onPause,
       onSeekTo,
       onSeekBy,
       onSelectVersion,
+      onBlindStart,
+      onBlindSelect,
+      onBlindAnswer: triggerBlindAnswer,
     };
-  }, [status, state, onPlay, onPause, onSeekTo, onSeekBy, onSelectVersion]);
+  });
 
   const removeWindowDragListeners = () => {
     if (windowListenersRef.current.up) {
@@ -307,11 +415,24 @@ export function CompareScreenView({
         return;
       }
 
+      if (actionsRef.current.showBlindResult) {
+        if (event.code === "Space" || event.key === " ") {
+          if (isSpaceNativeControl(target)) {
+            return;
+          }
+          event.preventDefault();
+        }
+        return;
+      }
+
       if (event.code === "Space" || event.key === " ") {
         if (isSpaceNativeControl(target)) {
           return;
         }
         event.preventDefault();
+        if (actionsRef.current.blindPending) {
+          return;
+        }
         if (currentState.playing) {
           actionsRef.current.onPause();
         } else {
@@ -332,12 +453,29 @@ export function CompareScreenView({
       }
 
       const key = event.key.toLowerCase();
+      if (actionsRef.current.isBlind) {
+        if (key === "a" || key === "b" || key === "x") {
+          event.preventDefault();
+          actionsRef.current.onBlindSelect?.(key);
+        } else if (key === "1") {
+          event.preventDefault();
+          actionsRef.current.onBlindAnswer("a");
+        } else if (key === "2") {
+          event.preventDefault();
+          actionsRef.current.onBlindAnswer("b");
+        }
+        return;
+      }
+
       if (key === "a") {
         event.preventDefault();
         actionsRef.current.onSelectVersion("a");
       } else if (key === "b") {
         event.preventDefault();
         actionsRef.current.onSelectVersion("b");
+      } else if (key === "m") {
+        event.preventDefault();
+        actionsRef.current.onBlindStart?.();
       }
     };
 
@@ -624,12 +762,14 @@ export function CompareScreenView({
   };
 
   const backLabel = origin === "history" ? "Back to History" : "Back to Queue";
-  const songTitle = meta?.fileName || "Compare";
-  const dateLabel = meta ? formatCompareDate(meta.recordedAt) : null;
-  const metaItems = [meta?.outputFormat, meta?.device, dateLabel].filter(
-    (item): item is string => Boolean(item),
-  );
-  const hasPaths = Boolean(meta?.inputPath || meta?.outputPath);
+  const songTitle = isBlind ? "Blind test" : meta?.fileName || "Compare";
+  const dateLabel = !isBlind && meta ? formatCompareDate(meta.recordedAt) : null;
+  const metaItems = isBlind
+    ? []
+    : [meta?.outputFormat, meta?.device, dateLabel].filter(
+        (item): item is string => Boolean(item),
+      );
+  const hasPaths = !isBlind && Boolean(meta?.inputPath || meta?.outputPath);
 
   const displayPositionMs =
     state !== null ? (dragMs ?? hold?.ms ?? Math.min(state.positionMs, state.lengthMs)) : 0;
@@ -638,7 +778,7 @@ export function CompareScreenView({
     sliderMaxMs > 0
       ? Math.min(100, Math.max(0, (displayPositionMs / sliderMaxMs) * 100))
       : 0;
-  const offsetText = state !== null ? formatVolumeOffset(state) : null;
+  const offsetText = !isBlind && state !== null ? formatVolumeOffset(state) : null;
 
   const deviceUnavailable = state?.device.state === "unavailable";
   const deviceLost = state?.device.state === "error";
@@ -772,122 +912,311 @@ export function CompareScreenView({
             <ErrorAlert error={commandError} />
           ) : null}
 
-          <section className="panel compare-player" aria-label="Compare player">
-            <div className="compare-switch-group">
-              <SegmentedControl
-                id="compare-version-switch"
-                ariaLabel="Version"
-                ariaDescribedBy="compare-generated-label"
-                options={VERSION_OPTIONS}
-                value={state.version}
-                onChange={onSelectVersion}
-              />
-              <div className="compare-side-labels">
-                <div className="compare-side-slot compare-side-source" aria-hidden="true" />
-                <div className="compare-side-slot compare-side-restored">
-                  <span id="compare-generated-label" className="label-with-tip compare-generated-tag">
-                    <span className="label-text">Generated detail</span>
-                    <HelpTip
-                      id="tip-compare-generated-detail"
-                      label="Generated detail"
-                      text={GENERATED_DETAIL_HELP}
-                    />
-                  </span>
+          <section
+            className="panel compare-player"
+            aria-label={isBlind ? "Blind test player" : showBlindResult ? "Blind test result" : "Compare player"}
+          >
+            {showBlindResult && blindResult !== null ? (
+              <div className="compare-blind-result">
+                <h2 id="compare-blind-result-heading" className="section-title" tabIndex={-1}>
+                  Blind test result
+                </h2>
+                {blindResult.trials === 0 ? (
+                  <p className="compare-blind-score">No trials completed</p>
+                ) : (
+                  <>
+                    <p className="compare-blind-score tabular">
+                      {blindResult.correct} of {blindResult.trials} correct
+                    </p>
+                    <div className="compare-result-marks" role="list" aria-label="Trial outcomes">
+                      {blindResult.outcomes.map((ok, idx) => (
+                        <span
+                          key={idx}
+                          role="listitem"
+                          className={
+                            ok
+                              ? "compare-result-mark compare-result-mark-ok"
+                              : "compare-result-mark compare-result-mark-miss"
+                          }
+                          aria-label={`Trial ${idx + 1}: ${ok ? "correct" : "incorrect"}`}
+                        >
+                          {ok ? "✓" : "✕"}
+                        </span>
+                      ))}
+                    </div>
+                    {blindResult.pValue != null
+                      ? (() => {
+                          const summary = formatBlindResultSummary(blindResult.pValue);
+                          return (
+                            <>
+                              <p className="body-text">{summary.sentence}</p>
+                              <p className="muted-text mono tabular">
+                                {`p = ${summary.pText}`}
+                              </p>
+                            </>
+                          );
+                        })()
+                      : null}
+                  </>
+                )}
+                <p className="body-text">
+                  {`A was ${formatBlindVersionLabel(blindResult.a)}`}
+                </p>
+                <div className="error-actions">
+                  {onBlindStart ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onBlindStart()}
+                    >
+                      Test again
+                    </button>
+                  ) : null}
+                  {onBlindCloseResult ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => onBlindCloseResult()}
+                    >
+                      Back to compare
+                    </button>
+                  ) : null}
                 </div>
               </div>
-            </div>
+            ) : isBlind && blind !== null ? (
+              <>
+                <div className="compare-blind-header">
+                  <div className="compare-blind-title-group">
+                    <span className="section-title tabular">{`Trial ${blind.trial}`}</span>
+                    {blindRecordedTrial !== null ? (
+                      <StatusChip
+                        tone="muted"
+                        shape="open-dot"
+                        label={`Trial ${blindRecordedTrial} recorded`}
+                      />
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-disabled={isBlindBusy ? "true" : undefined}
+                    onClick={triggerBlindEnd}
+                  >
+                    End test
+                  </button>
+                </div>
 
-            <div className="compare-transport">
-              <button
-                type="button"
-                className="btn btn-primary compare-play-btn"
-                onClick={state.playing ? onPause : onPlay}
-              >
-                {state.playing ? "Pause" : "Play"}
-              </button>
-
-              <div className="compare-timeline">
-                <span className="compare-time tabular" aria-hidden="true">
-                  {formatTimeMs(displayPositionMs)}
-                </span>
-                <input
-                  ref={sliderRef}
-                  id="compare-position-slider"
-                  type="range"
-                  role="slider"
-                  className="compare-slider"
-                  style={{ "--compare-progress": `${progressPct}%` } as CSSProperties}
-                  aria-label="Position"
-                  min={0}
-                  max={sliderMaxMs}
-                  step={100}
-                  value={Math.min(displayPositionMs, sliderMaxMs)}
-                  aria-valuemin={0}
-                  aria-valuemax={sliderMaxMs}
-                  aria-valuenow={Math.round(displayPositionMs)}
-                  aria-valuetext={formatSliderValueText(displayPositionMs, sliderMaxMs)}
-                  disabled={sliderMaxMs <= 0}
-                  onPointerDown={handleSliderPointerDown}
-                  onChange={handleSliderChange}
-                  onPointerUp={(e) => endDragRelease(e.pointerId)}
-                  onPointerCancel={(e) => endDragCancel(e.pointerId)}
-                  onLostPointerCapture={(e) => endDragRelease(e.pointerId)}
-                  onKeyDown={handleSliderKeyDown}
-                />
-                <span className="compare-time tabular" aria-hidden="true">
-                  {formatTimeMs(sliderMaxMs)}
-                </span>
-              </div>
-            </div>
-
-            <div className="setting-row compare-matching-row">
-              <div className="setting-label compare-matching-label">
-                <span className="label-with-tip">
-                  <label htmlFor="compare-volume-matching" className="field-label">
-                    {EQUAL_LOUDNESS_LABEL}
-                  </label>
-                  <HelpTip
-                    id="tip-compare-volume-matching"
-                    label={EQUAL_LOUDNESS_LABEL}
-                    text={VOLUME_MATCHING_HELP}
+                <div className="compare-switch-group compare-blind-switch">
+                  <SegmentedControl
+                    id="compare-blind-slot"
+                    ariaLabel="Listening slot"
+                    options={BLIND_SLOT_OPTIONS}
+                    value={blind.slot}
+                    onChange={(slot) => onBlindSelect?.(slot)}
                   />
-                </span>
-              </div>
-              <div className="setting-control compare-matching-control">
-                {offsetText !== null ? (
-                  <span className="compare-offset tabular">{offsetText}</span>
-                ) : null}
-                <input
-                  id="compare-volume-matching"
-                  type="checkbox"
-                  role="switch"
-                  className="switch-input"
-                  checked={state.volumeMatching}
-                  aria-describedby="tip-compare-volume-matching"
-                  onChange={(event) => onSetVolumeMatching(event.target.checked)}
-                />
-              </div>
-            </div>
+                </div>
 
-            <div className="compare-keys" aria-label="Keyboard shortcuts">
-              <span className="compare-key-item">
-                <kbd className="compare-kbd">Space</kbd>
-                <span>Play/pause</span>
-              </span>
-              <span className="compare-key-item">
-                <kbd className="compare-kbd" aria-label="Left arrow">←</kbd>
-                <kbd className="compare-kbd" aria-label="Right arrow">→</kbd>
-                <span className="tabular">5 s</span>
-              </span>
-              <span className="compare-key-item">
-                <kbd className="compare-kbd">A</kbd>
-                <span>Source</span>
-              </span>
-              <span className="compare-key-item">
-                <kbd className="compare-kbd">B</kbd>
-                <span>Restored</span>
-              </span>
-            </div>
+                <div className="compare-blind-answer">
+                  <span className="field-label">Which is X?</span>
+                  <div className="compare-blind-answer-buttons">
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-disabled={isBlindBusy ? "true" : undefined}
+                      onClick={() => triggerBlindAnswer("a")}
+                    >
+                      Answer A
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      aria-disabled={isBlindBusy ? "true" : undefined}
+                      onClick={() => triggerBlindAnswer("b")}
+                    >
+                      Answer B
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="compare-switch-group">
+                <SegmentedControl
+                  id="compare-version-switch"
+                  ariaLabel="Version"
+                  ariaDescribedBy="compare-generated-label"
+                  options={VERSION_OPTIONS}
+                  value={state.version ?? "a"}
+                  onChange={onSelectVersion}
+                />
+                <div className="compare-side-labels">
+                  <div className="compare-side-slot compare-side-source" aria-hidden="true" />
+                  <div className="compare-side-slot compare-side-restored">
+                    <span id="compare-generated-label" className="label-with-tip compare-generated-tag">
+                      <span className="label-text">Generated detail</span>
+                      <HelpTip
+                        id="tip-compare-generated-detail"
+                        label="Generated detail"
+                        text={GENERATED_DETAIL_HELP}
+                      />
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!showBlindResult ? (
+              <>
+                <div className="compare-transport">
+                  <button
+                    type="button"
+                    className="btn btn-primary compare-play-btn"
+                    aria-disabled={isBlindBusy ? "true" : undefined}
+                    onClick={() => {
+                      if (isBlindBusy) {
+                        return;
+                      }
+                      if (state.playing) {
+                        onPause();
+                      } else {
+                        onPlay();
+                      }
+                    }}
+                  >
+                    {state.playing ? "Pause" : "Play"}
+                  </button>
+
+                  <div className="compare-timeline">
+                    <span className="compare-time tabular" aria-hidden="true">
+                      {formatTimeMs(displayPositionMs)}
+                    </span>
+                    <input
+                      ref={sliderRef}
+                      id="compare-position-slider"
+                      type="range"
+                      role="slider"
+                      className="compare-slider"
+                      style={{ "--compare-progress": `${progressPct}%` } as CSSProperties}
+                      aria-label="Position"
+                      min={0}
+                      max={sliderMaxMs}
+                      step={100}
+                      value={Math.min(displayPositionMs, sliderMaxMs)}
+                      aria-valuemin={0}
+                      aria-valuemax={sliderMaxMs}
+                      aria-valuenow={Math.round(displayPositionMs)}
+                      aria-valuetext={formatSliderValueText(displayPositionMs, sliderMaxMs)}
+                      disabled={sliderMaxMs <= 0}
+                      onPointerDown={handleSliderPointerDown}
+                      onChange={handleSliderChange}
+                      onPointerUp={(e) => endDragRelease(e.pointerId)}
+                      onPointerCancel={(e) => endDragCancel(e.pointerId)}
+                      onLostPointerCapture={(e) => endDragRelease(e.pointerId)}
+                      onKeyDown={handleSliderKeyDown}
+                    />
+                    <span className="compare-time tabular" aria-hidden="true">
+                      {formatTimeMs(sliderMaxMs)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="setting-row compare-matching-row">
+                  <div className="setting-label compare-matching-label">
+                    <span className="label-with-tip">
+                      <label htmlFor="compare-volume-matching" className="field-label">
+                        {EQUAL_LOUDNESS_LABEL}
+                      </label>
+                      <HelpTip
+                        id="tip-compare-volume-matching"
+                        label={EQUAL_LOUDNESS_LABEL}
+                        text={VOLUME_MATCHING_HELP}
+                      />
+                    </span>
+                  </div>
+                  <div className="setting-control compare-matching-control">
+                    {offsetText !== null ? (
+                      <span className="compare-offset tabular">{offsetText}</span>
+                    ) : null}
+                    <input
+                      id="compare-volume-matching"
+                      type="checkbox"
+                      role="switch"
+                      className="switch-input"
+                      checked={isBlind ? true : state.volumeMatching}
+                      disabled={isBlind}
+                      aria-describedby="tip-compare-volume-matching"
+                      onChange={(event) => {
+                        if (!isBlind) {
+                          onSetVolumeMatching(event.target.checked);
+                        }
+                      }}
+                    />
+                    {!isBlind && onBlindStart ? (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onBlindStart()}
+                      >
+                        Blind test
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {isBlind ? (
+                  <div className="compare-keys" aria-label="Keyboard shortcuts">
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">Space</kbd>
+                      <span>Play/pause</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd" aria-label="Left arrow">←</kbd>
+                      <kbd className="compare-kbd" aria-label="Right arrow">→</kbd>
+                      <span className="tabular">5 s</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">A</kbd>
+                      <kbd className="compare-kbd">B</kbd>
+                      <kbd className="compare-kbd">X</kbd>
+                      <span>Listen</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">1</kbd>
+                      <span>Answer A</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">2</kbd>
+                      <span>Answer B</span>
+                    </span>
+                  </div>
+                ) : (
+                  <div className="compare-keys" aria-label="Keyboard shortcuts">
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">Space</kbd>
+                      <span>Play/pause</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd" aria-label="Left arrow">←</kbd>
+                      <kbd className="compare-kbd" aria-label="Right arrow">→</kbd>
+                      <span className="tabular">5 s</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">A</kbd>
+                      <span>Source</span>
+                    </span>
+                    <span className="compare-key-item">
+                      <kbd className="compare-kbd">B</kbd>
+                      <span>Restored</span>
+                    </span>
+                    {onBlindStart ? (
+                      <span className="compare-key-item">
+                        <kbd className="compare-kbd">M</kbd>
+                        <span>Blind test</span>
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+              </>
+            ) : null}
           </section>
         </>
       ) : null}
@@ -906,6 +1235,11 @@ export function CompareScreen() {
     compareSeekBy,
     compareSelectVersion,
     compareSetVolumeMatching,
+    compareBlindStart,
+    compareBlindSelect,
+    compareBlindAnswer,
+    compareBlindEnd,
+    clearCompareBlindResult,
   } = useApp();
 
   const canRetry =
@@ -923,6 +1257,9 @@ export function CompareScreen() {
       error={compare.error}
       commandError={compare.commandError}
       canRetry={canRetry}
+      blindResult={compare.blindResult}
+      blindPending={compare.blindPending}
+      blindRecordedTrial={compare.blindRecordedTrial}
       onBack={closeCompareAndBack}
       onRetry={() => void retryCompare()}
       onPlay={() => void comparePlay()}
@@ -931,6 +1268,11 @@ export function CompareScreen() {
       onSeekBy={(delta) => void compareSeekBy(delta)}
       onSelectVersion={(version) => void compareSelectVersion(version)}
       onSetVolumeMatching={(on) => void compareSetVolumeMatching(on)}
+      onBlindStart={() => void compareBlindStart()}
+      onBlindSelect={(slot) => void compareBlindSelect(slot)}
+      onBlindAnswer={(slot) => void compareBlindAnswer(slot)}
+      onBlindEnd={() => void compareBlindEnd()}
+      onBlindCloseResult={clearCompareBlindResult}
     />
   );
 }

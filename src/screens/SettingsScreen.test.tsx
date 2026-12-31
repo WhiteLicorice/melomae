@@ -680,6 +680,7 @@ describe("SettingsForm", () => {
 
     const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
     const opusRadio = within(formatGroup).getByRole("radio", { name: "Opus" });
+    const wavRadio = within(formatGroup).getByRole("radio", { name: "WAV" });
     const volumeSwitch = screen.getByRole("switch", {
       name: "Equal loudness when comparing",
     });
@@ -689,17 +690,18 @@ describe("SettingsForm", () => {
 
     expect(opusRadio).not.toBeDisabled();
     expect(opusRadio).toHaveAttribute("aria-disabled", "true");
+    expect(wavRadio).toHaveAttribute("aria-disabled", "true");
     expect(volumeSwitch).not.toBeDisabled();
-    expect(volumeSwitch).toHaveAttribute("aria-disabled", "true");
+    expect(volumeSwitch).not.toHaveAttribute("aria-disabled", "true");
 
-    // Guard blocks a second save while the first is in flight.
-    fireEvent.click(volumeSwitch);
+    // Guard blocks a second save on the same field while it is in flight.
+    fireEvent.click(wavRadio);
     expect(onSave).toHaveBeenCalledTimes(1);
 
     resolveSave({ ...baseSettings, outputFormat: "opus" });
     expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect(opusRadio).not.toHaveAttribute("aria-disabled", "true");
-    expect(volumeSwitch).not.toHaveAttribute("aria-disabled", "true");
+    expect(wavRadio).not.toHaveAttribute("aria-disabled", "true");
   });
 
   it("syncs with updated settings props without overwriting a dirty folder draft (F2)", () => {
@@ -836,5 +838,327 @@ describe("SettingsForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Browse" }));
     expect(await screen.findByText("os error 5")).toBeInTheDocument();
     expect(screen.getByText("Details")).toBeInTheDocument();
+  });
+
+  it("saves a second field change while the first field is still saving and blocks only the same field (F1)", async () => {
+    let resolveFormat!: (value: SettingsView) => void;
+    let resolveVolume!: (value: SettingsView) => void;
+    const onSave = vi.fn((patch: SettingsPatch) => {
+      if ("outputFormat" in patch) {
+        return new Promise<SettingsView>((resolve) => {
+          resolveFormat = resolve;
+        });
+      }
+      return new Promise<SettingsView>((resolve) => {
+        resolveVolume = resolve;
+      });
+    });
+
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    const formatRow = formatGroup.closest(".setting-row-block") as HTMLElement;
+    const wavRadio = within(formatGroup).getByRole("radio", { name: "WAV" });
+    const opusRadio = within(formatGroup).getByRole("radio", { name: "Opus" });
+    const volumeSwitch = screen.getByRole("switch", {
+      name: "Equal loudness when comparing",
+    });
+    const volumeRow = volumeSwitch.closest(".setting-row-block") as HTMLElement;
+
+    fireEvent.click(wavRadio);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenNthCalledWith(1, { outputFormat: "wav" });
+    expect(within(formatRow).getByText("Saving")).toBeInTheDocument();
+    expect(opusRadio).toHaveAttribute("aria-disabled", "true");
+    expect(volumeSwitch).not.toHaveAttribute("aria-disabled", "true");
+
+    // Same field stays blocked while saving.
+    fireEvent.click(opusRadio);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    // Different field saves immediately while Output format is still saving.
+    fireEvent.click(volumeSwitch);
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenNthCalledWith(2, { volumeMatching: false });
+    expect(within(volumeRow).getByText("Saving")).toBeInTheDocument();
+    expect(volumeSwitch).toHaveAttribute("aria-disabled", "true");
+
+    // Resolve out of order: second finishes first, then first finishes.
+    resolveVolume({ ...baseSettings, volumeMatching: false });
+    expect(await within(volumeRow).findByText("Saved")).toBeInTheDocument();
+    expect(volumeSwitch).not.toBeChecked();
+
+    resolveFormat({ ...baseSettings, outputFormat: "wav" });
+    expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
+    expect(wavRadio).toHaveAttribute("aria-checked", "true");
+    expect(volumeSwitch).not.toBeChecked();
+  });
+
+  it("shows Failed and Try again on the output folder row and retries the refused folder while keeping the last good folder (F2)", async () => {
+    const refusedMsg =
+      "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: refusedMsg,
+        detail: "Access is denied. (os error 5)",
+      })
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: refusedMsg,
+        detail: "Access is denied. (os error 5)",
+      })
+      .mockResolvedValueOnce({
+        ...baseSettings,
+        outputFolder: "D:\\ReadOnly",
+      });
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Good" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const folderRow = input.closest(".setting-row-block") as HTMLElement;
+    fireEvent.change(input, { target: { value: "D:\\ReadOnly" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+
+    expect(await within(folderRow).findByText("Failed")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Good");
+    const retryBtn = within(folderRow).getByRole("button", { name: "Try again" });
+    expect(retryBtn).toBeInTheDocument();
+
+    // First retry fails again: must keep Failed and Try again for the refused folder.
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(2);
+      expect(onSave).toHaveBeenLastCalledWith({ outputFolder: "D:\\ReadOnly" });
+    });
+    expect(await within(folderRow).findByText("Failed")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Good");
+    expect(within(folderRow).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+
+    // Second retry succeeds: saves D:\ReadOnly and shows Saved.
+    fireEvent.click(within(folderRow).getByRole("button", { name: "Try again" }));
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledTimes(3);
+      expect(onSave).toHaveBeenLastCalledWith({ outputFolder: "D:\\ReadOnly" });
+    });
+    expect(await within(folderRow).findByText("Saved")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\ReadOnly");
+    expect(within(folderRow).queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+
+  it("shows Failed and Try again when the stored output folder status check reports an error (F2)", async () => {
+    const statusErr = {
+      code: "output_folder_invalid" as const,
+      message: "The output folder D:\\Missing does not exist.",
+      detail: "",
+    };
+    const onSave = vi.fn().mockResolvedValueOnce({
+      ...baseSettings,
+      outputFolder: "D:\\Missing",
+    });
+    const onClear = vi.fn();
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Missing" }}
+        device={baseDevice}
+        model={baseModel}
+        outputFolderStatusError={statusErr}
+        onClearOutputFolderError={onClear}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const folderRow = input.closest(".setting-row-block") as HTMLElement;
+    expect(within(folderRow).getByText("Failed")).toBeInTheDocument();
+    const retryBtn = within(folderRow).getByRole("button", { name: "Try again" });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(onSave).toHaveBeenCalledWith({ outputFolder: "D:\\Missing" });
+      expect(onClear).toHaveBeenCalledTimes(1);
+    });
+    rerender(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Missing" }}
+        device={baseDevice}
+        model={baseModel}
+        outputFolderStatusError={null}
+        onClearOutputFolderError={onClear}
+        onSave={onSave}
+      />,
+    );
+    expect(await within(folderRow).findByText("Saved")).toBeInTheDocument();
+    expect(within(folderRow).queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("clears a Settings folder error on window focus once the refused folder works again and ignores stale slow checks (F3)", async () => {
+    const refusedMsg = "Melomae cannot write in D:\\Fixed.";
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: refusedMsg,
+        detail: "",
+      })
+      .mockRejectedValueOnce({
+        code: "output_folder_unusable",
+        message: refusedMsg,
+        detail: "",
+      })
+      .mockResolvedValueOnce({
+        ...baseSettings,
+        outputFolder: "D:\\Other",
+      });
+    let resolveSlow!: (view: { path: string; ok: boolean; reason: null; message: string }) => void;
+    const onValidateOutputFolder = vi
+      .fn()
+      .mockResolvedValueOnce({
+        path: "D:\\Fixed",
+        ok: false,
+        reason: "no_write_access",
+        message: refusedMsg,
+      })
+      .mockResolvedValueOnce({
+        path: "D:\\Fixed",
+        ok: true,
+        reason: null,
+        message: "Melomae can write in D:\\Fixed.",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSlow = resolve;
+          }),
+      );
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Good" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+        onValidateOutputFolder={onValidateOutputFolder}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const folderRow = input.closest(".setting-row-block") as HTMLElement;
+
+    // Save refused folder.
+    fireEvent.change(input, { target: { value: "D:\\Fixed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(await within(folderRow).findByRole("alert")).toHaveTextContent(refusedMsg);
+
+    // Focus while still broken: error stays.
+    fireEvent.focus(window);
+    await waitFor(() => expect(onValidateOutputFolder).toHaveBeenCalledTimes(1));
+    expect(onValidateOutputFolder).toHaveBeenLastCalledWith("D:\\Fixed");
+    expect(within(folderRow).getByRole("alert")).toHaveTextContent(refusedMsg);
+
+    // Focus once fixed: error clears and focus is never lost to body.
+    const retryBtn = within(folderRow).getByRole("button", { name: "Try again" });
+    retryBtn.focus();
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(within(folderRow).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(input).not.toHaveAttribute("aria-invalid");
+    expect(document.activeElement).not.toBe(document.body);
+    expect(folderRow.contains(document.activeElement)).toBe(true);
+
+    // Slow check race: fail again, start slow focus check, save another folder, then resolve slow check.
+    fireEvent.change(input, { target: { value: "D:\\Fixed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(await within(folderRow).findByRole("alert")).toHaveTextContent(refusedMsg);
+
+    fireEvent.focus(window);
+    await waitFor(() => expect(onValidateOutputFolder).toHaveBeenCalledTimes(3));
+
+    // User already chose another folder while slow check is still pending.
+    fireEvent.change(input, { target: { value: "D:\\Other" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    await waitFor(() => expect(onSave).toHaveBeenLastCalledWith({ outputFolder: "D:\\Other" }));
+
+    resolveSlow({
+      path: "D:\\Fixed",
+      ok: true,
+      reason: null,
+      message: "Melomae can write in D:\\Fixed.",
+    });
+    await waitFor(() => {
+      expect(within(folderRow).queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(within(folderRow).getByText("Saved")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Other");
+  });
+
+  it("keeps focus inside the row during and after Try again and never loses focus to document.body (F9)", async () => {
+    let rejectFormat!: (err: unknown) => void;
+    let resolveRetry!: (value: SettingsView) => void;
+    const onSave = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<SettingsView>((_resolve, reject) => {
+            rejectFormat = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<SettingsView>((resolve) => {
+            resolveRetry = resolve;
+          }),
+      );
+
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const formatRow = screen
+      .getByRole("radiogroup", { name: "Output format" })
+      .closest(".setting-row-block") as HTMLElement;
+    fireEvent.click(within(formatRow).getByRole("radio", { name: "WAV" }));
+    rejectFormat({
+      code: "store_error",
+      message: "Melomae could not save your settings. Try again.",
+      detail: "locked",
+    });
+
+    const retryBtn = await within(formatRow).findByRole("button", { name: "Try again" });
+    retryBtn.focus();
+    fireEvent.click(retryBtn);
+
+    // While saving after Try again, focus must stay inside the row (not document.body).
+    expect(within(formatRow).getByText("Saving")).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(formatRow.contains(document.activeElement)).toBe(true);
+
+    // After retry succeeds, focus must stay inside the row (restored to control, not document.body).
+    resolveRetry({ ...baseSettings, outputFormat: "wav" });
+    expect(await within(formatRow).findByText("Saved")).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(formatRow.contains(document.activeElement)).toBe(true);
   });
 });

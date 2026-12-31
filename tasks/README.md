@@ -84,7 +84,7 @@ The validator rejects any other status value.
 
 | Task | Status | Notes |
 | --- | --- | --- |
-| [Bootstrap handoff](mvp/bootstrap-task.md) | TODO | The GitHub repository, the app identifier, code signing, and the name check. Items 1 and 5 were withdrawn on 2026-10-10. Agents instruct the owner but do not perform these actions. |
+| [Bootstrap handoff](mvp/bootstrap-task.md) | DONE | The GitHub repository, the app identifier, code signing, and the name check. Items 1 and 5 were withdrawn on 2026-10-10. Agents instruct the owner but do not perform these actions. |
 
 ## Phase 0 — Foundation and go/no-go spikes
 
@@ -181,11 +181,12 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | 35 | [Settle the license terms of the shipped app](mvp/35-settle-the-license-terms-of-the-shipped-app.md) | DONE | 26 |
 | 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | DONE | 08 |
 | 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | TODO | 67 |
-| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32, 72, 73, 74 |
+| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32, 72, 73, 74, 76 |
 | 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | TODO | — |
 | 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | TODO | 72 |
 | 74 | [Add the live before-and-after demo](mvp/74-add-the-live-before-and-after-demo.md) | TODO | 72 |
 | 75 | [Publish the first release](mvp/75-publish-the-first-release.md) | TODO | 29 |
+| 76 | [Choose the bitrate of MP3, Ogg, and Opus files](mvp/76-choose-the-bitrate-of-mp3-ogg-and-opus-files.md) | TODO | 06, 07, 08 |
 
 ## Cancelled by the 2026-10-10 pivot
 
@@ -286,6 +287,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | DONE | 46, 63 |
 | B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
+| B-072 | [Offer ID3v2.3 tags for old MP3 players](backlog/B-072-offer-id3v2-3-tags-for-old-mp3-players.md) | TODO | 76 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 

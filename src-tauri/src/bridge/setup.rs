@@ -50,6 +50,8 @@ pub const APOLLO_MODEL_URL: &str = "https://huggingface.co/JusperLee/Apollo";
 pub const CC_BY_SA_4_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0/legalcode";
 /// The Melomae source repository URL.
 pub const MELOMAE_SOURCE_URL: &str = "https://github.com/WhiteLicorice/melomae";
+/// The Melomae website URL.
+pub const MELOMAE_WEBSITE_URL: &str = "https://whitelicorice.github.io/melomae/";
 /// The GNU GPL version 3 license text URL.
 pub const GPL3_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 
@@ -446,7 +448,7 @@ impl super::BridgeService {
         opener: Option<Arc<dyn BackendOpener + Send + Sync>>,
     ) -> Result<BenchmarkView, CommandError> {
         let claim_id = self.mint_attempt();
-        self.claim_run(claim_id, ClaimKind::Benchmark)?;
+        let _claim_guard = self.claim_run_guarded(claim_id, ClaimKind::Benchmark)?;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self
@@ -455,7 +457,6 @@ impl super::BridgeService {
                 .unwrap_or_else(|p| p.into_inner());
             if slot.is_some() {
                 drop(slot);
-                self.release_run(claim_id);
                 return Err(CommandError::new(
                     ErrorCode::BenchmarkRunning,
                     "a setup benchmark is running",
@@ -493,7 +494,6 @@ impl super::BridgeService {
             .benchmark_slot
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
-        self.release_run(claim_id);
         result
     }
 
@@ -728,6 +728,7 @@ impl super::BridgeService {
             LinkId::ApolloModel => Some(APOLLO_MODEL_URL),
             LinkId::CcBySa4 => Some(CC_BY_SA_4_URL),
             LinkId::MelomaeSource => Some(MELOMAE_SOURCE_URL),
+            LinkId::MelomaeWebsite => Some(MELOMAE_WEBSITE_URL),
             LinkId::Gpl3 => Some(GPL3_URL),
             LinkId::ThirdPartyNotices | LinkId::ModelNotice | LinkId::LicenseExceptions => None,
         };
@@ -1866,11 +1867,20 @@ mod tests {
 
         let opener = FakeLinkOpener::new();
         service.set_link_opener(opener.clone());
+        assert_eq!(
+            MELOMAE_SOURCE_URL,
+            "https://github.com/WhiteLicorice/melomae"
+        );
+        assert_eq!(
+            MELOMAE_WEBSITE_URL,
+            "https://whitelicorice.github.io/melomae/"
+        );
         let cases = [
             (LinkId::ApolloSource, APOLLO_SOURCE_URL),
             (LinkId::ApolloModel, APOLLO_MODEL_URL),
             (LinkId::CcBySa4, CC_BY_SA_4_URL),
             (LinkId::MelomaeSource, MELOMAE_SOURCE_URL),
+            (LinkId::MelomaeWebsite, MELOMAE_WEBSITE_URL),
             (LinkId::Gpl3, GPL3_URL),
         ];
         for (id, expected) in cases {

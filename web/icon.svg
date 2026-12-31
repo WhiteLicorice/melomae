@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#F4B942"/>
+  <path d="M232 104L280 104L352 62L332 26z" fill="#2A120A"/>
+  <g fill="#A8371B"><circle cx="282" cy="52" r="11"/><circle cx="310" cy="35" r="11"/><circle cx="312" cy="98" r="11"/><circle cx="342" cy="80" r="11"/></g>
+  <path d="M256 164C212 212 118 244 118 346C118 432 180 476 256 476C332 476 394 432 394 346C394 244 300 212 256 164z" fill="#A8371B"/>
+  <path d="M256 164C300 212 394 244 394 346C394 432 332 476 256 476C316 454 348 412 348 344C348 258 284 222 256 164z" fill="#8A2A13"/>
+  <path d="M230 100H282V250H230z" fill="#2A120A"/>
+  <circle cx="256" cy="318" r="64" fill="#2A120A"/><circle cx="256" cy="318" r="50" fill="none" stroke="#F4B942" stroke-width="6"/>
+  <rect x="196" y="412" width="120" height="18" rx="6" fill="#2A120A"/>
+  <path d="M243 104V418M256 104V418" stroke="#FBF0D2" stroke-width="6"/>
+  <path d="M270 418V300C270 250 330 262 372 214C396 186 432 196 428 224C424 248 392 242 400 216C408 188 436 172 458 172" fill="none" stroke="#FBF0D2" stroke-width="8" stroke-linecap="round"/>
+</svg>
