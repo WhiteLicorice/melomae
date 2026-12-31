@@ -2580,6 +2580,8 @@ fn pipeline_plan_keeps_the_input_case_through_a_dotdot_root() {
     let input = real_root.join("Song.WAV");
     fs::create_dir_all(&real_root).expect("create the real root");
     fs::write(&input, b"x").expect("write the input placeholder");
+    // Linux resolves a dotdot only through a folder that exists.
+    fs::create_dir_all(dir.join("RealCase/other")).expect("create the neighbor folder");
     // The same folder spelled with a dotdot segment. The lexical strip fails.
     let spelled_root = dir.join("RealCase/other/../Sub");
     let output_root = dir.join("Out");
@@ -3112,6 +3114,8 @@ fn pipeline_plan_keeps_the_written_path_through_a_junction_outside_the_root() {
     );
 }
 
+// Only Windows treats two letter cases of one name as the same folder.
+#[cfg(windows)]
 #[test]
 fn pipeline_plan_keeps_input_names_when_the_root_spelling_differs_in_case() {
     let dir = TempDir::new("melomae-pipeline-root-case");
