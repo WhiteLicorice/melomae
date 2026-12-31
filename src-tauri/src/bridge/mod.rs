@@ -1889,13 +1889,12 @@ mod tests {
 
     #[cfg(any(windows, unix))]
     #[test]
-    fn core_scan_stores_a_lossy_path_for_a_non_unicode_name() {
-        // Characterization proof for lane T point 7. The core stores
-        // to_string_lossy text (triage/mod.rs:197), so a file whose name is
-        // not valid Unicode gets a row with a different path. The bridge
-        // must not edit the core for this. It only refuses whole batch
-        // items whose text path is not an existing file.
-        let work = TempWorkspace::new("nonunicode");
+    fn scan_refuses_a_non_unicode_name_and_leaves_the_decoy_untouched() {
+        // R33 F1 after the lane X and lane J fixes. The scan gives the
+        // invalid name no row and shows the reason. A decoy file at the
+        // lossy spelling keeps its bytes. No path in the store names it.
+        let work = TempWorkspace::new("nonunicode-decoy");
+        let service = service_in(&work);
         let music = work.dir("music");
         let original = non_unicode_wav_path(&music);
         assert!(
@@ -1903,29 +1902,61 @@ mod tests {
             "fixture name must not be valid Unicode"
         );
         fs::write(&original, b"not audio").expect("create non-Unicode file");
+        let decoy = PathBuf::from(original.to_string_lossy().into_owned());
+        fs::write(&decoy, b"DECOY").expect("decoy writes");
+        fs::copy(fixture_wav(), music.join("good.wav")).expect("good file copies");
 
-        let store = Store::open(work.db_path()).expect("store opens");
-        let cancelled = AtomicBool::new(false);
-        let mut sink = |_: melomae_core::triage::ScanProgress| {};
-        let report = melomae_core::triage::scan_roots(
-            &store,
-            std::slice::from_ref(&music),
-            &mut sink,
-            &cancelled,
-        )
-        .expect("scan completes");
-        assert_eq!(report.scanned, 1);
-        let rows = store.triage_items().expect("rows read");
-        assert_eq!(rows.len(), 1);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_scan(
+                vec![music.to_string_lossy().into_owned()],
+                sink.clone(),
+            )
+            .expect("scan starts");
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let report = sink
+            .events()
+            .iter()
+            .find_map(|event| match &event.payload {
+                BridgeEventPayload::ScanFinished { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("scan report");
         assert!(
-            rows[0].path.contains('\u{FFFD}'),
-            "stored path must show the lossy replacement: {:?}",
-            rows[0].path
+            report
+                .skips
+                .iter()
+                .any(|skip| skip.reason.contains("not valid Unicode")),
+            "the user sees the refusal reason: {:?}",
+            report.skips
         );
-        assert_ne!(Path::new(&rows[0].path), original.as_path());
+
+        let rows = service
+            .store
+            .lock()
+            .expect("store lock")
+            .triage_items()
+            .expect("rows read");
         assert!(
-            !Path::new(&rows[0].path).exists(),
-            "the stored path is a different path"
+            rows.iter().any(|row| row.path.ends_with("good.wav")),
+            "the good file got a row: {rows:?}"
+        );
+        // The decoy is a real file with a valid (odd) name. It earns its
+        // own unreadable row at its own size. The bad file earns none.
+        let lossy_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.path.contains('\u{FFFD}'))
+            .collect();
+        assert_eq!(lossy_rows.len(), 1, "only the decoy row: {rows:?}");
+        assert_eq!(lossy_rows[0].size_bytes, 5, "the row is the decoy file");
+        assert_eq!(
+            fs::read(&decoy).expect("decoy reads"),
+            b"DECOY",
+            "the decoy file keeps its bytes"
         );
     }
 
