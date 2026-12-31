@@ -16,8 +16,9 @@ pub mod types;
 
 pub use self::batch::batch_report_view;
 pub use self::compare::{
-    CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage,
-    CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
+    CompareAttachView, CompareClosedReason, CompareDeviceState, CompareDeviceView, CompareEvent,
+    CompareLoadStage, CompareOpenAck, CompareShared, CompareSink, CompareSource, CompareStateView,
+    CompareVersion,
 };
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};

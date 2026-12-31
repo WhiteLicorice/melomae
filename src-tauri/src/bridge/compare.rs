@@ -131,6 +131,11 @@ pub struct CompareDeviceView {
 pub struct CompareStateView {
     /// The session ID. It rises with every open in one process.
     pub session_id: i64,
+    /// The order number of this view. It rises over all sessions
+    /// of the process. The event a command causes shares the
+    /// number of its answer. Drop a state with a lower number
+    /// than the last one you used.
+    pub revision: i64,
     /// Whether playback runs.
     pub playing: bool,
     /// Whether playback reached the end of the longer version.
@@ -164,6 +169,18 @@ pub struct CompareStateView {
 pub struct CompareOpenAck {
     /// The session ID of the new session.
     pub session_id: i64,
+}
+
+/// The answer of `attachCompare`: the session ID and the source
+/// the session opened with. The page reads the name and format
+/// from the source after a reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareAttachView {
+    /// The session ID.
+    pub session_id: i64,
+    /// The source `openCompare` got for this session.
+    pub source: CompareSource,
 }
 
 /// Why a compare session ended.
@@ -370,6 +387,7 @@ enum ComparePhase {
 /// under this lock.
 struct CompareState {
     generation: i64,
+    source: Option<CompareSource>,
     phase: ComparePhase,
     stage: Option<LoadStage>,
     cancel: Arc<AtomicBool>,
@@ -387,6 +405,7 @@ impl CompareState {
     fn fresh() -> Self {
         Self {
             generation: 0,
+            source: None,
             phase: ComparePhase::Empty,
             stage: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -414,6 +433,7 @@ impl CompareState {
             ComparePhase::Empty => None,
             ComparePhase::Loading => Some(CompareStateView {
                 session_id: self.generation,
+                revision: i64::try_from(self.take_seq()).unwrap_or(i64::MAX),
                 playing: false,
                 ended: false,
                 position_ms: 0,
@@ -432,9 +452,11 @@ impl CompareState {
                 },
             }),
             ComparePhase::Ready => {
+                let revision = i64::try_from(self.take_seq()).unwrap_or(i64::MAX);
                 let session = self.session.as_ref().expect("ready holds a session");
                 let view = state_view(
                     self.generation,
+                    revision,
                     session,
                     self.device_state,
                     self.device_info.as_ref(),
@@ -450,6 +472,7 @@ impl CompareState {
     /// closing or failed event. The caller sends after the lock.
     fn take_closing(&mut self) -> Option<(Arc<SinkGate>, u64)> {
         let gate = self.sink.take()?;
+        self.source = None;
         self.phase = ComparePhase::Empty;
         self.stage = None;
         self.last_view = None;
@@ -542,6 +565,7 @@ impl CompareShared {
             state.cancel.store(true, Ordering::Relaxed);
             let taken = state.session.take();
             state.sink = None;
+            state.source = None;
             state.phase = ComparePhase::Empty;
             state.stage = None;
             state.last_view = None;
@@ -568,7 +592,7 @@ impl CompareShared {
                 return true;
             }
             state.last_sent_key = Some(key);
-            let seq = state.take_seq();
+            let seq = u64::try_from(view.revision).unwrap_or(u64::MAX);
             state.sink.clone().map(|gate| (seq, gate))
         };
         let Some((seq, gate)) = planned else {
@@ -817,6 +841,7 @@ fn state_key(view: &CompareStateView) -> StateKey {
 /// wins over the state the bridge last saw from an attach.
 fn state_view(
     session_id: i64,
+    revision: i64,
     session: &Session,
     device_state: CompareDeviceState,
     device_info: Option<&DeviceInfo>,
@@ -857,6 +882,7 @@ fn state_view(
     };
     CompareStateView {
         session_id,
+        revision,
         playing: state.playing && stream_open,
         ended: state.ended,
         position_ms: frames_to_ms(state.position_frames),
@@ -1145,6 +1171,7 @@ impl BridgeService {
         source: CompareSource,
         sink: Arc<dyn CompareSink>,
     ) -> Result<CompareOpenAck, CommandError> {
+        let attach_source = source;
         let resolved = resolve_compare_source(self, source)?;
         let volume_matching = self.get_settings()?.volume_matching;
         // Beside a running batch the pair takes the smaller share.
@@ -1187,6 +1214,7 @@ impl BridgeService {
             });
             let old_session = state.session.take();
             state.phase = ComparePhase::Loading;
+            state.source = Some(attach_source);
             state.stage = None;
             state.cancel = fresh.clone();
             state.volume_matching = volume_matching;
@@ -1250,10 +1278,13 @@ impl BridgeService {
     /// later event follows the new channel. During a device open or
     /// a stream start the last real view goes out at once. Returns
     /// the session ID, or `None` when no compare runs.
-    pub fn attach_compare(&self, sink: Arc<dyn CompareSink>) -> Result<Option<i64>, CommandError> {
+    pub fn attach_compare(
+        &self,
+        sink: Arc<dyn CompareSink>,
+    ) -> Result<Option<CompareAttachView>, CommandError> {
         enum Attached {
-            State(i64, u64, Arc<SinkGate>, CompareStateView),
-            Loading(i64, u64, Arc<SinkGate>, Option<LoadStage>),
+            State(CompareAttachView, Arc<SinkGate>, CompareStateView),
+            Loading(CompareAttachView, u64, Arc<SinkGate>, Option<LoadStage>),
         }
         let attached = {
             let mut state = self.compare.lock_state();
@@ -1262,29 +1293,42 @@ impl BridgeService {
             } else {
                 let gate = Arc::new(SinkGate::new(sink));
                 state.sink = Some(gate.clone());
-                let session_id = state.generation;
-                let seq = state.take_seq();
+                let answer = CompareAttachView {
+                    session_id: state.generation,
+                    source: state.source.expect("a live phase has a source"),
+                };
                 match state.phase {
                     ComparePhase::Loading => {
-                        Some(Attached::Loading(session_id, seq, gate, state.stage))
+                        let seq = state.take_seq();
+                        Some(Attached::Loading(answer, seq, gate, state.stage))
+                    }
+                    ComparePhase::Opening | ComparePhase::Starting => {
+                        let mut view = state.view().expect("a live phase has a view");
+                        view.revision = i64::try_from(state.take_seq()).unwrap_or(i64::MAX);
+                        state.last_view = Some(view.clone());
+                        state.last_sent_key = Some(state_key(&view));
+                        Some(Attached::State(answer, gate, view))
                     }
                     _ => {
                         let view = state.view().expect("a live phase has a view");
                         state.last_sent_key = Some(state_key(&view));
-                        Some(Attached::State(session_id, seq, gate, view))
+                        Some(Attached::State(answer, gate, view))
                     }
                 }
             }
         };
         match attached {
-            Some(Attached::State(session_id, seq, gate, view)) => {
+            Some(Attached::State(answer, gate, view)) => {
+                let session_id = answer.session_id;
+                let seq = u64::try_from(view.revision).unwrap_or(u64::MAX);
                 if !gate.send(seq, CompareEvent::State { state: view }) {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
                     drop(taken);
                 }
-                Ok(Some(session_id))
+                Ok(Some(answer))
             }
-            Some(Attached::Loading(session_id, seq, gate, Some(stage))) => {
+            Some(Attached::Loading(answer, seq, gate, Some(stage))) => {
+                let session_id = answer.session_id;
                 if !gate.send(
                     seq,
                     CompareEvent::Loading {
@@ -1295,9 +1339,9 @@ impl BridgeService {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
                     drop(taken);
                 }
-                Ok(Some(session_id))
+                Ok(Some(answer))
             }
-            Some(Attached::Loading(session_id, _, _, None)) => Ok(Some(session_id)),
+            Some(Attached::Loading(answer, _, _, None)) => Ok(Some(answer)),
             None => Ok(None),
         }
     }
@@ -2322,7 +2366,7 @@ mod tests {
         let attached = service
             .attach_compare(attached_sink.clone())
             .expect("attach during the install send");
-        assert_eq!(attached, Some(ack.session_id));
+        assert_eq!(attached.map(|view| view.session_id), Some(ack.session_id));
         wait_for_state(&attached_sink, ack.session_id);
         blocking.release.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(300));
@@ -2433,7 +2477,7 @@ mod tests {
         let attached = service
             .attach_compare(attached_sink.clone())
             .expect("attach during the reconnect open");
-        assert_eq!(attached, Some(ack.session_id));
+        assert_eq!(attached.map(|view| view.session_id), Some(ack.session_id));
         let resent = wait_for_state(&attached_sink, ack.session_id);
         assert_eq!(resent.length_ms, installed.length_ms);
         release.store(true, Ordering::Relaxed);
@@ -2822,6 +2866,47 @@ mod tests {
     }
 
     #[test]
+    fn compare_views_carry_a_rising_revision_and_attach_answers_the_source() {
+        let work = TestWorkspace::new("view-revision");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        let installed = wait_for_state(&sink, ack.session_id);
+        let polled = service.get_compare_state().expect("state");
+        assert!(
+            polled.revision > installed.revision,
+            "revisions rise: {} then {}",
+            installed.revision,
+            polled.revision
+        );
+        let answered = service.compare_pause().expect("pause");
+        assert!(answered.revision > polled.revision);
+        let event_revision = state_events(&sink)
+            .last()
+            .expect("the command event")
+            .revision;
+        assert_eq!(
+            event_revision, answered.revision,
+            "the answer and its event share one number"
+        );
+
+        let attached_sink = Arc::new(CollectCompareSink::default());
+        let attached = service
+            .attach_compare(attached_sink.clone())
+            .expect("attach")
+            .expect("a session stands");
+        assert_eq!(attached.session_id, ack.session_id);
+        assert_eq!(attached.source, CompareSource::Job { job_id });
+        service.close_compare().expect("close");
+    }
+
+    #[test]
     fn compare_close_sets_the_load_cancel_flag_before_the_gate_releases() {
         let work = TestWorkspace::new("close-sets-flag");
         let service = test_service(&work);
@@ -2989,7 +3074,7 @@ mod tests {
         let attached = service
             .attach_compare(new_sink.clone())
             .expect("attach during the load");
-        assert_eq!(attached, Some(ack.session_id));
+        assert_eq!(attached.map(|view| view.session_id), Some(ack.session_id));
         assert_eq!(
             new_sink.events(),
             vec![CompareEvent::Loading {

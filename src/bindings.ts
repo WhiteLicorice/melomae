@@ -97,9 +97,10 @@ export const commands = {
 	closeCompare: (options?: InvokeOptions) => __TAURI_INVOKE<null>("close_compare", undefined, options),
 	/**
 	 * Attach a new Channel to the open compare after a page reload.
-	 * Returns the session ID, or null when no compare is open.
+	 * Returns the session ID with its source, or null when no
+	 * compare is open.
 	 */
-	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_compare", { onEvent }, options),
+	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<CompareAttachView | null>("attach_compare", { onEvent }, options),
 	/** The current compare state, or null when no compare is open. */
 	getCompareState: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView | null>("get_compare_state", undefined, options),
 	/** Play the open compare. */
@@ -297,6 +298,18 @@ export type CommandError = {
 	detail: string,
 };
 
+/**
+ *  The answer of `attachCompare`: the session ID and the source
+ *  the session opened with. The page reads the name and format
+ *  from the source after a reload.
+ */
+export type CompareAttachView = {
+	/**  The session ID. */
+	sessionId: number,
+	/**  The source `openCompare` got for this session. */
+	source: CompareSource,
+};
+
 /**  Why a compare session ended. */
 export type CompareClosedReason = 
 /**  A new open replaced the session. */
@@ -397,6 +410,13 @@ history_id: number };
 export type CompareStateView = {
 	/**  The session ID. It rises with every open in one process. */
 	sessionId: number,
+	/**
+	 *  The order number of this view. It rises over all sessions
+	 *  of the process. The event a command causes shares the
+	 *  number of its answer. Drop a state with a lower number
+	 *  than the last one you used.
+	 */
+	revision: number,
 	/**  Whether playback runs. */
 	playing: boolean,
 	/**  Whether playback reached the end of the longer version. */
