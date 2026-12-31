@@ -251,15 +251,17 @@ function isRootPrefix(root: string, filePath: string): boolean {
   return true;
 }
 
-/**
- * Resolve the mirroring input root for a file. Prefers the shortest matching
- * recorded root so nested subfolders preserve their full relative path.
- * Falls back to the file's parent folder when no recorded root matches.
- */
-export function resolveInputRoot(
+function rawPathParts(filePath: string): string[] {
+  const windows = isWindowsPath(filePath);
+  return filePath
+    .split(/[\\/]+/)
+    .filter((part, idx) => part.length > 0 || (idx === 0 && !windows));
+}
+
+function findMatchingRoot(
   filePath: string,
   knownRoots: readonly string[],
-): string {
+): string | null {
   let best: string | null = null;
   let bestDepth = Number.POSITIVE_INFINITY;
   for (const root of knownRoots) {
@@ -274,7 +276,111 @@ export function resolveInputRoot(
       }
     }
   }
-  return best ?? parentDirOf(filePath);
+  return best;
+}
+
+/**
+ * Compute muted second-line folder labels for rows so subfolders are visible,
+ * files directly inside a single root have no second line, multiple added roots
+ * prepend the root name, and same-name rows without known roots still differ.
+ */
+export function buildFolderLabels(
+  rows: readonly Pick<TriageView, "path">[],
+  knownRoots: readonly string[],
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  const nonEmptyRoots = new Set(
+    knownRoots.filter((r) => r.trim().length > 0).map(normalizePathKey),
+  );
+  const multiRoot = nonEmptyRoots.size > 1;
+  const unmatched: Array<{ path: string; nameKey: string; parent: string }> = [];
+
+  for (const row of rows) {
+    const matchedRoot = findMatchingRoot(row.path, knownRoots);
+    if (matchedRoot !== null) {
+      const sep = isWindowsPath(row.path) ? "\\" : "/";
+      const parentParts = rawPathParts(parentDirOf(row.path));
+      const rootParts = rawPathParts(matchedRoot);
+      const isSingleFileRoot =
+        normalizePathKey(matchedRoot) === normalizePathKey(row.path);
+      if (isSingleFileRoot) {
+        continue;
+      }
+      const relParts =
+        parentParts.length >= rootParts.length
+          ? parentParts.slice(rootParts.length)
+          : [];
+      const parts = multiRoot ? [fileNameOf(matchedRoot), ...relParts] : relParts;
+      if (parts.length > 0) {
+        labels.set(row.path, parts.join(sep));
+      }
+    } else {
+      const name = fileNameOf(row.path);
+      const nameKey = isWindowsPath(row.path) ? name.toLowerCase() : name;
+      unmatched.push({
+        path: row.path,
+        nameKey,
+        parent: parentDirOf(row.path),
+      });
+    }
+  }
+
+  // Disambiguate colliding file names when no knownRoot matches (e.g. cold restart).
+  const byName = new Map<string, Array<{ path: string; parent: string }>>();
+  for (const entry of unmatched) {
+    const bucket = byName.get(entry.nameKey) ?? [];
+    bucket.push({ path: entry.path, parent: entry.parent });
+    byName.set(entry.nameKey, bucket);
+  }
+  for (const bucket of byName.values()) {
+    const uniqueParents = [...new Set(bucket.map((item) => item.parent))];
+    if (uniqueParents.length < 2) {
+      continue;
+    }
+    const splitParents = new Map<string, string[]>();
+    let maxLen = 1;
+    for (const parent of uniqueParents) {
+      const parts = rawPathParts(parent);
+      splitParents.set(parent, parts);
+      if (parts.length > maxLen) {
+        maxLen = parts.length;
+      }
+    }
+    let depth = 1;
+    while (depth < maxLen) {
+      const suffixes = new Set(
+        uniqueParents.map((parent) =>
+          (splitParents.get(parent) ?? []).slice(-depth).join("/").toLowerCase(),
+        ),
+      );
+      if (suffixes.size === uniqueParents.length) {
+        break;
+      }
+      depth++;
+    }
+    for (const item of bucket) {
+      const sep = isWindowsPath(item.path) ? "\\" : "/";
+      const parts = splitParents.get(item.parent) ?? [];
+      const suffix = parts.slice(-depth).join(sep);
+      if (suffix) {
+        labels.set(item.path, suffix);
+      }
+    }
+  }
+
+  return labels;
+}
+
+/**
+ * Resolve the mirroring input root for a file. Prefers the shortest matching
+ * recorded root so nested subfolders preserve their full relative path.
+ * Falls back to the file's parent folder when no recorded root matches.
+ */
+export function resolveInputRoot(
+  filePath: string,
+  knownRoots: readonly string[],
+): string {
+  return findMatchingRoot(filePath, knownRoots) ?? parentDirOf(filePath);
 }
 
 /**

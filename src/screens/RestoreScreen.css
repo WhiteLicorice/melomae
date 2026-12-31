@@ -402,6 +402,16 @@
   display: none;
 }
 
+.restore-file-folder {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label-size);
+  line-height: 13px;
+  color: var(--color-ink-muted);
+}
+
 .restore-row-reason-line {
   position: relative;
   display: inline-flex;

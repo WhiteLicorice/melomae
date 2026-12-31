@@ -36,6 +36,7 @@ import {
   BATCH_RESULT_META,
   BATCH_RESULT_ORDER,
   buildBatchItems,
+  buildFolderLabels,
   computeBatchResultCounts,
   computeVerdictCounts,
   defaultSelectedForVerdict,
@@ -435,6 +436,11 @@ export function RestoreScreenView({
       setFocusedIndex(0);
     }
   }, [safeFocusedIndex, focusedIndex, visibleRows.length]);
+
+  const folderLabels = useMemo(
+    () => buildFolderLabels(triageItems, knownRoots),
+    [triageItems, knownRoots],
+  );
 
   const visibleSelectable = useMemo(
     () => visibleRows.filter(isSelectable),
@@ -1195,6 +1201,10 @@ export function RestoreScreenView({
                         const checked = selectable && selectedPaths.has(row.path);
                         const meta = VERDICT_META[row.verdict];
                         const name = fileNameOf(row.path);
+                        const folderLabel = folderLabels.get(row.path) ?? null;
+                        const checkboxLabel = folderLabel
+                          ? `Select ${name} in ${folderLabel}`
+                          : `Select ${name}`;
                         const outcome = outcomesByPath.get(row.path);
                         const batchMeta = outcome
                           ? BATCH_RESULT_META[outcome.result]
@@ -1255,7 +1265,7 @@ export function RestoreScreenView({
                               <input
                                 type="checkbox"
                                 className="restore-checkbox"
-                                aria-label={`Select ${name}`}
+                                aria-label={checkboxLabel}
                                 checked={checked}
                                 disabled={!selectable}
                                 onClick={(event) => {
@@ -1278,6 +1288,14 @@ export function RestoreScreenView({
                                   </span>
                                 ) : null}
                               </span>
+                              {folderLabel ? (
+                                <span
+                                  className="restore-file-folder"
+                                  title={folderLabel}
+                                >
+                                  {folderLabel}
+                                </span>
+                              ) : null}
                               {reasonInfo ? (
                                 <span className="restore-row-reason-line">
                                   <span

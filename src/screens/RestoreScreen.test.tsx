@@ -915,4 +915,60 @@ describe("RestoreScreen", () => {
       rendered.unmount();
     }
   });
+
+  it("shows relative folder under file names, hides it at root, and disambiguates multiple roots", () => {
+    // Single root: subfolder shown, file directly in root has no second line.
+    const single = renderScreen({
+      initialRoots: ["D:\\Music"],
+      triageItems: [
+        makeRow({ path: "D:\\Music\\01.mp3", verdict: "restore" }),
+        makeRow({ path: "D:\\Music\\Album\\01.mp3", verdict: "restore" }),
+      ],
+    });
+    expect(screen.getByRole("checkbox", { name: "Select 01.mp3" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Album" }),
+    ).toBeInTheDocument();
+    expect(single.container.querySelectorAll(".restore-file-folder")).toHaveLength(1);
+    expect(single.container.querySelector(".restore-file-folder")).toHaveTextContent(
+      "Album",
+    );
+    single.unmount();
+
+    // Two roots with the same relative folder path: root name is prepended.
+    const multi = renderScreen({
+      initialRoots: ["D:\\RootA", "D:\\RootB"],
+      triageItems: [
+        makeRow({ path: "D:\\RootA\\Rock\\01.mp3", verdict: "restore" }),
+        makeRow({ path: "D:\\RootB\\Rock\\01.mp3", verdict: "restore" }),
+      ],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in RootA\\Rock" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in RootB\\Rock" }),
+    ).toBeInTheDocument();
+    const folders = Array.from(
+      multi.container.querySelectorAll(".restore-file-folder"),
+    ).map((el) => el.textContent);
+    expect(folders).toEqual(["RootA\\Rock", "RootB\\Rock"]);
+    multi.unmount();
+
+    // Same file names without knownRoots (e.g. cold restart from SQLite).
+    const noRoots = renderScreen({
+      initialRoots: [],
+      triageItems: [
+        makeRow({ path: "D:\\Alpha\\Rock\\01.mp3", verdict: "restore" }),
+        makeRow({ path: "D:\\Beta\\Rock\\01.mp3", verdict: "restore" }),
+      ],
+    });
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Alpha\\Rock" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("checkbox", { name: "Select 01.mp3 in Beta\\Rock" }),
+    ).toBeInTheDocument();
+    noRoots.unmount();
+  });
 });
