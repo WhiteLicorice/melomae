@@ -20,7 +20,9 @@ pub fn read_f32le(path: &Path) -> Vec<f32> {
         "raw f32 reference length is not a multiple of four"
     );
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect()
 }

@@ -102,7 +102,7 @@ impl BridgeService {
         if let Some(value) = &patch.output_format {
             map.insert(
                 SETTING_OUTPUT_FORMAT.to_string(),
-                serde_json::Value::String(value.clone()),
+                serde_json::Value::String(value.as_str().to_string()),
             );
         }
         if let Some(value) = patch.restore_default {
@@ -114,7 +114,7 @@ impl BridgeService {
         if let Some(value) = &patch.device {
             map.insert(
                 SETTING_DEVICE.to_string(),
-                serde_json::Value::String(value.clone()),
+                serde_json::Value::String(value.as_str().to_string()),
             );
         }
         if let Some(value) = patch.volume_matching {

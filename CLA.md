@@ -70,6 +70,7 @@ Nobody else can sign for you. The table is public, so do not add an address, a p
 
 | Name | GitHub user | Version | Date |
 | --- | --- | --- | --- |
+| Eusef Karl Blancada | evolto06 | 1.0 | 2026-12-30 |
 
 ## Differences from the Apache agreement
 

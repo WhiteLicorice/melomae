@@ -94,6 +94,9 @@ pub struct PipelineEvent {
     pub stage: Stage,
     /// The chunk progress, on restore progress events only.
     pub progress: Option<RestoreProgress>,
+    /// The total channel count of the decoded audio, on restoring
+    /// events after the decode. `None` before the decode.
+    pub channels: Option<usize>,
     /// The measured ETA. `None` until a chunk measurement exists.
     pub eta: Option<Duration>,
     /// A message for the user, on stage changes and endings.
@@ -263,19 +266,20 @@ impl BatchHandle {
         }
     }
 
-    /// Cancels one job. Returns `false` when the handle holds no such job.
+    /// Cancels one job. The cancel is recorded even when the worker has
+    /// not reached the job yet. Registration later inherits the set
+    /// flag. Returns `true` once the flag is recorded.
     pub fn cancel_job(&self, job_id: JobId) -> bool {
-        let jobs = match self.job_cancels.lock() {
+        let mut jobs = match self.job_cancels.lock() {
             Ok(jobs) => jobs,
             Err(poisoned) => poisoned.into_inner(),
         };
-        match jobs.get(&job_id) {
-            Some(flag) => {
-                flag.store(true, Ordering::Relaxed);
-                true
-            }
-            None => false,
-        }
+        let flag = jobs
+            .entry(job_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
+        flag.store(true, Ordering::Relaxed);
+        true
     }
 
     /// The cancel flag of one job, or `None` when the handle holds no such job.
@@ -788,6 +792,16 @@ pub fn plan_batch(
     let mut planned: Vec<PlannedOutput> = Vec::with_capacity(items.len());
     let mut resolved_roots: HashMap<PathBuf, PathBuf> = HashMap::new();
     for item in items {
+        // The store keeps paths as text. A path with no exact Unicode text
+        // would be stored lossily and could name a different file, so the
+        // plan refuses it (fix round 5, point 15).
+        if item.input_path.to_str().is_none() {
+            return Err(PipelineError::Plan(format!(
+                "the input path `{}` is not valid Unicode text. Melomae stores paths as text \
+                 and cannot name this file exactly. Rename the file to a Unicode name.",
+                item.input_path.display()
+            )));
+        }
         let resolved_root = match resolved_roots.get(&item.input_root) {
             Some(resolved) => resolved.clone(),
             None => {
@@ -804,6 +818,19 @@ pub fn plan_batch(
             &item.input_path,
             format,
         )?);
+        if planned
+            .last()
+            .expect("one planned output")
+            .path
+            .to_str()
+            .is_none()
+        {
+            return Err(PipelineError::Plan(format!(
+                "the output path `{}` is not valid Unicode text. Melomae stores paths as text \
+                 and cannot name this file exactly. Choose an output folder with a Unicode name.",
+                planned.last().expect("one planned output").path.display()
+            )));
+        }
     }
     let input_by_key: HashMap<Vec<String>, &Path> = items
         .iter()
@@ -863,6 +890,7 @@ fn emit(
         job_id,
         stage,
         progress,
+        channels: None,
         eta,
         message,
     });
@@ -1201,9 +1229,8 @@ fn run_restored(
         // tracker, and the fallback reason. Each callback borrows them one at
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
-        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(
-            audio.channel_count(),
-        )));
+        let channel_count = audio.channel_count();
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(channel_count)));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
         let progress_sink = &sink;
@@ -1218,6 +1245,7 @@ fn run_restored(
                 job_id,
                 stage: Stage::Restoring,
                 progress: Some(report),
+                channels: Some(channel_count),
                 eta,
                 message: None,
             });
@@ -1235,6 +1263,7 @@ fn run_restored(
                 job_id,
                 stage: Stage::Restoring,
                 progress: None,
+                channels: Some(channel_count),
                 eta: None,
                 message: Some(format!(
                     "the GPU restore failed: {}. Falling back to the CPU.",
@@ -1331,7 +1360,7 @@ fn run_restored(
     // job by that exact value and removes only that temporary file.
     let temporary = crate::encode::temporary_path_for(&output);
     if let Err(error) =
-        store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy())
+        store.set_job_provenance_temp(spec.job_id, &value, &temporary.to_string_lossy(), &hash)
     {
         return Err(stop(spec, error));
     }
@@ -1587,6 +1616,45 @@ pub struct RecoveryReport {
     pub repaired: usize,
     /// Temporary files of the dead run that recovery removed.
     pub removed_temporaries: Vec<PathBuf>,
+    /// Recorded temporary paths recovery left in place. The path fails the
+    /// form check against its job output, so recovery does not touch it.
+    pub left_temporaries: Vec<PathBuf>,
+}
+
+/// Whether `temp` has the form of the encoder temporary for `output`.
+///
+/// The encoder names its temporaries `.{output name}.melomae-{pid}-{stamp}.tmp`
+/// beside the output. Recovery removes a recorded path only when it sits in
+/// the output folder and carries that form. Anything else stays, and the
+/// report names it.
+fn recorded_temp_is_ours(temp: &Path, output: &Path) -> bool {
+    if temp.parent() != output.parent() {
+        return false;
+    }
+    let (Some(temp_name), Some(output_name)) = (
+        temp.file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+    ) else {
+        return false;
+    };
+    let Some(middle) = temp_name
+        .strip_prefix(&format!(".{output_name}.melomae-"))
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut stamp = middle.split('-');
+    matches!(
+        (stamp.next(), stamp.next(), stamp.next()),
+        (Some(pid), Some(value), None)
+            if !pid.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && !value.is_empty()
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+    )
 }
 
 /// The last provenance value stamped into `output`, else `None`.
@@ -1606,9 +1674,14 @@ fn last_provenance_value(output: &Path) -> Option<String> {
 /// Call once at startup, before any worker runs. A job left in `encoding` or
 /// `tagging` whose output carries the exact provenance value its row recorded
 /// before the encode ends as restored, with the verdict and settings from
-/// its row. Every other active job returns to `queued` through
-/// [`Store::recover_interrupted_jobs`]. Only the file at the recorded
-/// `temp_path` of each requeued job is removed.
+/// its row. At most one job repairs per resolved output path. A refused
+/// repair write stops recovery at once: the job stays in its state with its
+/// recorded values and its files, and the next start tries again. Every
+/// other active job returns to `queued` through
+/// [`Store::recover_interrupted_jobs`]. Recovery removes the recorded
+/// temporary file of repaired and requeued jobs alike, but only when the
+/// path passes the form check of [`recorded_temp_is_ours`]. A path that
+/// fails the check stays and lands in `left_temporaries`.
 pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
     let active: Vec<crate::store::Job> = store
         .jobs()?
@@ -1622,6 +1695,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         .collect();
 
     let mut repaired_ids: HashSet<JobId> = HashSet::new();
+    let mut repaired_outputs: HashSet<PathBuf> = HashSet::new();
     for job in &active {
         if !matches!(job.state, JobState::Encoding | JobState::Tagging) {
             continue;
@@ -1633,18 +1707,27 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
         if !output.is_file() {
             continue;
         }
+        // One output repairs at most one job. A second active row for the
+        // same resolved path goes back to the queue instead.
+        let resolved = fs::canonicalize(&output).unwrap_or_else(|_| output.clone());
+        if repaired_outputs.contains(&resolved) {
+            continue;
+        }
         let Some(recorded) = job.provenance.as_deref() else {
             continue;
         };
         if last_provenance_value(&output).as_deref() != Some(recorded) {
             continue;
         }
-        let Ok(hash) = hash_file(&job.input_path, &AtomicBool::new(false)) else {
+        // The recorded hash is the input this job decoded. Recovery never
+        // reads the input again, so a changed or vanished input cannot
+        // enter the row. A job with no recorded hash cannot repair.
+        let Some(recorded_hash) = job.input_sha256.as_deref() else {
             continue;
         };
         let row = HistoryRow {
             input_path: job.input_path.clone(),
-            input_sha256: Some(hash),
+            input_sha256: Some(recorded_hash.to_string()),
             output_path: Some(output_text.to_string()),
             verdict: job.verdict,
             settings: job.settings.clone(),
@@ -1652,35 +1735,45 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             result: HistoryResult::Restored,
             recorded_at: now_unix(),
         };
-        if store
+        // A refused repair write stops recovery here. The job keeps its
+        // state, its recorded values, and its files for the next start.
+        store
             .finish_job(job.id, Some(&row), JobState::Done, None)
-            .is_ok()
-        {
-            repaired_ids.insert(job.id);
-        }
+            .map_err(PipelineError::Store)?;
+        repaired_outputs.insert(resolved);
+        repaired_ids.insert(job.id);
     }
     let repaired = repaired_ids.len();
 
     let requeued = store.recover_interrupted_jobs()?;
 
     let mut removed_temporaries = Vec::new();
+    let mut left_temporaries = Vec::new();
     for job in &active {
-        if repaired_ids.contains(&job.id) {
+        let Some(temp_path) = job.temp_path.as_deref() else {
             continue;
-        }
-        if let Some(temp_path) = job.temp_path.as_deref() {
-            let path = PathBuf::from(temp_path);
+        };
+        let path = PathBuf::from(temp_path);
+        let ours = job
+            .output_path
+            .as_deref()
+            .is_some_and(|output_text| recorded_temp_is_ours(&path, Path::new(output_text)));
+        if ours {
             if path.is_file() && fs::remove_file(&path).is_ok() {
                 removed_temporaries.push(path);
             }
+        } else if path.symlink_metadata().is_ok() {
+            left_temporaries.push(path);
         }
     }
     removed_temporaries.sort();
+    left_temporaries.sort();
 
     Ok(RecoveryReport {
         requeued,
         repaired,
         removed_temporaries,
+        left_temporaries,
     })
 }
 

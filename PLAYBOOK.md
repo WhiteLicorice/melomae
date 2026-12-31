@@ -8,7 +8,9 @@ Lessons and conventions of this repository that the code does not show. `AGENTS.
 - Set `UV_PYTHON=3.14`. CI also runs Python 3.14, through `actions/setup-python`. With Python 3.15, pytest cannot start, because the locked `onnxruntime` 1.30.0 has no wheel for it (task 64).
 - Remove `NODE_ENV` from the shell before Vitest. `NODE_ENV=production` fails with `React.act is not a function` (B-014).
 - `cargo test` stops at the first failed test target, and it skips every later target. After a failure, run the skipped targets with `--no-fail-fast` before you report a result.
+- A short temp root breaks path lookups. The GitHub Windows runner sets `TEMP` to an 8.3 path such as `RUNNER~1`, and the scan stores the long path form, so a temp helper must return the long form. Set `TEMP` and `TMP` to `(New-Object -ComObject Scripting.FileSystemObject).GetFolder($long).ShortPath` for a folder with a long name, and run the tests with `--no-fail-fast` to prove it.
 - `pnpm verify` runs Clippy without `--all-targets`, so a warning in a test passes the gate. Also run `cargo clippy --workspace --all-targets -- -D warnings`.
+- Run that Clippy command on Linux in WSL (Ubuntu, rustup) under a build slot. Windows-only code can be dead on Linux and pass every local gate. `src-tauri` needs system libraries such as `libsoup-3.0` that WSL lacks, so run the other packages there.
 - `node_modules` must be complete before the gate starts. If it is not, `tsc`, `eslint`, `vitest`, and `vite` fail in less than one second with `not recognized as an internal or external command`.
 
 ## Memory and time
@@ -32,17 +34,39 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - `.cache` is not in Git. A new worktree needs it. In Git Bash, `cp -rl .cache <worktree>/.cache` makes hard links and uses no extra disk. Never write into an existing file there, because every worktree shares it.
 - A worktree that copies `.cache` hides a dead download URL. Test the fetch scripts from an empty cache (task 62).
 
+## Linux work in WSL2
+
+- WSL2 is not a native Linux system. This machine reports glibc 2.39, so a WSL2 run proves nothing about the glibc 2.35 baseline of SRS §2. Name the native driver path and a native `nvidia-smi` path as untested in the record (B-069).
+- WSL2 here has about 7.8 GiB of RAM. Build with `-j 4`. Keep the Windows and Linux Cargo target folders apart. One target folder cannot serve both systems.
+- A login shell here does not put `~/.cargo/bin` on `PATH`. Add it in the script, or source `~/.cargo/env`.
+- `git lfs` is broken in WSL2 here. Clone with `GIT_LFS_SKIP_SMUDGE=1` and copy the real LFS files from Windows. Never commit audio or a model from the clone.
+- The NVIDIA manifests use the platform key `linux-x86_64`. The Linux archives are `.tar.xz` files. Extraction must keep the soname symlinks.
+
 ## GPU
 
 - ONNX Runtime turns TF32 on by default in the CUDA provider. The doc comment in `ort` 2.0.0-rc.15 says the opposite and is wrong (task 64).
 - TF32 results depend on the GPU generation. An RTX 5050 Laptop (compute capability 12.0, driver 617.71) fails SRS §12.1 with TF32 on, with a max abs of 0.263 (task 64). An RTX 3060 Laptop (8.6, driver 621.47) passes at `3827c67` on 2026-12-30: the max abs is 5.49e-4 against the CPU and 6.75e-4 against the golden, and the limit is 1e-3. Name the GPU, its compute capability, and the driver with every GPU number.
 - The GPU path uses CUDA 12. The package of the same name on nuget.org is a CUDA 13 build. `tools/fetch_cuda.py` holds the correct source.
+- On Linux, preload each CUDA library by full path with `RTLD_GLOBAL` in dependency order before ONNX Runtime loads its provider. `LD_LIBRARY_PATH` takes effect only at process start, so a folder the caller gives at run time needs the global preload (B-069). Prove it from a clean shell with that variable unset.
 
 ## Tests
 
 - A restore test passes its own `--chunk-seconds`. A test that sizes its chunk from free memory gives a result that depends on the machine load (task 46).
 - A guard test proves its worth only when it fails with the defect in place. Record that red run.
 - A change to the database schema can break tests in other files. Run `store_recovery`, `store_regressions`, and `store_e2e` beside the unit tests of the store. A test for a newer schema takes its number from `Store::schema_version`, and never from a fixed number.
+
+## Screens
+
+No blurbs. The owner set this rule on 2026-12-31: people prefer visual language and an intuitive design over text that explains. It binds every screen, every UI task, and every UI review. It wins over the copy in `tasks/ux/interface-proposal.md`.
+
+- No sentence that explains stays visible. That excludes a subtitle under a page title, a paragraph under a setting, and a hint that repeats its label.
+- Show it first. Try these in order: a better label, the layout, the value itself, an icon with its label, a state with a color and a shape, a bar or a small picture of the data. A picture carries data or a state. Decoration is out.
+- A tooltip is the last step. Put a circled `?` beside the label, with one or two short sentences. It opens on hover, on focus, and on click. Esc closes it. If most rows of a screen need a `?`, change the design.
+- This text may stay visible: labels, values, units, status words, results, errors with their next step, one line in an empty screen, the consequence in a confirm dialog, and safety or legal text.
+- A status does not repeat its label. Beside `Model`, write `Missing`, not `Model missing`.
+- Never hide what a user needs to decide. A failure, a fallback to the CPU, and a cost stay visible in a few words. The technical detail goes behind `Details`.
+- Text that the SRS requires stays. The label `Generated detail` is visible on every restored version. Its explanation goes behind the `?`.
+- A reviewer lists every visible sentence and names the line above that allows it. A sentence with no line is a finding.
 
 ## Records
 

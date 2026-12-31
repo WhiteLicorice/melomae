@@ -25,6 +25,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
 
 use crate::store::{Store, StoreError};
@@ -670,14 +671,27 @@ pub fn download_dir(cache_dir: &Path, tag: &str) -> PathBuf {
 
 /// The free bytes on the volume that holds `path`, when the volume list
 /// names it. The path need not exist. The nearest existing ancestor
-/// decides the volume.
+/// decides the volume. A relative path resolves against the process
+/// folder. A verbatim Windows path matches its plain mount.
 pub fn free_space(path: &Path) -> Option<u64> {
-    let mut probe = path.to_path_buf();
+    let mut probe = absolutize(path);
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
     while !probe.exists() {
+        match probe.file_name().map(|name| name.to_os_string()) {
+            Some(name) => suffix.push(name),
+            None => break,
+        }
         if !probe.pop() {
             break;
         }
     }
+    if let Ok(canonical) = probe.canonicalize() {
+        probe = canonical;
+    }
+    for part in suffix.iter().rev() {
+        probe.push(part);
+    }
+    let probe = mount_match_path(&probe);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best: Option<(usize, u64)> = None;
     for disk in disks.list() {
@@ -690,6 +704,48 @@ pub fn free_space(path: &Path) -> Option<u64> {
         }
     }
     best.map(|(_, free)| free)
+}
+
+fn absolutize(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(dir) => dir.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The same path in the plain form the volume list uses. A verbatim
+/// Windows prefix (`\\?\C:\...` or `\\?\UNC\server\share\...`) becomes
+/// the plain drive or UNC form. Other paths pass through unchanged.
+#[cfg(windows)]
+fn mount_match_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                let text = prefix.as_os_str().to_string_lossy();
+                if let Some(rest) = text.strip_prefix(r"\\?\") {
+                    if let Some(unc) = rest.strip_prefix("UNC\\") {
+                        plain.push(format!(r"\\{}\", unc));
+                    } else {
+                        plain.push(format!(r"{}\", rest));
+                    }
+                } else {
+                    plain.push(prefix.as_os_str());
+                }
+            }
+            _ => plain.push(component.as_os_str()),
+        }
+    }
+    plain
+}
+
+#[cfg(not(windows))]
+fn mount_match_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 /// Fail with [`CudaDownloadError::OutOfDiskSpace`] when `free` bytes do
@@ -792,7 +848,10 @@ fn trash_path(cache_dir: &Path, tag: &str) -> PathBuf {
 /// A loaded library in the old set blocks deletion of the trash folder.
 /// The next run removes it while it holds the lock, once no process
 /// holds the library loaded. Only direct children with a `.trash-`
-/// name for this tag go.
+/// name for this tag go. The name after the tag must hold exactly
+/// three numeric parts (pid, nanos, counter), as [`trash_path`]
+/// writes them. A tag that extends this tag never matches, so its
+/// trash sibling stays for its own run.
 fn sweep_trash(cache_dir: &Path, tag: &str) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
@@ -802,7 +861,17 @@ fn sweep_trash(cache_dir: &Path, tag: &str) {
     };
     let prefix = format!(".trash-{tag}-");
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split('-').collect();
+        let own = parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        if !own {
             continue;
         }
         let path = entry.path();
@@ -886,10 +955,13 @@ impl DownloadLock {
 }
 
 /// Reject a tag or archive file name that is not exactly one normal
-/// path component. Runs before any file or network access. The plan
-/// type is public. A caller could otherwise join a traversing name
-/// outside the cache downloads folder.
-fn validate_plan_names(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
+/// path component. Reject a plan that mixes `http` and `https` archive
+/// URLs. Runs before any file or network access. The plan type is
+/// public. A caller could otherwise join a traversing name outside the
+/// cache downloads folder, or weaken the https-only client for every
+/// archive with one plain http URL. All-https plans and all-http plans
+/// keep working.
+fn validate_plan(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
     for value in std::iter::once(&plan.tag).chain(plan.archives.iter().map(|a| &a.file_name)) {
         let mut components = Path::new(value).components();
         let valid = matches!(components.next(), Some(std::path::Component::Normal(_)))
@@ -899,6 +971,13 @@ fn validate_plan_names(plan: &DownloadPlan) -> Result<(), CudaDownloadError> {
                 "invalid CUDA plan name: {value:?}"
             )));
         }
+    }
+    let any_http = plan.archives.iter().any(|a| a.url.starts_with("http://"));
+    let any_https = plan.archives.iter().any(|a| a.url.starts_with("https://"));
+    if any_http && any_https {
+        return Err(CudaDownloadError::Download(
+            "the CUDA plan has mixed http and https URLs".to_string(),
+        ));
     }
     Ok(())
 }
@@ -913,7 +992,7 @@ pub fn ensure_cuda_libraries_with_plan(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<EnsureOutcome, CudaDownloadError> {
-    validate_plan_names(plan)?;
+    validate_plan(plan)?;
     match consent {
         CudaConsent::Accepted => {}
         CudaConsent::Declined => {
@@ -1115,6 +1194,7 @@ fn install_into_staging(
 /// `Retryable` carries the file length the attempt reached. A later
 /// attempt can resume from there. `Fatal` repeats will not fix. File
 /// errors and HTTP 4xx answers other than 429 and 416 are fatal.
+#[cfg(windows)]
 enum AttemptFail {
     Retryable(CudaDownloadError, u64),
     Fatal(CudaDownloadError),
@@ -1177,6 +1257,7 @@ fn download_archive(
 }
 
 /// Sleep in short slices. A cancel ends the wait at once.
+#[cfg(windows)]
 fn sleep_sliced(pause: std::time::Duration, cancel: &AtomicBool) -> Result<(), CudaDownloadError> {
     let deadline = std::time::Instant::now() + pause;
     loop {
@@ -1192,6 +1273,7 @@ fn sleep_sliced(pause: std::time::Duration, cancel: &AtomicBool) -> Result<(), C
 
 /// Parse a `Content-Range` header of the form `bytes <start>-<end>/<total>`.
 /// The pair is (start, total). A `*` total or a malformed value gives `None`.
+#[cfg(windows)]
 fn parse_content_range(header: &str) -> Option<(u64, u64)> {
     let range = header.trim().strip_prefix("bytes ")?.trim();
     let (first_last, total) = range.split_once('/')?;
@@ -1436,6 +1518,7 @@ fn file_len(path: &Path) -> u64 {
 }
 
 /// Hash a whole file. The cancel flag stops the read between chunks.
+#[cfg(windows)]
 fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String, CudaDownloadError> {
     let mut hasher = Sha256::new();
     hash_into(path, &mut hasher, cancel)?;
@@ -1443,6 +1526,7 @@ fn hash_file(path: &Path, cancel: &AtomicBool) -> Result<String, CudaDownloadErr
 }
 
 /// Hash the kept prefix of a partial archive into `hasher`.
+#[cfg(windows)]
 fn hash_prefix(
     path: &Path,
     hasher: &mut Sha256,
@@ -1452,6 +1536,7 @@ fn hash_prefix(
 }
 
 /// Stream a file into `hasher` in chunks.
+#[cfg(windows)]
 fn hash_into(
     path: &Path,
     hasher: &mut Sha256,
@@ -1525,6 +1610,7 @@ fn download_archive(
 }
 
 /// The hex form of a SHA-256 digest.
+#[cfg(windows)]
 fn hex_digest(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1626,10 +1712,12 @@ fn extract_archive(
                 archive_path.display()
             )));
         };
+        // A part that is not valid UTF-8 drops out here. The count check below
+        // rejects the member, so no lossy name reaches a file path.
         let parts: Vec<String> = enclosed
             .components()
             .filter_map(|component| match component {
-                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                std::path::Component::Normal(part) => part.to_str().map(str::to_owned),
                 _ => None,
             })
             .collect();
@@ -1744,6 +1832,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn free_space_resolves_a_relative_path() {
+        // The test runner works inside this crate. A relative folder
+        // that exists there names the same volume as its absolute form.
+        let relative = Path::new("tests");
+        if relative.exists() {
+            assert!(
+                free_space(relative).is_some(),
+                "a relative cache path still gets a free size"
+            );
+        }
+        let nested_missing = Path::new("tests").join("no-such-folder").join("deep");
+        assert!(
+            free_space(&nested_missing).is_some(),
+            "a missing folder under a relative path resolves its volume"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_resolves_a_verbatim_path() {
+        let cwd = std::env::current_dir().expect("current dir");
+        let verbatim = PathBuf::from(format!(r"\\?\{}{}", cwd.display(), r"\tests"));
+        assert!(
+            free_space(&verbatim).is_some(),
+            "a verbatim cache path still gets a free size"
+        );
+    }
+
+    #[test]
     fn consent_values_round_trip() {
         for consent in [
             CudaConsent::NotAsked,
@@ -1831,6 +1948,7 @@ mod tests {
         assert_eq!(select_device(vec![]), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn content_range_parses_start_and_total() {
         assert_eq!(

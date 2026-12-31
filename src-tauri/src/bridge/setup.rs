@@ -9,15 +9,16 @@ use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
 use melomae_core::inference::{
-    chunk_settings, chunk_starts, resolve_chunking, BackendOpener, Device, OnnxOpener,
-    RestoreBackend, RestoreOutcome, RestoreSettings, SAMPLE_RATE,
+    chunk_settings, BackendOpener, Device, OnnxOpener, RestoreBackend, RestoreOutcome,
+    RestoreSettings, SAMPLE_RATE,
 };
 
 use super::types::{
     BenchmarkStage, BenchmarkView, CommandError, ErrorCode, LinkId, ModelState, SetupStep,
     SetupView,
 };
-use super::worker_failed_error;
+use super::panic_detail;
+use super::ClaimKind;
 
 const SETTING_SETUP_STEPS: &str = "setup_completed_steps";
 const SETTING_SETUP_BENCHMARK: &str = "setup_benchmark";
@@ -59,17 +60,35 @@ pub fn estimate_four_minute_minutes(
     overlap_seconds: f64,
     pad_seconds: f64,
 ) -> f64 {
-    let Ok(Some(sizes)) = resolve_chunking(Some(chunk_seconds), overlap_seconds, pad_seconds)
-    else {
+    let settings = RestoreSettings {
+        chunk_seconds: Some(chunk_seconds),
+        overlap_seconds,
+        chunk_pad_seconds: pad_seconds,
+    };
+    let Ok(Some(sizes)) = settings.chunk_sizes() else {
         return 0.0;
     };
     let track_frames = TRACK_SECONDS * SAMPLE_RATE as usize;
-    let chunks = chunk_starts(track_frames, sizes.chunk, sizes.overlap).len();
+    let chunks = window_count(track_frames, sizes.chunk, sizes.overlap);
     let padded_seconds = (sizes.chunk + 2 * sizes.pad) as f64 / f64::from(SAMPLE_RATE);
     let processed_seconds = chunks as f64 * padded_seconds;
     let total_seconds = measured_seconds * processed_seconds / BENCHMARK_SECONDS;
     let minutes = total_seconds / 60.0;
     (minutes * 10.0).round() / 10.0
+}
+
+/// The number of chunk windows over `total` samples. Each next window
+/// starts one hop after the past one. The count stops when a window
+/// reaches the end.
+fn window_count(total: usize, chunk: usize, overlap: usize) -> usize {
+    let hop = chunk.saturating_sub(overlap).max(1);
+    let mut count = 1usize;
+    let mut start = 0usize;
+    while start + chunk < total {
+        start += hop;
+        count += 1;
+    }
+    count
 }
 
 fn step_word(step: SetupStep) -> &'static str {
@@ -276,12 +295,8 @@ impl super::BridgeService {
         on_stage: Arc<dyn Fn(BenchmarkStage) + Send + Sync>,
         opener: Arc<dyn BackendOpener + Send + Sync>,
     ) -> Result<BenchmarkView, CommandError> {
-        if self.batch_running() {
-            return Err(CommandError::new(
-                ErrorCode::BatchAlreadyRunning,
-                "a batch is running",
-            ));
-        }
+        let claim_id = self.mint_attempt();
+        self.claim_run(claim_id, ClaimKind::Benchmark)?;
         let cancel = Arc::new(AtomicBool::new(false));
         {
             let mut slot = self
@@ -289,6 +304,8 @@ impl super::BridgeService {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if slot.is_some() {
+                drop(slot);
+                self.release_run(claim_id);
                 return Err(CommandError::new(
                     ErrorCode::BenchmarkRunning,
                     "a setup benchmark is running",
@@ -302,12 +319,16 @@ impl super::BridgeService {
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
             Ok(value) => value,
-            Err(payload) => Err(worker_failed_error(payload)),
+            Err(payload) => Err(CommandError::new(
+                ErrorCode::BenchmarkFailed,
+                panic_detail(payload),
+            )),
         };
         *self
             .benchmark_slot
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
+        self.release_run(claim_id);
         result
     }
 
@@ -356,7 +377,8 @@ impl super::BridgeService {
             if cancel.load(Ordering::Relaxed) {
                 return Err(cancel_error());
             }
-            let gpu_try = (|| -> Result<f64, CommandError> {
+            let gpu_try = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || -> Result<f64, CommandError> {
                 let (gpu_settings, _gpu_line) = chunk_settings(None, shape, Device::Gpu, || {
                     choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
                 })
@@ -377,7 +399,14 @@ impl super::BridgeService {
                 }
                 let seconds = time_restore(gpu_backend.as_ref(), &signal, &gpu_settings, cancel)?;
                 Ok(minutes_from_settings(seconds, &gpu_settings))
-            })();
+                },
+            )) {
+                Ok(result) => result,
+                Err(_) => Err(CommandError::new(
+                    ErrorCode::BenchmarkFailed,
+                    "gpu benchmark panicked",
+                )),
+            };
             match gpu_try {
                 Ok(minutes) => gpu_minutes = Some(minutes),
                 Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
@@ -542,14 +571,11 @@ impl super::BridgeService {
 mod tests {
     use super::*;
     use crate::bridge::types::*;
-    use crate::bridge::{
-        BridgeService, CollectSink, EventHub, RunningBatch, EXPECTED_MODEL_SHA256,
-    };
+    use crate::bridge::{BridgeService, CollectSink, EXPECTED_MODEL_SHA256};
     use melomae_core::inference::{
         BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
         RestoreSettings,
     };
-    use melomae_core::pipeline::BatchHandle;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -589,6 +615,15 @@ mod tests {
             )
             .expect("service opens"),
         )
+    }
+
+    fn seed_gpu(service: &BridgeService, available: bool) {
+        *service.gpu_cache.lock().expect("gpu cache") =
+            Some(crate::bridge::GpuCacheEntry {
+                model: crate::bridge::file_fingerprint(&service.resolve_model_path()),
+                runtime: crate::bridge::file_fingerprint(&service.batch_runtime_path()),
+                available,
+            });
     }
 
     #[derive(Clone)]
@@ -640,6 +675,7 @@ mod tests {
         backend: FakeBackend,
         fail_cpu: bool,
         fail_gpu: bool,
+        panic_gpu_open: bool,
         vram: Option<u64>,
     }
 
@@ -656,6 +692,7 @@ mod tests {
                 },
                 fail_cpu: false,
                 fail_gpu: false,
+                panic_gpu_open: false,
                 vram: Some(6 * 1024 * 1024 * 1024),
             }
         }
@@ -675,6 +712,7 @@ mod tests {
                 Device::Gpu if self.fail_gpu => Err(InferenceError::ProviderStart(
                     "fake gpu open failure".to_string(),
                 )),
+                Device::Gpu if self.panic_gpu_open => panic!("fake gpu open panic"),
                 _ => Ok(Box::new(self.backend.clone())),
             }
         }
@@ -735,7 +773,7 @@ mod tests {
     fn benchmark_runs_cpu_and_sends_stages_without_gpu() {
         let work = TempDir::new("bench-cpu");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
+        seed_gpu(&service, false);
         let opener = Arc::new(FakeOpener::new(2, Duration::from_millis(50)));
         let (stages, sink) = stage_sink();
         let view = service
@@ -759,7 +797,7 @@ mod tests {
     fn gpu_runs_when_available_and_a_gpu_failure_gives_cpu_result_and_gpu_failed() {
         let work = TempDir::new("bench-gpu");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(true);
+        seed_gpu(&service, true);
         let opener = Arc::new(FakeOpener::new(1, Duration::from_millis(50)));
         let (stages, sink) = stage_sink();
         let view = service
@@ -794,44 +832,69 @@ mod tests {
     }
 
     #[test]
+    fn a_gpu_panic_keeps_the_cpu_result_and_gives_gpu_failed() {
+        let work = TempDir::new("bench-gpu-panic");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let mut opener = FakeOpener::new(1, Duration::from_millis(50));
+        opener.panic_gpu_open = true;
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, Arc::new(opener))
+            .expect("a gpu panic keeps the cpu result");
+        assert!(view.cpu_minutes > 0.0);
+        assert_eq!(view.gpu_minutes, None);
+        assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
+        assert!(!service.benchmark_running(), "slot must clear after the panic");
+    }
+
+    #[test]
     fn benchmark_and_batch_refuse_each_other() {
         let work = TempDir::new("bench-batch");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
-        {
-            let mut slot = service.batch_slot.lock().expect("batch slot");
-            *slot = Some(RunningBatch {
-                hub: Arc::new(EventHub::new(1, RunKind::Batch)),
-                handle: BatchHandle::new(),
-                attempt_id: 1,
-            });
-        }
+        seed_gpu(&service, false);
+        service
+            .claim_run(41, ClaimKind::Batch)
+            .expect("batch claim");
         let opener = Arc::new(FakeOpener::new(1, Duration::ZERO));
         let (_, sink) = stage_sink();
         let error = service
             .run_benchmark_with_opener(sink, opener.clone())
             .expect_err("benchmark must refuse beside a batch");
         assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
-        *service.batch_slot.lock().expect("batch slot") = None;
+        service.release_run(41);
 
-        {
-            let mut slot = service.benchmark_slot.lock().expect("benchmark slot");
-            *slot = Some(RunningBenchmark {
-                cancel: Arc::new(AtomicBool::new(false)),
-            });
-        }
+        service
+            .claim_run(42, ClaimKind::Benchmark)
+            .expect("benchmark claim");
+        let input_dir = work.root.join("in");
+        fs::create_dir_all(&input_dir).expect("input dir");
+        let input_file = input_dir.join("a.flac");
+        fs::write(&input_file, b"fake").expect("input file");
+        let output_dir = work.root.join("out");
+        fs::create_dir_all(&output_dir).expect("output dir");
+        let patch =
+            serde_json::json!({ "output_folder": output_dir.to_string_lossy().into_owned() });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("output folder saves");
+        let item = BatchItemInput {
+            input_root: input_dir.to_string_lossy().into_owned(),
+            input_path: input_file.to_string_lossy().into_owned(),
+            restore_enabled: true,
+        };
         let error = service
-            .start_batch_with_opener(Vec::new(), opener, Arc::new(CollectSink::default()))
+            .start_batch_with_opener(vec![item], opener, Arc::new(CollectSink::default()))
             .expect_err("batch must refuse beside a benchmark");
         assert_eq!(error.code, ErrorCode::BenchmarkRunning);
-        *service.benchmark_slot.lock().expect("benchmark slot") = None;
+        service.release_run(42);
     }
 
     #[test]
     fn cancel_stops_at_the_next_chunk_and_clears_the_slot() {
         let work = TempDir::new("bench-cancel");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
+        seed_gpu(&service, false);
         let opener = Arc::new(FakeOpener::new(5, Duration::from_millis(80)));
         let calls = opener.backend.calls.clone();
         let worker_service = service.clone();
@@ -857,7 +920,7 @@ mod tests {
     fn cpu_failure_gives_benchmark_failed() {
         let work = TempDir::new("bench-fail");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
+        seed_gpu(&service, false);
         let mut opener = FakeOpener::new(1, Duration::ZERO);
         opener.fail_cpu = true;
         let (_, sink) = stage_sink();
@@ -872,7 +935,7 @@ mod tests {
     fn benchmark_panic_and_backend_error_free_the_slot() {
         let work = TempDir::new("bench-panic");
         let service = service_in(&work);
-        *service.gpu_cache.lock().expect("gpu cache") = Some(false);
+        seed_gpu(&service, false);
 
         let mut panicking = FakeOpener::new(1, Duration::ZERO);
         panicking.backend.panic = true;
@@ -880,7 +943,7 @@ mod tests {
         let error = service
             .run_benchmark_with_opener(sink, Arc::new(panicking))
             .expect_err("panic must end the benchmark");
-        assert_eq!(error.code, ErrorCode::WorkerFailed);
+        assert_eq!(error.code, ErrorCode::BenchmarkFailed);
         assert!(!service.benchmark_running(), "slot must clear after panic");
 
         let mut failing = FakeOpener::new(1, Duration::ZERO);

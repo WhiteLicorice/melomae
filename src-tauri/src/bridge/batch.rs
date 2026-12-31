@@ -19,8 +19,20 @@ use super::types::{
 };
 use super::{
     display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
+    ClaimKind,
     EventSink, RunningBatch,
 };
+
+/// An empty selection starts no batch and previews nothing.
+fn require_batch_items(items: &[BatchItemInput]) -> Result<(), CommandError> {
+    if items.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            "at least one file is needed",
+        ));
+    }
+    Ok(())
+}
 
 fn stage_view(stage: Stage) -> EventStage {
     match stage {
@@ -50,6 +62,7 @@ fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
         chunk: event.progress.map(|p| p.chunk),
         chunks: event.progress.map(|p| p.chunks),
         channel: event.progress.map(|p| p.channel),
+        channels: event.channels,
         eta_seconds: event.eta.map(|d| d.as_secs_f64()),
         message: event.message,
     }
@@ -169,6 +182,7 @@ impl BridgeService {
         &self,
         items: &[BatchItemInput],
     ) -> Result<BatchPreviewView, CommandError> {
+        require_batch_items(items)?;
         let mut errors: Vec<CommandError> = Vec::new();
         let (prepared_all, missing_errors) = match self.prepare_batch_items(items) {
             Ok(pair) => pair,
@@ -272,13 +286,16 @@ impl BridgeService {
     }
 
     fn clear_batch_slot(&self, attempt_id: i64) {
-        let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|run| run.attempt_id == attempt_id)
         {
-            *slot = None;
+            let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| run.attempt_id == attempt_id)
+            {
+                *slot = None;
+            }
         }
+        self.release_run(attempt_id);
     }
 
     fn start_batch_inner(
@@ -289,11 +306,8 @@ impl BridgeService {
         resume: bool,
         retry: Option<i64>,
     ) -> Result<i64, CommandError> {
-        if self.benchmark_running() {
-            return Err(CommandError::new(
-                ErrorCode::BenchmarkRunning,
-                "a setup benchmark is running",
-            ));
+        if !resume && retry.is_none() {
+            require_batch_items(&items)?;
         }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -314,15 +328,19 @@ impl BridgeService {
             BatchKind::Start(self.prepare_batch_items(&items)?.0)
         };
         let attempt_id = self.mint_attempt();
+        self.claim_run(attempt_id, ClaimKind::Batch)?;
         let hub = Arc::new(EventHub::new(attempt_id, RunKind::Batch));
         hub.add_sink(sink);
         let handle = BatchHandle::new();
         {
             let mut slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
+                let holder = running.attempt_id;
+                drop(slot);
+                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
-                    format!("batch attempt {} is running", running.attempt_id),
+                    format!("batch attempt {holder} is running"),
                 ));
             }
             *slot = Some(RunningBatch {
@@ -337,7 +355,7 @@ impl BridgeService {
             .unwrap_or_else(|p| p.into_inner()) = Some((attempt_id, hub.clone()));
         let service = self.clone();
         let hub_worker = hub.clone();
-        if let Err(error) = spawn_named("melomae-batch", move || {
+        if let Err(error) = spawn_named("melomae-batch", RunKind::Batch, move || {
             run_batch_worker(
                 service, hub_worker, handle, kind, config, opener, attempt_id,
             );
@@ -355,8 +373,25 @@ impl BridgeService {
             .any(|job| job.state == JobState::Queued && job.restore_enabled))
     }
 
-    fn retried_job_needs_restore(&self, job_id: i64) -> Result<bool, CommandError> {
+    /// The retry gate. The job must be failed or cancelled and must
+    /// hold an output path. Returns whether the retried job restores.
+    /// The worker repeats the check as a backstop.
+    fn check_retryable(&self, job_id: i64) -> Result<bool, CommandError> {
         let job = self.store_retry(|store| store.job(job_id))?;
+        if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
+            return Err(CommandError::from_pipeline(
+                melomae_core::pipeline::PipelineError::JobNotRetryable {
+                    job_id,
+                    state: job.state,
+                },
+            ));
+        }
+        if job.output_path.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::JobNoOutput,
+                format!("job {job_id} has no output path to retry"),
+            ));
+        }
         Ok(job.restore_enabled)
     }
 
@@ -416,7 +451,7 @@ impl BridgeService {
         job_id: i64,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
-        if self.retried_job_needs_restore(job_id)? {
+        if self.check_retryable(job_id)? {
             self.check_batch_files()?;
         }
         let opener = self.production_opener();
@@ -434,6 +469,7 @@ impl BridgeService {
         opener: Arc<dyn BackendOpener + Send + Sync>,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
+        let _ = self.check_retryable(job_id)?;
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
         Ok(RetryAck {
             attempt_id,
@@ -441,7 +477,10 @@ impl BridgeService {
         })
     }
 
-    /// Cancel one running job. It stops within one chunk.
+    /// Cancel one job of the running batch. A job the worker has not
+    /// reached yet cancels too: the recorded flag stops it at its turn.
+    /// A queued job outside this batch keeps its queued state. The flag
+    /// lands in this batch handle and does nothing there.
     pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
         self.store_retry(|store| store.job(job_id).map(|_| ()))?;
         let handle = {
@@ -451,7 +490,7 @@ impl BridgeService {
         match handle {
             Some(handle) if handle.cancel_job(job_id) => Ok(()),
             _ => Err(CommandError::new(
-                ErrorCode::JobNotFound,
+                ErrorCode::JobNotRunning,
                 format!("job {job_id} is not running in the current batch"),
             )),
         }
@@ -464,6 +503,32 @@ impl BridgeService {
             running.handle.cancel_all();
         }
         Ok(())
+    }
+
+    /// Show the output file of one job in the file manager. The page
+    /// sends only the job ID. The stored output path is the only path
+    /// used. The file must exist.
+    pub fn reveal_job_output(&self, job_id: i64) -> Result<(), CommandError> {
+        let job = self.store_retry(|store| store.job(job_id))?;
+        let output = job.output_path.ok_or_else(|| {
+            CommandError::new(
+                ErrorCode::JobNoOutput,
+                format!("job {job_id} has no output path"),
+            )
+        })?;
+        let path = PathBuf::from(&output);
+        if !path.is_file() {
+            return Err(CommandError::new(
+                ErrorCode::JobOutputGone,
+                format!("output file is gone: {output}"),
+            ));
+        }
+        let opener = self
+            .reveal_opener
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        opener(&path)
     }
 
     /// Attach a new sink to the running batch and replay its latest
@@ -558,7 +623,7 @@ fn run_batch_worker(
             (
                 EventStage::Failed,
                 BridgeEventPayload::Failed {
-                    error: worker_failed_error(panic),
+                    error: worker_failed_error(panic, RunKind::Batch),
                 },
             )
         }

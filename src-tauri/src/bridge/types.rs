@@ -30,6 +30,12 @@ pub enum ErrorCode {
     JobNotFound,
     /// The job is not in a state a retry can run from.
     JobNotRetryable,
+    /// The job exists but does not run now.
+    JobNotRunning,
+    /// The job has no output path in the store.
+    JobNoOutput,
+    /// The output path of the job names no existing file.
+    JobOutputGone,
     /// The batch plan breaks a folder rule from the core.
     PlanInvalid,
     /// A store call failed. The raw text is in the detail field only.
@@ -70,9 +76,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::CudaConsentRequired => {
             "Melomae needs your answer on the NVIDIA terms first. Open the setup screen to accept or decline."
         }
-        ErrorCode::CudaFailed => {
-            "The CUDA setup did not finish. Check your connection and try again."
-        }
+        ErrorCode::CudaFailed => "The CUDA setup did not finish. Try the setup again.",
         ErrorCode::InvalidPath => {
             "Melomae cannot use that path. Choose a file or folder on this computer again."
         }
@@ -91,6 +95,11 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotRetryable => {
             "That job cannot run again. Start a new batch for the file."
         }
+        ErrorCode::JobNotRunning => {
+            "That job is not running now. Refresh the queue to see its state."
+        }
+        ErrorCode::JobNoOutput => "That job has no output file to show.",
+        ErrorCode::JobOutputGone => "The output file of that job is gone.",
         ErrorCode::PlanInvalid => {
             "Melomae cannot plan that batch. Fix the folders and try again."
         }
@@ -100,9 +109,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::BatchStoreFailed => {
             "Melomae could not save one batch result, so the batch stopped. Start the batch again to repair the rest."
         }
-        ErrorCode::ScanFailed => {
-            "The scan did not finish. Check the folders and try again."
-        }
+        ErrorCode::ScanFailed => "The scan did not finish. Start the scan again.",
         ErrorCode::ModelMissing => {
             "The Apollo model file is missing. Reinstall Melomae to restore it."
         }
@@ -256,6 +263,17 @@ pub enum OutputFormatView {
     Opus,
 }
 
+impl OutputFormatView {
+    /// The stored word of this format.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OutputFormatView::Flac => "flac",
+            OutputFormatView::Wav => "wav",
+            OutputFormatView::Opus => "opus",
+        }
+    }
+}
+
 /// The configured device word. Auto picks the GPU when one can start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -268,17 +286,29 @@ pub enum DeviceSetting {
     Gpu,
 }
 
+impl DeviceSetting {
+    /// The stored word of this device setting.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DeviceSetting::Auto => "auto",
+            DeviceSetting::Cpu => "cpu",
+            DeviceSetting::Gpu => "gpu",
+        }
+    }
+}
+
 /// The triage verdict word. Task 24 maps each word to a plain label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
 pub enum VerdictView {
-    /// Below the cutoff. Restore gains nothing.
+    /// Below the high-bitrate cutoff. Restore gains the most.
     Restore,
-    /// Near the cutoff. Restore gains little.
+    /// At or above the high-bitrate cutoff. Restore gains little.
     LowBenefit,
-    /// Above the cutoff. The source may already hold restored audio.
+    /// Below the suspect cutoff in a lossless file. The source may
+    /// already hold restored audio.
     SuspectLossless,
-    /// At the ceiling. Nothing to restore.
+    /// At or above the suspect cutoff in a lossless file. Nothing to restore.
     Lossless,
     /// The probe could not read the file.
     Unreadable,
@@ -396,11 +426,11 @@ pub struct SettingsPatch {
     /// The default output folder as text.
     pub output_folder: Option<String>,
     /// One of flac, wav, or opus.
-    pub output_format: Option<String>,
+    pub output_format: Option<OutputFormatView>,
     /// Whether a new batch restores by default.
     pub restore_default: Option<bool>,
     /// One of auto, cpu, or gpu.
-    pub device: Option<String>,
+    pub device: Option<DeviceSetting>,
     /// Whether the compare player matches volume by default.
     pub volume_matching: Option<bool>,
     /// Any other key the page sent. The bridge refuses these keys.
@@ -461,6 +491,15 @@ pub struct JobView {
     pub settings: Option<String>,
     /// The provenance value stamped into the output, when recorded.
     pub provenance: Option<String>,
+    /// Why the job skipped, when it skipped. The store holds no skip
+    /// reason. A restarted app reads none here.
+    pub skip_reason: Option<String>,
+    /// Tag fields the output format could not hold. The store holds no
+    /// unsupported field list. A restarted app reads none here.
+    pub unsupported_fields: Vec<String>,
+    /// Samples the integer format clamped. The store holds no clamp
+    /// count. A restarted app reads zero here.
+    pub clamped: usize,
 }
 
 /// One triage row as the restore screen reads it.
@@ -642,6 +681,22 @@ pub struct CudaAgreementView {
     pub url: String,
 }
 
+/// One downloaded component that no NVIDIA agreement covers, such as
+/// ONNX Runtime. The consent screen names it with its publisher and
+/// license.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct OtherComponentView {
+    /// The component name without its version.
+    pub name: String,
+    /// The component version from the download plan.
+    pub version: String,
+    /// The publisher of the component.
+    pub publisher: String,
+    /// The license name of the component.
+    pub license: String,
+}
+
 /// The CUDA setup state: consent, agreements, and the installed library set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
@@ -650,6 +705,9 @@ pub struct CudaView {
     pub consent: ConsentView,
     /// The agreement names and links of the pinned download.
     pub agreements: Vec<CudaAgreementView>,
+    /// The plan components outside the agreements, with publisher and
+    /// license. Built from the download plan.
+    pub other_components: Vec<OtherComponentView>,
     /// True when a finished library set sits in the cache.
     pub installed: bool,
     /// The library folder text, when a finished set is installed.
@@ -723,6 +781,10 @@ pub struct PipelineEventView {
     pub chunks: Option<usize>,
     /// The zero-based channel index, on restore reports only.
     pub channel: Option<usize>,
+    /// The total channel count of the decoded audio, on restoring
+    /// reports after the decode. The screen needs it to compute the
+    /// whole file from one channel report.
+    pub channels: Option<usize>,
     /// The measured ETA in seconds, when a measurement exists.
     pub eta_seconds: Option<f64>,
     /// A short message for the user, on stage changes and endings.

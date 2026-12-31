@@ -13,6 +13,8 @@ pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
+#[cfg(test)]
+use self::cuda::{cuda_final_outcome, decline_sets_cancel};
 pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 
@@ -27,8 +29,10 @@ use melomae_core::inference::{BackendOpener, OnnxOpener};
 use melomae_core::pipeline::{recover_and_clean, BatchHandle, PipelineItem};
 use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, TriageItem, Verdict};
 
-/// Parse one path text from the page. Empty text and NUL bytes fail for
-/// that file. The bridge never lossy-converts a path into another path.
+/// Parse one path text from the page. Empty text, NUL bytes, and
+/// relative paths fail for that file. A relative path would resolve
+/// against the process folder, which depends on how the app started.
+/// The bridge never lossy-converts a path into another path.
 pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
     if text.is_empty() {
         return Err(CommandError::new(
@@ -42,7 +46,14 @@ pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
             "path text contains a NUL byte",
         ));
     }
-    Ok(PathBuf::from(text))
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return Err(CommandError::new(
+            ErrorCode::InvalidPath,
+            format!("path text is not absolute: {text}"),
+        ));
+    }
+    Ok(path)
 }
 
 /// Check an output folder by writing one probe file and deleting it. The
@@ -118,25 +129,44 @@ pub fn runtime_library_name() -> &'static str {
 /// The model path beside the executable. A debug build reads the
 /// `MELOMAE_MODEL` override first. A release build ignores the variable.
 pub fn resolve_model_path(exe_dir: &Path) -> PathBuf {
-    #[cfg(debug_assertions)]
-    if let Ok(value) = std::env::var("MELOMAE_MODEL") {
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
+    model_path_with_override(exe_dir, env_override("MELOMAE_MODEL").as_deref())
+}
+
+/// The model path for one override value. Tests pass the value as an
+/// argument. No test changes the process environment.
+fn model_path_with_override(exe_dir: &Path, override_path: Option<&Path>) -> PathBuf {
+    match override_path {
+        Some(path) => path.to_path_buf(),
+        None => exe_dir.join("apollo.onnx"),
     }
-    exe_dir.join("apollo.onnx")
 }
 
 /// The runtime path beside the executable. A debug build reads the
 /// `MELOMAE_ONNXRUNTIME` override first. A release build ignores it.
 pub fn resolve_runtime_path(exe_dir: &Path) -> PathBuf {
+    runtime_path_with_override(exe_dir, env_override("MELOMAE_ONNXRUNTIME").as_deref())
+}
+
+/// The runtime path for one override value.
+fn runtime_path_with_override(exe_dir: &Path, override_path: Option<&Path>) -> PathBuf {
+    match override_path {
+        Some(path) => path.to_path_buf(),
+        None => exe_dir.join(runtime_library_name()),
+    }
+}
+
+fn env_override(name: &str) -> Option<PathBuf> {
     #[cfg(debug_assertions)]
-    if let Ok(value) = std::env::var("MELOMAE_ONNXRUNTIME") {
-        if !value.is_empty() {
-            return PathBuf::from(value);
+    {
+        if let Ok(value) = std::env::var(name) {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
         }
     }
-    exe_dir.join(runtime_library_name())
+    #[cfg(not(debug_assertions))]
+    let _ = name;
+    None
 }
 
 /// Pick the runtime library for a new batch. A finished CUDA install in
@@ -189,15 +219,28 @@ pub fn compute_model_state(model_path: &Path) -> ModelView {
     }
 }
 
-fn worker_failed_error(panic: Box<dyn std::any::Any + Send>) -> CommandError {
-    let detail = if let Some(text) = panic.downcast_ref::<&str>() {
+fn worker_failed_error(panic: Box<dyn std::any::Any + Send>, kind: RunKind) -> CommandError {
+    CommandError::new(worker_failure_code(kind), panic_detail(panic))
+}
+
+/// The raw panic text for the detail field of a failure.
+fn panic_detail(panic: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
         format!("worker thread panicked: {text}")
     } else if let Some(text) = panic.downcast_ref::<String>() {
         format!("worker thread panicked: {text}")
     } else {
         "worker thread panicked".to_string()
-    };
-    CommandError::new(ErrorCode::WorkerFailed, detail)
+    }
+}
+
+/// The failure code of one run kind. Its message names that kind.
+fn worker_failure_code(kind: RunKind) -> ErrorCode {
+    match kind {
+        RunKind::Batch => ErrorCode::WorkerFailed,
+        RunKind::Scan => ErrorCode::ScanFailed,
+        RunKind::Cuda => ErrorCode::CudaFailed,
+    }
 }
 
 fn recovery_view(report: &melomae_core::pipeline::RecoveryReport) -> RecoveryView {
@@ -225,6 +268,9 @@ fn job_view(job: &Job) -> JobView {
         verdict: job.verdict.map(verdict_view),
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
+        skip_reason: None,
+        unsupported_fields: Vec::new(),
+        clamped: 0,
     }
 }
 
@@ -332,16 +378,50 @@ pub struct BridgeService {
     last_scan_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     last_cuda_hub: Mutex<Option<(i64, Arc<EventHub>)>>,
     model_cache: Mutex<Option<LastLoadedModel>>,
-    gpu_cache: Mutex<Option<bool>>,
+    gpu_cache: Mutex<Option<GpuCacheEntry>>,
+    reveal_opener: Mutex<Arc<RevealOpener>>,
     benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
     link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
     #[cfg(test)]
     notice_root_for_test: Mutex<Option<PathBuf>>,
+    run_claim: Mutex<Option<(i64, ClaimKind)>>,
+}
+
+/// Shows one file in the file manager. Production wires the opener
+/// plugin. Tests install a recording seam.
+type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
+
+fn default_reveal_opener() -> Arc<RevealOpener> {
+    Arc::new(|_| Ok(()))
+}
+
+/// The kind of run that holds the single run claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimKind {
+    Batch,
+    Scan,
+    Cuda,
+    Benchmark,
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
 /// loaded at, and the loaded state.
 type LastLoadedModel = (Option<(SystemTime, u64)>, ModelView);
+
+/// The GPU probe cache entry. The answer belongs to the model file and
+/// the runtime file it was made with. A changed fingerprint re-probes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GpuCacheEntry {
+    model: Option<(SystemTime, u64)>,
+    runtime: Option<(SystemTime, u64)>,
+    available: bool,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|mtime| (mtime, meta.len())))
+}
 
 impl BridgeService {
     /// Open the service on one database file. The parent folder is created.
@@ -374,10 +454,12 @@ impl BridgeService {
             last_cuda_hub: Mutex::new(None),
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
+            reveal_opener: Mutex::new(default_reveal_opener()),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
             #[cfg(test)]
             notice_root_for_test: Mutex::new(None),
+            run_claim: Mutex::new(None),
         })
     }
 
@@ -386,8 +468,46 @@ impl BridgeService {
         self.process_start_id
     }
 
+    /// Install the file manager opener. Tests use this seam in place of
+    /// the real file manager.
+    pub fn set_reveal_opener(&self, opener: Arc<RevealOpener>) {
+        *self.reveal_opener.lock().unwrap_or_else(|p| p.into_inner()) = opener;
+    }
+
     fn mint_attempt(&self) -> i64 {
         self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Claim the single run slot for `attempt_id`. A batch, a retry,
+    /// a scan, a CUDA setup, and the setup benchmark exclude each
+    /// other. The check and the claim share one lock hold, so no gap
+    /// lets two starters pass together.
+    fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((holder, holder_kind)) = *held {
+            let code = match (kind, holder_kind) {
+                (ClaimKind::Batch, ClaimKind::Benchmark) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Benchmark, ClaimKind::Batch) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Benchmark, _) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Batch, _) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Scan, _) => ErrorCode::ScanAlreadyRunning,
+                (ClaimKind::Cuda, _) => ErrorCode::CudaAlreadyRunning,
+            };
+            return Err(CommandError::new(
+                code,
+                format!("run attempt {holder} is running"),
+            ));
+        }
+        *held = Some((attempt_id, kind));
+        Ok(())
+    }
+
+    /// Release the run claim of `attempt_id` when it still holds it.
+    fn release_run(&self, attempt_id: i64) {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if held.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+            *held = None;
+        }
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -483,17 +603,30 @@ impl BridgeService {
     }
 
     fn gpu_available(&self) -> bool {
-        if let Some(value) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
-            return value;
-        }
         let runtime = self.batch_runtime_path();
-        let available = runtime.is_file()
-            && OnnxOpener {
-                runtime,
-                model: self.resolve_model_path(),
+        self.gpu_available_with(&OnnxOpener {
+            runtime,
+            model: self.resolve_model_path(),
+        })
+    }
+
+    /// The GPU probe answer for one opener, cached under the model and
+    /// runtime fingerprints. Tests pass a fake opener seam.
+    fn gpu_available_with(&self, opener: &dyn BackendOpener) -> bool {
+        let model_key = file_fingerprint(&self.resolve_model_path());
+        let runtime = self.batch_runtime_path();
+        let runtime_key = file_fingerprint(&runtime);
+        if let Some(entry) = *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) {
+            if entry.model == model_key && entry.runtime == runtime_key {
+                return entry.available;
             }
-            .gpu_available();
-        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(available);
+        }
+        let available = runtime.is_file() && opener.gpu_available();
+        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(GpuCacheEntry {
+            model: model_key,
+            runtime: runtime_key,
+            available,
+        });
         available
     }
 
@@ -662,6 +795,7 @@ impl BridgeService {
 
 pub(crate) fn spawn_named(
     name: &'static str,
+    kind: RunKind,
     body: impl FnOnce() + Send + 'static,
 ) -> Result<(), CommandError> {
     std::thread::Builder::new()
@@ -670,7 +804,7 @@ pub(crate) fn spawn_named(
         .map(|_| ())
         .map_err(|error| {
             CommandError::new(
-                ErrorCode::WorkerFailed,
+                worker_failure_code(kind),
                 format!("cannot start worker thread: {error}"),
             )
         })
@@ -788,6 +922,54 @@ mod tests {
         }
         fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
             Ok(Box::new(SlowBackend { delay: self.delay }))
+        }
+    }
+
+    /// A backend that holds the batch inside the restore until the
+    /// test releases it. No wall clock decides any assertion.
+    struct BlockingBackend {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl RestoreBackend for BlockingBackend {
+        fn restore(
+            &self,
+            channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            progress: &mut dyn FnMut(RestoreProgress),
+            cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            progress(RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            });
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(RestoreOutcome::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(RestoreOutcome::Complete(channels.to_vec()))
+        }
+    }
+
+    struct BlockingOpener {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for BlockingOpener {
+        fn gpu_available(&self) -> bool {
+            false
+        }
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Ok(Box::new(BlockingBackend {
+                entered: self.entered.clone(),
+                release: self.release.clone(),
+            }))
         }
     }
 
@@ -939,13 +1121,184 @@ mod tests {
     }
 
     #[test]
+    fn output_folder_errors_keep_raw_text_in_detail_only() {
+        let work = TempWorkspace::new("folder-message");
+        let file = work.root.join("a-file.txt");
+        fs::write(&file, b"x").expect("write file");
+        let error = check_output_folder(&file).expect_err("file is not a folder");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert_eq!(
+            error.message,
+            "That output folder is not usable. Pick a different folder."
+        );
+        assert!(!error.message.contains("a-file.txt"));
+        assert!(
+            error.detail.contains("not an existing folder"),
+            "{}",
+            error.detail
+        );
+        assert!(error.detail.contains("a-file.txt"), "{}", error.detail);
+    }
+
+    #[test]
+    fn replay_keeps_the_last_fallback_message_of_the_job() {
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
+        let sink = Arc::new(CollectSink::default());
+        hub.add_sink(sink.clone());
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(0, EventStage::Restoring),
+        );
+        let message_payload = match progress_payload(1, EventStage::Restoring) {
+            BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
+                event: PipelineEventView {
+                    message: Some("the GPU restore failed. Falling back to the CPU.".to_string()),
+                    ..event
+                },
+            },
+            other => other,
+        };
+        hub.emit(Some(9), EventStage::Restoring, message_payload);
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(2, EventStage::Restoring),
+        );
+        hub.flush_all();
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed = late.events();
+        assert!(
+            replayed.iter().any(|event| matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+            )),
+            "the fallback message must survive a reload: {replayed:?}"
+        );
+        assert!(
+            replayed.iter().any(|event| matches!(
+                &event.payload,
+                BridgeEventPayload::BatchProgress { event } if event.chunk == Some(2)
+            )),
+            "the latest progress must still replay: {replayed:?}"
+        );
+    }
+
+    #[test]
+    fn restoring_progress_carries_the_channel_count() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("progress-channels");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let progress_channels: Vec<usize> = sink
+            .events()
+            .iter()
+            .filter_map(|envelope| match &envelope.payload {
+                BridgeEventPayload::BatchProgress { event } => event.channels,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(progress_channels, vec![2], "the screen needs the total");
+    }
+
+    #[test]
+    fn job_view_carries_the_outcome_fields_after_a_restart() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("job-view-fields");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+
+        // A fresh service on the same database stands in for a restart.
+        let restarted = service_in(&work);
+        let jobs = restarted.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].state, JobStateView::Done);
+        assert_eq!(jobs[0].skip_reason, None);
+        assert_eq!(jobs[0].clamped, 0);
+        assert!(jobs[0].unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn every_error_message_is_fixed_text() {
+        let codes = [
+            ErrorCode::BatchAlreadyRunning,
+            ErrorCode::ScanAlreadyRunning,
+            ErrorCode::CudaAlreadyRunning,
+            ErrorCode::CudaConsentRequired,
+            ErrorCode::CudaFailed,
+            ErrorCode::InvalidPath,
+            ErrorCode::InvalidSettings,
+            ErrorCode::OutputFolderInvalid,
+            ErrorCode::OutputFolderUnusable,
+            ErrorCode::JobNotFound,
+            ErrorCode::JobNotRetryable,
+            ErrorCode::JobNotRunning,
+            ErrorCode::JobNoOutput,
+            ErrorCode::JobOutputGone,
+            ErrorCode::PlanInvalid,
+            ErrorCode::StoreError,
+            ErrorCode::BatchStoreFailed,
+            ErrorCode::ScanFailed,
+            ErrorCode::ModelMissing,
+            ErrorCode::RuntimeMissing,
+            ErrorCode::WorkerFailed,
+            ErrorCode::Cancelled,
+            ErrorCode::Internal,
+        ];
+        for code in codes {
+            let error = CommandError::new(code, "SENTINEL-DETAIL-42");
+            assert!(!error.message.is_empty(), "{code:?} message is empty");
+            assert!(
+                !error.message.contains("SENTINEL"),
+                "{code:?} message leaks the detail: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
     fn bridge_paths_reject_empty_and_nul_text() {
         let error = parse_bridge_path("").expect_err("empty path must fail");
         assert_eq!(error.code, ErrorCode::InvalidPath);
         let error = parse_bridge_path("a\u{0}b.wav").expect_err("NUL path must fail");
         assert_eq!(error.code, ErrorCode::InvalidPath);
-        let ok = parse_bridge_path("some/dir/song.wav").expect("normal path parses");
-        assert_eq!(ok, PathBuf::from("some/dir/song.wav"));
+        let absolute = std::env::current_dir()
+            .expect("current dir")
+            .join("some")
+            .join("song.wav");
+        let ok = parse_bridge_path(&absolute.to_string_lossy()).expect("absolute path parses");
+        assert_eq!(ok, absolute);
+    }
+
+    #[test]
+    fn bridge_paths_reject_relative_text() {
+        for text in ["some/dir/song.wav", "song.wav", "C:foo.wav", "\\foo.wav"] {
+            let error = parse_bridge_path(text).expect_err("relative path must fail");
+            assert_eq!(error.code, ErrorCode::InvalidPath, "text: {text}");
+            assert!(
+                error.detail.contains("not absolute"),
+                "detail names the problem: {}",
+                error.detail
+            );
+        }
     }
 
     #[test]
@@ -1152,16 +1505,20 @@ mod tests {
         set_output_folder(&service, &output_dir);
         let sink = Arc::new(CollectSink::default());
         let input_path = input_dir.join("song.wav");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         let ack = service
             .start_batch_with_opener(
                 vec![batch_item(&input_dir, &input_path)],
-                Arc::new(SlowOpener {
-                    delay: Duration::from_millis(1500),
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
                 }),
                 sink.clone(),
             )
             .expect("batch starts");
         assert!(ack.attempt_id >= 1);
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
 
         let second = service.start_batch_with_opener(
             vec![batch_item(&input_dir, &input_path)],
@@ -1175,16 +1532,17 @@ mod tests {
             ErrorCode::BatchAlreadyRunning
         );
 
+        // The batch stays held while this write runs. A write that
+        // waited for the batch could not answer here at all.
         let patch = serde_json::json!({ "output_format": "wav" });
-        let started = Instant::now();
         service
             .set_settings(patch.as_object().expect("object"))
             .expect("settings write during batch");
-        let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(100),
-            "settings write took {elapsed:?}"
+            entered.load(Ordering::SeqCst) && !release.load(Ordering::SeqCst),
+            "settings answered while the batch was held"
         );
+        release.store(true, Ordering::SeqCst);
 
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         let report = finished_batch(&sink).expect("finished report");
@@ -1348,6 +1706,96 @@ mod tests {
         assert_eq!(outcome.reason, Some(UseCpuReasonView::NoCudaDevice));
     }
 
+    struct BlockingProbe {
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl melomae_core::cuda_download::CudaProbe for BlockingProbe {
+        fn probe(&self) -> Option<melomae_core::cuda_download::CudaDevice> {
+            self.entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        }
+    }
+
+    fn finished_cuda_outcome(sink: &CollectSink) -> Option<crate::bridge::EnsureOutcomeView> {
+        sink.events().iter().find_map(|event| match &event.payload {
+            BridgeEventPayload::CudaFinished { outcome } => Some(outcome.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn cuda_decline_during_the_probe_ends_as_declined() {
+        let work = TempWorkspace::new("cuda-decline-probe");
+        let service = service_in(&work);
+        service.set_cuda_consent(true).expect("accept records");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_cuda_download_with_probe(
+                sink.clone(),
+                Arc::new(BlockingProbe {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+            )
+            .expect("download starts");
+        wait_for("probe entered", || entered.load(Ordering::SeqCst));
+        service.set_cuda_consent(false).expect("decline records");
+        release.store(true, Ordering::SeqCst);
+        wait_for("cuda finished event", || {
+            finished_cuda_outcome(&sink).is_some()
+        });
+        let outcome = finished_cuda_outcome(&sink).expect("cuda outcome");
+        assert_eq!(outcome.kind, EnsureKindView::UseCpu);
+        assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+    }
+
+    #[test]
+    fn cuda_decline_wins_over_every_late_outcome() {
+        use melomae_core::cuda_download::{CudaDownloadError, EnsureOutcome};
+        let ready = EnsureOutcome::Ready {
+            lib_dir: PathBuf::from("libs"),
+        };
+        let (stage, payload) = cuda_final_outcome(true, Ok(ready));
+        assert_eq!(stage, EventStage::Finished);
+        match payload {
+            BridgeEventPayload::CudaFinished { outcome } => {
+                assert_eq!(outcome.kind, EnsureKindView::UseCpu);
+                assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+            }
+            other => panic!("expected the declined finish, got {other:?}"),
+        }
+        let (stage, payload) = cuda_final_outcome(true, Err(CudaDownloadError::Cancelled));
+        assert_eq!(stage, EventStage::Finished);
+        match payload {
+            BridgeEventPayload::CudaFinished { outcome } => {
+                assert_eq!(outcome.reason, Some(UseCpuReasonView::Declined));
+            }
+            other => panic!("expected the declined finish, got {other:?}"),
+        }
+        let (stage, _) = cuda_final_outcome(false, Err(CudaDownloadError::Cancelled));
+        assert_eq!(stage, EventStage::Failed);
+    }
+
+    #[test]
+    fn cuda_consent_recheck_sets_the_cancel_flag_on_decline() {
+        let work = TempWorkspace::new("cuda-recheck");
+        let service = service_in(&work);
+        let store = Store::open(work.db_path()).expect("store opens");
+        let cancel = AtomicBool::new(false);
+        assert!(!decline_sets_cancel(&store, &cancel));
+        assert!(!cancel.load(Ordering::SeqCst));
+        service.set_cuda_consent(false).expect("decline records");
+        assert!(decline_sets_cancel(&store, &cancel));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
     #[test]
     fn cuda_view_reports_remaining_download_bytes_and_free_disk_space() {
         let work = TempWorkspace::new("cuda-sizes");
@@ -1372,6 +1820,73 @@ mod tests {
         assert_eq!(view.download_bytes, Some(0));
     }
 
+    #[test]
+    fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
+        let work = TempWorkspace::new("run-claim");
+        let service = service_in(&work);
+        service.claim_run(10, ClaimKind::Batch).expect("batch claims");
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("benchmark beside a batch");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        let error = service
+            .claim_run(12, ClaimKind::Scan)
+            .expect_err("scan beside a batch");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        let error = service
+            .claim_run(13, ClaimKind::Cuda)
+            .expect_err("cuda beside a batch");
+        assert_eq!(error.code, ErrorCode::CudaAlreadyRunning);
+        service.release_run(999);
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("a foreign release keeps the claim");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        service.release_run(10);
+
+        service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect("benchmark claims after release");
+        let error = service
+            .claim_run(12, ClaimKind::Batch)
+            .expect_err("batch beside a benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
+        service.release_run(11);
+        service.claim_run(13, ClaimKind::Cuda).expect("cuda claims");
+        service.release_run(13);
+    }
+
+    #[test]
+    fn cuda_view_other_components_cover_every_plan_archive() {
+        let work = TempWorkspace::new("cuda-other");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let agreements = melomae_core::cuda_download::agreements();
+        for archive in &plan.archives {
+            let in_agreements = agreements
+                .iter()
+                .any(|agreement| agreement.component == archive.component);
+            let in_other = view.other_components.iter().any(|other| {
+                archive.component.starts_with(&other.name)
+                    && archive.component.contains(&other.version)
+            });
+            assert!(
+                in_agreements ^ in_other,
+                "archive {} is covered exactly once",
+                archive.component
+            );
+        }
+        let onnx = view
+            .other_components
+            .iter()
+            .find(|other| other.name == "ONNX Runtime")
+            .expect("onnx runtime is listed");
+        assert_eq!(onnx.version, "1.31.1");
+        assert_eq!(onnx.publisher, "Microsoft");
+        assert_eq!(onnx.license, "MIT");
+    }
+
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {
@@ -1380,6 +1895,7 @@ mod tests {
                 chunk: Some(chunk),
                 chunks: Some(10),
                 channel: Some(0),
+                channels: None,
                 eta_seconds: None,
                 message: None,
             },
@@ -1388,7 +1904,7 @@ mod tests {
 
     #[test]
     fn coalescer_holds_progress_and_flushes_the_last_one_on_a_stage_change() {
-        let hub = EventHub::new(3, RunKind::Batch);
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         for chunk in 0..5 {
@@ -1479,16 +1995,27 @@ mod tests {
         );
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    fn model_override_from_the_environment_works_in_debug_builds() {
-        let work = TempWorkspace::new("env-model");
-        let overridden = work.root.join("custom-model.onnx");
-        fs::write(&overridden, b"fake").expect("write fake model");
-        std::env::set_var("MELOMAE_MODEL", &overridden);
-        let resolved = resolve_model_path(&work.dir("exe"));
-        std::env::remove_var("MELOMAE_MODEL");
-        assert_eq!(resolved, overridden);
+    fn model_and_runtime_overrides_come_from_the_argument() {
+        let exe_dir = PathBuf::from("exe");
+        let custom_model = PathBuf::from("custom").join("model.onnx");
+        assert_eq!(
+            model_path_with_override(&exe_dir, Some(&custom_model)),
+            custom_model
+        );
+        assert_eq!(
+            model_path_with_override(&exe_dir, None),
+            exe_dir.join("apollo.onnx")
+        );
+        let custom_runtime = PathBuf::from("custom").join("runtime.dll");
+        assert_eq!(
+            runtime_path_with_override(&exe_dir, Some(&custom_runtime)),
+            custom_runtime
+        );
+        assert_eq!(
+            runtime_path_with_override(&exe_dir, None),
+            exe_dir.join(runtime_library_name())
+        );
     }
 
     #[cfg(any(windows, unix))]
@@ -1509,13 +2036,12 @@ mod tests {
 
     #[cfg(any(windows, unix))]
     #[test]
-    fn core_scan_stores_a_lossy_path_for_a_non_unicode_name() {
-        // Characterization proof for lane T point 7. The core stores
-        // to_string_lossy text (triage/mod.rs:197), so a file whose name is
-        // not valid Unicode gets a row with a different path. The bridge
-        // must not edit the core for this. It only refuses whole batch
-        // items whose text path is not an existing file.
-        let work = TempWorkspace::new("nonunicode");
+    fn scan_refuses_a_non_unicode_name_and_leaves_the_decoy_untouched() {
+        // R33 F1 after the lane X and lane J fixes. The scan gives the
+        // invalid name no row and shows the reason. A decoy file at the
+        // lossy spelling keeps its bytes. No path in the store names it.
+        let work = TempWorkspace::new("nonunicode-decoy");
+        let service = service_in(&work);
         let music = work.dir("music");
         let original = non_unicode_wav_path(&music);
         assert!(
@@ -1523,29 +2049,58 @@ mod tests {
             "fixture name must not be valid Unicode"
         );
         fs::write(&original, b"not audio").expect("create non-Unicode file");
+        let decoy = PathBuf::from(original.to_string_lossy().into_owned());
+        fs::write(&decoy, b"DECOY").expect("decoy writes");
+        fs::copy(fixture_wav(), music.join("good.wav")).expect("good file copies");
 
-        let store = Store::open(work.db_path()).expect("store opens");
-        let cancelled = AtomicBool::new(false);
-        let mut sink = |_: melomae_core::triage::ScanProgress| {};
-        let report = melomae_core::triage::scan_roots(
-            &store,
-            std::slice::from_ref(&music),
-            &mut sink,
-            &cancelled,
-        )
-        .expect("scan completes");
-        assert_eq!(report.scanned, 1);
-        let rows = store.triage_items().expect("rows read");
-        assert_eq!(rows.len(), 1);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_scan(vec![music.to_string_lossy().into_owned()], sink.clone())
+            .expect("scan starts");
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let report = sink
+            .events()
+            .iter()
+            .find_map(|event| match &event.payload {
+                BridgeEventPayload::ScanFinished { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("scan report");
         assert!(
-            rows[0].path.contains('\u{FFFD}'),
-            "stored path must show the lossy replacement: {:?}",
-            rows[0].path
+            report
+                .skips
+                .iter()
+                .any(|skip| skip.reason.contains("not valid Unicode")),
+            "the user sees the refusal reason: {:?}",
+            report.skips
         );
-        assert_ne!(Path::new(&rows[0].path), original.as_path());
+
+        let rows = service
+            .store
+            .lock()
+            .expect("store lock")
+            .triage_items()
+            .expect("rows read");
         assert!(
-            !Path::new(&rows[0].path).exists(),
-            "the stored path is a different path"
+            rows.iter().any(|row| row.path.ends_with("good.wav")),
+            "the good file got a row: {rows:?}"
+        );
+        // The decoy is a real file with a valid (odd) name. It earns its
+        // own unreadable row at its own size. The bad file earns none.
+        let lossy_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.path.contains('\u{FFFD}'))
+            .collect();
+        assert_eq!(lossy_rows.len(), 1, "only the decoy row: {rows:?}");
+        assert_eq!(lossy_rows[0].size_bytes, 5, "the row is the decoy file");
+        assert_eq!(
+            fs::read(&decoy).expect("decoy reads"),
+            b"DECOY",
+            "the decoy file keeps its bytes"
         );
     }
 
@@ -1624,30 +2179,25 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
 
         let sink = Arc::new(CollectSink::default());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         service
             .start_batch_with_opener(
                 vec![batch_item(&input_dir, &input_dir.join("song.wav"))],
-                Arc::new(SlowOpener {
-                    delay: Duration::from_millis(900),
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
                 }),
                 sink.clone(),
             )
             .expect("batch starts");
-        wait_for("first batch progress event", || {
-            sink.events()
-                .iter()
-                .any(|event| matches!(&event.payload, BridgeEventPayload::BatchProgress { .. }))
-        });
+        wait_for("batch held in restore", || entered.load(Ordering::SeqCst));
         // A panic would mark recovery stale here. Force that state while
         // the batch runs, then read the app state. Recovery must not run
-        // beside the live batch.
+        // beside the live batch. The batch stays held until the release
+        // below, so no clock decides this test.
         service.recovery_gate.mark_stale();
-        let started = Instant::now();
         let during = service.ensure_recovery();
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "state read must not wait for a second recovery"
-        );
         assert_eq!(
             during.expect_err("recovery waits for the batch").code,
             ErrorCode::Internal
@@ -1660,6 +2210,7 @@ mod tests {
         let state = service.get_app_state().expect("state reads during batch");
         assert!(state.recovery_pending);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
+        release.store(true, Ordering::SeqCst);
 
         wait_for("batch finished event", || finished_batch(&sink).is_some());
         wait_for("batch slot cleared", || {
@@ -1698,15 +2249,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("recovery seam is held");
 
-        let started = Instant::now();
+        // Recovery stays held on its channel. This read returns only
+        // because it never waits for recovery.
         let view = service
             .get_settings()
             .expect("settings read during recovery");
         assert_eq!(view.output_format, OutputFormatView::Flac);
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "settings must not wait for recovery"
-        );
         let _ = release_tx.send(());
         recovery_thread
             .join()
@@ -1716,7 +2264,7 @@ mod tests {
 
     #[test]
     fn message_progress_bypasses_the_rate_limit() {
-        let hub = EventHub::new(3, RunKind::Batch);
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
         let sink = Arc::new(CollectSink::default());
         hub.add_sink(sink.clone());
         hub.emit(
@@ -1891,7 +2439,11 @@ mod tests {
         let service = service_in(&work);
         service.get_app_state().expect("state reads");
         assert_eq!(
-            *service.gpu_cache.lock().expect("gpu cache"),
+            service
+                .gpu_cache
+                .lock()
+                .expect("gpu cache")
+                .map(|entry| entry.available),
             Some(false),
             "gpu probe result is cached"
         );
@@ -1909,6 +2461,56 @@ mod tests {
             *service.gpu_cache.lock().expect("gpu cache"),
             None,
             "a finished CUDA setup clears the cached GPU probe"
+        );
+    }
+
+    struct FlipOpener {
+        available: Arc<AtomicBool>,
+    }
+
+    impl BackendOpener for FlipOpener {
+        fn gpu_available(&self) -> bool {
+            self.available.load(Ordering::SeqCst)
+        }
+
+        fn open(&self, _device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            Err(InferenceError::ProviderStart("fake opener".to_string()))
+        }
+    }
+
+    #[test]
+    fn gpu_cache_reprobes_when_the_model_or_runtime_file_changes() {
+        let work = TempWorkspace::new("gpu-cache-fingerprint");
+        let service = service_in(&work);
+        let available = Arc::new(AtomicBool::new(false));
+        let fake = FlipOpener {
+            available: available.clone(),
+        };
+
+        assert!(!service.gpu_available_with(&fake));
+        available.store(true, Ordering::SeqCst);
+        assert!(
+            !service.gpu_available_with(&fake),
+            "unchanged files keep the cached answer"
+        );
+
+        fs::write(service.resolve_model_path(), b"fake model").expect("model writes");
+        fs::write(service.resolve_runtime_path(), b"fake runtime").expect("runtime writes");
+        assert!(
+            service.gpu_available_with(&fake),
+            "changed files re-probe false to true"
+        );
+
+        available.store(false, Ordering::SeqCst);
+        assert!(
+            service.gpu_available_with(&fake),
+            "unchanged files keep the cached answer"
+        );
+        fs::write(service.resolve_runtime_path(), b"fake runtime, longer")
+            .expect("runtime rewrites");
+        assert!(
+            !service.gpu_available_with(&fake),
+            "a changed runtime file re-probes true to false"
         );
     }
 
@@ -2051,6 +2653,15 @@ mod tests {
             .expect("known keys apply");
         assert_eq!(view.output_format, OutputFormatView::Wav);
         assert!(!view.restore_default);
+
+        // A wrong word fails the typed parse itself. The page provider
+        // maps that framework error to a user message (R33 F3 ruling).
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "outputFormat": "mp3" }));
+        assert!(bad.is_err(), "wrong format word must not parse");
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "device": "tpu" }));
+        assert!(bad.is_err(), "wrong device word must not parse");
     }
 
     #[test]
@@ -2099,5 +2710,352 @@ mod tests {
         let events = sink.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].run_kind, RunKind::Cuda);
+    }
+
+    #[test]
+    fn reveal_job_output_uses_the_stored_path_and_refuses_the_rest() {
+        let work = TempWorkspace::new("reveal-output");
+        let service = service_in(&work);
+        let seen: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        service.set_reveal_opener(Arc::new(move |path: &Path| {
+            seen_in.lock().expect("seen lock").push(path.to_path_buf());
+            Ok(())
+        }));
+
+        let error = service
+            .reveal_job_output(9999)
+            .expect_err("unknown job fails");
+        assert_eq!(error.code, ErrorCode::JobNotFound);
+        assert!(seen.lock().expect("seen lock").is_empty());
+
+        let output_dir = work.dir("output");
+        let existing = output_dir.join("song.flac");
+        fs::write(&existing, b"fake audio").expect("output file writes");
+        let gone = output_dir.join("gone.flac");
+        let (no_output_id, gone_id, ready_id) = {
+            let store = service.store.lock().expect("store lock");
+            let ids = store
+                .insert_jobs(&[
+                    ("in.wav".to_string(), false, None, None),
+                    (
+                        "in.wav".to_string(),
+                        false,
+                        Some(gone.to_string_lossy().into_owned()),
+                        None,
+                    ),
+                    (
+                        "in.wav".to_string(),
+                        false,
+                        Some(existing.to_string_lossy().into_owned()),
+                        None,
+                    ),
+                ])
+                .expect("jobs insert");
+            (ids[0], ids[1], ids[2])
+        };
+
+        let error = service
+            .reveal_job_output(no_output_id)
+            .expect_err("no output fails");
+        assert_eq!(error.code, ErrorCode::JobNoOutput);
+        assert_eq!(error.message, "That job has no output file to show.");
+        let error = service
+            .reveal_job_output(gone_id)
+            .expect_err("gone output fails");
+        assert_eq!(error.code, ErrorCode::JobOutputGone);
+        assert_eq!(error.message, "The output file of that job is gone.");
+        assert!(
+            error.detail.contains("gone.flac"),
+            "the path rides in detail: {}",
+            error.detail
+        );
+        assert!(!error.message.contains("gone.flac"));
+        assert!(seen.lock().expect("seen lock").is_empty());
+
+        service
+            .reveal_job_output(ready_id)
+            .expect("existing output reveals");
+        assert_eq!(*seen.lock().expect("seen lock"), vec![existing]);
+    }
+
+    #[test]
+    fn retry_of_a_job_that_cannot_retry_fails_as_the_command_result() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("retry-refused");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let mut item = batch_item(&input_dir, &input_dir.join("song.wav"));
+        item.restore_enabled = false;
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch(vec![item], sink.clone())
+            .expect("batch starts");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let done_id = service.list_jobs().expect("jobs list")[0].id;
+        let error = service
+            .retry_job(done_id, Arc::new(CollectSink::default()))
+            .expect_err("done retry refused");
+        assert_eq!(error.code, ErrorCode::JobNotRetryable);
+
+        let queued_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let error = service
+            .retry_job(queued_id, Arc::new(CollectSink::default()))
+            .expect_err("queued retry refused");
+        assert_eq!(error.code, ErrorCode::JobNotRetryable);
+
+        let song = input_dir.join("song.wav");
+        let (failed_no_output_id, failed_with_output_id) = {
+            let store = service.store.lock().expect("store lock");
+            let ids = store
+                .insert_jobs(&[
+                    (song.to_string_lossy().into_owned(), false, None, None),
+                    (
+                        song.to_string_lossy().into_owned(),
+                        false,
+                        Some(output_dir.join("song.flac").to_string_lossy().into_owned()),
+                        None,
+                    ),
+                ])
+                .expect("jobs insert");
+            for id in &ids {
+                store
+                    .transition_job(*id, JobState::Failed)
+                    .expect("job fails");
+            }
+            (ids[0], ids[1])
+        };
+        let error = service
+            .retry_job(failed_no_output_id, Arc::new(CollectSink::default()))
+            .expect_err("failed without output refused");
+        assert_eq!(error.code, ErrorCode::JobNoOutput);
+
+        let ack = service
+            .retry_job_with_opener(
+                failed_with_output_id,
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect("failed job with output retries");
+        assert_eq!(ack.old_job_id, failed_with_output_id);
+    }
+
+    #[test]
+    fn worker_failure_names_the_run_kind() {
+        let scan = worker_failed_error(Box::new("boom"), RunKind::Scan);
+        assert_eq!(scan.code, ErrorCode::ScanFailed);
+        assert!(scan.message.contains("scan"), "{}", scan.message);
+        let cuda = worker_failed_error(Box::new("boom"), RunKind::Cuda);
+        assert_eq!(cuda.code, ErrorCode::CudaFailed);
+        assert!(cuda.message.contains("CUDA"), "{}", cuda.message);
+        let batch = worker_failed_error(Box::new("boom"), RunKind::Batch);
+        assert_eq!(batch.code, ErrorCode::WorkerFailed);
+        assert!(batch.message.contains("batch"), "{}", batch.message);
+    }
+
+    #[test]
+    fn worker_failure_code_matches_the_run_kind() {
+        assert_eq!(worker_failure_code(RunKind::Batch), ErrorCode::WorkerFailed);
+        assert_eq!(worker_failure_code(RunKind::Scan), ErrorCode::ScanFailed);
+        assert_eq!(worker_failure_code(RunKind::Cuda), ErrorCode::CudaFailed);
+    }
+
+    #[test]
+    fn cancel_of_a_job_that_is_not_running_says_so() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-not-running");
+        let service = service_in(&work);
+        let job_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let error = service
+            .cancel_job(job_id)
+            .expect_err("queued job cannot cancel");
+        assert_eq!(error.code, ErrorCode::JobNotRunning);
+        let error = service
+            .cancel_job(9999)
+            .expect_err("unknown job cannot cancel");
+        assert_eq!(error.code, ErrorCode::JobNotFound);
+    }
+
+    #[test]
+    fn cancel_reaches_a_job_the_worker_has_not_reached_yet() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&input_dir, &first),
+                    batch_item(&input_dir, &second),
+                ],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let jobs = service.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 2);
+        let waiting_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Queued)
+            .expect("second job waits")
+            .id;
+        service.cancel_job(waiting_id).expect("waiting job cancels");
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == waiting_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
+
+    #[test]
+    fn cancel_reaches_a_waiting_resumed_job() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-waiting-resume");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let first_id = insert_queued_job(&service, &input_dir, &first, &output_dir, true);
+        let second_id = insert_queued_job(&service, &input_dir, &second, &output_dir, true);
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .resume_batch_with_opener(
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("resume starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        service
+            .cancel_job(second_id)
+            .expect("waiting resumed job cancels");
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        let first_outcome = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == first_id)
+            .expect("first job outcome");
+        assert_eq!(first_outcome.result, JobResultView::Restored);
+        let waiting = report
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.job_id == second_id)
+            .expect("waiting job outcome");
+        assert_eq!(waiting.result, JobResultView::Cancelled);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agreement_versions_match_the_download_plan() {
+        fn version_of(text: &str) -> Option<String> {
+            text.split_whitespace()
+                .find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                .map(str::to_string)
+        }
+        let plan = melomae_core::cuda_download::default_plan();
+        let agreements = melomae_core::cuda_download::agreements();
+
+        let mut agreement_versions: Vec<String> = agreements
+            .iter()
+            .map(|agreement| {
+                version_of(agreement.component)
+                    .unwrap_or_else(|| panic!("no version in {}", agreement.component))
+            })
+            .collect();
+        let mut plan_versions: Vec<String> = plan
+            .archives
+            .iter()
+            .filter(|archive| !archive.component.starts_with("ONNX"))
+            .map(|archive| {
+                version_of(&archive.component)
+                    .unwrap_or_else(|| panic!("no version in {}", archive.component))
+            })
+            .collect();
+        agreement_versions.sort();
+        plan_versions.sort();
+        assert_eq!(
+            agreement_versions, plan_versions,
+            "every pinned NVIDIA archive needs the agreement of its own version"
+        );
+
+        for agreement in agreements {
+            let named = agreement
+                .component
+                .strip_suffix(" (cudart)")
+                .unwrap_or(agreement.component);
+            assert!(
+                plan.archives
+                    .iter()
+                    .any(|archive| archive.component == named),
+                "agreement names a component outside the plan: {}",
+                agreement.component
+            );
+        }
+        for archive in &plan.archives {
+            if archive.component.starts_with("ONNX") {
+                continue;
+            }
+            assert!(
+                agreements.iter().any(|agreement| {
+                    let named = agreement
+                        .component
+                        .strip_suffix(" (cudart)")
+                        .unwrap_or(agreement.component);
+                    named == archive.component
+                }),
+                "plan archive has no agreement: {}",
+                archive.component
+            );
+        }
+    }
+
+    #[test]
+    fn empty_batch_is_refused_in_start_and_preview() {
+        let (work, _input_dir, output_dir) = setup_batch_workspace("empty-batch");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let error = service
+            .preview_batch(&[])
+            .expect_err("empty preview refused");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+        let error = service
+            .start_batch(vec![], Arc::new(CollectSink::default()))
+            .expect_err("empty start refused");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
     }
 }
