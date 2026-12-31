@@ -239,3 +239,25 @@ textarea {
     padding: var(--space-md) var(--space-sm);
   }
 }
+
+@media (forced-colors: active) {
+  .rail-item {
+    transition: none;
+  }
+
+  .rail-item-active,
+  .rail-item-active:hover {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  .rail-item-active::before {
+    background-color: HighlightText;
+  }
+
+  .rail-item-active:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}

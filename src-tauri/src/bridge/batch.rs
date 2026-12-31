@@ -18,8 +18,8 @@ use super::types::{
     PipelineEventView, PlannedView, RetryAck, RunKind,
 };
 use super::{
-    check_output_folder, check_waiting_output_folder, display_path, parse_bridge_path, spawn_named,
-    worker_failed_error, BatchKind, BridgeService, ClaimKind, EventSink, RunningBatch,
+    display_path, parse_bridge_path, spawn_named, worker_failed_error, BatchKind, BridgeService,
+    ClaimKind, EventSink, RunningBatch,
 };
 
 /// The most batch items one start or preview accepts. A real music
@@ -236,7 +236,7 @@ impl BridgeService {
     /// its nearest existing ancestor. The check probes that
     /// ancestor. A drive with no existing ancestor fails as a
     /// missing drive at the recorded folder.
-    fn check_waiting_output_roots(&self, jobs: &[Job]) -> Result<(), CommandError> {
+    fn waiting_roots(&self, jobs: &[Job]) -> Result<Vec<PathBuf>, CommandError> {
         let stored = self
             .get_settings()?
             .output_folder
@@ -256,17 +256,43 @@ impl BridgeService {
                 roots.push(root);
             }
         }
-        for root in &roots {
-            let view = check_waiting_output_folder(root);
+        Ok(roots)
+    }
+
+    fn check_roots(&self, roots: &[PathBuf]) -> Result<(), CommandError> {
+        for root in roots {
+            let (view, system_text) = self.folder_check(root, true);
             if !view.ok {
                 let reason = view.reason.expect("a failed check carries its reason");
                 return Err(CommandError::folder_refusal(
                     reason.error_code(),
                     view.message,
+                    &system_text,
                 ));
             }
         }
         Ok(())
+    }
+
+    fn check_waiting_output_roots(&self, jobs: &[Job]) -> Result<(), CommandError> {
+        let roots = self.waiting_roots(jobs)?;
+        self.check_roots(&roots)
+    }
+
+    /// The waiting jobs of a resume or the one job of a retry, read
+    /// fresh from the store.
+    fn waiting_snapshot(&self, resume: bool, retry: Option<i64>) -> Result<Vec<Job>, CommandError> {
+        if resume {
+            Ok(self
+                .store_read_retry(|store| store.jobs())?
+                .into_iter()
+                .filter(|job| job.state == JobState::Queued)
+                .collect())
+        } else {
+            Ok(vec![self.store_read_retry(|store| {
+                store.job(retry.expect("retry checked above"))
+            })?])
+        }
     }
 
     fn pipeline_config(&self, require_output: bool) -> Result<PipelineConfig, CommandError> {
@@ -275,12 +301,13 @@ impl BridgeService {
             Some(text) => {
                 let path = parse_bridge_path(text)?;
                 if require_output {
-                    let view = check_output_folder(&path);
+                    let (view, system_text) = self.folder_check(&path, false);
                     if !view.ok {
                         let reason = view.reason.expect("a failed check carries its reason");
                         return Err(CommandError::folder_refusal(
                             reason.error_code(),
                             view.message,
+                            &system_text,
                         ));
                     }
                 }
@@ -448,41 +475,65 @@ impl BridgeService {
             require_batch_items(&items)?;
         }
         let attempt_id = self.mint_attempt();
-        self.claim_run(attempt_id, ClaimKind::Batch)?;
+        // Every folder check runs before the claim. A slow drive
+        // then holds no run claim, so a scan, a benchmark, and a
+        // GPU setup can still start while the check runs. Two
+        // presses in the same moment both check. One claims after
+        // its check. The other gets the running answer from the
+        // claim, which names the run that holds it. A batch that
+        // starts and finishes during one press's check changes
+        // the waiting set. The claim loop below re-reads the set
+        // under the claim (store reads only, no probe) and checks
+        // again outside the claim when the roots changed.
+        let require_output = !resume && retry.is_none();
+        let config = self.pipeline_config(require_output)?;
+        let mut waiting: Vec<Job> = Vec::new();
+        if resume || retry.is_some() {
+            waiting = self.waiting_snapshot(resume, retry)?;
+            self.check_waiting_output_roots(&waiting)?;
+        }
+        // The guard releases the claim on every path out of this
+        // function until the worker takes the run at the spawn.
+        let mut claim_guard = Some(self.claim_run_guarded(attempt_id, ClaimKind::Batch)?);
+        loop {
+            if !(resume || retry.is_some()) {
+                break;
+            }
+            let checked = self.waiting_snapshot(resume, retry).and_then(|fresh| {
+                let fresh_roots = self.waiting_roots(&fresh)?;
+                let known_roots = self.waiting_roots(&waiting)?;
+                let covered = fresh_roots.iter().all(|root| known_roots.contains(root));
+                Ok((fresh, covered))
+            });
+            match checked {
+                Ok((_, true)) => {
+                    break;
+                }
+                Ok((fresh, false)) => {
+                    waiting = fresh;
+                    drop(claim_guard.take());
+                    self.check_waiting_output_roots(&waiting)?;
+                    claim_guard = Some(self.claim_run_guarded(attempt_id, ClaimKind::Batch)?);
+                }
+                Err(error) => {
+                    return Err(error);
+                }
+            }
+        }
         {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(running) = slot.as_ref() {
                 let holder = running.attempt_id;
                 drop(slot);
-                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
                     format!("batch attempt {holder} is running"),
                 ));
             }
         }
-        let require_output = !resume && retry.is_none();
-        let config = match self.pipeline_config(require_output) {
-            Ok(config) => config,
-            Err(error) => {
-                self.release_run(attempt_id);
-                return Err(error);
-            }
-        };
-        if resume || retry.is_some() {
-            let waiting = if resume {
-                self.store_read_retry(|store| store.jobs())?
-                    .into_iter()
-                    .filter(|job| job.state == JobState::Queued)
-                    .collect::<Vec<Job>>()
-            } else {
-                vec![self.store_read_retry(|store| store.job(retry.expect("retry checked above")))?]
-            };
-            if let Err(error) = self.check_waiting_output_roots(&waiting) {
-                self.release_run(attempt_id);
-                return Err(error);
-            }
-        }
+        // Item preparation reads the store under the claim. It
+        // probes no folder. The claim refusal therefore still
+        // names its holder ahead of a preparation refusal.
         let kind = if resume {
             BatchKind::Resume
         } else if let Some(old_id) = retry {
@@ -491,7 +542,6 @@ impl BridgeService {
             match self.prepare_batch_items(&items) {
                 Ok((prepared, _missing)) => BatchKind::Start(prepared),
                 Err(error) => {
-                    self.release_run(attempt_id);
                     return Err(error);
                 }
             }
@@ -504,7 +554,6 @@ impl BridgeService {
             if let Some(running) = slot.as_ref() {
                 let holder = running.attempt_id;
                 drop(slot);
-                self.release_run(attempt_id);
                 return Err(CommandError::new(
                     ErrorCode::BatchAlreadyRunning,
                     format!("batch attempt {holder} is running"),
@@ -529,6 +578,9 @@ impl BridgeService {
         }) {
             self.clear_batch_slot(attempt_id);
             return Err(error);
+        }
+        if let Some(guard) = claim_guard.as_mut() {
+            guard.disarm();
         }
         Ok(attempt_id)
     }

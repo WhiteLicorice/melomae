@@ -1347,12 +1347,11 @@ describe("App", () => {
     await screen.findByRole("heading", { level: 1, name: "Settings" });
 
     // Save A (format WAV) and save B (equal loudness off) overlap.
-    act(() => {
-      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
-      fireEvent.click(
-        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
-      );
-    });
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
     await waitFor(() => expect(settingsCalls).toHaveLength(2));
     expect(settingsCalls[0].patch).toEqual({ outputFormat: "wav" });
     expect(settingsCalls[1].patch).toEqual({ volumeMatching: false });
@@ -1388,12 +1387,11 @@ describe("App", () => {
     render(<App setupClient={makeSetupClient(doneSetup)} />);
     await screen.findByRole("heading", { level: 1, name: "Settings" });
 
-    act(() => {
-      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
-      fireEvent.click(
-        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
-      );
-    });
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
     await waitFor(() => expect(settingsCalls).toHaveLength(2));
 
     // A answers first with the old equal loudness value.
@@ -1428,12 +1426,11 @@ describe("App", () => {
     render(<App setupClient={makeSetupClient(doneSetup)} />);
     await screen.findByRole("heading", { level: 1, name: "Settings" });
 
-    act(() => {
-      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
-      fireEvent.click(
-        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
-      );
-    });
+    fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+    await waitFor(() => expect(settingsCalls).toHaveLength(1));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    );
     await waitFor(() => expect(settingsCalls).toHaveLength(2));
 
     // B passes first.

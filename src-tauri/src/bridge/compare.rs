@@ -813,7 +813,7 @@ impl CompareShared {
             return true;
         }
         let taken = self.end_if_same_sink(session_id, &gate);
-        drop(taken);
+        drop_taken_session(taken);
         false
     }
 
@@ -832,11 +832,11 @@ impl CompareShared {
                 (closing, taken)
             }
         };
-        drop(taken);
         self.changed.notify_all();
         if let Some((gate, seq)) = closing {
             let _ = gate.send(seq, CompareEvent::Failed { session_id, error });
         }
+        drop_taken_session(taken);
     }
 
     /// Wait until a session stands ready. Commands wait here while
@@ -1427,7 +1427,7 @@ fn run_load_inner(
                 },
             ) {
                 let taken = stage_shared.end_if_same_sink(session_id, &gate);
-                drop(taken);
+                drop_taken_session(taken);
             }
         }
     };
@@ -1463,6 +1463,16 @@ fn run_load_inner(
     shared.changed.notify_all();
     shared.emit_state(session_id, &view, true);
     spawn_ticker(shared, session_id);
+}
+
+/// Drop the session taken out of the compare state, outside every
+/// lock. The caller sends Closed first, so no drop can stand ahead
+/// of it. A panic in the drop (a device stream drop can panic) is
+/// caught here. It reaches no caller and loses no event.
+fn drop_taken_session(session: Option<Session>) {
+    if let Some(taken) = session {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(taken)));
+    }
 }
 
 impl BridgeService {
@@ -1526,7 +1536,6 @@ impl BridgeService {
             (session_id, fresh, closing, old_session)
         };
         self.compare.changed.notify_all();
-        drop(old_session);
         if let Some((gate, seq, old_id)) = closing {
             let _ = gate.send(
                 seq,
@@ -1536,6 +1545,7 @@ impl BridgeService {
                 },
             );
         }
+        drop_taken_session(old_session);
         let shared = self.compare.clone();
         std::thread::spawn(move || {
             run_load(shared, session_id, request, cancel);
@@ -1559,7 +1569,6 @@ impl BridgeService {
             (closing, old_session)
         };
         self.compare.changed.notify_all();
-        drop(old_session);
         if let Some((gate, seq, old_id)) = closing {
             let _ = gate.send(
                 seq,
@@ -1569,6 +1578,7 @@ impl BridgeService {
                 },
             );
         }
+        drop_taken_session(old_session);
         Ok(())
     }
 
@@ -1623,7 +1633,7 @@ impl BridgeService {
                 let seq = u64::try_from(view.revision).unwrap_or(u64::MAX);
                 if !gate.send(seq, CompareEvent::State { state: view }) {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
-                    drop(taken);
+                    drop_taken_session(taken);
                 }
                 Ok(Some(answer))
             }
@@ -1637,7 +1647,7 @@ impl BridgeService {
                     },
                 ) {
                     let taken = self.compare.end_if_same_sink(session_id, &gate);
-                    drop(taken);
+                    drop_taken_session(taken);
                 }
                 Ok(Some(answer))
             }
@@ -1760,14 +1770,18 @@ impl BridgeService {
         });
         let (device_state, device_info, failure) = match std::panic::catch_unwind(device_work) {
             Ok(done) => done,
-            Err(_) => (
-                CompareDeviceState::Error,
-                None,
-                Some(CommandError::new(
+            Err(_) => {
+                // The code keeps the batch-shaped default text. This
+                // is a compare, so the message speaks of playback.
+                let mut error = CommandError::new(
                     ErrorCode::WorkerFailed,
                     "the device open or stream start panicked",
-                )),
-            ),
+                );
+                error.message =
+                    "Melomae stopped unexpectedly while starting playback. Press Play again."
+                        .to_string();
+                (CompareDeviceState::Error, None, Some(error))
+            }
         };
         let view = {
             let mut state = self.compare.lock_state();
@@ -2009,6 +2023,13 @@ impl BridgeService {
                 Some(finished) => {
                     state.volume_matching = setting;
                     let core = state.session.as_mut().expect("ready holds a session");
+                    // Pause in this same lock hold, before the view
+                    // builds. The emitted end state then stands
+                    // paused for every play timing: a play that
+                    // landed before the end, and a page pause that
+                    // failed or never ran. No sound stands behind
+                    // the result panel. R78 finding F1.
+                    let _ = core.pause();
                     core.set_volume_matching(setting);
                     let trials = i64::try_from(finished.outcomes.len()).unwrap_or(i64::MAX);
                     let correct =
@@ -2250,6 +2271,19 @@ pub(crate) mod test_support {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("timed out waiting for {label}");
+    }
+
+    /// A device seam whose stream handle panics when the session
+    /// drops it.
+    pub(crate) fn drop_panicking_attach_seam() -> CompareAttachSeam {
+        Arc::new(|session: &mut Session, _reconnect: bool| {
+            session.attach_drop_panicking_device_for_test();
+            Ok(DeviceInfo {
+                sample_rate: 44_100,
+                channels: 2,
+                sample_format: "F32".to_string(),
+            })
+        })
     }
 
     /// A device seam that opens no stream and reports one device.
@@ -3211,6 +3245,118 @@ mod tests {
     }
 
     #[test]
+    fn blind_end_pauses_the_player_in_the_emitted_state() {
+        let work = TestWorkspace::new("blind-end-pauses");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        service.set_compare_blind_seed(Some(99));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service.compare_blind_start().expect("blind starts");
+        let playing = service.compare_play().expect("play in the blind session");
+        assert!(playing.playing, "the player runs before the end");
+
+        service.compare_blind_end().expect("the blind session ends");
+        let emitted = sink
+            .events()
+            .into_iter()
+            .rev()
+            .find_map(|event| match event {
+                CompareEvent::State { state } => Some(state),
+                _ => None,
+            })
+            .expect("the end emits one state");
+        assert_eq!(emitted.blind, None, "the emitted state ends the session");
+        assert!(!emitted.playing, "no sound stands behind the result panel");
+        let current = service.get_compare_state().expect("state after the end");
+        assert!(!current.playing);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn close_sends_closed_before_a_panicking_session_drop() {
+        let work = TestWorkspace::new("close-drop-panic");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(drop_panicking_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        service
+            .compare_play()
+            .expect("play installs the stream whose drop panics");
+
+        service
+            .close_compare()
+            .expect("a panicking drop reaches no caller");
+        let closed: Vec<(i64, CompareClosedReason)> = sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CompareEvent::Closed { session_id, reason } => Some((session_id, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            vec![(ack.session_id, CompareClosedReason::Closed)],
+            "one Closed event stands before the drop"
+        );
+        assert!(
+            service.get_compare_state().is_none(),
+            "no session stands after the close"
+        );
+    }
+
+    #[test]
+    fn open_sends_closed_before_a_panicking_session_drop() {
+        let work = TestWorkspace::new("open-drop-panic");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(drop_panicking_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let first_sink = Arc::new(CollectCompareSink::default());
+        let first = service
+            .open_compare(CompareSource::Job { job_id }, first_sink.clone())
+            .expect("open");
+        wait_for_state(&first_sink, first.session_id);
+        service
+            .compare_play()
+            .expect("play installs the stream whose drop panics");
+
+        let second_sink = Arc::new(CollectCompareSink::default());
+        let second = service
+            .open_compare(CompareSource::Job { job_id }, second_sink.clone())
+            .expect("a panicking drop reaches no caller");
+        let closed: Vec<(i64, CompareClosedReason)> = first_sink
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CompareEvent::Closed { session_id, reason } => Some((session_id, reason)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            closed,
+            vec![(first.session_id, CompareClosedReason::Replaced)],
+            "one Closed event stands before the drop"
+        );
+        wait_for_state(&second_sink, second.session_id);
+        service.close_compare().expect("close the new session");
+    }
+
+    #[test]
     fn blind_start_forces_volume_matching_in_the_core_with_the_setting_off() {
         let work = TestWorkspace::new("blind-forced-loudness");
         let service = test_service(&work);
@@ -3937,6 +4083,16 @@ mod tests {
             .expect("play ends after the panic");
         let error = played.expect_err("the panic fails the play");
         assert_eq!(error.code, ErrorCode::WorkerFailed);
+        assert!(
+            error.message.contains("starting playback"),
+            "the message speaks of the compare: {}",
+            error.message
+        );
+        assert!(
+            !error.message.to_lowercase().contains("batch"),
+            "no batch advice reaches the compare page: {}",
+            error.message
+        );
         let paused = pause_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("the waiting pause returns after the panic")

@@ -989,4 +989,69 @@ describe("AppStateProvider", () => {
       expect(screen.getByTestId("settings-format")).toHaveTextContent("wav"),
     );
   });
+
+  it("sets outputFolderError when the stored folder check fails and clears it when a focus check succeeds (F10)", async () => {
+    let statusCalls = 0;
+    const savedState = {
+      ...readyState,
+      settings: { ...readyState.settings, outputFolder: "D:\\Music" },
+    };
+    const missingMsg =
+      "The drive for the output folder D:\\Music is not there. Connect the drive, or pick a folder on a drive that exists.";
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(savedState);
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
+      if (command === "get_output_folder_status") {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return Promise.resolve({
+            path: "D:\\Music",
+            ok: false,
+            reason: "drive_missing",
+            message: missingMsg,
+          });
+        }
+        return Promise.resolve({
+          path: "D:\\Music",
+          ok: true,
+          reason: null,
+          message: "Melomae can write in D:\\Music.",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    function FolderProbe() {
+      const app = useApp();
+      return (
+        <span data-testid="folder-err">
+          {app.outputFolderError?.message ?? ""}
+        </span>
+      );
+    }
+
+    render(
+      <AppStateProvider>
+        <FolderProbe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(statusCalls).toBe(1);
+      expect(screen.getByTestId("folder-err")).toHaveTextContent(missingMsg);
+    });
+
+    fireEvent.focus(window);
+    await waitFor(() => {
+      expect(statusCalls).toBe(2);
+      expect(screen.getByTestId("folder-err")).toBeEmptyDOMElement();
+    });
+  });
 });
