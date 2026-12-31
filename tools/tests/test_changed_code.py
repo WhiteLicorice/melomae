@@ -393,6 +393,7 @@ def test_cli_writes_code_output_for_pull_request(changed_code, tmp_path):
             "PR_BASE_SHA": base,
             "GITHUB_OUTPUT": str(output),
             "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_WORKSPACE": str(repo.path),
         }
     )
     result = subprocess.run(
