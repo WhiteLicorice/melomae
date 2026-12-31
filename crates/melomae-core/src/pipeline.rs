@@ -1230,9 +1230,7 @@ fn run_restored(
         // a time, so the sink stays ordered: progress, fallback, progress.
         let sink = std::cell::RefCell::new(&mut *events);
         let channel_count = audio.channel_count();
-        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(
-            channel_count,
-        )));
+        let tracker = std::rc::Rc::new(std::cell::RefCell::new(EtaTracker::new(channel_count)));
         let fallback_cell = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let job_id = spec.job_id;
         let progress_sink = &sink;

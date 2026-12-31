@@ -1908,10 +1908,7 @@ mod tests {
 
         let sink = Arc::new(CollectSink::default());
         service
-            .start_scan(
-                vec![music.to_string_lossy().into_owned()],
-                sink.clone(),
-            )
+            .start_scan(vec![music.to_string_lossy().into_owned()], sink.clone())
             .expect("scan starts");
         wait_for("scan finished event", || {
             sink.events()
