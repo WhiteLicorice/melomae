@@ -1051,6 +1051,18 @@ impl BridgeService {
                 reason: CompareClosedReason::Closed,
             });
         }
+        // A load that has not installed yet gets its one closed
+        // event here. The take makes a second close silent, and the
+        // generation bump stops the load thread from sending more.
+        if let Some(old_pending) = self.compare.take_pending() {
+            let old_id = old_pending.session_id;
+            let old_sink = old_pending.sink.clone();
+            drop(old_pending);
+            let _ = old_sink.send(CompareEvent::Closed {
+                session_id: old_id,
+                reason: CompareClosedReason::Closed,
+            });
+        }
         Ok(())
     }
 
@@ -1982,6 +1994,60 @@ mod tests {
             sink.events()
         );
         let _ = ack;
+    }
+
+    #[test]
+    fn compare_close_during_the_load_sends_one_closed_event() {
+        let work = TestWorkspace::new("close-during-load");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let gate = LoadGate::new();
+        let seam_gate = gate.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                seam_gate.wait();
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LoadError::Cancelled {
+                        stage: LoadStage::DecodingInput,
+                    });
+                }
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("the load starts");
+        wait_until("the load entered the seam", || {
+            gate.entered.load(Ordering::Relaxed)
+        });
+        service.close_compare().expect("close during the load");
+        let closed_count = |sink: &CollectCompareSink| {
+            sink.events()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        CompareEvent::Closed { session_id, reason }
+                            if *session_id == ack.session_id && *reason == CompareClosedReason::Closed
+                    )
+                })
+                .count()
+        };
+        let start = Instant::now();
+        while closed_count(&sink) == 0 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(closed_count(&sink), 1, "events: {:?}", sink.events());
+        gate.release();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(closed_count(&sink), 1, "events: {:?}", sink.events());
+        service.close_compare().expect("a second close passes");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(closed_count(&sink), 1, "events: {:?}", sink.events());
     }
 
     #[test]
