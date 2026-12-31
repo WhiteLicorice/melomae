@@ -639,7 +639,7 @@
   flex: 0 0 auto;
   z-index: 10;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
@@ -651,13 +651,15 @@
 
 .restore-bottom-group {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex: 1 1 0;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-sm);
   min-width: 0;
 }
 
 .restore-selection-count {
+  flex: 0 0 auto;
   font-size: var(--text-body-size);
   font-weight: 600;
   color: var(--color-ink);
@@ -666,6 +668,7 @@
 }
 
 .restore-bar-field {
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: var(--space-xs);
@@ -681,6 +684,7 @@
 
 .restore-output-folder {
   display: inline-flex;
+  flex: 1 1 0;
   align-items: center;
   gap: var(--space-xs);
   min-width: 0;
@@ -688,6 +692,8 @@
 }
 
 .restore-output-path {
+  flex: 1 1 0;
+  min-width: 0;
   direction: rtl;
   text-align: left;
   overflow: hidden;
@@ -699,9 +705,12 @@
 
 .restore-start-group {
   display: inline-flex;
+  flex: 0 0 auto;
+  margin-left: auto;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-xs);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .restore-disabled-reason {
@@ -752,16 +761,49 @@
   }
 
   .restore-bottom-bar {
-    gap: var(--space-xs);
+    gap: 6px;
     padding: var(--space-2xs) var(--space-xs);
   }
 
   .restore-bottom-group {
-    gap: var(--space-xs);
+    gap: 6px;
+  }
+
+  .restore-selection-count {
+    font-size: 12px;
+  }
+
+  .restore-bar-field {
+    gap: var(--space-2xs);
+  }
+
+  .restore-bar-field-format .label-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+
+  .restore-bar-select {
+    font-size: 12px;
+    padding: 0 4px;
+  }
+
+  .restore-bottom-bar .btn {
+    padding: 2px var(--space-xs);
+    font-size: 12px;
+  }
+
+  .restore-output-folder {
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: var(--space-2xs);
   }
 
   .restore-output-path {
-    max-width: 120px;
+    display: none;
   }
 }
 
@@ -823,9 +865,12 @@
     position: static;
     flex-direction: column;
     align-items: stretch;
+    flex-wrap: wrap;
   }
 
   .restore-bottom-group {
+    flex: 0 0 auto;
+    flex-wrap: wrap;
     justify-content: space-between;
   }
 
@@ -834,10 +879,12 @@
   }
 
   .restore-output-path {
+    display: inline;
     max-width: 160px;
   }
 
   .restore-start-group {
+    margin-left: auto;
     justify-content: flex-end;
   }
 }

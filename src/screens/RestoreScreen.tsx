@@ -1333,7 +1333,7 @@ export function RestoreScreenView({
                 {formatCount(triageItems.length)}
               </span>
 
-              <label className="restore-bar-field">
+              <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
                 <select
                   aria-label="Output format"
@@ -1377,6 +1377,7 @@ export function RestoreScreenView({
                 <button
                   type="button"
                   className="btn"
+                  title={outputFolder ?? undefined}
                   onClick={() => void handlePickOutputFolder()}
                 >
                   Output folder

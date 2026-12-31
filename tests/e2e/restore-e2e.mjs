@@ -285,6 +285,8 @@ async function checkLayout(browser, label) {
       : null;
 
     const barRect = bar ? bar.getBoundingClientRect().toJSON() : null;
+    const startGroup = document.querySelector(".restore-start-group");
+    const startRect = startGroup ? startGroup.getBoundingClientRect().toJSON() : null;
     return {
       scrollWidth: doc.scrollWidth,
       clientWidth: doc.clientWidth,
@@ -295,6 +297,9 @@ async function checkLayout(browser, label) {
       hasGrid: Boolean(grid),
       headerRect: header ? header.getBoundingClientRect().toJSON() : null,
       barRect,
+      startRect,
+      startRightGap:
+        barRect && startRect ? Math.abs(barRect.right - startRect.right) : null,
       bottomBarInView: barRect ? barRect.bottom <= window.innerHeight + 1 : true,
       maxColDriftPx,
       cutoffScaleDrift,
