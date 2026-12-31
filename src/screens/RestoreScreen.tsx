@@ -285,7 +285,7 @@ export function RestoreScreenView({
   const headerCheckboxRef = useRef<HTMLInputElement | null>(null);
   const addFolderBtnRef = useRef<HTMLButtonElement | null>(null);
   const lastProgressRefreshRef = useRef<number>(0);
-  const pendingFocusIndexRef = useRef<number | null>(null);
+  const [pendingFocusPath, setPendingFocusPath] = useState<string | null>(null);
   const gridRowFocusedRef = useRef<boolean>(false);
   const focusedPathRef = useRef<string | null>(null);
 
@@ -549,30 +549,23 @@ export function RestoreScreenView({
 
   const focusRowElement = useCallback(
     (index: number) => {
-      if (index < 0 || index >= visibleRows.length) {
+      const targetRow = visibleRows[index];
+      if (!targetRow) {
         return;
       }
       setFocusedRow(index);
       virtualizer.scrollToIndex(index);
-      pendingFocusIndexRef.current = index;
-      const attemptFocus = () => {
-        if (pendingFocusIndexRef.current !== index) {
-          return;
-        }
-        const el = scrollRef.current?.querySelector<HTMLElement>(
-          `[data-row-index="${index}"]`,
-        );
-        if (el) {
-          pendingFocusIndexRef.current = null;
-          el.focus();
-        }
-      };
-      attemptFocus();
-      if (pendingFocusIndexRef.current === index) {
-        requestAnimationFrame(attemptFocus);
+      const el = scrollRef.current?.querySelector<HTMLElement>(
+        `[data-row-index="${index}"]`,
+      );
+      if (el) {
+        setPendingFocusPath(null);
+        el.focus();
+      } else {
+        setPendingFocusPath(targetRow.path);
       }
     },
-    [virtualizer, visibleRows.length, setFocusedRow],
+    [virtualizer, visibleRows, setFocusedRow],
   );
 
   const toggleSingleRow = useCallback((row: TriageView) => {
@@ -1016,9 +1009,36 @@ export function RestoreScreenView({
 
   const virtualRows = virtualizer.getVirtualItems();
 
+  // Wait for a scrolled-to virtual row to mount before moving focus (no timer).
+  useEffect(() => {
+    if (pendingFocusPath === null) {
+      return;
+    }
+    const active = document.activeElement;
+    const grid = scrollRef.current?.closest("[role='grid']");
+    if (active && active !== document.body && grid && !grid.contains(active)) {
+      setPendingFocusPath(null);
+      return;
+    }
+    const targetIdx = visibleRows.findIndex(
+      (row) => row.path === pendingFocusPath,
+    );
+    if (targetIdx === -1) {
+      setPendingFocusPath(null);
+      return;
+    }
+    const el = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-row-index="${targetIdx}"]`,
+    );
+    if (el) {
+      el.focus();
+      setPendingFocusPath(null);
+    }
+  }, [pendingFocusPath, visibleRows, virtualRows]);
+
   // Recover focus when the active row leaves the DOM (filter, rescan, or scroll-out).
   useEffect(() => {
-    if (pendingFocusIndexRef.current !== null || !gridRowFocusedRef.current) {
+    if (pendingFocusPath !== null || !gridRowFocusedRef.current) {
       return;
     }
     const active = document.activeElement;
@@ -1064,7 +1084,14 @@ export function RestoreScreenView({
         nearestEl.focus();
       }
     }
-  }, [visibleRows, virtualRows, safeFocusedIndex, setFocusedRow, triageItems.length]);
+  }, [
+    visibleRows,
+    virtualRows,
+    safeFocusedIndex,
+    setFocusedRow,
+    triageItems.length,
+    pendingFocusPath,
+  ]);
 
   const isModelError =
     disabledReason === "Model missing" || disabledReason === "Model damaged";

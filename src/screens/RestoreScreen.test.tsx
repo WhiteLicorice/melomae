@@ -1436,4 +1436,32 @@ describe("RestoreScreen", () => {
       expect(document.activeElement?.getAttribute("data-row-index")).toBe("19");
     });
   });
+
+  it("focuses target row via effect after End renders a far virtual row (F5)", async () => {
+    const rows = Array.from({ length: 5000 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(4, "0")}.mp3`,
+        verdict: "lossless",
+      }),
+    );
+    renderScreen({ triageItems: rows });
+
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row0 = grid.querySelector("[data-row-index='0']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    // Press End without scrolling yet; row 4999 is not mounted on the first frame.
+    fireEvent.keyDown(row0, { key: "End" });
+    expect(grid.querySelector("[data-row-index='4999']")).toBeNull();
+
+    // Wait past one animation frame, then scroll so row 4999 mounts (no manual focus call).
+    await new Promise((r) => setTimeout(r, 60));
+    const viewport = grid.querySelector(".restore-grid-viewport") as HTMLElement;
+    fireEvent.scroll(viewport, { target: { scrollTop: 5000 * 36 } });
+
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-row-index")).toBe("4999");
+    });
+  });
 });

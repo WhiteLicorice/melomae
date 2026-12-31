@@ -737,24 +737,36 @@ async function run() {
     await saveShot(browser, "5000-long-light-1100x720.png", measurements);
 
     // Focus the very long name row to verify inner focus ring & full-name reveal in both themes and sizes
-    const assertInnerRowFocusRing = async (label, selector = ".restore-row[data-row-index='0']") => {
-      const ring = await browser.execute((sel) => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        el.focus();
-        const cs = window.getComputedStyle(el);
-        return {
-          outlineStyle: cs.outlineStyle,
-          outlineWidth: cs.outlineWidth,
-          outlineOffset: cs.outlineOffset,
-          matchesFocusVisible: el.matches(":focus-visible"),
-        };
-      }, selector);
+    const assertInnerRowFocusRing = async (
+      label,
+      selector = ".restore-row[data-row-index='0']",
+      { focusFirst = true } = {},
+    ) => {
+      const ring = await browser.execute(
+        (sel, shouldFocus) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          if (shouldFocus) {
+            el.focus();
+          }
+          const cs = window.getComputedStyle(el);
+          return {
+            outlineStyle: cs.outlineStyle,
+            outlineWidth: cs.outlineWidth,
+            outlineOffset: cs.outlineOffset,
+            matchesFocusVisible: el.matches(":focus-visible"),
+            isActiveElement: document.activeElement === el,
+          };
+        },
+        selector,
+        focusFirst,
+      );
       if (
         !ring ||
         ring.outlineStyle !== "solid" ||
         ring.outlineWidth !== "2px" ||
-        ring.outlineOffset !== "-2px"
+        ring.outlineOffset !== "-2px" ||
+        !ring.isActiveElement
       ) {
         throw new Error(`Invalid row focus ring on ${label}: ${JSON.stringify(ring)}`);
       }
@@ -801,24 +813,22 @@ async function run() {
     await sleep(150);
     await saveShot(browser, "5000-long-focused-dark-800x600.png", measurements);
 
-    // Also focus the very last row (4999) at 800x600 dark via End key to confirm all 4 ring edges on last visible row.
+    // Also focus the very last row (4999) at 800x600 dark via End key and assert activeElement without manual .focus().
     await browser.execute(() => {
       document.querySelector(".restore-row[data-row-index='0']")?.focus();
     });
     await browser.keys(["End"]);
     await browser.waitUntil(
       async () =>
-        (await browser.execute(() =>
-          Boolean(document.querySelector(".restore-row[data-row-index='4999']")),
+        (await browser.execute(
+          () => document.activeElement?.getAttribute("data-row-index") === "4999",
         )),
-      { timeout: 5000, timeoutMsg: "Last virtual row 4999 did not render after pressing End" },
+      { timeout: 5000, timeoutMsg: "End key did not move focus to virtual row 4999 without manual focus" },
+    );
+    measurements.endKeyActiveRowIndex = await browser.execute(
+      () => document.activeElement?.getAttribute("data-row-index") ?? null,
     );
     await browser.execute(() => {
-      const vp = document.querySelector(".restore-grid-viewport");
-      if (vp) {
-        vp.scrollTop = vp.scrollHeight;
-        vp.dispatchEvent(new Event("scroll"));
-      }
       const row = document.querySelector(".restore-row[data-row-index='4999']");
       row?.scrollIntoView({ block: "end" });
     });
@@ -826,6 +836,7 @@ async function run() {
     measurements.rowFocusRings["800x600-dark-last"] = await assertInnerRowFocusRing(
       "5000-long-focused-last-dark-800x600.png",
       ".restore-row[data-row-index='4999']",
+      { focusFirst: false },
     );
     await sleep(150);
     await saveShot(browser, "5000-long-focused-last-dark-800x600.png", measurements);
