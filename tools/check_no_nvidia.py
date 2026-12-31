@@ -292,18 +292,27 @@ def zip_member_findings(label: str, data: bytes, depth: int) -> list[str]:
     return findings
 
 
-def check_file(path: Path) -> list[str]:
-    """The findings for one file. An empty list means clean."""
+def payload_file_findings(path: Path, label: str) -> list[str]:
+    """The findings for one payload file under one label.
+
+    Other payload checks share this code. The label names the file
+    in the findings. The path gives the name and the content.
+    """
     findings = []
     if name_hit(path):
-        findings.append(f"{path}: NVIDIA file name")
+        findings.append(f"{label}: NVIDIA file name")
     try:
         data = path.read_bytes()
     except OSError:
-        findings.append(f"{path}: cannot read this file")
+        findings.append(f"{label}: cannot read this file")
         return findings
-    findings.extend(check_bytes(str(path), data, 0))
+    findings.extend(check_bytes(label, data, 0))
     return findings
+
+
+def check_file(path: Path) -> list[str]:
+    """The findings for one file. An empty list means clean."""
+    return payload_file_findings(path, str(path))
 
 
 def is_link(path: Path) -> bool:

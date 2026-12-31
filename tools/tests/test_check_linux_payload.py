@@ -1,0 +1,300 @@
+"""Tests for the Linux payload check (ticket 28).
+
+The check reads an extracted AppImage payload and an extracted .deb
+payload. It fails when a resource file of the Linux bundle list is
+missing. It fails when a resource hash differs from the source file
+or from the model pin. It fails when a build tool stands in the
+payload. It fails when a file names a path of the build machine. It
+fails when an ELF file needs a glibc symbol version newer than 2.35.
+It fails when the .deb dependency list does not name a package for a
+shared library that the binary or a runtime library needs.
+
+These tests plant fake payloads in a temporary folder. The fake ELF
+files hold a dynamic section and a version needs section, so the
+parser reads real symbol version names from them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import struct
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = Path(__file__).resolve().parents[1] / "check_linux_payload.py"
+
+
+def load_checker():
+    spec = importlib.util.spec_from_file_location("check_linux_payload", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def make_elf(needed: list[str], glibc: list[tuple[int, int]]) -> bytes:
+    """One minimal ELF64 file with needed libraries and version needs."""
+    strings: dict[str, int] = {}
+
+    def intern(text: str) -> int:
+        if text not in strings:
+            strings[text] = sum(len(item) + 1 for item in strings) + 1
+        return strings[text]
+
+    for name in needed:
+        intern(name)
+    intern("libc.so.6")
+    version_names = [f"GLIBC_{major}.{minor}" for major, minor in glibc]
+    for name in version_names:
+        intern(name)
+    dynstr = b"\x00" + b"".join(
+        name.encode() + b"\x00" for name in strings
+    )
+
+    dynamic = b"".join(
+        struct.pack("<qQ", 1, strings[name]) for name in needed
+    ) + struct.pack("<qQ", 0, 0)
+
+    verneed = struct.pack(
+        "<HHIII", 1, len(version_names), strings["libc.so.6"], 16, 0
+    )
+    for index, name in enumerate(version_names):
+        following = 16 if index + 1 < len(version_names) else 0
+        verneed += struct.pack("<IHHII", 0, 0, 1, strings[name], following)
+
+    shstrtab = b"\x00.dynstr\x00.dynamic\x00.gnu.version_r\x00.shstrtab\x00"
+    header_size = 64
+    dynstr_off = header_size
+    dynamic_off = dynstr_off + len(dynstr)
+    verneed_off = dynamic_off + len(dynamic)
+    shstrtab_off = verneed_off + len(verneed)
+    shoff = shstrtab_off + len(shstrtab)
+    if shoff % 8:
+        shstrtab_off += 8 - (shoff % 8)
+        shoff = shstrtab_off + len(shstrtab)
+
+    def section(name_off, kind, offset, size, link, entsize):
+        return struct.pack(
+            "<IIQQQQIIQQ", name_off, kind, 0, 0, offset, size, link, 0, 1, entsize
+        )
+
+    name_dynstr = shstrtab.index(b".dynstr")
+    name_dynamic = shstrtab.index(b".dynamic")
+    name_verneed = shstrtab.index(b".gnu.version_r")
+    name_shstrtab = shstrtab.index(b".shstrtab")
+    sections = b"".join(
+        [
+            bytes(64),
+            section(name_dynstr, 3, dynstr_off, len(dynstr), 0, 0),
+            section(name_dynamic, 6, dynamic_off, len(dynamic), 1, 16),
+            section(name_verneed, 0x6FFFFFFE, verneed_off, len(verneed), 1, 16),
+            section(name_shstrtab, 3, shstrtab_off, len(shstrtab), 0, 0),
+        ]
+    )
+
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
+    header = ident + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 0x3E, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 4
+    )
+    body = header + dynstr + dynamic + verneed
+    body += bytes(shstrtab_off - len(body))
+    body += shstrtab
+    assert len(body) == shoff
+    return body + sections
+
+
+CONTROL = (
+    "Package: melomae\n"
+    "Version: 0.1.0\n"
+    "Depends: libc6 (>= 2.35), libstdc++6, libwebkit2gtk-4.1-0,\n"
+    " libgtk-3-0, libasound2, libglib2.0-0\n"
+)
+
+
+def make_payload(root: Path, checker, *, glibc=((2, 28),)):
+    """One fake .deb payload and its matching source tree."""
+    source = root / "source"
+    payload = root / "payload"
+    binary = make_elf(
+        [
+            "libc.so.6",
+            "libm.so.6",
+            "libasound.so.2",
+            "libwebkit2gtk-4.1.so.0",
+            "libgtk-3.so.0",
+            "libglib-2.0.so.0",
+        ],
+        list(glibc),
+    )
+    runtime = make_elf(["libc.so.6", "libstdc++.so.6"], list(glibc))
+    bodies: dict[str, bytes] = {
+        "apollo.onnx": b"fake model\n",
+        "libonnxruntime.so": runtime,
+        "libonnxruntime_providers_shared.so": make_elf(["libc.so.6"], list(glibc)),
+        "onnxruntime/LICENSE": b"onnx license\n",
+        "onnxruntime/ThirdPartyNotices.txt": b"onnx notices\n",
+        "LICENSE": b"gpl text\n",
+        "LICENSE-EXCEPTIONS": b"exceptions text\n",
+        "THIRD_PARTY_NOTICES.md": b"notices text\n",
+        "models/NOTICE.md": b"model notice\n",
+    }
+    resource_dir = payload / "usr" / "lib" / "melomae"
+    for relative, body in bodies.items():
+        target = resource_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        source_body = source / checker.SOURCE_FILES[relative]
+        source_body.parent.mkdir(parents=True, exist_ok=True)
+        source_body.write_bytes(body)
+    binary_path = payload / "usr" / "bin" / "melomae"
+    binary_path.parent.mkdir(parents=True, exist_ok=True)
+    binary_path.write_bytes(binary)
+    control = root / "control"
+    control.write_text(CONTROL, encoding="utf-8")
+    checker.MODEL_SHA256 = hashlib.sha256(bodies["apollo.onnx"]).hexdigest()
+    return payload, source, control
+
+
+def findings_for(root: Path, checker, **kwargs):
+    payload, source, control = make_payload(root, checker, **kwargs)
+    return checker.payload_findings(payload, source_root=source, control=control)
+
+
+def test_linux_config_matches_checker_resources():
+    checker = load_checker()
+    conf = json.loads(
+        (REPO_ROOT / "src-tauri" / "tauri.linux.conf.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    resources = conf["bundle"]["resources"]
+    assert set(resources.values()) == set(checker.RESOURCE_FILES)
+    assert set(resources.values()) == set(checker.SOURCE_FILES)
+
+
+def test_elf_parser_reads_needed_and_glibc_versions():
+    checker = load_checker()
+    data = make_elf(["libasound.so.2"], [(2, 17), (2, 34)])
+    needed, glibc = checker.elf_info(data)
+    assert needed == ["libasound.so.2"]
+    assert glibc == {(2, 17), (2, 34)}
+
+
+def test_deb_depends_parsing():
+    checker = load_checker()
+    assert checker.deb_depends(CONTROL) == [
+        "libc6",
+        "libstdc++6",
+        "libwebkit2gtk-4.1-0",
+        "libgtk-3-0",
+        "libasound2",
+        "libglib2.0-0",
+    ]
+
+
+def test_clean_deb_payload_passes(tmp_path: Path):
+    checker = load_checker()
+    assert findings_for(tmp_path, checker) == []
+
+
+def test_glibc_235_boundary_passes(tmp_path: Path):
+    checker = load_checker()
+    assert findings_for(tmp_path, checker, glibc=((2, 35),)) == []
+
+
+def test_missing_resource_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    (payload / "usr" / "lib" / "melomae" / "THIRD_PARTY_NOTICES.md").unlink()
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("THIRD_PARTY_NOTICES.md" in item and "missing" in item for item in findings)
+
+
+def test_wrong_model_hash_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    target = payload / "usr" / "lib" / "melomae" / "apollo.onnx"
+    target.write_bytes(b"changed model\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("apollo.onnx" in item and "hash" in item for item in findings)
+
+
+def test_resource_hash_differs_from_source_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    target = payload / "usr" / "lib" / "melomae" / "onnxruntime" / "LICENSE"
+    target.write_bytes(b"changed license\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("onnxruntime/LICENSE" in item and "hash" in item for item in findings)
+
+
+def test_nvidia_name_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    (payload / "usr" / "lib" / "melomae" / "libcudart.so.12").write_bytes(b"fake\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libcudart" in item for item in findings)
+
+
+def test_build_tool_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    (payload / "usr" / "lib" / "melomae" / "cargo").write_bytes(b"fake\n")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("cargo" in item and "build tool" in item for item in findings)
+
+
+def test_build_machine_path_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    target = payload / "usr" / "lib" / "melomae" / "LICENSE"
+    target.write_bytes(b"built in /home/runner/work/melomae/melomae\n")
+    findings = checker.payload_findings(
+        payload, source_root=source, control=control, check_source_hashes=False
+    )
+    assert any("build machine path" in item for item in findings)
+
+
+def test_newer_glibc_fails(tmp_path: Path):
+    checker = load_checker()
+    findings = findings_for(tmp_path, checker, glibc=((2, 38),))
+    assert any("glibc" in item.lower() and "2.38" in item for item in findings)
+
+
+def test_deb_without_alsa_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    control.write_text(CONTROL.replace("libasound2, ", ""), encoding="utf-8")
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libasound" in item for item in findings)
+
+
+def test_deb_without_webkit_package_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    control.write_text(
+        CONTROL.replace("libwebkit2gtk-4.1-0,\n", ""), encoding="utf-8"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libwebkit2gtk-4.1.so.0" in item for item in findings)
+
+
+def test_unknown_needed_library_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    binary = payload / "usr" / "bin" / "melomae"
+    binary.write_bytes(make_elf(["libfoo.so.9"], [(2, 28)]))
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("libfoo.so.9" in item for item in findings)
+
+
+def test_checksum_file_holds_hash_and_name(tmp_path: Path):
+    checker = load_checker()
+    package = tmp_path / "Melomae_0.1.0_amd64.deb"
+    package.write_bytes(b"fake deb\n")
+    written = checker.write_checksum(package)
+    assert written.name == "Melomae_0.1.0_amd64.deb.sha256"
+    digest = hashlib.sha256(b"fake deb\n").hexdigest()
+    assert written.read_text(encoding="utf-8") == f"{digest}  {package.name}\n"
