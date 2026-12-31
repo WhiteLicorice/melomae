@@ -160,20 +160,20 @@ SONAME_PACKAGES = {
     "libjavascriptcoregtk-4.1.so.0": ("libjavascriptcoregtk-4.1-0",),
     "libgtk-3.so.0": ("libgtk-3-0",),
     "libgdk-3.so.0": ("libgtk-3-0",),
-    "libsoup-3.0.so.0": ("libsoup-3.0-0",),
+    "libsoup-3.0.so.0": ("libsoup-3.0-0", "libsoup-3.0-0t64"),
     "libayatana-appindicator3.so.1": ("libayatana-appindicator3-1",),
     "libappindicator3.so.1": ("libappindicator3-1",),
-    "librsvg-2.so.2": ("librsvg2-2",),
+    "librsvg-2.so.2": ("librsvg2-2", "librsvg2-2t64"),
     "libasound.so.2": ("libasound2", "libasound2t64"),
     "libglib-2.0.so.0": ("libglib2.0-0", "libglib2.0-0t64"),
     "libgobject-2.0.so.0": ("libglib2.0-0", "libglib2.0-0t64"),
     "libgio-2.0.so.0": ("libglib2.0-0", "libglib2.0-0t64"),
     "libssl.so.3": ("libssl3", "libssl3t64"),
     "libcrypto.so.3": ("libssl3", "libssl3t64"),
-    "libpango-1.0.so.0": ("libpango-1.0-0",),
-    "libcairo.so.2": ("libcairo2",),
-    "libgdk_pixbuf-2.0.so.0": ("libgdk-pixbuf-2.0-0",),
-    "libatk-1.0.so.0": ("libatk1.0-0",),
+    "libpango-1.0.so.0": ("libpango-1.0-0", "libpango-1.0-0t64"),
+    "libcairo.so.2": ("libcairo2", "libcairo2t64"),
+    "libgdk_pixbuf-2.0.so.0": ("libgdk-pixbuf-2.0-0", "libgdk-pixbuf-2.0-0t64"),
+    "libatk-1.0.so.0": ("libatk1.0-0", "libatk1.0-0t64"),
     "libxdo.so.3": ("libxdo3",),
     "libdbus-1.so.3": ("libdbus-1-3",),
     "libgstreamer-1.0.so.0": ("libgstreamer1.0-0",),
@@ -187,21 +187,23 @@ ALSA_PACKAGES = SONAME_PACKAGES["libasound.so.2"]
 # depends of `src-tauri/tauri.linux.conf.json`. The bundler writes
 # only the WebKitGTK and GTK packages without this list. The app
 # needs the ALSA library and the other libraries of its binary
-# directly, so the .deb must name them all.
+# directly, so the .deb must name them all. Libraries that newer
+# Ubuntu lines renamed with a t64 suffix carry both names as
+# alternatives. Apt picks the name that exists on the system.
 DEB_DEPENDS = (
     "libc6",
     "libgcc-s1",
     "libstdc++6",
     "libdbus-1-3",
-    "libglib2.0-0",
-    "libcairo2",
-    "libgdk-pixbuf-2.0-0",
+    "libglib2.0-0 | libglib2.0-0t64",
+    "libcairo2 | libcairo2t64",
+    "libgdk-pixbuf-2.0-0 | libgdk-pixbuf-2.0-0t64",
     "libgtk-3-0",
-    "libsoup-3.0-0",
+    "libsoup-3.0-0 | libsoup-3.0-0t64",
     "libwebkit2gtk-4.1-0",
     "libjavascriptcoregtk-4.1-0",
     "libgstreamer1.0-0",
-    "libasound2",
+    "libasound2 | libasound2t64",
 )
 
 
@@ -314,9 +316,13 @@ def deb_depends(control_text: str) -> list[str]:
         entry = entry.strip()
         if not entry:
             continue
-        name = re.split(r"[\s(:]", entry, maxsplit=1)[0].strip()
-        if name:
-            names.append(name)
+        # One entry can name alternatives. Newer Ubuntu lines
+        # renamed some libraries with a t64 suffix. The entry
+        # then reads libasound2 | libasound2t64. Both names count.
+        for alternative in entry.split("|"):
+            name = re.split(r"[\s(:]", alternative.strip(), maxsplit=1)[0].strip()
+            if name:
+                names.append(name)
     return names
 
 

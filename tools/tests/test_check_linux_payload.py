@@ -182,7 +182,9 @@ def test_linux_config_matches_checker_deb_depends():
         )
     )
     assert conf["bundle"]["linux"]["deb"]["depends"] == list(checker.DEB_DEPENDS)
-    assert "libasound2" in checker.DEB_DEPENDS
+    assert any(
+        entry.startswith("libasound2") for entry in checker.DEB_DEPENDS
+    )
 
 
 def test_elf_parser_reads_needed_and_glibc_versions():
@@ -323,6 +325,12 @@ def test_deb_depends_reads_a_bare_value():
     checker = load_checker()
     bare = "libc6 (>= 2.35), libasound2,\n libgtk-3-0\n"
     assert checker.deb_depends(bare) == ["libc6", "libasound2", "libgtk-3-0"]
+
+
+def test_deb_depends_reads_alternatives():
+    checker = load_checker()
+    text = "Depends: libasound2 | libasound2t64, libc6\n"
+    assert checker.deb_depends(text) == ["libasound2", "libasound2t64", "libc6"]
 
 
 def test_static_loader_archive_is_not_a_build_tool(tmp_path: Path):
