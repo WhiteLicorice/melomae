@@ -45,6 +45,7 @@ function AppContent() {
     appStateError,
     jobsError,
     restoreStartError,
+    formatSaveError,
     refresh,
     refreshJobs,
     setup,
@@ -167,6 +168,14 @@ function AppContent() {
           {route !== "restore" && restoreStartError !== null ? (
             <ErrorAlert
               error={restoreStartError}
+              retryLabel="Open Restore"
+              retryVariant="link"
+              onRetry={() => navigate("restore")}
+            />
+          ) : null}
+          {route !== "restore" && formatSaveError !== null ? (
+            <ErrorAlert
+              error={formatSaveError}
               retryLabel="Open Restore"
               retryVariant="link"
               onRetry={() => navigate("restore")}

@@ -20,6 +20,7 @@ import type {
   Envelope,
   JobView,
   OutputFolderView,
+  OutputFormatView,
   RetryAck,
   RunKind,
   RunningView,
@@ -105,6 +106,12 @@ export interface AppContextValue {
   restoreStartError: CommandError | null;
   reportRestoreStartError: (error: CommandError) => void;
   clearRestoreStartError: () => void;
+  pendingOutputFormat: OutputFormatView | null;
+  savingOutputFormat: boolean;
+  formatSaveError: CommandError | null;
+  saveOutputFormat: (format: OutputFormatView) => Promise<CommandError | null>;
+  restoreStartPending: boolean;
+  startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
   outputFolderStatus: OutputFolderView | null;
   outputFolderError: CommandError | null;
   outputFolderCheckVisible: boolean;
@@ -166,6 +173,17 @@ export function AppStateProvider({
   const [triageError, setTriageError] = useState<CommandError | null>(null);
   const [restoreStartError, setRestoreStartError] =
     useState<CommandError | null>(null);
+  const [pendingOutputFormat, setPendingOutputFormat] =
+    useState<OutputFormatView | null>(null);
+  const [savingOutputFormat, setSavingOutputFormat] = useState(false);
+  const [formatSaveError, setFormatSaveError] = useState<CommandError | null>(
+    null,
+  );
+  const [restoreStartPending, setRestoreStartPending] = useState(false);
+  const pendingFormatChoiceRef = useRef<OutputFormatView | null>(null);
+  const formatSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
+  const pendingStartRef = useRef<Promise<BatchAck> | null>(null);
+  const saveSettingsChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const [outputFolderStatus, setOutputFolderStatus] =
     useState<OutputFolderView | null>(null);
   const [outputFolderError, setOutputFolderError] =
@@ -745,6 +763,36 @@ export function AppStateProvider({
     [startRun],
   );
 
+  const startBatchAfterSave = useCallback(
+    (items: BatchItemInput[]): Promise<BatchAck> => {
+      if (pendingStartRef.current !== null) {
+        return pendingStartRef.current;
+      }
+      setRestoreStartPending(true);
+      setFormatSaveError(null);
+      const task = (async (): Promise<BatchAck> => {
+        const loop = formatSaveLoopRef.current;
+        if (loop !== null) {
+          const saveError = await loop;
+          if (saveError !== null) {
+            throw saveError;
+          }
+        }
+        return startBatch(items);
+      })();
+      pendingStartRef.current = task;
+      const clearPending = () => {
+        if (pendingStartRef.current === task) {
+          pendingStartRef.current = null;
+          setRestoreStartPending(false);
+        }
+      };
+      void task.then(clearPending, clearPending);
+      return task;
+    },
+    [startBatch],
+  );
+
   const resumeBatch = useCallback(
     (): Promise<BatchAck> =>
       startRun("batch", (channel) => commands.resumeBatch(channel)),
@@ -831,44 +879,100 @@ export function AppStateProvider({
   const attachCudaDownload = useCallback(() => attachRun("cuda"), [attachRun]);
 
   const saveSettings = useCallback(
-    async (patch: SettingsPatch): Promise<SettingsView> => {
-      const isFolderPatch = "outputFolder" in patch;
-      if (isFolderPatch) {
-        outputFolderSeqRef.current += 1;
-        clearOutputFolderTimer();
-      }
-      const updated = await commands.setSettings(patch);
-      if (aliveRef.current) {
+    (patch: SettingsPatch): Promise<SettingsView> => {
+      const run = async (): Promise<SettingsView> => {
+        const isFolderPatch = "outputFolder" in patch;
         if (isFolderPatch) {
           outputFolderSeqRef.current += 1;
-          setOutputFolderError(null);
-          setOutputFolderStatus(
-            updated.outputFolder
-              ? {
-                  path: updated.outputFolder,
-                  ok: true,
-                  reason: null,
-                  message: `Melomae can write in ${updated.outputFolder}.`,
-                }
-              : null,
-          );
+          clearOutputFolderTimer();
         }
-        setAppState((prev) => {
-          const next =
-            prev === null
-              ? prev
-              : {
-                  ...prev,
-                  settings: updated,
-                  device: { ...prev.device, configured: updated.device },
-                };
-          appStateRef.current = next;
-          return next;
-        });
-      }
-      return updated;
+        const updated = await commands.setSettings(patch);
+        if (aliveRef.current) {
+          if ("outputFormat" in patch) {
+            setRestoreStartError(null);
+          }
+          if (isFolderPatch) {
+            outputFolderSeqRef.current += 1;
+            setOutputFolderError(null);
+            setOutputFolderStatus(
+              updated.outputFolder
+                ? {
+                    path: updated.outputFolder,
+                    ok: true,
+                    reason: null,
+                    message: `Melomae can write in ${updated.outputFolder}.`,
+                  }
+                : null,
+            );
+          }
+          setAppState((prev) => {
+            const next =
+              prev === null
+                ? prev
+                : {
+                    ...prev,
+                    settings: updated,
+                    device: { ...prev.device, configured: updated.device },
+                  };
+            appStateRef.current = next;
+            return next;
+          });
+        }
+        return updated;
+      };
+      const result = saveSettingsChainRef.current
+        .catch(() => undefined)
+        .then(run);
+      saveSettingsChainRef.current = result.catch(() => undefined);
+      return result;
     },
     [clearOutputFolderTimer],
+  );
+
+  const saveOutputFormat = useCallback(
+    (format: OutputFormatView): Promise<CommandError | null> => {
+      pendingFormatChoiceRef.current = format;
+      setPendingOutputFormat(format);
+      setFormatSaveError(null);
+      if (formatSaveLoopRef.current !== null) {
+        return formatSaveLoopRef.current;
+      }
+      setSavingOutputFormat(true);
+      const loop = (async (): Promise<CommandError | null> => {
+        let failedError: CommandError | null = null;
+        try {
+          while (pendingFormatChoiceRef.current !== null) {
+            const nextFormat = pendingFormatChoiceRef.current;
+            pendingFormatChoiceRef.current = null;
+            failedError = null;
+            try {
+              await saveSettings({ outputFormat: nextFormat });
+              if (pendingFormatChoiceRef.current === null) {
+                setPendingOutputFormat(null);
+              }
+            } catch (caught: unknown) {
+              if (pendingFormatChoiceRef.current === null) {
+                failedError = toCommandError(
+                  caught,
+                  "Melomae could not save the output format.",
+                );
+                setPendingOutputFormat(null);
+                if (pendingStartRef.current === null) {
+                  setFormatSaveError(failedError);
+                }
+              }
+            }
+          }
+          return failedError;
+        } finally {
+          setSavingOutputFormat(false);
+          formatSaveLoopRef.current = null;
+        }
+      })();
+      formatSaveLoopRef.current = loop;
+      return loop;
+    },
+    [saveSettings],
   );
 
   const value = useMemo<AppContextValue>(
@@ -888,6 +992,12 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      pendingOutputFormat,
+      savingOutputFormat,
+      formatSaveError,
+      saveOutputFormat,
+      restoreStartPending,
+      startBatchAfterSave,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,
@@ -937,6 +1047,12 @@ export function AppStateProvider({
       restoreStartError,
       reportRestoreStartError,
       clearRestoreStartError,
+      pendingOutputFormat,
+      savingOutputFormat,
+      formatSaveError,
+      saveOutputFormat,
+      restoreStartPending,
+      startBatchAfterSave,
       outputFolderStatus,
       outputFolderError,
       outputFolderCheckVisible,

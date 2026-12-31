@@ -12,7 +12,9 @@ import { isFocusLost, restoreFocusIfLost } from "../components/focus";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
+  CLOCK_BACK_TOLERANCE_MS,
   STALL_TIMEOUT_MS,
+  TICK_GAP_TOLERANCE_MS,
   deriveQueueItems,
   friendlyLocationError,
   smoothEtaEndMs,
@@ -79,6 +81,8 @@ export function QueueScreen() {
   const [continueStarted, setContinueStarted] = useState(false);
   const [outcomesVersion, setOutcomesVersion] = useState(0);
   const [clockMs, setClockMs] = useState(() => Date.now());
+  const prevTickMsRef = useRef<number | null>(null);
+  const tickJumpedAtRef = useRef<number | null>(null);
 
   const etaByJobRef = useRef<Map<number, EtaRecord>>(new Map());
   const maxPercentByJobRef = useRef<Map<number, number>>(new Map());
@@ -304,6 +308,7 @@ export function QueueScreen() {
         appDevice: appState?.device ?? null,
         stalledJobIds,
         nowMs: clockMs,
+        tickJumpedAtMs: tickJumpedAtRef.current,
       }),
     // outcomesVersion signals when outcomesByJobRef receives a new batch report.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -355,10 +360,21 @@ export function QueueScreen() {
     if (activeIds.length === 0) {
       return;
     }
-    setClockMs(Date.now());
-    const timer = window.setInterval(() => {
-      setClockMs(Date.now());
-    }, 1000);
+    const tick = () => {
+      const now = Date.now();
+      const prev = prevTickMsRef.current;
+      if (
+        prev !== null &&
+        (now - prev > TICK_GAP_TOLERANCE_MS ||
+          now < prev - CLOCK_BACK_TOLERANCE_MS)
+      ) {
+        tickJumpedAtRef.current = now;
+      }
+      prevTickMsRef.current = now;
+      setClockMs(now);
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
   }, [activeIds.length]);
   useEffect(() => {

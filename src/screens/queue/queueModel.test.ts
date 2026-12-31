@@ -71,12 +71,21 @@ describe("queueModel", () => {
     const t0 = 1_000_000;
     const end = smoothEtaEndMs(null, 300, t0, false);
     const wake = t0 + 3_600_000;
-    expect(remainingSecondsFromEnd(end, wake, false, t0)).toBeNull();
-    expect(formatEta(remainingSecondsFromEnd(end, wake, false, t0))).toBe("—");
+    expect(remainingSecondsFromEnd(end, wake, false, t0, wake)).toBeNull();
+    expect(formatEta(remainingSecondsFromEnd(end, wake, false, t0, wake))).toBe("—");
 
     const adopted = smoothEtaEndMs(end, 240, wake, false, t0);
     expect(adopted).toBe(wake + 240_000);
     expect(remainingSecondsFromEnd(adopted, wake)).toBe(240);
+  });
+
+  it("adopts a small wake report at once after a long sleep", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 300, t0, false);
+    const wake = t0 + 3_600_000;
+    const adopted = smoothEtaEndMs(end, 30, wake, false, t0);
+    expect(adopted).toBe(wake + 30_000);
+    expect(remainingSecondsFromEnd(adopted, wake)).toBe(30);
   });
 
   it("shows a dash in the clock-back gap and adopts the next report at once", () => {
@@ -95,10 +104,30 @@ describe("queueModel", () => {
     const t0 = 1_000_000;
     const end = smoothEtaEndMs(null, 65, t0, false);
     const fwd = t0 + 155_000;
-    expect(remainingSecondsFromEnd(end, fwd, false, t0)).toBeNull();
+    expect(remainingSecondsFromEnd(end, fwd, false, t0, fwd)).toBeNull();
 
     const adopted = smoothEtaEndMs(end, 200, fwd, false, t0);
     expect(adopted).toBe(fwd + 200_000);
+  });
+
+  it("holds the five second floor through a slow final chunk with no tick jump", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 90, t0, false);
+    expect(end).not.toBeNull();
+    const endMs = end as number;
+    for (let now = t0; now <= t0 + 170_000; now += 1_000) {
+      expect(remainingSecondsFromEnd(endMs, now, false, t0, null)).not.toBeNull();
+    }
+    expect(remainingSecondsFromEnd(endMs, endMs - 10_000, false, t0, null)).toBe(10);
+    expect(remainingSecondsFromEnd(endMs, endMs + 61_000, false, t0, null)).toBe(5);
+  });
+
+  it("shows no dash when a throttled tick gap returns with the end still ahead", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 300, t0, false);
+    expect(remainingSecondsFromEnd(end, t0 + 60_000, false, t0, t0 + 60_000)).toBe(240);
+    expect(remainingSecondsFromEnd(end, t0 + 120_000, false, t0, t0 + 60_000)).toBe(180);
+    expect(remainingSecondsFromEnd(end, t0 + 100_000, false, t0, t0 + 100_000)).toBe(200);
   });
 
   it("keeps the smooth value for a small backward jitter inside the tolerance", () => {
@@ -169,6 +198,7 @@ describe("queueModel", () => {
       appDevice: null,
       stalledJobIds: new Set<number>(),
       nowMs: t0 + 3_600_000,
+      tickJumpedAtMs: t0 + 3_600_000,
     });
     expect(derived.items[0].etaText).toBe("—");
   });
