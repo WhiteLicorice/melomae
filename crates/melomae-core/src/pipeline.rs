@@ -1759,18 +1759,36 @@ fn last_provenance_value(output: &Path) -> Option<String> {
 /// [`Store::recover_interrupted_jobs`]. Recovery removes the recorded
 /// temporary file of repaired and requeued jobs alike, but only when the
 /// path passes the form check of [`recorded_temp_is_ours`]. A path that
-/// fails the check stays and lands in `left_temporaries`.
+/// fails the check stays and lands in `left_temporaries`. The sweep runs
+/// immediately after each repair, and once at the start over the rows that
+/// are not active, so a refusal or a crash between the requeue and the
+/// sweep cannot strand a repaired or requeued temporary (R46 F4). The
+/// refused job itself is never swept before its retry.
 pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError> {
-    let active: Vec<crate::store::Job> = store
-        .jobs()?
-        .into_iter()
+    let all_jobs = store.jobs()?;
+    let active: Vec<crate::store::Job> = all_jobs
+        .iter()
         .filter(|job| {
             matches!(
                 job.state,
                 JobState::Restoring | JobState::Encoding | JobState::Tagging
             )
         })
+        .cloned()
         .collect();
+
+    let mut removed_temporaries: Vec<PathBuf> = Vec::new();
+    let mut left_temporaries: Vec<PathBuf> = Vec::new();
+    let mut swept: HashSet<JobId> = HashSet::new();
+    for job in &all_jobs {
+        if !matches!(
+            job.state,
+            JobState::Restoring | JobState::Encoding | JobState::Tagging
+        ) {
+            sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+            swept.insert(job.id);
+        }
+    }
 
     let mut repaired_ids: HashSet<JobId> = HashSet::new();
     let mut repaired_outputs: HashSet<PathBuf> = HashSet::new();
@@ -1820,32 +1838,51 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
             .map_err(PipelineError::Store)?;
         repaired_outputs.insert(resolved);
         repaired_ids.insert(job.id);
+        // Sweep now, not after the loop. A later refusal must not strand
+        // this repaired temporary (R46 F4).
+        sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+        swept.insert(job.id);
     }
     let repaired = repaired_ids.len();
 
     let requeued = store.recover_interrupted_jobs()?;
 
-    let mut removed_temporaries = Vec::new();
-    let mut left_temporaries = Vec::new();
     for job in &active {
-        let Some(temp_path) = job.temp_path.as_deref() else {
+        if swept.contains(&job.id) {
             continue;
+        }
+        sweep_recorded_temp(job, &mut removed_temporaries, &mut left_temporaries);
+    }
+    removed_temporaries.sort();
+    removed_temporaries.dedup();
+    left_temporaries.sort();
+    left_temporaries.dedup();
+
+    /// Sweep one recorded temporary path (R46 F4).
+    ///
+    /// The path goes only when it passes the form check against the job
+    /// output and names a regular file. A path that exists and stays, for
+    /// either reason, lands in `left`. A path that does not exist lands
+    /// nowhere.
+    fn sweep_recorded_temp(
+        job: &crate::store::Job,
+        removed: &mut Vec<PathBuf>,
+        left: &mut Vec<PathBuf>,
+    ) {
+        let Some(temp_path) = job.temp_path.as_deref() else {
+            return;
         };
         let path = PathBuf::from(temp_path);
         let ours = job
             .output_path
             .as_deref()
             .is_some_and(|output_text| recorded_temp_is_ours(&path, Path::new(output_text)));
-        if ours {
-            if path.is_file() && fs::remove_file(&path).is_ok() {
-                removed_temporaries.push(path);
-            }
+        if ours && path.is_file() && fs::remove_file(&path).is_ok() {
+            removed.push(path);
         } else if path.symlink_metadata().is_ok() {
-            left_temporaries.push(path);
+            left.push(path);
         }
     }
-    removed_temporaries.sort();
-    left_temporaries.sort();
 
     // Delete the resume file of every job whose row is gone (ticket 71 scope 7). A
     // file whose ID still has a row stays, because the requeued job resumes from it.
