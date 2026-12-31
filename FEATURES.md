@@ -2,7 +2,7 @@
 
 [Back to README](README.md) · [Landing page](web/index.html) · [Contributing](CONTRIBUTING.md)
 
-Follow Evensong.mp3 from your folder to the shelf. Evensong is a small MP3 with a thin top end. You keep the original. Melomae puts a fuller copy beside it.
+Follow Evensong.mp3 from your folder to the shelf. Evensong is a small MP3 with a thin top end. You keep the original. Melomae writes the fuller copy into the output folder you pick. It refuses an output folder inside the input folder.
 
 ## Evensong comes home
 
@@ -16,7 +16,7 @@ You point Melomae at the folder that holds Evensong. Melomae walks the whole tre
 
 ## Melomae measures the song
 
-Evensong gets measured before anyone promises you anything. You see its reading beside its verdict, and the number on the scale tells you in plain words why the verdict says what it says.
+Melomae listens to Evensong first, the way you listen to a singer before you join in. You see its reading beside its verdict, and the number on the scale tells you in plain words why the verdict says what it says.
 
 - Each file gives a reading: file type, bitrate, sample rate, length, and top-end cutoff.
 - The cutoff sits on a 0 to 22.05 kHz scale beside the verdict.
@@ -25,7 +25,7 @@ Evensong gets measured before anyone promises you anything. You see its reading 
 
 ## You choose the songs
 
-The choice stays yours per song. Melomae marks a sensible starting set and you change any of it. Nothing restores until you say so.
+The choice stays yours per song. Melomae ticks the songs that stand to gain, and you change any tick you like. Nothing restores until you say so.
 
 - Melomae selects Can restore, Little to gain, and Looks converted by default. Already full bandwidth starts cleared.
 - You can select or clear any file.
@@ -47,7 +47,7 @@ Now the bard sings. Evensong plays through the model on your machine and comes b
 
 ## The words and the picture stay
 
-Evensong keeps its name tag and its cover. The fuller sound carries the same words. Nothing about the song gets lost on the way.
+Evensong keeps its name tag and its cover. The fuller sound carries the same words.
 
 - Every tag copies to the output, with sort fields, repeated values, and your own extra fields.
 - Every embedded picture copies with its type and description. A front cover stays a front cover.
@@ -56,7 +56,7 @@ Evensong keeps its name tag and its cover. The fuller sound carries the same wor
 
 ## Evensong takes its place on the shelf
 
-The finished Evensong lands where its folder says it belongs. Same shelf, same name, fuller sound. The thin original stays untouched for comparison.
+The finished Evensong lands in the output folder you picked, on the same shelf path inside it. Same song name, fuller sound. The thin original stays untouched for comparison.
 
 - The output mirrors your folder tree. The file keeps its name. Only the extension changes.
 - Melomae writes a temporary copy first and puts it in place when whole.
@@ -91,8 +91,7 @@ The finished Evensong lands where its folder says it belongs. Same shelf, same n
 
 ## Limits
 
-- The new high notes are generated.
-- The result is an approximation. Apollo writes plausible detail from patterns in its training data.
+- The new high notes are generated, so the result is an approximation. Apollo writes plausible detail from patterns in its training data.
 - A verdict is an estimate from one cutoff reading. You decide per file.
 - An existing output file stops that file. Delete it or pick another output folder.
 - Restore time grows with file length. A one-hour song takes far longer than a short one on the CPU.
@@ -100,9 +99,5 @@ The finished Evensong lands where its folder says it belongs. Same shelf, same n
 
 ## For the curious
 
-- A chunk is one piece of restored audio. Chunk n of m counts the pieces. The ETA estimates the time left.
-- The container is the file format that wraps the audio, such as MP3 or FLAC. Melomae reads the container and the codec inside it.
 - The provenance field is the permanent note in each output. WAV carries it as ID3 `TXXX:MELOMAE_PROVENANCE`. FLAC and Opus carry it as the `MELOMAE_PROVENANCE` comment. Its value lists the app version, the model name or `none`, the model checksum, the device, the chunk settings, and the date. Earlier notes stay. Melomae adds its own.
 - The input hash is the SHA-256 of the input file. The history book stores it with each job. A failed job may omit it when the file could not be read to its end.
-- A name that is not valid Unicode gets no row. The scan records the skip and shows the reason.
-- Clamp means trimming a sample to the range the format holds. For integer output, samples outside plus or minus 1.0 clamp to the edge.
