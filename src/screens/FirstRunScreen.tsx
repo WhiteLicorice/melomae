@@ -11,6 +11,7 @@ import {
   toSetupError,
   type BenchmarkStage,
   type BenchmarkView,
+  type LinkId,
   type SetupCommandError,
   type SetupStep,
   type SetupView,
@@ -35,6 +36,7 @@ interface FirstRunScreenProps {
   saveOutputFolder: (path: string) => Promise<void>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
+  onOpenLink?: (link: LinkId) => Promise<void>;
   refreshError?: SetupCommandError | null;
   onRetryRefresh?: () => void;
   onFinished: () => void;
@@ -233,6 +235,7 @@ export function FirstRunScreen({
   saveOutputFolder,
   runBenchmark,
   cancelBenchmark,
+  onOpenLink,
   refreshError = null,
   onRetryRefresh,
   onFinished,
@@ -261,6 +264,7 @@ export function FirstRunScreen({
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const cancelBenchBtnRef = useRef<HTMLButtonElement | null>(null);
   const retryBenchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const benchAlertRef = useRef<HTMLDivElement | null>(null);
   const benchResultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const hasTransitionedRef = useRef(false);
   const wasBenchRunningRef = useRef(false);
@@ -416,6 +420,7 @@ export function FirstRunScreen({
   const isBenchBusy = step === "benchmark" && (benchRunning || benchCancelling);
   const isBenchResultOpen =
     step === "benchmark" && !benchRunning && !benchCancelling && benchResult !== null;
+  const benchIsSystemRuntime = benchError?.code === "system_runtime_missing";
 
   useEffect(() => {
     if (isBenchRunning && !wasBenchRunningRef.current) {
@@ -431,10 +436,15 @@ export function FirstRunScreen({
       step === "benchmark" &&
       benchResult === null
     ) {
-      restoreFocusIfLost(retryBenchBtnRef.current);
+      const target =
+        benchError?.code === "system_runtime_missing"
+          ? benchAlertRef.current?.querySelector<HTMLButtonElement>("button") ??
+            null
+          : retryBenchBtnRef.current;
+      restoreFocusIfLost(target);
     }
     wasBenchBusyRef.current = isBenchBusy;
-  }, [isBenchBusy, step, benchResult]);
+  }, [isBenchBusy, step, benchResult, benchError]);
 
   useEffect(() => {
     if (isBenchResultOpen && !wasBenchResultOpenRef.current) {
@@ -795,15 +805,25 @@ export function FirstRunScreen({
               ) : null}
 
               {!benchRunning && !benchCancelling && benchError !== null ? (
-                <div className="panel error-banner" role="alert">
-                  <p className="body-text">{benchError.message}</p>
-                  {hasExtraErrorDetail(benchError) ? (
-                    <details className="disclosure">
-                      <summary className="disclosure-summary">Details</summary>
-                      <pre className="detail-pre mono">{benchError.detail}</pre>
-                    </details>
-                  ) : null}
-                </div>
+                benchIsSystemRuntime ? (
+                  <div ref={benchAlertRef}>
+                    <ErrorAlert
+                      error={benchError}
+                      onRetry={startBenchmarkRun}
+                      onOpenLink={onOpenLink}
+                    />
+                  </div>
+                ) : (
+                  <div className="panel error-banner" role="alert">
+                    <p className="body-text">{benchError.message}</p>
+                    {hasExtraErrorDetail(benchError) ? (
+                      <details className="disclosure">
+                        <summary className="disclosure-summary">Details</summary>
+                        <pre className="detail-pre mono">{benchError.detail}</pre>
+                      </details>
+                    ) : null}
+                  </div>
+                )
               ) : null}
 
               {!benchRunning && !benchCancelling && benchResult !== null ? (
@@ -861,7 +881,9 @@ export function FirstRunScreen({
                       Cancel
                     </button>
                   ) : null}
-                  {!benchRunning && !benchCancelling && (benchError !== null || benchCancelled) ? (
+                  {!benchRunning &&
+                  !benchCancelling &&
+                  ((benchError !== null && !benchIsSystemRuntime) || benchCancelled) ? (
                     <button
                       ref={retryBenchBtnRef}
                       type="button"

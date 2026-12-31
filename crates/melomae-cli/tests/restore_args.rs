@@ -215,6 +215,47 @@ fn restore_names_the_default_model_beside_the_executable() {
     assert!(stderr.contains("--model"), "{stderr}");
 }
 
+/// Ticket 77: a missing or too old Microsoft Visual C++ runtime exits 1,
+/// names the cause, and prints the Microsoft download address. The debug
+/// build honors the state file override, so the test needs no system file.
+#[cfg(windows)]
+#[test]
+fn restore_reports_the_microsoft_runtime_and_its_address() {
+    let dir = TempDir::new("melomae-cli-system-runtime");
+    let state_file = dir.join("vc-state.txt");
+    let existing = an_existing_file();
+    for state in ["missing", "too_old"] {
+        fs::write(&state_file, state).expect("write runtime state");
+        let output = Command::new(cli())
+            .args([
+                "restore",
+                "no-such-input.wav",
+                "out.flac",
+                "--model",
+                existing.to_str().unwrap(),
+                "--onnxruntime",
+                existing.to_str().unwrap(),
+            ])
+            .env("MELOMAE_VC_RUNTIME_STATE_FILE", &state_file)
+            .output()
+            .expect("run the CLI");
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{state}: the setup error uses exit code 1"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Microsoft Visual C++ runtime is missing or too old"),
+            "{state}: the CLI names the cause: {stderr}"
+        );
+        assert!(
+            stderr.contains("https://aka.ms/vc14/vc_redist.x64.exe"),
+            "{state}: the CLI prints the Microsoft address: {stderr}"
+        );
+    }
+}
+
 /// A missing input file exits 1 and names the file. The model and runtime checks pass,
 /// so the decode runs and reports the missing input.
 #[test]

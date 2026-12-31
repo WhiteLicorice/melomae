@@ -1,5 +1,8 @@
-import type { CommandError } from "../bindings";
-import { hasExtraErrorDetail } from "../bridge/errors";
+import { useState } from "react";
+
+import type { CommandError, LinkId } from "../bindings";
+import { commands } from "../bridge/client";
+import { hasExtraErrorDetail, toCommandError } from "../bridge/errors";
 import type { SetupCommandError } from "../bridge/setupClient";
 
 export interface ErrorAlertProps {
@@ -9,6 +12,7 @@ export interface ErrorAlertProps {
   onRetry?: () => void;
   retryLabel?: string;
   retryVariant?: "primary" | "secondary" | "link";
+  onOpenLink?: (link: LinkId) => Promise<void> | void;
 }
 
 export function ErrorAlert({
@@ -18,8 +22,53 @@ export function ErrorAlert({
   onRetry,
   retryLabel = "Try again",
   retryVariant = "primary",
+  onOpenLink,
 }: ErrorAlertProps) {
+  const [openError, setOpenError] = useState<string | null>(null);
   const showDetails = hasExtraErrorDetail(error);
+  const isSystemRuntime = error.code === "system_runtime_missing";
+
+  const openMicrosoft = () => {
+    setOpenError(null);
+    const open =
+      onOpenLink ??
+      ((link: LinkId) => commands.openLink(link));
+    void Promise.resolve()
+      .then(() => open("vcRedist"))
+      .catch((caught: unknown) => {
+        setOpenError(
+          toCommandError(caught, "Melomae could not open the link.").message,
+        );
+      });
+  };
+
+  const retryClass =
+    retryVariant === "link"
+      ? "link-btn"
+      : retryVariant === "secondary" || isSystemRuntime
+        ? "btn"
+        : "btn btn-primary";
+
+  const actions =
+    isSystemRuntime || onRetry !== undefined ? (
+      <div className="error-actions">
+        {isSystemRuntime ? (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={openMicrosoft}
+          >
+            Get it from Microsoft
+          </button>
+        ) : null}
+        {onRetry !== undefined ? (
+          <button type="button" className={retryClass} onClick={onRetry}>
+            {retryLabel}
+          </button>
+        ) : null}
+      </div>
+    ) : null;
+
   const body = (
     <>
       {title !== undefined ? (
@@ -30,22 +79,11 @@ export function ErrorAlert({
       <p className="body-text" role="alert">
         {error.message}
       </p>
-      {onRetry !== undefined ? (
-        <div className="error-actions">
-          <button
-            type="button"
-            className={
-              retryVariant === "link"
-                ? "link-btn"
-                : retryVariant === "secondary"
-                  ? "btn"
-                  : "btn btn-primary"
-            }
-            onClick={onRetry}
-          >
-            {retryLabel}
-          </button>
-        </div>
+      {actions}
+      {openError !== null ? (
+        <p className="body-text" role="alert">
+          {openError}
+        </p>
       ) : null}
       {showDetails ? (
         <details className="disclosure">
@@ -58,11 +96,22 @@ export function ErrorAlert({
 
   if (title !== undefined) {
     return (
-      <section className="panel error-banner" aria-labelledby={titleId}>
+      <section
+        className="panel error-banner"
+        aria-labelledby={titleId}
+        data-testid={isSystemRuntime ? "system-runtime-alert" : undefined}
+      >
         {body}
       </section>
     );
   }
 
-  return <div className="panel error-banner">{body}</div>;
+  return (
+    <div
+      className="panel error-banner"
+      data-testid={isSystemRuntime ? "system-runtime-alert" : undefined}
+    >
+      {body}
+    </div>
+  );
 }

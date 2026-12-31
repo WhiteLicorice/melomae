@@ -440,6 +440,7 @@ impl BridgeService {
                 format!("runtime library does not exist: {}", runtime.display()),
             ));
         }
+        self.ensure_system_runtime()?;
         Ok(())
     }
 
