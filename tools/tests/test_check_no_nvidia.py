@@ -79,7 +79,7 @@ def closed_bytes(kind: str) -> bytes:
     if kind == "nsis":
         return b"MZ" + b"\x00" * 128 + b"Nullsoft Install System v3 forgotten bytes"
     if kind == "deb":
-        return b"!<arch>\n" + b"\x00" * 64
+        return b"!<arch>\n" + b"debian-binary/  " + b"\x00" * 64
     if kind == "appimage":
         return b"\x7fELF" + b"\x02\x01\x01\x00" + b"AI\x02" + b"\x00" * 64
     if kind == "squashfs":
@@ -94,12 +94,16 @@ def closed_bytes(kind: str) -> bytes:
         return bytes.fromhex("fd377a585a00") + b"\x00" * 64
     if kind == "zst":
         return bytes.fromhex("28b52ffd") + b"\x00" * 64
+    if kind == "bz2":
+        return b"BZh9" + b"\x00" * 64
+    if kind == "cpio":
+        return b"070701" + b"\x00" * 64
     raise AssertionError(kind)
 
 
 def test_closed_formats_fail_closed(tmp_path: Path):
     module = load_module()
-    for kind in ["7z", "cab", "msi", "nsis", "deb", "appimage", "squashfs", "tar", "gz", "xz", "zst"]:
+    for kind in ["7z", "cab", "msi", "nsis", "deb", "appimage", "squashfs", "tar", "gz", "xz", "zst", "bz2", "cpio"]:
         planted = tmp_path / f"neutral-{kind}.bin"
         planted.write_bytes(closed_bytes(kind))
         findings = module.find_nvidia_files(tmp_path)
@@ -107,6 +111,70 @@ def test_closed_formats_fail_closed(tmp_path: Path):
         assert hit, f"{kind}: no finding for the planted closed file"
         assert "Extract it first" in hit[0], f"{kind}: finding must say Extract it first: {hit[0]}"
         planted.unlink()
+
+
+def ar_member(name: bytes, body: bytes) -> bytes:
+    header = name.ljust(16, b" ")[:16]
+    header += b"0           "[:12].ljust(12, b" ")
+    header += b"0     "[:6].ljust(6, b" ")
+    header += b"0     "[:6].ljust(6, b" ")
+    header += b"100644  "[:8].ljust(8, b" ")
+    header += str(len(body)).encode().ljust(10, b" ")
+    header += b"`\n"
+    assert len(header) == 60
+    padded = body + (b"\n" if len(body) % 2 else b"")
+    return header + padded
+
+
+def test_clean_static_archive_passes(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "io-wmf.a"
+    planted.write_bytes(
+        b"!<arch>\n" + ar_member(b"io-wmf.o/", b"\x7fELF clean object\n")
+    )
+    findings = module.find_nvidia_files(tmp_path)
+    assert findings == [], findings
+
+
+def test_thin_archive_fails_closed(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "thin.a"
+    planted.write_bytes(
+        b"!<thin>\n" + ar_member(b"libcudart.so.12/", b"\x00" * 8)
+    )
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in item for item in findings), findings
+
+
+def test_odd_archive_without_pad_byte_fails_closed(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "odd.a"
+    body = b"x" * 7
+    planted.write_bytes(b"!<arch>\n" + ar_member(b"clean.o/", body)[:-1])
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("Extract it first" in item for item in findings), findings
+
+
+def test_gnu_long_member_path_name_fails(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "long.a"
+    table = b"very/long/path/libcudart.so.12/\n"
+    planted.write_bytes(
+        b"!<arch>\n"
+        + ar_member(b"//", table)
+        + ar_member(b"/0", b"\x00" * 8)
+    )
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("NVIDIA file name" in item for item in findings), findings
+
+
+def test_static_archive_with_company_member_fails(tmp_path: Path):
+    module = load_module()
+    planted = tmp_path / "libneutral.a"
+    body = b"\x7fELF fake NVIDIA Corporation string\n"
+    planted.write_bytes(b"!<arch>\n" + ar_member(b"libneutral.o/", body))
+    findings = module.find_nvidia_files(tmp_path)
+    assert any("NVIDIA" in item for item in findings), findings
 
 
 def test_a_zip_with_a_planted_member_fails(tmp_path: Path):

@@ -1,0 +1,624 @@
+name: linux-packages
+
+# This workflow builds the Linux packages on Ubuntu 22.04 (glibc
+# 2.35 baseline). It publishes nothing. It uploads the packages and
+# their checksum files as a short lived artifact for inspection.
+# A package that a user gets comes from a release run, not from
+# this workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "build/linux-**"
+
+permissions:
+  contents: read
+
+jobs:
+  payload-tests:
+    # The fast job. It runs the tests of the payload check with no
+    # build. A test change fails here first.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+
+      - name: Run the payload check tests
+        run: >-
+          uv run --project tools pytest
+          tools/tests/test_check_linux_payload.py
+          tools/tests/test_check_no_nvidia.py
+          tools/tests/test_check_installer.py -q
+
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The model is in Git LFS. The steps match verify.yml.
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Cache the pinned ONNX Runtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-v1.31.1
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
+
+      # The cache key names the path remap of the build step. A
+      # cache entry from a build without the remap must not serve
+      # this build.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: remap-home-v1-1.95.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+
+      - run: pnpm install --frozen-lockfile
+
+      # The bundle resources name the Linux ONNX Runtime libraries
+      # in .cache/onnxruntime. The fetch script installs them.
+      - name: Fetch the pinned ONNX Runtime
+        run: python tools/fetch_onnxruntime.py
+
+      # The path remap keeps build machine paths out of the
+      # package. Panic location strings name source files. With
+      # the remap they start below the home folder of the runner.
+      - name: Build the AppImage and the .deb
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build --config src-tauri/tauri.linux.conf.json
+
+      - name: Write the checksum files and list the packages
+        run: |
+          set -eu
+          find_packages() {
+            find "$1" -name "$2" -type f -not -path './node_modules/*'
+          }
+          deb=$(find_packages . '*.deb' | head -n 1)
+          appimage=$(find_packages . '*.AppImage' | head -n 1)
+          test -n "$deb"
+          test -n "$appimage"
+          python tools/check_linux_payload.py --write-checksum "$deb"
+          python tools/check_linux_payload.py --write-checksum "$appimage"
+          ls -l "$deb" "$appimage" "$deb.sha256" "$appimage.sha256"
+          (cd "$(dirname "$deb")" && sha256sum -c "$(basename "$deb.sha256")")
+          (cd "$(dirname "$appimage")" && sha256sum -c "$(basename "$appimage.sha256")")
+          mkdir -p dist-packages
+          cp "$deb" "$deb.sha256" "$appimage" "$appimage.sha256" dist-packages/
+
+      - name: Upload the packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-packages
+          path: dist-packages/
+          retention-days: 7
+
+  payload-check:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Cache the pinned ONNX Runtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-v1.31.1
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.14"
+
+      - name: Fetch the pinned ONNX Runtime
+        run: python tools/fetch_onnxruntime.py
+
+      - name: Download the packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages
+          path: dist-packages
+
+      - name: Extract the packages and list the payloads
+        run: |
+          set -eu
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+          test -n "$deb"
+          test -n "$appimage"
+          (cd dist-packages && sha256sum -c "$(basename "$deb.sha256")")
+          (cd dist-packages && sha256sum -c "$(basename "$appimage.sha256")")
+          dpkg-deb -x "$deb" deb-payload
+          dpkg-deb -e "$deb" deb-control
+          mkdir -p appimage-work
+          cp "$appimage" appimage-work/
+          appimage_name=$(basename "$appimage")
+          chmod +x "appimage-work/$appimage_name"
+          (cd appimage-work && "./$appimage_name" --appimage-extract > /dev/null)
+          mv appimage-work/squashfs-root appimage-payload
+          echo "DEB_PAYLOAD:"; find deb-payload -type f | sort
+          echo "APPIMAGE_PAYLOAD:"; find appimage-payload -type f | sort
+          echo "CONTROL:"; cat deb-control/control
+          echo "DEB_CONTENTS:"; dpkg-deb -c "$deb"
+
+      - name: Compare the providers shared library in both forms
+        run: |
+          set -u
+          src=.cache/onnxruntime/v1.31.1/onnxruntime-linux-x64-1.31.1/lib/libonnxruntime_providers_shared.so
+          debf=$(find deb-payload -name 'libonnxruntime_providers_shared.so' -type f | head -n 1)
+          appf=$(find appimage-payload -name 'libonnxruntime_providers_shared.so' -type f | head -n 1)
+          for f in "$src" "$debf" "$appf"; do
+            echo "== $f"
+            ls -l "$f"
+            sha256sum "$f"
+            readelf -d "$f" | grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || true
+            readelf -S "$f" | grep -E 'symtab|strtab|dynamic' || true
+          done
+          cmp "$src" "$debf" && echo "deb copy matches the source" || echo "deb copy differs"
+          cmp "$src" "$appf" && echo "appimage copy matches the source" || echo "appimage copy differs"
+          cmp -l "$src" "$appf" | head -n 20 || true
+
+      - name: Run the Linux payload check on both packages
+        run: |
+          set -eu
+          python tools/check_linux_payload.py \
+            --deb-payload deb-payload \
+            --control deb-control/control \
+            --appimage-payload appimage-payload \
+            --source-root . \
+            --forbid-path "$GITHUB_WORKSPACE/"
+
+      # The AppImage whole folder stays out of this step. It
+      # holds symlinks and the allowlisted WebKitGTK library.
+      # The payload check above covers the whole AppImage. The
+      # .deb folder has neither problem.
+      - name: Run the NVIDIA check on the resource folders and the .deb
+        run: |
+          set -eu
+          deb_res=$(find deb-payload -name apollo.onnx -type f | head -n 1)
+          app_res=$(find appimage-payload -name apollo.onnx -type f | head -n 1)
+          test -n "$deb_res"
+          test -n "$app_res"
+          python tools/check_no_nvidia.py "$(dirname "$deb_res")" "$(dirname "$app_res")" deb-payload
+
+      - name: Show the library needs of the app binary
+        run: |
+          binary=$(find deb-payload -name melomae -type f | head -n 1)
+          echo "binary: $binary"
+          ldd "$binary" || true
+          readelf --version-info "$binary" | grep -E 'Name:|GLIBC' | sort -u || true
+
+  e2e:
+    # The packaged app walk. It builds nothing. It installs the
+    # .deb form, or extracts the AppImage form, and drives the
+    # packaged binary with tauri-driver and WebKitWebDriver under
+    # Xvfb. The binary that runs is the user package binary. It
+    # has no E2E build hook. The data folders are fresh XDG folders
+    # for each form.
+    needs: build
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+        form: [deb, appimage]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # The walk copies the licensed parity fixture wav. It
+      # stands in Git LFS. Fetch it like the build job does.
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      # Newer Ubuntu lines renamed some libraries with a t64
+      # suffix. install_any tries the new name, then the old.
+      - name: Install the E2E system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xvfb \
+            webkit2gtk-driver \
+            libwebkit2gtk-4.1-0 \
+            libgtk-3-0 \
+            libayatana-appindicator3-1
+          install_any() {
+            sudo apt-get install -y "$1" || sudo apt-get install -y "$2"
+          }
+          install_any libasound2t64 libasound2
+          install_any libglib2.0-0t64 libglib2.0-0
+          install_any librsvg2-2t64 librsvg2-2
+          install_any libcairo2t64 libcairo2
+          install_any libgdk-pixbuf-2.0-0t64 libgdk-pixbuf-2.0-0
+          install_any libsoup-3.0-0t64 libsoup-3.0-0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache tauri-driver 2.2.0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/tauri-driver-install
+          key: tauri-driver-2.2.0-linux
+
+      - name: Install tauri-driver 2.2.0 if missing
+        run: |
+          if [ ! -x .cache/tauri-driver-install/bin/tauri-driver ]; then
+            cargo install tauri-driver --version 2.2.0 --locked \
+              --root .cache/tauri-driver-install
+          fi
+          test -x .cache/tauri-driver-install/bin/tauri-driver
+          echo "tauri-driver present"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download the packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages
+          path: dist-packages
+
+      - name: Cache the pinned ffmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/ffmpeg
+          key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
+
+      - name: Fetch the pinned ffmpeg
+        run: |
+          bin=$(python3 tools/fetch_ffmpeg.py | sed -n 's/^ffmpeg ready: //p' | head -n 1)
+          test -n "$bin"
+          test -x "$bin"
+          echo "E2E_FFMPEG=$bin" >> "$GITHUB_ENV"
+
+      - name: Prepare the ${{ matrix.form }} binary
+        run: |
+          set -eu
+          native=$(command -v WebKitWebDriver || true)
+          if [ -z "$native" ]; then
+            native=$(find /usr -name WebKitWebDriver -type f 2>/dev/null | head -n 1)
+          fi
+          test -n "$native"
+          ls -l "$native"
+          echo "E2E_NATIVE_DRIVER=$native" >> "$GITHUB_ENV"
+          if [ "${{ matrix.form }}" = "deb" ]; then
+            deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+            sudo apt-get install -y "$PWD/$deb"
+            echo "E2E_APP_BINARY=/usr/bin/melomae" >> "$GITHUB_ENV"
+          else
+            # Drive the AppImage file itself. The extracted
+            # binary alone cannot find the WebKitGTK helper
+            # processes. The AppRun entry sets the load paths.
+            # Extract-and-run needs no FUSE mount.
+            appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+            chmod +x "$appimage"
+            echo "E2E_APP_BINARY=$PWD/$appimage" >> "$GITHUB_ENV"
+            echo "APPIMAGE_EXTRACT_AND_RUN=1" >> "$GITHUB_ENV"
+          fi
+
+      # Start the AppImage the way a user starts it. No
+      # extract-and-run variable. The mount needs FUSE. On
+      # Ubuntu 24.04 the FUSE library package has a t64 name.
+      # Exit code 124 means timeout stopped a running app.
+      - name: Start the AppImage with FUSE (the user form)
+        if: matrix.form == 'appimage'
+        run: |
+          set -u
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
+          apt-cache policy libfuse2 libfuse2t64 2>/dev/null | head -n 30 || true
+          ls -l /dev/fuse || echo "no /dev/fuse device"
+          set +e
+          timeout 30 xvfb-run -a env -u APPIMAGE_EXTRACT_AND_RUN "$E2E_APP_BINARY" > fuse-start.log 2>&1
+          code=$?
+          set -e
+          cat fuse-start.log
+          echo "exit code: $code"
+          test "$code" = "124"
+
+      - name: Run the packaged app walk (${{ matrix.form }})
+        env:
+          E2E_LABEL: ${{ matrix.form }}
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+          E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/${{ matrix.form }}
+          XDG_DATA_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/data
+          XDG_CACHE_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/cache
+          XDG_CONFIG_HOME: ${{ github.workspace }}/e2e-xdg/${{ matrix.form }}/config
+        run: xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: Remove the .deb and list what stays
+        if: always() && matrix.form == 'deb'
+        run: |
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          pkg=$(dpkg-deb -f "$deb" Package)
+          echo "package: $pkg"
+          sudo apt-get remove -y "$pkg" || true
+          echo "after apt remove:"
+          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          dpkg -l "$pkg" 2>&1 | tail -n 3 || true
+
+      - name: List the files the first run wrote
+        if: always()
+        run: |
+          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          find "e2e-work/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+
+      - name: Upload the E2E evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-e2e-${{ matrix.form }}-${{ matrix.ubuntu }}
+          path: |
+            e2e-work/${{ matrix.form }}/
+            e2e-xdg/${{ matrix.form }}/
+          retention-days: 7
+          if-no-files-found: warn
+
+  benchmark-compare:
+    # One runner, three walks in a row. The .deb form runs first.
+    # The AppImage form runs second and third. The third walk
+    # repeats the AppImage form with warm caches. Each walk
+    # records the benchmark result, the thread count, and the
+    # CPU time of the app process during the benchmark. Same
+    # machine, same minutes. A gap that stays means the package
+    # differs. A gap that closes means the machine differed.
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Install the E2E system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xvfb \
+            webkit2gtk-driver \
+            libwebkit2gtk-4.1-0 \
+            libgtk-3-0 \
+            libayatana-appindicator3-1 \
+            librsvg2-2 \
+            libasound2
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95.0"
+
+      - name: Cache tauri-driver 2.2.0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/tauri-driver-install
+          key: tauri-driver-2.2.0-linux
+
+      - name: Install tauri-driver 2.2.0 if missing
+        run: |
+          if [ ! -x .cache/tauri-driver-install/bin/tauri-driver ]; then
+            cargo install tauri-driver --version 2.2.0 --locked \
+              --root .cache/tauri-driver-install
+          fi
+          test -x .cache/tauri-driver-install/bin/tauri-driver
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Download the packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages
+          path: dist-packages
+
+      - name: Cache the pinned ffmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .cache/ffmpeg
+          key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
+
+      - name: Fetch the pinned ffmpeg
+        run: |
+          bin=$(python3 tools/fetch_ffmpeg.py | sed -n 's/^ffmpeg ready: //p' | head -n 1)
+          test -n "$bin"
+          test -x "$bin"
+          echo "E2E_FFMPEG=$bin" >> "$GITHUB_ENV"
+
+      - name: Prepare the native driver path
+        run: |
+          set -eu
+          native=$(command -v WebKitWebDriver || true)
+          if [ -z "$native" ]; then
+            native=$(find /usr -name WebKitWebDriver -type f 2>/dev/null | head -n 1)
+          fi
+          test -n "$native"
+          echo "E2E_NATIVE_DRIVER=$native" >> "$GITHUB_ENV"
+
+      - name: Show the machine
+        run: |
+          nproc
+          grep -m 1 'model name' /proc/cpuinfo || true
+          cat /proc/loadavg
+          free -h | head -n 2
+
+      - name: Walk the .deb form with the probe
+        env:
+          E2E_LABEL: bench-deb
+          E2E_PROBE: "1"
+          E2E_APP_BINARY: /usr/bin/melomae
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+          E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/bench-deb
+          XDG_DATA_HOME: ${{ github.workspace }}/bench-xdg/deb/data
+          XDG_CACHE_HOME: ${{ github.workspace }}/bench-xdg/deb/cache
+          XDG_CONFIG_HOME: ${{ github.workspace }}/bench-xdg/deb/config
+        run: |
+          set -eu
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          sudo apt-get install -y "$PWD/$deb"
+          xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: Remove the .deb
+        if: always()
+        run: |
+          deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
+          pkg=$(dpkg-deb -f "$deb" Package)
+          sudo apt-get remove -y "$pkg" || true
+
+      - name: Walk the AppImage form with the probe (first)
+        if: always()
+        env:
+          E2E_LABEL: bench-appimage1
+          E2E_PROBE: "1"
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+          E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/bench-appimage1
+          XDG_DATA_HOME: ${{ github.workspace }}/bench-xdg/appimage1/data
+          XDG_CACHE_HOME: ${{ github.workspace }}/bench-xdg/appimage1/cache
+          XDG_CONFIG_HOME: ${{ github.workspace }}/bench-xdg/appimage1/config
+        run: |
+          set -eu
+          appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+          chmod +x "$appimage"
+          APPIMAGE_EXTRACT_AND_RUN=1 E2E_APP_BINARY="$PWD/$appimage" \
+            xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: Walk the AppImage form with the probe (second)
+        if: always()
+        env:
+          E2E_LABEL: bench-appimage2
+          E2E_PROBE: "1"
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+          E2E_WORK_DIR: ${{ github.workspace }}/e2e-work/bench-appimage2
+          XDG_DATA_HOME: ${{ github.workspace }}/bench-xdg/appimage2/data
+          XDG_CACHE_HOME: ${{ github.workspace }}/bench-xdg/appimage2/cache
+          XDG_CONFIG_HOME: ${{ github.workspace }}/bench-xdg/appimage2/config
+        run: |
+          set -eu
+          appimage=$(find dist-packages -name '*.AppImage' -type f | head -n 1)
+          chmod +x "$appimage"
+          APPIMAGE_EXTRACT_AND_RUN=1 E2E_APP_BINARY="$PWD/$appimage" \
+            xvfb-run -a node tests/e2e/linux-packages.mjs
+
+      - name: Compare the three benchmark results
+        if: always()
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          from pathlib import Path
+          for label in ("bench-deb", "bench-appimage1", "bench-appimage2"):
+              path = Path("e2e-work") / label / "linux-packages-measurements.json"
+              if not path.is_file():
+                  print(label, "no measurements file")
+                  continue
+              data = json.loads(path.read_text())
+              steps = data.get("steps", {})
+              bench = [line for line in steps.get("benchmarkText", "").splitlines() if "min" in line or "track" in line]
+              print(label, "passed:", data.get("passed"))
+              print(label, "benchmark:", bench)
+              print(label, "probe:", steps.get("benchmarkProbe"))
+              print(label, "restore:", steps.get("restore", {}).get("provenance"))
+          PYEOF
+
+      - name: Upload the benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-benchmark-compare
+          path: |
+            e2e-work/bench-deb/
+            e2e-work/bench-appimage1/
+            e2e-work/bench-appimage2/
+          retention-days: 7
+          if-no-files-found: warn
