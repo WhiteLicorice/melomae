@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -113,6 +113,24 @@ ALTER TABLE history_new RENAME TO history;
 /// a newer analysis version also differs from the current version, so it reads again too.
 const MIGRATION_4: &str = r#"
 ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Migration 5: `jobs` gains `verdict`, `settings`, `provenance`, `temp_path`, and `input_sha256`.
+///
+/// The pipeline records what it knows while a job runs. The verdict belongs
+/// to the job from its insert. The settings text lands when the chunk choice
+/// is made. The provenance value, the encode temporary path, and the input
+/// hash land before the encode starts. Startup recovery after a crash then
+/// pairs the output file with its job by the exact recorded value and writes
+/// the recorded hash, with no second read of the input (fix round 3, F3 and
+/// F8; fix round 5, point 1). Every column is nullable. An older job row
+/// reads back with none of them.
+const MIGRATION_5: &str = r#"
+ALTER TABLE jobs ADD COLUMN verdict TEXT;
+ALTER TABLE jobs ADD COLUMN settings TEXT;
+ALTER TABLE jobs ADD COLUMN provenance TEXT;
+ALTER TABLE jobs ADD COLUMN temp_path TEXT;
+ALTER TABLE jobs ADD COLUMN input_sha256 TEXT;
 "#;
 
 /// The row identifier of a job.
@@ -289,6 +307,16 @@ pub struct Job {
     pub state: JobState,
     pub error: Option<String>,
     pub created_at: i64,
+    /// The triage verdict the job carries, recorded at insert (fix round 3, F8).
+    pub verdict: Option<Verdict>,
+    /// The chunk budget text, recorded when the settings choice is made.
+    pub settings: Option<String>,
+    /// The provenance value stamped into the output, recorded before the encode.
+    pub provenance: Option<String>,
+    /// The encode temporary path, recorded before the encode starts.
+    pub temp_path: Option<String>,
+    /// The SHA-256 of the input the decode read, recorded before the encode.
+    pub input_sha256: Option<String>,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -345,6 +373,11 @@ pub enum StoreError {
     JobNotFound(JobId),
     /// A history row needs an input hash, unless its result is `failed`.
     MissingInputHash { result: HistoryResult },
+    /// The history row contradicts the final job state.
+    IncoherentFinish {
+        state: JobState,
+        result: Option<HistoryResult>,
+    },
     /// The database schema is newer than this build supports.
     UnsupportedSchema { found: i64, supported: i64 },
 }
@@ -365,6 +398,17 @@ impl fmt::Display for StoreError {
                 "a {} history row needs an input hash",
                 result.as_str()
             ),
+            StoreError::IncoherentFinish { state, result } => match result {
+                Some(result) => write!(
+                    formatter,
+                    "a job ending in {state} cannot carry a {} history row",
+                    result.as_str()
+                ),
+                None => write!(
+                    formatter,
+                    "a job ending in {state} needs the matching history row"
+                ),
+            },
             StoreError::UnsupportedSchema { found, supported } => write!(
                 formatter,
                 "the database schema is version {found}, but this build supports version {supported}"
@@ -474,7 +518,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -607,27 +651,227 @@ impl Store {
     /// an empty string. Migration 3 keeps a version 2 row that holds one.
     /// No shipped code wrote such a row.
     pub fn insert_history(&self, row: &HistoryRow) -> Result<i64, StoreError> {
-        let empty_hash = row.input_sha256.as_deref() == Some("");
-        if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
-            return Err(StoreError::MissingInputHash { result: row.result });
-        }
-        self.connection.execute(
-            "INSERT INTO history (
-                 input_path, input_sha256, output_path, verdict, settings,
-                 provenance, result, recorded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                row.input_path,
-                row.input_sha256.as_deref(),
-                row.output_path,
-                row.verdict.map(Verdict::as_str),
-                row.settings,
-                row.provenance,
-                row.result.as_str(),
-                row.recorded_at,
-            ],
-        )?;
+        validate_history_hash(row)?;
+        insert_history_row(&self.connection, row)?;
         Ok(self.connection.last_insert_rowid())
+    }
+
+    /// Reads every job in insertion order.
+    pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
+             FROM jobs ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(job_from_row(row)?);
+        }
+        Ok(items)
+    }
+
+    /// Inserts a whole batch of queued jobs with their output paths in one transaction.
+    ///
+    /// Each item is `(input path, restore enabled, output path, verdict)`.
+    /// The commit is all or nothing, so a crash cannot leave a batch half
+    /// inserted or a job without its output path. The returned IDs follow
+    /// the item order.
+    pub fn insert_jobs(
+        &self,
+        items: &[(String, bool, Option<String>, Option<Verdict>)],
+    ) -> Result<Vec<JobId>, StoreError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(items.len());
+        for (input_path, restore_enabled, output_path, verdict) in items {
+            transaction.execute(
+                "INSERT INTO jobs (
+                     input_path, output_path, restore_enabled, state, created_at, verdict)
+                 VALUES (?1, ?2, ?3, 'queued', ?4, ?5)",
+                params![
+                    input_path,
+                    output_path,
+                    restore_enabled,
+                    now_unix(),
+                    verdict.map(Verdict::as_str)
+                ],
+            )?;
+            ids.push(transaction.last_insert_rowid());
+        }
+        transaction.commit()?;
+        Ok(ids)
+    }
+
+    /// Records the settings text of a job when the chunk choice is made.
+    ///
+    /// Startup recovery reads it back for the repaired history row. An
+    /// unknown job id returns [`StoreError::JobNotFound`].
+    pub fn set_job_settings(&self, id: JobId, settings: Option<&str>) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET settings = ?1 WHERE id = ?2",
+            params![settings, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Records the provenance value, the encode temporary path, and the input hash.
+    ///
+    /// All three land in one update before the encode starts. Startup
+    /// recovery pairs a finished output with its job by the exact recorded
+    /// provenance value and writes the recorded hash, with no second read
+    /// of the input. It removes only the recorded temporary file of a
+    /// requeued job. An unknown job id returns [`StoreError::JobNotFound`].
+    pub fn set_job_provenance_temp(
+        &self,
+        id: JobId,
+        provenance: &str,
+        temp_path: &str,
+        input_sha256: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET provenance = ?1, temp_path = ?2, input_sha256 = ?3 WHERE id = ?4",
+            params![provenance, temp_path, input_sha256, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Sets or clears the recorded encode temporary path of a job.
+    ///
+    /// `finish_job` clears the column in its transaction. Recovery and the pipeline
+    /// endings call this to clear a stale path after a successful sweep, or to record
+    /// the path again when the temporary file could not be removed, so the next start
+    /// still knows that file (R46 F5). An unknown job id returns
+    /// [`StoreError::JobNotFound`].
+    pub fn set_job_temp_path(&self, id: JobId, temp_path: Option<&str>) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
+            params![temp_path, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Records the planned output path of a job.
+    ///
+    /// The pipeline writes the path at batch start, before any stage runs. Recovery reads it
+    /// back to pair a finished output with its job. An unknown job id returns
+    /// [`StoreError::JobNotFound`].
+    pub fn set_job_output_path(&self, id: JobId, output_path: &str) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE jobs SET output_path = ?1 WHERE id = ?2",
+            params![output_path, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::JobNotFound(id));
+        }
+        Ok(())
+    }
+
+    /// Ends a job in one transaction: the state walk, the error text, and the history row.
+    ///
+    /// `final_state` must be terminal. The walk from the current state to `final_state` uses
+    /// only legal edges of [`JobState::can_transition_to`]. It passes through `restoring` only
+    /// when the job has restore on, then `encoding`, then `tagging`, as far as the edges reach.
+    /// A target no legal walk can reach returns [`StoreError::IllegalTransition`] and writes
+    /// nothing. The history row, when given, passes the same hash rule as
+    /// [`Store::insert_history`]. When the rule fails, nothing is written. The job row error
+    /// becomes `error` in the same commit, so a failed job always carries its reason beside
+    /// its state. A crash cannot split the row from the state, and no rerun writes a second
+    /// row for the same ending. The transaction also clears `temp_path` (R46 F5): a finished
+    /// row never makes a later start touch its old temporary path again. A caller whose
+    /// temporary removal failed re-records the path with [`Store::set_job_temp_path`], so
+    /// the next start still knows that one file.
+    ///
+    /// The history row must agree with the final state. `Done` carries a
+    /// `Restored` or `Skipped` row. `Failed` carries a `Failed` row.
+    /// `Cancelled` carries no row. Any other pair returns
+    /// [`StoreError::IncoherentFinish`] and writes nothing.
+    pub fn finish_job(
+        &self,
+        id: JobId,
+        history: Option<&HistoryRow>,
+        final_state: JobState,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let result = history.map(|row| row.result);
+        let coherent = match final_state {
+            JobState::Done => matches!(
+                result,
+                Some(HistoryResult::Restored | HistoryResult::Skipped)
+            ),
+            JobState::Failed => result == Some(HistoryResult::Failed),
+            JobState::Cancelled => result.is_none(),
+            // A non-terminal target keeps the IllegalTransition refusal below.
+            _ => true,
+        };
+        if !coherent {
+            return Err(StoreError::IncoherentFinish {
+                state: final_state,
+                result,
+            });
+        }
+        if let Some(row) = history {
+            validate_history_hash(row)?;
+        }
+        let transaction = self.connection.unchecked_transaction()?;
+        let job = {
+            let mut statement = transaction.prepare(
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
+                 FROM jobs WHERE id = ?1",
+            )?;
+            let mut rows = statement.query([id])?;
+            match rows.next()? {
+                Some(row) => job_from_row(row)?,
+                None => return Err(StoreError::JobNotFound(id)),
+            }
+        };
+        if !final_state.is_terminal() {
+            return Err(StoreError::IllegalTransition {
+                from: job.state,
+                to: final_state,
+            });
+        }
+        let mut path = vec![job.state];
+        let mut current = job.state;
+        for candidate in [JobState::Restoring, JobState::Encoding, JobState::Tagging] {
+            if current.can_transition_to(candidate, job.restore_enabled) {
+                path.push(candidate);
+                current = candidate;
+            }
+        }
+        if !current.can_transition_to(final_state, job.restore_enabled) {
+            return Err(StoreError::IllegalTransition {
+                from: current,
+                to: final_state,
+            });
+        }
+        path.push(final_state);
+        for step in &path[1..] {
+            transaction.execute(
+                "UPDATE jobs SET state = ?1 WHERE id = ?2",
+                params![step.as_str(), id],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE jobs SET error = ?1 WHERE id = ?2",
+            params![error, id],
+        )?;
+        transaction.execute(
+            "UPDATE jobs SET temp_path = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        if let Some(row) = history {
+            insert_history_row(&transaction, row)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Reads the history in insertion order.
@@ -644,6 +888,37 @@ impl Store {
         }
         Ok(items)
     }
+}
+
+/// The hash rule of one history row. An empty string is not a hash under any result. A missing
+/// hash needs the `failed` result.
+fn validate_history_hash(row: &HistoryRow) -> Result<(), StoreError> {
+    let empty_hash = row.input_sha256.as_deref() == Some("");
+    if empty_hash || (row.input_sha256.is_none() && row.result != HistoryResult::Failed) {
+        return Err(StoreError::MissingInputHash { result: row.result });
+    }
+    Ok(())
+}
+
+/// Inserts one validated history row through `connection`, which may be a transaction.
+fn insert_history_row(connection: &Connection, row: &HistoryRow) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO history (
+             input_path, input_sha256, output_path, verdict, settings,
+             provenance, result, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            row.input_path,
+            row.input_sha256.as_deref(),
+            row.output_path,
+            row.verdict.map(Verdict::as_str),
+            row.settings,
+            row.provenance,
+            row.result.as_str(),
+            row.recorded_at,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Runs every migration above the stored version, one time each, in one transaction.
@@ -670,6 +945,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 4 {
         transaction.execute_batch(MIGRATION_4)?;
     }
+    if from < 5 {
+        transaction.execute_batch(MIGRATION_5)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -689,6 +967,14 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
         state: row.get::<_, String>(4)?.parse()?,
         error: row.get(5)?,
         created_at: row.get(6)?,
+        verdict: row
+            .get::<_, Option<String>>(7)?
+            .map(|value| value.parse())
+            .transpose()?,
+        settings: row.get(8)?,
+        provenance: row.get(9)?,
+        temp_path: row.get(10)?,
+        input_sha256: row.get(11)?,
     })
 }
 
@@ -858,7 +1144,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -935,7 +1221,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1010,7 +1296,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1071,6 +1357,9 @@ mod tests {
         if version >= 3 {
             connection.execute_batch(MIGRATION_3).unwrap();
         }
+        if version >= 4 {
+            connection.execute_batch(MIGRATION_4).unwrap();
+        }
         connection
             .execute_batch(&format!("PRAGMA user_version = {version};"))
             .unwrap();
@@ -1119,8 +1408,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                4,
-                "a version {version} store opens at version 4"
+                5,
+                "a version {version} store opens at version 5"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -1157,6 +1446,67 @@ mod tests {
                     "version {version} gets the migration 4 default"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn migration_5_opens_a_store_of_each_earlier_version_with_its_rows_intact() {
+        for version in [3, 4] {
+            let db = earlier_version_db("migrate5", version);
+            let store = Store::open(db.path()).unwrap();
+            assert_eq!(
+                store.schema_version().unwrap(),
+                5,
+                "a version {version} store opens at version 5"
+            );
+            let job = store.job(1).unwrap();
+            assert_eq!(
+                job.input_path, "/music/a.wav",
+                "version {version} keeps its job"
+            );
+            assert_eq!(
+                job.verdict, None,
+                "version {version} job verdict starts empty"
+            );
+            assert_eq!(
+                job.settings, None,
+                "version {version} job settings start empty"
+            );
+            assert_eq!(
+                job.provenance, None,
+                "version {version} provenance starts empty"
+            );
+            assert_eq!(
+                job.temp_path, None,
+                "version {version} temp path starts empty"
+            );
+            assert_eq!(
+                store.setting("output_dir").unwrap().as_deref(),
+                Some("/music/out"),
+                "version {version} keeps its setting row"
+            );
+        }
+
+        let fresh = TempDb::new("migrate5-fresh");
+        let store = Store::open(fresh.path()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 5);
+        let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
+        let mut names = Vec::new();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            names.push(row.get::<_, String>(1).unwrap());
+        }
+        for column in [
+            "verdict",
+            "settings",
+            "provenance",
+            "temp_path",
+            "input_sha256",
+        ] {
+            assert!(
+                names.iter().any(|name| name == column),
+                "jobs gains {column}"
+            );
         }
     }
 
@@ -1326,6 +1676,95 @@ mod tests {
             "an empty hash is refused, got {error:?}"
         );
         assert!(store.history().unwrap().is_empty());
+    }
+
+    #[test]
+    fn finish_job_refuses_a_history_row_that_contradicts_the_final_state() {
+        let db = TempDb::new("coherence");
+        let store = Store::open(db.path()).unwrap();
+        let row = |result: HistoryResult| HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result,
+            recorded_at: 1_700_000_600,
+        };
+        let new_job = |store: &Store| store.insert_job("/music/a.mp3", true).unwrap();
+
+        // Done carries a Restored or a Skipped row. Failed carries a Failed
+        // row. Cancelled carries none. Every other pair is refused and
+        // writes nothing.
+        let refused: [(JobState, Option<HistoryResult>); 8] = [
+            (JobState::Done, Some(HistoryResult::Failed)),
+            (JobState::Done, None),
+            (JobState::Failed, Some(HistoryResult::Restored)),
+            (JobState::Failed, Some(HistoryResult::Skipped)),
+            (JobState::Failed, None),
+            (JobState::Cancelled, Some(HistoryResult::Restored)),
+            (JobState::Cancelled, Some(HistoryResult::Skipped)),
+            (JobState::Cancelled, Some(HistoryResult::Failed)),
+        ];
+        for (state, result) in refused {
+            let id = new_job(&store);
+            let given = result.map(&row);
+            let error = store
+                .finish_job(id, given.as_ref(), state, None)
+                .unwrap_err();
+            assert!(
+                matches!(error, StoreError::IncoherentFinish { .. }),
+                "{state:?} with {result:?} is refused as incoherent, got {error:?}"
+            );
+            assert_eq!(
+                store.job(id).unwrap().state,
+                JobState::Queued,
+                "{state:?} with {result:?} writes no state change"
+            );
+        }
+        assert!(
+            store.history().unwrap().is_empty(),
+            "a refusal writes no history row"
+        );
+
+        // The coherent pairs end their jobs.
+        let done_id = new_job(&store);
+        store
+            .finish_job(
+                done_id,
+                Some(&row(HistoryResult::Restored)),
+                JobState::Done,
+                None,
+            )
+            .unwrap();
+        let failed_id = new_job(&store);
+        store
+            .finish_job(
+                failed_id,
+                Some(&row(HistoryResult::Failed)),
+                JobState::Failed,
+                Some("boom"),
+            )
+            .unwrap();
+        let cancelled_id = new_job(&store);
+        store
+            .finish_job(cancelled_id, None, JobState::Cancelled, None)
+            .unwrap();
+        assert_eq!(store.history().unwrap().len(), 2);
+
+        // A finished job cannot finish again (fix round 3, M3). The refusal
+        // writes nothing: the state and the history stay as they were.
+        let again = store.finish_job(
+            failed_id,
+            Some(&row(HistoryResult::Failed)),
+            JobState::Failed,
+            Some("again"),
+        );
+        assert!(again.is_err(), "a second ending is refused, got {again:?}");
+        assert_eq!(store.job(failed_id).unwrap().state, JobState::Failed);
+        assert_eq!(store.job(failed_id).unwrap().error.as_deref(), Some("boom"));
+        assert_eq!(store.history().unwrap().len(), 2);
     }
 
     #[test]

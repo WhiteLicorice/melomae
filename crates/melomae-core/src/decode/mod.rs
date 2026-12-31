@@ -221,14 +221,46 @@ impl AudioBuffer {
         target_sample_rate: u32,
         cancel: &AtomicBool,
     ) -> Option<AudioBuffer> {
+        // The flag comes first, also at an equal rate (fix round 5, point 17).
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if self.sample_rate == target_sample_rate || self.frames() == 0 {
             return Some(AudioBuffer {
                 sample_rate: target_sample_rate,
                 channels: self.channels.clone(),
             });
         }
+        Some(AudioBuffer::new(
+            target_sample_rate,
+            resample::planar_with_cancel(
+                &self.channels,
+                self.sample_rate,
+                target_sample_rate,
+                cancel,
+            )?,
+        ))
+    }
+
+    /// Resample this buffer to `target_sample_rate`, unless `cancel` is set.
+    ///
+    /// The handing-over form of [`AudioBuffer::resample_to_with_cancel`]. At an equal rate,
+    /// or for an empty buffer, it returns this buffer with no clone. Callers that own the
+    /// buffer and drop it after the resample use this form, so a same-rate decode holds no
+    /// second copy of the audio.
+    pub fn resample_into_with_cancel(
+        self,
+        target_sample_rate: u32,
+        cancel: &AtomicBool,
+    ) -> Option<AudioBuffer> {
         if cancel.load(Ordering::Relaxed) {
             return None;
+        }
+        if self.sample_rate == target_sample_rate || self.frames() == 0 {
+            return Some(AudioBuffer {
+                sample_rate: target_sample_rate,
+                channels: self.channels,
+            });
         }
         Some(AudioBuffer::new(
             target_sample_rate,
@@ -279,7 +311,7 @@ pub fn decode_file_with_cancel(
     let path = path.as_ref();
     let native = decode_native_with_cancel(path, cancel)?;
     native
-        .resample_to_with_cancel(TARGET_SAMPLE_RATE, cancel)
+        .resample_into_with_cancel(TARGET_SAMPLE_RATE, cancel)
         .ok_or_else(|| cancelled_error(path))
 }
 
@@ -293,15 +325,34 @@ pub fn decode_file_with_cancel(
 pub fn decode_file_with_sha256(
     path: impl AsRef<Path>,
 ) -> Result<(AudioBuffer, String), DecodeWithHashError> {
+    decode_file_with_sha256_cancel(path, &AtomicBool::new(false))
+}
+
+/// Decode a file, resample it, hash it, unless `cancel` is set (fix round 3, F1).
+///
+/// The flag is checked between packets and between resample chunks. A set
+/// flag returns a [`DecodeErrorKind::Cancelled`] error with no hash. Any
+/// other failed decode still finishes the hash when the file was read to
+/// its end.
+pub fn decode_file_with_sha256_cancel(
+    path: impl AsRef<Path>,
+    cancel: &AtomicBool,
+) -> Result<(AudioBuffer, String), DecodeWithHashError> {
     let path = path.as_ref();
     let no_hash = |error: DecodeError| DecodeWithHashError::new(error, None);
     let file = File::open(path)
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
     let (source, hash) = hash::hashing(file)
         .map_err(|e| no_hash(DecodeError::new(DecodeErrorKind::Io, path, e.to_string())))?;
-    let native = match decode_source(path, Box::new(source), &AtomicBool::new(false)) {
+    let native = match decode_source(path, Box::new(source), cancel) {
         Ok(native) => native,
         Err(error) => {
+            // A cancelled decode skips the finish (fix round 5, point 3). The
+            // caller discards the hash of a cancelled job, so reading the
+            // unread tail for it is wasted work.
+            if error.kind() == DecodeErrorKind::Cancelled {
+                return Err(DecodeWithHashError::new(error, None));
+            }
             // The decode failed, but the file bytes may still read to the end. Finish the hash,
             // so the caller can record the failed job against this input with no second read.
             // A finish that fails leaves no hash, and the decode error stays the failure.
@@ -316,7 +367,45 @@ pub fn decode_file_with_sha256(
             format!("hash the input: {e}"),
         ))
     })?;
-    Ok((native.resample_to(TARGET_SAMPLE_RATE), sha256))
+    let audio = native
+        .resample_into_with_cancel(TARGET_SAMPLE_RATE, cancel)
+        .ok_or_else(|| DecodeWithHashError::new(cancelled_error(path), Some(sha256.clone())))?;
+    Ok((audio, sha256))
+}
+
+/// Hash a file without decoding it. The result is the SHA-256 of the whole file as lowercase hex.
+///
+/// The hash-only read exists for a job that skips before its decode (ticket 17). A skipped
+/// history row still needs the input hash, and a second run over a library must not decode
+/// every file just to learn that its output exists. The read reuses the same hashing reader
+/// the decoder feeds, so both paths hash the same bytes. The flag is checked before each
+/// block. A file that cannot be opened or read to its end returns an
+/// [`DecodeErrorKind::Io`] error and no hash. A set flag returns a
+/// [`DecodeErrorKind::Cancelled`] error and no hash.
+pub fn hash_file(path: impl AsRef<Path>, cancel: &AtomicBool) -> Result<String, DecodeError> {
+    use std::io::Read;
+
+    let path = path.as_ref();
+    let file =
+        File::open(path).map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+    let (mut source, hash) = hash::hashing(file)
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+    // Read block by block so a cancel lands within one block of the flag.
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(cancelled_error(path));
+        }
+        let read = source
+            .read(&mut buffer)
+            .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+    }
+    drop(source);
+    hash.finish()
+        .map_err(|e| DecodeError::new(DecodeErrorKind::Io, path, format!("hash the input: {e}")))
 }
 
 /// Decode a file, keeping its native sample rate.
@@ -1240,6 +1329,29 @@ mod tests {
             live,
             buffer.resample_to(44_100),
             "the chunked resample matches the whole-buffer resample"
+        );
+
+        // Fix round 5 (point 17): the equal-rate shortcut checks the flag
+        // first. The borrowed form still clones at an equal rate, but a set
+        // flag must cancel before that clone.
+        let same_rate = AudioBuffer::new(44_100, vec![vec![0.0, 0.25, -0.5]]);
+        assert!(
+            same_rate
+                .resample_to_with_cancel(44_100, &AtomicBool::new(true))
+                .is_none(),
+            "a set flag cancels even at an equal rate"
+        );
+        let handed = same_rate
+            .clone()
+            .resample_into_with_cancel(44_100, &AtomicBool::new(false))
+            .expect("a clear flag hands the buffer over");
+        assert_eq!(handed, same_rate, "the handed-over buffer is unchanged");
+        assert!(
+            same_rate
+                .clone()
+                .resample_into_with_cancel(44_100, &AtomicBool::new(true))
+                .is_none(),
+            "the handing-over form also checks the flag first"
         );
     }
 

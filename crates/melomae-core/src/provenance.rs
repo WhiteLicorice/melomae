@@ -111,7 +111,7 @@ fn chunk_value(settings: &RestoreSettings) -> String {
 /// A time as UTC ISO 8601 to the second, as `2026-12-11T14:40:00Z`.
 ///
 /// A time before the Unix epoch is written as the epoch. A system clock does not report one.
-fn utc_iso8601(time: SystemTime) -> String {
+pub(crate) fn utc_iso8601(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())

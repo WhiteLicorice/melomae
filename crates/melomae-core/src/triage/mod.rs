@@ -1596,6 +1596,43 @@ mod tests {
         fs::write(path, out).expect("write the tone WAV");
     }
 
+    /// Fix round 4: a root over the classic Windows path limit.
+    ///
+    /// `GetLongPathNameW` gets the path as written. Over the limit it cannot
+    /// answer, so `long_path_form` keeps the spelling, and the walk still
+    /// finds the file through the standard library.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_over_the_windows_path_limit_keeps_its_spelling_and_scans() {
+        let base = temp_dir("longroot");
+        let mut deep = base.clone();
+        let mut step = 0;
+        while deep.to_string_lossy().len() < 300 {
+            step += 1;
+            deep.push(format!("segment-{step}-{}", "x".repeat(28)));
+        }
+        write_tone_wav(&deep.join("song.wav"));
+        assert!(deep.to_string_lossy().len() > 300, "the root is long");
+
+        assert_eq!(
+            long_path_form(&deep),
+            deep,
+            "over the limit the helper keeps the written spelling"
+        );
+
+        let store = Store::open(base.join("rows.db")).expect("open the store");
+        let report = scan_roots(
+            &store,
+            &[deep.clone()],
+            &mut |_| {},
+            &AtomicBool::new(false),
+        )
+        .expect("the scan runs over the long root");
+        assert!(report.skipped_paths.is_empty(), "{report:?}");
+        assert_eq!(store.triage_items().expect("read the rows").len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn a_root_renamed_at_the_first_visit_keeps_its_rows() {
         let dir = temp_dir("rootvanishfirst");
