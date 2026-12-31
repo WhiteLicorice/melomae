@@ -995,9 +995,11 @@ fn a_same_rate_capped_pair_loads_with_a_peak_near_one_budget() {
     set_counting(false);
     let _ = session;
     eprintln!("same-rate capped pair peak: {peak} bytes against a 4500000 budget");
+    // Slack covers packet overshoot, the loudness buffers, and plane growth inside the
+    // decoder. The pre-fix peak for this fixture was 6602176 bytes.
     assert!(
-        peak <= 4_500_000 + 512_000,
-        "peak {peak} passes one budget by more than a packet and slack"
+        peak <= 4_500_000 + 1_200_000,
+        "peak {peak} passes one budget by more than the growth slack"
     );
 }
 

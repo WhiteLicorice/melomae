@@ -276,9 +276,14 @@ fn cancelled_error(path: &Path) -> DecodeError {
 }
 
 /// The native frame count a target-rate frame limit allows at one sample rate.
+///
+/// The count never passes the target count itself. At a higher native rate that second
+/// bound holds the native buffer inside the byte share the target count implies, so the
+/// decode peak (native buffer plus resampled buffer) stays under twice that share.
 fn native_frame_limit(max_target_frames: Option<u64>, sample_rate: u32) -> Option<usize> {
     let target = max_target_frames?;
-    let native = u128::from(target) * u128::from(sample_rate) / u128::from(TARGET_SAMPLE_RATE);
+    let scaled = u128::from(target) * u128::from(sample_rate) / u128::from(TARGET_SAMPLE_RATE);
+    let native = scaled.min(u128::from(target));
     Some(usize::try_from(native).unwrap_or(usize::MAX))
 }
 
@@ -364,14 +369,21 @@ pub fn decode_file_with_sha256_and_cancel(
             return Err(DecodeWithHashError::new(error, input_sha256));
         }
     };
-    let resampled = match native.resample_to_with_cancel(TARGET_SAMPLE_RATE, cancel) {
-        Some(resampled) => resampled,
-        None => {
-            let input_sha256 = hash.finish().ok();
-            return Err(DecodeWithHashError::new(
-                cancelled_error(path),
-                input_sha256,
-            ));
+    // At the target rate the native buffer moves into the result. A resample call there
+    // would clone a cap-sized buffer while the native one stays alive, and the pair peak
+    // would pass the budget by a full buffer.
+    let resampled = if native.sample_rate() == TARGET_SAMPLE_RATE {
+        native
+    } else {
+        match native.resample_to_with_cancel(TARGET_SAMPLE_RATE, cancel) {
+            Some(resampled) => resampled,
+            None => {
+                let input_sha256 = hash.finish().ok();
+                return Err(DecodeWithHashError::new(
+                    cancelled_error(path),
+                    input_sha256,
+                ));
+            }
         }
     };
     let sha256 = hash.finish().map_err(|e| {

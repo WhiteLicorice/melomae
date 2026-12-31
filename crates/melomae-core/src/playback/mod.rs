@@ -396,13 +396,16 @@ impl Session {
 
         on_stage(LoadStage::DecodingOutput);
         check_cancel(cancel, LoadStage::DecodingOutput)?;
+        // The output gets only the budget the input left. The input buffer stays alive
+        // through this decode, so a full second budget here would triple the pair peak.
+        let remaining = budget.saturating_sub(buffer_bytes(&input));
         let output = decode_one(DecodeOne {
             path: &request.output_path,
             cancel,
             stage: LoadStage::DecodingOutput,
             expected_sha256: request.expected_output_sha256.as_deref(),
             input_file: false,
-            frame_limit: frame_limit_for_budget(budget, output_channels),
+            frame_limit: frame_limit_for_budget(remaining, output_channels),
             channels: output_channels,
             budget_bytes: budget,
         })?;
