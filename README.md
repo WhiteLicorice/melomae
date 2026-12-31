@@ -1,105 +1,32 @@
 # Melomae
 
-Melomae is a free, open-source desktop app. It restores a music collection
-that you already own. You add folders. Melomae shows which files can gain
-from restoration and restores them on your own machine. It keeps every tag
-and picture, and it mirrors your folder tree. No audio leaves your machine.
+Your songs are missing strings.
 
-Melomae produces a reconstructed approximation. It can't recover the data
-that lossy compression discarded, but it's probably good enough for your ears.
+Brighter, fuller versions of the songs you already own. Melomae restores your music collection on your own machine. No audio leaves the house.
 
-## Prerequisites
+<a href="https://whitelicorice.github.io/melomae/#hear"><img src="docs/images/sound.jpg" alt="Sound pictures of the same 25 seconds. As it is: the top half is empty. Restrung: the top half is full of new detail." width="840"></a>
 
-- Node.js 24 and pnpm 12.6.0. The `packageManager` field pins pnpm.
-- Rust 1.95 or later. On Windows, use the MSVC toolchain.
-- Python 3.10 or later.
-- uv 0.12 or later.
-- On Linux, the WebKitGTK 4.1 development packages.
+“Tell My Ma” by Hanging Stones · [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/) · [archive.org](https://archive.org/details/HangingStonesDemoCuts) · [Excerpt, changed](web/audio/LICENSES.md).
 
-## Setup
+## Why you want it
 
-```powershell
-pnpm install
-```
+- **Brighter, fuller sound.** The songs you own get their top end back.
+- **See the missing top end.** Each file shows its cutoff and verdict before you choose.
+- **Same names, same covers, same shelves.** Tags, pictures, and folders stay as they are.
+- **Nothing leaves the house.** Restore runs offline on your machine.
+- **Stop tonight, continue tomorrow.** A stopped job picks up where it left off.
+- **Free and open source.** GPL-3.0-only. No account needed.
 
-## Development commands
+## Install
 
-| Command | Purpose |
-| --- | --- |
-| `pnpm dev` | Run the Vite dev server. |
-| `pnpm tauri dev` | Run the desktop app in development. |
-| `pnpm build` | Typecheck and build the frontend. |
-| `pnpm typecheck` | Typecheck the frontend. |
-| `pnpm lint` | Lint the frontend. |
-| `pnpm test` | Run the frontend tests. |
-| `pnpm verify` | Run the full gate. |
-| `pnpm tauri build` | Build the desktop installer. |
+No release is published yet. Melomae runs on Windows 10 and 11 and on Linux with glibc 2.35 or later. To build from source, follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## The verify gate
+## Links
 
-`pnpm verify` runs these checks in order:
+- [Features](FEATURES.md) follows one song from folder to finished file.
+- [Contributing](CONTRIBUTING.md) holds the developer setup, the gate, and the voice guide.
 
-1. `python tools/fetch_ffmpeg.py` and `python tools/fetch_onnxruntime.py`
-2. `python tasks/validate_board.py`
-3. `python -m unittest discover -s tasks -p "test_*.py"`
-4. Frontend typecheck, lint, Vitest, and build
-5. `cargo fmt --check`
-6. `cargo clippy --workspace -- -D warnings`
-7. `cargo test --workspace --no-fail-fast`
-8. `python tools/generate_notices.py --check`
-9. `python tools/cargo_deny.py check licenses`
-10. `uv run --project tools pytest`
-
-## Repository layout
-
-| Path | Contents |
-| --- | --- |
-| `crates/melomae-core` | The pipeline. It must not depend on any `tauri` crate. |
-| `crates/melomae-cli` | A headless command line over the core. |
-| `src` | The React frontend. |
-| `src-tauri` | The Tauri app. It holds commands, events, and packaging only. |
-| `tools` | The uv Python project. |
-| `docs` | The product requirements and the stack. |
-| `tasks` | The task board. |
-| `.vendored` | The pinned agent skills and their sync scripts. |
-| `.agents/skills`, `.claude/skills` | The installed copies of those skills. |
-
-## Agent skills
-
-The repository pins two agent skills as shallow git submodules under `.vendored`:
-
-| Skill | Submodule | Upstream | Use |
-| --- | --- | --- | --- |
-| impeccable | `.vendored/impeccable` | <https://github.com/pbakaus/impeccable> | Design work and UI audits. |
-| ponytail | `.vendored/ponytail` | <https://github.com/DietrichGebert/ponytail> | The smallest change that solves the task, and code audits. |
-
-The installed copies are in `.agents/skills` and `.claude/skills`. Both are
-committed, so a clone without submodules still has the skills. Do not edit a
-copy by hand.
-
-Each skill has its own sync script next to its submodule. The script replaces
-that skill's folders in `.agents/skills` and `.claude/skills` with the pinned
-upstream files. Impeccable ships a separate Claude build, and the script copies
-that build to `.claude/skills`.
-
-Copy the pinned commit again:
-
-```powershell
-git submodule update --init --depth 1 .vendored/ponytail
-pwsh -File .vendored/ponytail-sync.ps1
-```
-
-Move the pin to the upstream tip and copy:
-
-```powershell
-pwsh -File .vendored/ponytail-sync.ps1 -Update
-```
-
-Use `impeccable` in place of `ponytail` for the other skill. On Linux or macOS,
-run `bash .vendored/ponytail-sync.sh`, with `--update` to move the pin. Read the
-diff, then commit the submodule pointer and both copies in one commit.
-
-Keep `--depth 1`. A full clone of impeccable downloads more than 850 MB.
+Melomae, after the French mélomane, a lover of music.
 
 ## License
 
@@ -120,6 +47,9 @@ Files in this repository use these licenses:
 | `tools/export/vendor/` | CC BY-SA 4.0 |
 | `fixtures/ori_wav.wav` | CC BY-SA 4.0 |
 | `tools/parity/input_wav.wav` | CC BY-SA 4.0 |
+| `web/audio/tellmyma-*.m4a` ("Tell My Ma" by Hanging Stones), `web/audio/karjala-*.m4a` ("Karjala" by Valkyrend Variete) | CC BY-SA 3.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
+| `web/audio/barthelasse-*.m4a` ("La Barthelasse" by Stefano Baldan) | CC BY 4.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
+| `web/audio/willow-*.m4a` ("The Willow Tree" by Fern Vale) | CC BY-SA 4.0. Each clip carries its entry in `web/audio/LICENSES.md`. |
 | `.vendored/impeccable` and the `impeccable` skill copies | Apache-2.0 |
 | `.vendored/ponytail` and the `ponytail*` skill copies | MIT |
 
