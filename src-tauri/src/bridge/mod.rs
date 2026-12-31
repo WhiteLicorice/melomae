@@ -2672,17 +2672,22 @@ mod tests {
             let _ = waiter_tx.send(text);
         });
 
+        // Either thread can answer first: the waiter wakes on the
+        // panic notify while the panicking call still returns. Read
+        // both answers before asserting either one.
         let first = done_rx
             .recv_timeout(Duration::from_secs(20))
-            .expect("the panicking call answers");
-        assert_eq!(
-            first, "panicker Internal",
-            "the panicking call gives the page an error"
-        );
+            .expect("a call answers");
         let second = done_rx
             .recv_timeout(Duration::from_secs(20))
             .expect("no waiter waits forever after the panic");
-        assert_eq!(second, "waiter ok", "a waiting call retries recovery");
+        let mut answers = vec![first, second];
+        answers.sort();
+        assert_eq!(
+            answers,
+            vec!["panicker Internal", "waiter ok"],
+            "the panicking call gives the page an error and a waiting call retries recovery"
+        );
         assert_eq!(retries.load(Ordering::Relaxed), 1);
 
         let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
