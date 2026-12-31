@@ -65,14 +65,18 @@ function sleep(ms) {
 
 // The restore input. The source is fixtures/ori_wav.wav from
 // the JusperLee/Apollo repository. Its licence note stands in
-// fixtures/README.md. The pinned ffmpeg cuts the top end at
-// 3.5 kHz. The walk then holds the app to restoring sound above
-// the cut. Measured on the parity pair in the repo: the stock
-// restore reads 104% of the input RMS, lifts the energy share
-// above 6 kHz from near zero to 4.7%, and differs from the
-// input in 99.9% of samples. The cut fixture reads RMS 5066
-// (98.6% of the full band source) and a high share of 0.00051.
-// The limits in runRestore keep a wide margin under those
+// fixtures/README.md. The pinned ffmpeg cuts the top end with
+// a downsample to 8 kHz and back up. The resampler bandlimits
+// the signal at 4 kHz. A gentle one-pole lowpass is not
+// enough. Run 13 of the workflow proved it. Apollo copied the
+// quiet residual highs of a 3.5 kHz biquad cut instead of
+// synthesizing new ones. The walk then holds the app to
+// restoring sound above the cut. Measured on the parity pair
+// in the repo: the stock restore reads 104% of the input RMS,
+// lifts the energy share above 6 kHz from near zero to 4.7%,
+// and differs from the input in 99.9% of samples. The cut
+// fixture reads RMS 5071 and a high share of 3.3e-9. The
+// limits in runRestore keep a wide margin under those
 // numbers. No output hash is pinned.
 function makeCutFixture() {
   if (!FFMPEG_BIN) {
@@ -88,7 +92,7 @@ function makeCutFixture() {
     FFMPEG_BIN,
     [
       "-v", "error", "-y", "-i", source,
-      "-af", "lowpass=f=3500",
+      "-af", "aresample=8000,aresample=44100",
       "-c:a", "pcm_s16le", FIXTURE,
     ],
     { encoding: "utf8" },
