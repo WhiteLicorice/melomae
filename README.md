@@ -2,18 +2,18 @@
 
 Your songs are missing strings.
 
-Brighter, fuller versions of the songs you already own. Melomae restores a music collection you already own, on your own machine. No audio leaves the house.
+Brighter, fuller versions of the songs you already own. Melomae restores your music collection on your own machine. No audio leaves the house.
 
-<img src="docs/images/landing.png" alt="The Melomae landing page. Strings run across a lute, a file list shows measured cutoffs, and a bard plays in a lit house window." width="840">
+<img src="docs/images/landing.png" alt="The Melomae hero: strings run across a lute under the words Your songs are missing strings." width="840">
 
 ## Why you want it
 
-- **See the missing top end.** Each file shows its measured cutoff and a verdict before you spend an hour of computer time restoring a batch that gains nothing.
-- **Same names, same covers, same shelves.** Tags and pictures stay. The folder tree mirrors yours.
-- **Everything stays home.** Restore runs offline on your machine.
-- **Pick the output.** FLAC by default, or WAV or Opus.
-- **One failure stops nothing.** A failed file does not stop the batch.
-- **Free and open source.** GPL-3.0-only. No account.
+- **Brighter, fuller sound.** The songs you own get their top end back.
+- **See the missing top end.** Each file shows its cutoff and verdict before you choose.
+- **Same names, same covers, same shelves.** Tags, pictures, and folders stay as they are.
+- **Nothing leaves the house.** Restore runs offline on your machine.
+- **Stop tonight, continue tomorrow.** A stopped job picks up where it left off.
+- **Free and open source.** GPL-3.0-only. No account needed.
 
 ## Install
 
@@ -22,8 +22,7 @@ No release is published yet. Melomae runs on Windows 10 and 11 and on Linux with
 ## Links
 
 - [Features](FEATURES.md) follows one song from folder to finished file.
-- [Voice](VOICE.md) holds the rules for every word Melomae shows.
-- [Contributing](CONTRIBUTING.md) holds the developer setup and the gate.
+- [Contributing](CONTRIBUTING.md) holds the developer setup, the gate, and the voice guide.
 
 Melomae, after the French mélomane, a lover of music.
 

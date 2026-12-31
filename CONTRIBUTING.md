@@ -15,6 +15,7 @@ The agreement also lets the owner license your contribution with the additional 
 - `tasks/README.md` is the task board and explains how to pick a task and how to finish it.
 - `AGENTS.md` holds the working rules, for people and for coding agents.
 - `PLAYBOOK.md` holds the practical lessons of this repository, such as the memory that the tests need.
+- `VOICE.md` is a guide for contributors. Read it before you change any text a user sees.
 - `docs/melomae-srs.md` defines what the product does. `docs/melomae-stack.md` defines how it is built.
 - `pnpm verify` is the gate. It must pass before a merge.
 

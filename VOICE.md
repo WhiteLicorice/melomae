@@ -2,7 +2,7 @@
 
 This file governs wording only. `PRODUCT.md` and `docs/melomae-srs.md` decide what is true. `DESIGN.md` holds the visual contract. `VOICE.md` holds the wording rules. A friendlier line that changes a verdict, a privacy guarantee, a storage boundary, or a button's actual effect is wrong, and the line changes.
 
-Status: in force from ticket 73 (2026-12-31).
+Status: in force from 2026-12-31.
 
 ## Voice
 
@@ -11,7 +11,7 @@ The public voice is a bard who plays inside your house. He shows the broken stri
 - Show first. A picture, a reading, or a label carries the meaning. A sentence explains only when the picture cannot.
 - Say the gain plainly. "Brighter, fuller versions of the songs you already own." No hedge stands in front of it.
 - Keep the approved words. "Your songs are missing strings", "Fix the ones missing notes", "Same names, same covers, same shelves", "Nothing leaves the house", and "New strings, tuned to the old song" stay as they are.
-- Credit only "mélomane". No public text or picture uses a name, a character, or art from The Elder Scrolls.
+- Credit only "mélomane".
 - Second person on public surfaces. Short lines. One idea per line.
 - Numbers ride beside claims. A verdict shows its measured cutoff. A speed claim shows its machine and its measure.
 
@@ -36,29 +36,35 @@ These rules settle a clash.
 
 ## Samples
 
-Each sample quotes a string from this repository. The file and line cite the source. Samples 2, 3, 5, and 6 come from `lane/screens`. Sample 1 comes from `master`. Sample 4 comes from `master`.
+Each sample quotes a string from this repository. The file cites the source.
 
-1. Screen subtitle (`master`, `src/App.tsx:8`)
-   - Before: "Restore your music collection on your own machine."
-   - After: Cut it. A subtitle under a title breaks the Screens rule. The title and the picture carry the meaning.
+1. Pitch headline (public pitch), `web/index.html`
+   - Before: "Nobody can bring back what an MP3 threw away. Melomae strings a likeness in its place."
+   - After: "Brighter, fuller versions of the songs you already own."
+   - The first version hedges. It explains a loss first and promises a likeness second. The second version says what the user gets.
 
-2. Verdict explanation, behind a `?` (`lane/screens`, `src/screens/restore/triageModel.ts:58`)
+2. Pitch section heading (public pitch), `web/index.html`
+   - Before: "Find the quiet ones. Give it a folder. It checks every song."
+   - After: "Fix the ones missing notes"
+   - The first version gives instructions. The second version shows the broken strings and the fix in one line.
+
+3. Verdict explanation, behind a `?` (`src/screens/restore/triageModel.ts`)
    - Before: "The file lost high frequencies. Melomae can add plausible detail."
    - After: "The top end is missing. Melomae adds new detail for it."
 
-3. Verdict explanation, behind a `?` (`lane/screens`, `src/screens/restore/triageModel.ts:66`)
+4. Verdict explanation, behind a `?` (`src/screens/restore/triageModel.ts`)
    - Before: "The file kept most of its high frequencies. Restoring adds generated detail that may not help."
    - After: "The top end is mostly there. Restoring adds detail that may not help."
 
-4. Command line description (`master`, `crates/melomae-cli/src/main.rs:18`)
+5. Command line description (`crates/melomae-cli/src/main.rs`)
    - Before: "Restore audio with Apollo, headless."
    - After: "Restore audio with Apollo from the command line."
 
-5. First-run caveat (plain zone: consent and legal, `lane/screens`, `src/screens/FirstRunScreen.tsx:630`)
+6. First-run caveat (plain zone: consent and legal, `src/screens/FirstRunScreen.tsx`)
    - Before: "Melomae generates plausible high frequencies from patterns in its training data. It does not restore lost original data, so the result is an approximation."
    - After: Keep both sentences. The SRS requires this text. Plain zone copy stays complete.
 
-6. Row reason summary (plain zone: errors, `lane/screens`, `src/screens/restore/triageModel.ts:126`)
+7. Row reason summary (plain zone: errors, `src/screens/restore/triageModel.ts`)
    - Before: "Cannot open file"
    - After: Keep it. The full reason sits behind "Details". An error states what happened and the next step in short words.
 
@@ -66,7 +72,7 @@ Each sample quotes a string from this repository. The file and line cite the sou
 
 - The words "lossless", "original quality", "recovered", and "AI" never describe the output. The label "Already full bandwidth" replaces the first word.
 - The label "Generated detail" stays visible on every restored version. Its explanation goes behind a `?`.
-- Verdicts are estimates. Copy that states a verdict says so near the verdict.
+- Verdicts are estimates. The `?` text beside a verdict in the app says so.
 - No emoji, no em dash, and no decorative arrow in copy.
 - Headings, buttons, and tabs use sentence case.
 - An error message states what happened and the next step. Two short sentences at most.
