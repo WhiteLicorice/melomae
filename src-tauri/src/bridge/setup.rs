@@ -417,30 +417,41 @@ impl super::BridgeService {
         let mut cpu_minutes = 0.0;
         let mut cpu_failed = None;
         let mut cpu_error: Option<CommandError> = None;
-        let cpu_try = (|| -> Result<f64, CommandError> {
-            let (cpu_settings, _cpu_line) =
-                chunk_settings(self.chunk_seconds_override(), shape, Device::Cpu, || {
-                    choose_chunk_for_machine(shape)
-                })
-                .map_err(|error| {
+        // The CPU try carries the same panic guard as the GPU try. The
+        // backend box lives inside the closure, so a panic (or a return)
+        // drops it and releases the model memory before the GPU stage.
+        let cpu_try = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<f64, CommandError> {
+                let (cpu_settings, _cpu_line) =
+                    chunk_settings(self.chunk_seconds_override(), shape, Device::Cpu, || {
+                        choose_chunk_for_machine(shape)
+                    })
+                    .map_err(|error| {
+                        CommandError::new(
+                            ErrorCode::BenchmarkFailed,
+                            format!("cpu chunk settings failed: {error}"),
+                        )
+                    })?;
+                let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
                     CommandError::new(
                         ErrorCode::BenchmarkFailed,
-                        format!("cpu chunk settings failed: {error}"),
+                        format!("cpu session open failed: {error}"),
                     )
                 })?;
-            let cpu_backend = opener.open(Device::Cpu).map_err(|error| {
-                CommandError::new(
-                    ErrorCode::BenchmarkFailed,
-                    format!("cpu session open failed: {error}"),
-                )
-            })?;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(cancel_error());
-            }
-            let seconds =
-                time_restore_steady(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
-            Ok(minutes_from_settings(seconds, &cpu_settings))
-        })();
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancel_error());
+                }
+                let seconds =
+                    time_restore_steady(cpu_backend.as_ref(), &signal, &cpu_settings, cancel)?;
+                Ok(minutes_from_settings(seconds, &cpu_settings))
+            },
+        )) {
+            Ok(result) => result,
+            Err(_) => Err(CommandError::new(
+                ErrorCode::BenchmarkFailed,
+                "cpu benchmark panicked",
+            )),
+        };
         match cpu_try {
             Ok(minutes) => cpu_minutes = minutes,
             Err(error) if error.code == ErrorCode::Cancelled => return Err(error),
@@ -938,6 +949,106 @@ mod tests {
         assert!(view.cpu_minutes > 0.0);
         assert_eq!(view.gpu_minutes, None);
         assert_eq!(view.gpu_failed.as_deref(), Some(GPU_FAILED_MESSAGE));
+        assert!(
+            !service.benchmark_running(),
+            "slot must clear after the panic"
+        );
+    }
+
+    /// A CPU backend that panics in the restore and records its drop.
+    struct PanicCpuBackend {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Drop for PanicCpuBackend {
+        fn drop(&mut self) {
+            self.events
+                .lock()
+                .expect("events lock")
+                .push("cpu backend dropped".to_string());
+        }
+    }
+
+    impl RestoreBackend for PanicCpuBackend {
+        fn restore(
+            &self,
+            _channels: &[Vec<f32>],
+            _settings: &RestoreSettings,
+            _progress: &mut dyn FnMut(RestoreProgress),
+            _cancel: &AtomicBool,
+        ) -> Result<RestoreOutcome, InferenceError> {
+            panic!("fake cpu benchmark panic");
+        }
+    }
+
+    struct CpuPanicOpener {
+        events: Arc<Mutex<Vec<String>>>,
+        good: FakeBackend,
+    }
+
+    impl BackendOpener for CpuPanicOpener {
+        fn gpu_available(&self) -> bool {
+            true
+        }
+
+        fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            match device {
+                Device::Cpu => Ok(Box::new(PanicCpuBackend {
+                    events: self.events.clone(),
+                })),
+                _ => {
+                    self.events
+                        .lock()
+                        .expect("events lock")
+                        .push("gpu open".to_string());
+                    Ok(Box::new(self.good.clone()))
+                }
+            }
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            Some(6 * 1024 * 1024 * 1024)
+        }
+    }
+
+    #[test]
+    fn a_cpu_panic_keeps_the_gpu_result_and_releases_the_cpu_backend_first() {
+        let work = TempDir::new("bench-cpu-panic");
+        let service = service_in(&work);
+        seed_gpu(&service, true);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let opener = Arc::new(CpuPanicOpener {
+            events: events.clone(),
+            good: FakeBackend {
+                calls: Arc::new(AtomicUsize::new(0)),
+                chunks: 1,
+                delay: Duration::from_millis(10),
+                first_delay: Duration::ZERO,
+                fail: false,
+                panic: false,
+            },
+        });
+        let (_, sink) = stage_sink();
+        let view = service
+            .run_benchmark_with_opener(sink, opener)
+            .expect("a cpu panic keeps the gpu result");
+        assert_eq!(view.cpu_minutes, 0.0);
+        assert_eq!(view.cpu_failed.as_deref(), Some(CPU_FAILED_MESSAGE));
+        assert!(view.gpu_minutes.is_some(), "the gpu figure survives");
+        assert_eq!(view.gpu_failed, None);
+        let events = events.lock().expect("events lock");
+        let dropped = events
+            .iter()
+            .position(|event| event == "cpu backend dropped")
+            .expect("the cpu backend drops");
+        let gpu_open = events
+            .iter()
+            .position(|event| event == "gpu open")
+            .expect("the gpu stage runs");
+        assert!(
+            dropped < gpu_open,
+            "the failed cpu try releases its backend before the gpu stage: {events:?}"
+        );
         assert!(
             !service.benchmark_running(),
             "slot must clear after the panic"
