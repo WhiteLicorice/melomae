@@ -259,6 +259,39 @@ jobs:
           path: ${{ runner.temp }}/installer-proof-report.json
           retention-days: 7
 
+      - name: Download the Microsoft runtime installer
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $redist = Join-Path $env:RUNNER_TEMP 'vc_redist.x64.exe'
+          Invoke-WebRequest 'https://aka.ms/vc14/vc_redist.x64.exe' -OutFile $redist
+          $sig = Get-AuthenticodeSignature $redist
+          Write-Host "signature: $($sig.Status) $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "redistributable signature status $($sig.Status)" }
+          if ($sig.SignerCertificate.Subject -notlike '*Microsoft*') { throw 'redistributable signer is not Microsoft' }
+          "VC_REDIST_INSTALLER=$redist" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "redistributable downloaded and signature checked: $redist"
+
+      - name: Missing runtime alert and restore after reinstall
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          $env:PAYLOAD_EXE = Join-Path $env:LOCALAPPDATA 'Melomae\melomae.exe'
+          $env:PAYLOAD_INPUT = $env:PROOF_INPUT
+          $env:PAYLOAD_OUT = $env:PROOF_OUTPUT
+          $env:PAYLOAD_REPORT = Join-Path $env:RUNNER_TEMP 'vc-proof-report.json'
+          node tests/e2e/vc-runtime-proof.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'vc proof driver failed' }
+          Get-Content $env:PAYLOAD_REPORT
+
+      - name: Upload the vc proof report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vc-proof-report
+          path: ${{ runner.temp }}/vc-proof-report.json
+          retention-days: 7
+
       - name: Plant markers
         timeout-minutes: 5
         shell: pwsh
