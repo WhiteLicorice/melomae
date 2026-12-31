@@ -91,7 +91,10 @@ export const MIN_ETA_STEP_SECONDS = 5;
 const UPWARD_JITTER_FRACTION = 0.15;
 
 /** A report time more than this far ahead of now means the wall clock moved back. */
-const CLOCK_BACK_TOLERANCE_MS = 5_000;
+export const CLOCK_BACK_TOLERANCE_MS = 5_000;
+
+/** A gap between display ticks over this size counts as a forward clock jump. Normal one second jitter stays well under it, and a throttled hidden timer only dashes through the end-ahead gate in remainingSecondsFromEnd. */
+export const TICK_GAP_TOLERANCE_MS = 5_000;
 
 /** An expected end this far in the past with a large new report means the wall clock jumped forward (sleep or a manual change). */
 const STALE_END_TOLERANCE_MS = 60_000;
@@ -193,6 +196,7 @@ export function remainingSecondsFromEnd(
   nowMs: number,
   exactZero = false,
   lastReportNowMs?: number,
+  tickJumpedAtMs?: number | null,
 ): number | null {
   if (typeof endTimeMs !== "number" || !Number.isFinite(endTimeMs)) {
     return null;
@@ -205,7 +209,15 @@ export function remainingSecondsFromEnd(
     ) {
       return null;
     }
-    if (endTimeMs < nowMs - STALE_END_TOLERANCE_MS) {
+    if (
+      tickJumpedAtMs !== undefined &&
+      tickJumpedAtMs !== null &&
+      Number.isFinite(tickJumpedAtMs) &&
+      lastReportNowMs !== undefined &&
+      Number.isFinite(lastReportNowMs) &&
+      tickJumpedAtMs > lastReportNowMs &&
+      endTimeMs < tickJumpedAtMs
+    ) {
       return null;
     }
   }
@@ -398,6 +410,7 @@ export function deriveQueueItems(params: {
   appDevice: DeviceView | null;
   stalledJobIds: Set<number>;
   nowMs?: number;
+  tickJumpedAtMs?: number | null;
 }): { items: QueueJobItem[]; counts: QueueCounts } {
   const nowMs = params.nowMs ?? Date.now();
   const counts: QueueCounts = {
@@ -477,6 +490,7 @@ export function deriveQueueItems(params: {
                 nowMs,
                 etaRec.exactZero,
                 etaRec.lastReportNowMs,
+                params.tickJumpedAtMs ?? null,
               )
             : (progress?.etaSeconds ?? null))
         : null;
