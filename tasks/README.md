@@ -185,6 +185,7 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | TODO | — |
 | 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | TODO | 72 |
 | 74 | [Add the live before-and-after demo](mvp/74-add-the-live-before-and-after-demo.md) | TODO | 72 |
+| 75 | [Publish the first release](mvp/75-publish-the-first-release.md) | TODO | 29 |
 
 ## Cancelled by the 2026-10-10 pivot
 
