@@ -1340,6 +1340,135 @@ describe("App", () => {
     );
   });
 
+  it("shows WAV and equal loudness off when overlapping Settings saves answer B then stale A (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    // Save A (format WAV) and save B (equal loudness off) overlap.
+    act(() => {
+      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+      fireEvent.click(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      );
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+    expect(settingsCalls[0].patch).toEqual({ outputFormat: "wav" });
+    expect(settingsCalls[1].patch).toEqual({ volumeMatching: false });
+
+    // B answers first with the old format.
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+
+    // A answers later with the OLD value of B (volume matching on).
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+    expect(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    ).not.toBeChecked();
+  });
+
+  it("shows WAV and equal loudness off when overlapping Settings saves answer A then stale B (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    act(() => {
+      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+      fireEvent.click(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      );
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+
+    // A answers first with the old equal loudness value.
+    await act(async () => {
+      resolveCall(0);
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      ),
+    );
+
+    // B answers later with the OLD format (FLAC).
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+    expect(screen.getByRole("radio", { name: "WAV" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("keeps equal loudness off when save A fails after save B passed (R79 F3)", async () => {
+    window.location.hash = "#/settings";
+    const { settingsCalls, resolveCall } = settingsHarness();
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    act(() => {
+      fireEvent.click(screen.getByRole("radio", { name: "WAV" }));
+      fireEvent.click(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      );
+    });
+    await waitFor(() => expect(settingsCalls).toHaveLength(2));
+
+    // B passes first.
+    await act(async () => {
+      resolveCall(1);
+    });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+      ).not.toBeChecked(),
+    );
+
+    // A fails later.
+    await act(async () => {
+      settingsCalls[0].reject({
+        code: "io_error",
+        message: "Disk full",
+        detail: "ENOSPC",
+      });
+    });
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) => el.textContent?.includes("Disk full"));
+      expect(matches.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(
+      screen.getByRole("switch", { name: "Equal loudness when comparing" }),
+    ).not.toBeChecked();
+    expect(screen.getByRole("radio", { name: "FLAC" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
   it("shows a start refused for the output folder once on Queue after leaving Restore, with Open Restore (R74 F4)", async () => {
     window.location.hash = "#/restore";
     const folderMsg =
