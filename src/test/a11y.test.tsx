@@ -70,6 +70,30 @@ describe("scanScreen component accessibility gate", () => {
     await expect(scanScreen(document.body)).rejects.toThrow(/empty/i);
   });
 
+  it("fails a full-page scan when no main landmark is present (F1)", async () => {
+    render(
+      <div>
+        <h1>No main landmark</h1>
+        <button type="button">Save</button>
+      </div>,
+    );
+
+    await expect(scanScreen(document.body)).rejects.toThrow(/landmark-one-main/);
+  });
+
+  it("allows a fragment scan without a main landmark when requested explicitly", async () => {
+    render(
+      <div>
+        <h1>Fragment</h1>
+        <button type="button">Save</button>
+      </div>,
+    );
+
+    await expect(
+      scanScreen(document.body, { requireMainLandmark: false }),
+    ).resolves.toBeUndefined();
+  });
+
   it("declares the layout rules that jsdom cannot check and leaves them to the E2E scan", () => {
     expect(JSDOM_UNCHECKED_RULES).toEqual(["color-contrast", "target-size"]);
   });
