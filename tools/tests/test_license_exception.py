@@ -138,6 +138,19 @@ def test_exceptions_file_covers_each_runtime_load_name():
         assert name in text, f"runtime load name {name} missing from LICENSE-EXCEPTIONS"
 
 
+def test_exceptions_file_limit_and_agreement_sentences():
+    """The four R41 sentences stand in the permission, word for word.
+
+    Each assertion uses the whitespace-normalized text. A mutation
+    of any one sentence turns this test red.
+    """
+    text = " ".join(EXCEPTIONS.read_text(encoding="utf-8").split())
+    assert "downloads or loads at run time" in text
+    assert "and modified versions of them" in text
+    assert "whatever its version, and modified versions of it" in text
+    assert "cuBLAS, NVBLAS, cuFFT and cuFFTW libraries are part of CUDA 12.9.1" in text
+
+
 def test_exceptions_file_names_the_agreements_and_the_scope():
     text = " ".join(EXCEPTIONS.read_text(encoding="utf-8").split())
     assert "CUDA Supplement" in text
