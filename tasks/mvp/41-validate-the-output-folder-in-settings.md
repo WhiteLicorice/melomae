@@ -7,7 +7,7 @@
 **Stack:** §A
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** Rust part complete on Windows. Commits `198b40c` (typed check), `fcde1b3` (save check, launch status read, batch start check), `73807a6` (bindings). The check gives a typed answer (`missing`, `not_a_folder`, `no_write_access`, `drive_missing`, `disk_full`, `cleanup_failed`) with one message per reason that names the folder. It writes one probe file with create-new and removes it, also after a write error. It never creates the chosen folder. A missing folder fails with `missing`, also below an existing folder. `validateOutputFolder` returns the typed answer and throws only for a bad path text. `setSettings` checks a non-empty folder first. On failure it writes nothing and the last good value stays. The new `getOutputFolderStatus` command rechecks the stored folder with no new save, for the Restore screen and Settings at launch. The batch start runs the same check before the first job and creates no job on failure. The first-run setup stores its folder only through the checked save. Windows tests cover a folder without write permission (`icacls`, rights restored in the test), a path over 260 characters, a missing drive letter, a Unicode name, a drive root, a read-only attribute folder, and concurrent checks. The page part stays open: the inline error in Settings, the per-field save state, and the component tests belong to the frontend agent. The contract for that work stands in section 1 of the OF lane report.
+**Outcome:** Rust part complete on Windows. Commits `198b40c` (typed check), `fcde1b3` (save check, launch status read, batch start check), `73807a6` (bindings). The check gives a typed answer (`missing`, `not_a_folder`, `no_write_access`, `drive_missing`, `disk_full`, `cleanup_failed`) with one message per reason that names the folder. It writes one probe file with create-new and removes it, also after a write error. It never creates the chosen folder. A missing folder fails with `missing`, also below an existing folder. `validateOutputFolder` returns the typed answer and throws only for a bad path text. `setSettings` checks a non-empty folder first. On failure it writes nothing and the last good value stays. The new `getOutputFolderStatus` command rechecks the stored folder with no new save, for the Restore screen and Settings at launch. The batch start runs the same check before the first job and creates no job on failure. The first-run setup stores its folder only through the checked save. Windows tests cover a folder without write permission (`icacls`, rights restored in the test), a path over 260 characters, a missing drive letter, a Unicode name, a drive root, a read-only attribute folder, and concurrent checks. Page part complete on branch `lane/output-folder-page` (report: `rep/OP-report.md`). Settings shows per-field `Saving`, `Saved`, and `Failed` states with `Try again` retry on all five fields, and shows the bridge folder-naming message below `Default output folder` while keeping the last good folder. FirstRun and Restore reject `ok: false` `OutputFolderView` responses before saving. `AppStateProvider` runs `getOutputFolderStatus` once at launch, on window focus, and when opening Restore or Settings, with one check in flight at a time, a 1000 ms delayed `Checking` chip, and a sequence guard that drops late answers. Restore routes a refused `startBatch` folder error into the same banner with one `Choose folder` button, defers to shared `outputFolderError` when wired so a passing recheck clears the banner, and keeps `Restore` disabled with `Output folder invalid`. Component tests failed first in `rep/41-page-red.txt`. Built-app E2E (`tests/e2e/output-folder.mjs`) verified a deleted folder across two starts, a file in place of a folder, an `icacls`-denied folder (rights restored), and zero leftover probe files, with 18 screenshots viewed across light/dark and 1100x720, 800x600, and 200% zoom. Vitest (`55/55` suites, `336/336` tests), `typecheck`, `lint`, `build`, and `axe` (`16/16` in `a11y-scan.test.tsx`) passed. `pnpm verify` remains open.
 
 ## Goal
 
@@ -42,10 +42,10 @@ Run the tests. They fail because the check does not exist.
 
 ## Acceptance criteria
 
-- [ ] A read-only folder shows an inline error and is not saved.
-- [ ] A folder that was deleted after the save shows an error at the next launch.
-- [ ] The check leaves no file in the folder.
-- [ ] The new tests failed first for the expected reason.
+- [x] A read-only folder shows an inline error and is not saved.
+- [x] A folder that was deleted after the save shows an error at the next launch.
+- [x] The check leaves no file in the folder.
+- [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
 ## Verify
