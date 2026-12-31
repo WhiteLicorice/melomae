@@ -249,22 +249,22 @@ async function run() {
     }
     note("all four runtime files gone from System32");
 
-    let startError = null;
-    try {
-      await invokeInPage(browser, async (item) => {
-        const inv = window.__TAURI_INTERNALS__.invoke;
-        const transformCb = window.__TAURI_INTERNALS__.transformCallback;
-        const onEvent = transformCb(() => {});
-        return await inv("start_batch", {
-          items: [item],
-          onEvent: `__CHANNEL__:${onEvent}`,
-        });
-      }, { inputRoot: INPUT_DIR, inputPath, restoreEnabled: true });
-    } catch (error) {
-      startError = String(error);
-    }
-    measurements.startError = startError;
-    note(`start_batch with missing runtime returned: ${startError}`);
+    // Drive the restore through the page button. A direct
+    // start_batch call bypasses the screen error state.
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$(".restore-row")).length >= 1,
+      { timeout: 15000, timeoutMsg: "scanned triage row did not render" },
+    );
+    note("restore row rendered");
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await (
+      await browser.$(
+        "//footer[@aria-label='Batch controls']//button[starts-with(normalize-space(.),'Restore ')]",
+      )
+    ).click();
+    note("Restore button pressed with the runtime missing");
 
     await browser.waitUntil(
       async () =>
@@ -311,20 +311,16 @@ async function run() {
     }
     note("runtime installed again, four files present");
 
-    const clicked = await invokeInPage(browser, () => {
-      const panel = document.querySelector(
-        "[data-testid='system-runtime-alert']",
-      );
-      if (!panel) return false;
-      const button = [...panel.querySelectorAll("button")].find(
-        (entry) => (entry.textContent ?? "").trim() === "Try again",
-      );
-      if (!button) return false;
-      button.click();
-      return true;
-    });
-    if (!clicked) throw new Error("Try again button not found in the alert");
+    await (
+      await browser.$(
+        "//div[@data-testid='system-runtime-alert']//button[normalize-space(.)='Try again']",
+      )
+    ).click();
     note("Try again pressed in the same app process");
+    await browser.waitUntil(
+      async () => (await browser.$("#heading-queue")).isExisting(),
+      { timeout: 15000, timeoutMsg: "Try again did not open the Queue" },
+    );
 
     const started = Date.now();
     let job = null;
