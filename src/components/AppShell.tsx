@@ -216,7 +216,12 @@ export function AppShell({
       }
     } catch (caught: unknown) {
       if (linkRequestRef.current === request) {
-        setLinkError(toSetupError(caught, "This link is not available yet."));
+        setLinkError(
+          toSetupError(
+            caught,
+            "Melomae could not open that link. Check that a browser is installed, and try again.",
+          ),
+        );
       }
     }
   };

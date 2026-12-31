@@ -376,7 +376,60 @@ async function assertQueueRowNameSpace(browser, where) {
   }
 }
 
-async function captureMatrix(browser, label, measurements) {
+async function assertQueueViewportFit(browser, where, requireScrollbar = false) {
+  const issues = await browser.execute((needScrollbar) => {
+    const found = [];
+    const viewport = document.querySelector(".queue-list-viewport");
+    if (!viewport) {
+      return found;
+    }
+    const rect = viewport.getBoundingClientRect();
+    const scrollbar = viewport.offsetWidth - viewport.clientWidth;
+    const clientLeft = rect.left + viewport.clientLeft;
+    const clientRight = clientLeft + viewport.clientWidth;
+    if (needScrollbar && scrollbar <= 0) {
+      found.push(`expected a vertical scrollbar, got width ${scrollbar}`);
+    }
+    const visible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 && r.height <= 1 && style.position === "absolute") return false;
+      return r.width > 0 && r.height > 0;
+    };
+    const check = (el, kind) => {
+      if (!visible(el)) return;
+      const r = el.getBoundingClientRect();
+      if (r.right > clientRight + 0.5) {
+        found.push(
+          `${kind} "${(el.textContent ?? el.getAttribute("aria-label") ?? "").trim().slice(0, 40)}" right ${r.right.toFixed(1)} > client right ${clientRight.toFixed(1)} (scrollbar ${scrollbar})`,
+        );
+      }
+      if (r.left < clientLeft - 0.5) {
+        found.push(
+          `${kind} "${(el.textContent ?? el.getAttribute("aria-label") ?? "").trim().slice(0, 40)}" left ${r.left.toFixed(1)} < client left ${clientLeft.toFixed(1)}`,
+        );
+      }
+    };
+    const cellSelector =
+      ".queue-row-name, .queue-row-meta-group, .queue-row-col, .queue-row-message, .queue-row-actions, .queue-row-details, .queue-filename, .queue-meta-row";
+    for (const row of document.querySelectorAll(".queue-row, .queue-active-card")) {
+      if (!visible(row)) continue;
+      check(row, "row");
+      for (const cell of row.querySelectorAll(cellSelector)) {
+        check(cell, "cell");
+      }
+    }
+    return found;
+  }, requireScrollbar);
+  if (issues.length > 0) {
+    throw new Error(
+      `Queue viewport fit check failed in ${where}: ${issues.join("; ")}`,
+    );
+  }
+}
+
+async function captureMatrix(browser, label, measurements, options = {}) {
   for (const theme of ["light", "dark"]) {
     const ok = await setColorScheme(browser, theme);
     if (!ok) throw new Error(`Failed to set color scheme ${theme}`);
@@ -400,6 +453,11 @@ async function captureMatrix(browser, label, measurements) {
       await assertQueueRowNameSpace(
         browser,
         `queue-${label}-${theme}-${size.name}`,
+      );
+      await assertQueueViewportFit(
+        browser,
+        `queue-${label}-${theme}-${size.name}`,
+        options.requireScrollbar === true,
       );
       const file = join(SHOT_DIR, `queue-${label}-${theme}-${size.name}.png`);
       await browser.saveScreenshot(file);
@@ -903,8 +961,11 @@ async function run() {
         await detailsBtn.click();
         await sleep(100);
       }
-      await captureMatrix(browser, mode, measurements);
-      if (mode === "mixed") {
+      const longListMode = mode === "500" || mode === "1000";
+      await captureMatrix(browser, mode, measurements, {
+        requireScrollbar: longListMode,
+      });
+      if (mode === "mixed" || longListMode) {
         await browser.execute(() => {
           const style = document.createElement("style");
           style.id = "e2e-wide-font";
@@ -923,22 +984,34 @@ async function run() {
           }));
           if (layout.scrollWidth > layout.clientWidth) {
             throw new Error(
-              `Horizontal overflow in queue-wide-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
+              `Horizontal overflow in queue-wide-${mode}-${size.name}: ${layout.scrollWidth} > ${layout.clientWidth}`,
             );
           }
           await assertNoRowLabelButtonOverlap(
             browser,
-            `queue-mixed-wide-${size.name}`,
+            `queue-${mode}-wide-${size.name}`,
           );
           await assertQueueRowNameSpace(
             browser,
-            `queue-mixed-wide-${size.name}`,
+            `queue-${mode}-wide-${size.name}`,
           );
-          const file = join(SHOT_DIR, `queue-mixed-wide-light-${size.name}.png`);
+          await assertQueueViewportFit(
+            browser,
+            `queue-${mode}-wide-${size.name}`,
+            longListMode,
+          );
+          const file = join(SHOT_DIR, `queue-${mode}-wide-light-${size.name}.png`);
           await browser.saveScreenshot(file);
           wideChecks.push({ size: size.name, layout, file });
         }
-        measurements.wideFontChecks = wideChecks;
+        if (mode === "mixed") {
+          measurements.wideFontChecks = wideChecks;
+        } else {
+          measurements.longListWideChecks = {
+            ...(measurements.longListWideChecks ?? {}),
+            [mode]: wideChecks,
+          };
+        }
         await browser.execute(() =>
           document.getElementById("e2e-wide-font")?.remove(),
         );

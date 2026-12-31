@@ -10,6 +10,7 @@ import { formatCount } from "../restore/triageModel";
 export const HISTORY_PAGE_SIZE = 100;
 export const HISTORY_END_PAGE_SIZE = 500;
 export const HISTORY_ROW_HEIGHT = 36;
+export const HISTORY_STACKED_ROW_HEIGHT = 52;
 export const HISTORY_COMPACT_ROW_HEIGHT = 68;
 export const HISTORY_TINY_ROW_HEIGHT = 88;
 export const HISTORY_PREFETCH_ROWS = 25;
@@ -17,9 +18,15 @@ export const HISTORY_LOADING_DELAY_MS = 1000;
 export const HISTORY_MAX_HEAD_PAGES = 10;
 export const HISTORY_COMPACT_BREAKPOINT = 828;
 export const HISTORY_TINY_BREAKPOINT = 480;
+/**
+ * The wide table keeps the full Format and Device columns only when its
+ * file column still gets 280px for the name. Its fixed columns, gaps and
+ * padding take 690px of the table width, so 690 + 280 = 970.
+ */
+export const HISTORY_WIDE_NAME_MIN_CONTAINER = 970;
 export const HISTORY_VIEW_STORAGE_KEY = "melomae.history.view";
 
-export type HistoryRowMode = "wide" | "compact" | "tiny";
+export type HistoryRowMode = "wide" | "stacked" | "compact" | "tiny";
 
 export function historyRowModeForWidth(width: number): HistoryRowMode {
   if (width > 0 && width <= HISTORY_TINY_BREAKPOINT) {
@@ -27,6 +34,9 @@ export function historyRowModeForWidth(width: number): HistoryRowMode {
   }
   if (width > 0 && width <= HISTORY_COMPACT_BREAKPOINT) {
     return "compact";
+  }
+  if (width > 0 && width < HISTORY_WIDE_NAME_MIN_CONTAINER) {
+    return "stacked";
   }
   return "wide";
 }
@@ -37,6 +47,8 @@ export function historyRowHeightForMode(mode: HistoryRowMode): number {
       return HISTORY_TINY_ROW_HEIGHT;
     case "compact":
       return HISTORY_COMPACT_ROW_HEIGHT;
+    case "stacked":
+      return HISTORY_STACKED_ROW_HEIGHT;
     case "wide":
       return HISTORY_ROW_HEIGHT;
   }
