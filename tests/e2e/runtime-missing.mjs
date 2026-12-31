@@ -418,6 +418,9 @@ async function run() {
   }
 
   mkdirSync(SHOT_DIR, { recursive: true });
+  if (existsSync(REPORT_FILE)) {
+    rmSync(REPORT_FILE, { force: true });
+  }
   const realDirs = realAppDataDirs();
   const beforeSnaps = realDirs.map((dir) => ({ dir, snap: snapshotDirectory(dir) }));
 
@@ -483,6 +486,7 @@ async function run() {
   let driver = spawnDriver();
   let browser = null;
   let driverStderr = "";
+  let passed = false;
   driver.stderr.on("data", (chunk) => {
     driverStderr += chunk.toString();
   });
@@ -663,6 +667,7 @@ async function run() {
     }
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
+    passed = true;
   } finally {
     if (browser) {
       try {
@@ -672,7 +677,7 @@ async function run() {
       }
     }
     await stopProcessTree(driver);
-    if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
+    if (!passed && driverStderr.trim().length > 0) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
     const changedDirs = [];
