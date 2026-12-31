@@ -1420,11 +1420,19 @@ mod tests {
             .open_cuda_licenses()
             .expect_err("no installed set is link_unavailable");
         assert_eq!(error.code, ErrorCode::LinkUnavailable);
-        let tag = melomae_core::cuda_download::default_plan().tag;
-        let lib_dir = work.root.join("cache").join(tag).join("lib");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.root.join("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
         fs::create_dir_all(lib_dir.join("licenses")).expect("licenses dir");
         fs::write(lib_dir.join(crate::bridge::runtime_library_name()), b"fake")
             .expect("fake runtime");
+        fs::write(lib_dir.join("onnxruntime_providers_cuda.dll"), b"fake").expect("fake provider");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
         service.open_cuda_licenses().expect("licenses folder opens");
         assert_eq!(
             opener.paths.lock().expect("paths").last(),

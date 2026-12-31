@@ -2232,6 +2232,80 @@ mod tests {
         assert_eq!(view.download_bytes, Some(0));
     }
 
+    struct OkLinkOpener;
+
+    impl setup::LinkOpener for OkLinkOpener {
+        fn open_url(&self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn open_path(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_runtime_only_cuda_folder_is_not_installed_for_any_pick() {
+        let work = TempWorkspace::new("cuda-runtime-only");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.root.join("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
+        fs::create_dir_all(lib_dir.join("licenses")).expect("licenses dir creates");
+        let cuda_runtime = lib_dir.join(runtime_library_name());
+        fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        service.set_link_opener(Arc::new(OkLinkOpener));
+        service.set_cuda_consent(true).expect("accept records");
+
+        assert!(
+            !service.get_cuda_state().expect("cuda state").installed,
+            "the state view says not installed"
+        );
+        assert_eq!(
+            service.installed_cuda_lib_dir(),
+            None,
+            "the installed pick says not installed"
+        );
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "the batch pick uses the exe runtime"
+        );
+        let error = service
+            .open_cuda_licenses()
+            .expect_err("the licenses folder stays closed");
+        assert_eq!(error.code, ErrorCode::LinkUnavailable);
+        assert!(
+            error.detail.contains("no installed CUDA library set"),
+            "detail: {}",
+            error.detail
+        );
+
+        fs::write(lib_dir.join("onnxruntime_providers_cuda.dll"), b"fake").expect("fake provider");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
+        assert_eq!(
+            service.installed_cuda_lib_dir(),
+            Some(lib_dir.clone()),
+            "a complete install counts as installed"
+        );
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "a complete install wins the batch pick"
+        );
+        service
+            .open_cuda_licenses()
+            .expect("the licenses folder opens for a complete install");
+    }
+
     #[test]
     fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
         let work = TempWorkspace::new("run-claim");
@@ -3186,13 +3260,23 @@ mod tests {
     }
 
     fn install_cuda_fixture(service: &BridgeService, work: &TempWorkspace) -> PathBuf {
-        let lib_dir = work
-            .dir("cache")
-            .join(melomae_core::cuda_download::default_plan().tag)
-            .join("lib");
+        let plan = melomae_core::cuda_download::default_plan();
+        let tag_dir = work.dir("cache").join(&plan.tag);
+        let lib_dir = tag_dir.join("lib");
         fs::create_dir_all(&lib_dir).expect("cuda lib dir creates");
         let cuda_runtime = lib_dir.join(runtime_library_name());
         fs::write(&cuda_runtime, b"cuda runtime").expect("cuda runtime writes");
+        fs::write(
+            lib_dir.join("onnxruntime_providers_cuda.dll"),
+            b"fake provider",
+        )
+        .expect("fake provider writes");
+        let marker: String = plan
+            .archives
+            .iter()
+            .map(|archive| format!("{} {}\n", archive.file_name, archive.sha256))
+            .collect();
+        fs::write(tag_dir.join(".complete"), marker).expect("marker writes");
         let _ = service;
         cuda_runtime
     }
