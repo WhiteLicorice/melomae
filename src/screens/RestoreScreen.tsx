@@ -2064,11 +2064,6 @@ export function RestoreScreenView({
 
               <label className="restore-bar-field restore-bar-field-format">
                 <span className="label-text">Format</span>
-                <span className="restore-field-status" aria-live="polite">
-                  {savingFormat ? (
-                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                  ) : null}
-                </span>
                 <select
                   aria-label="Output format"
                   className="field-select restore-bar-select"
@@ -2085,16 +2080,16 @@ export function RestoreScreenView({
                   <option value="opus">{FORMAT_LABEL.opus}</option>
                   <option value="wav">{FORMAT_LABEL.wav}</option>
                 </select>
+                <span className="restore-field-status" aria-live="polite">
+                  {savingFormat ? (
+                    <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                  ) : null}
+                </span>
               </label>
 
               {isLossyFormat(displayOutputFormat) && activeBitrate !== null ? (
                 <label className="restore-bar-field restore-bar-field-bitrate">
                   <span className="label-text">Bitrate</span>
-                  <span className="restore-field-status" aria-live="polite">
-                    {savingBitrate ? (
-                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
-                    ) : null}
-                  </span>
                   <select
                     aria-label="Bitrate kb/s"
                     className="field-select restore-bar-select"
@@ -2127,6 +2122,11 @@ export function RestoreScreenView({
                   {displayOutputFormat !== "ogg" ? (
                     <span className="muted-text mono setting-meta">kb/s</span>
                   ) : null}
+                  <span className="restore-field-status" aria-live="polite">
+                    {savingBitrate ? (
+                      <StatusChip tone="muted" shape="open-dot" label="Saving" />
+                    ) : null}
+                  </span>
                 </label>
               ) : null}
 

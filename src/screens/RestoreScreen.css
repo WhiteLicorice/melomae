@@ -741,6 +741,7 @@
 }
 
 .restore-bar-field {
+  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -896,10 +897,6 @@
 
   .restore-selection-count {
     font-size: 12px;
-  }
-
-  .restore-bar-field {
-    gap: var(--space-2xs);
   }
 
   .restore-bar-field-format .label-text,

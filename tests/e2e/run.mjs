@@ -615,6 +615,8 @@ async function captureSuite(browser, themeLabel, measurements) {
         return {
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
+          documentScrollHeight: document.documentElement.scrollHeight,
+          documentClientHeight: document.documentElement.clientHeight,
           mainScrollHeight: main ? main.scrollHeight : null,
           mainClientHeight: main ? main.clientHeight : null,
           hasVerticalScroll: main ? main.scrollHeight > main.clientHeight : false,
@@ -626,6 +628,11 @@ async function captureSuite(browser, themeLabel, measurements) {
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
           `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+        );
+      }
+      if (layout.documentScrollHeight > layout.documentClientHeight) {
+        throw new Error(
+          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight}`,
         );
       }
       if (route === "Settings" && size.name === "1100x720" && layout.hasVerticalScroll) {
@@ -1012,6 +1019,45 @@ async function run() {
         );
       }
     }
+
+    // 9. Settings document height and width on every format and size.
+    const settingsFormatScroll = [];
+    for (const format of ["FLAC", "MP3", "Ogg", "Opus", "WAV"]) {
+      const radio = await browser.$(
+        `//div[@id='setting-output-format']//button[@role='radio' and normalize-space(.)='${format}']`,
+      );
+      await radio.click();
+      await browser.waitUntil(
+        async () => (await radio.getAttribute("aria-checked")) === "true",
+        { timeout: 5000, timeoutMsg: `Settings did not select ${format}` },
+      );
+      await sleep(180);
+      for (const size of SIZES) {
+        await browser.setWindowSize(size.width, size.height);
+        await sleep(180);
+        const layout = await browser.execute(() => {
+          const doc = document.documentElement;
+          return {
+            scrollHeight: doc.scrollHeight,
+            clientHeight: doc.clientHeight,
+            scrollWidth: doc.scrollWidth,
+            clientWidth: doc.clientWidth,
+          };
+        });
+        settingsFormatScroll.push({ format, size: size.name, ...layout });
+        if (layout.scrollHeight > layout.clientHeight) {
+          throw new Error(
+            `Document scrolls on Settings ${format} (${size.name}): scrollHeight=${layout.scrollHeight} > clientHeight=${layout.clientHeight}`,
+          );
+        }
+        if (layout.scrollWidth > layout.clientWidth) {
+          throw new Error(
+            `Horizontal overflow on Settings ${format} (${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+          );
+        }
+      }
+    }
+    measurements.settingsFormatScroll = settingsFormatScroll;
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {

@@ -93,6 +93,16 @@
   padding-right: var(--space-2xs);
 }
 
+/* The full bitrate row (five choices plus the reserved chip slot) needs about
+   544 px of row width. At 900 px the viewport leaves that room; narrower
+   windows keep the compact padding and wrap as before. */
+@media (min-width: 900px) {
+  .setting-control-bitrate .segmented-option {
+    padding-left: var(--space-sm);
+    padding-right: var(--space-sm);
+  }
+}
+
 @media (max-width: 639px) {
   .setting-control-format .segmented-option {
     padding-left: var(--space-2xs);
