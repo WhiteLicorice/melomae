@@ -68,6 +68,20 @@ const SMOOTH_BINS: usize = 4;
 /// number is fixed for every file; it is not tuned to one.
 const DROP_DB: f64 = 80.0;
 
+/// The in-band peak under a constant-only signal sits at the f32 rounding floor,
+/// far under its DC power. Measured peak-to-DC ratios in power: constants read
+/// -144 to -168 dB at 8, 44.1, 48, 96, and 192 kHz. DC plus the quietest test
+/// noise reads -89 to -101 dB. A peak under this ratio of the DC power holds no
+/// alternating signal and reads a cutoff of zero.
+const DC_FLOOR_RATIO: f64 = 1e-12;
+
+/// The share of in-band power in bins 2 to 8 that marks content beside DC only.
+/// Measured: a 3 Hz sine reads 0.9999 or more at each rate above, with its peak
+/// at bin 4. Brick-wall content that ends at 400 Hz reads at most 0.12 there.
+/// The pink calibration fixture reads 0.0031 with its peak at bin 47. A peak at
+/// bin 8 or under with at least this share in bins 2 to 8 reads a cutoff of zero.
+const LOW_BAND_SHARE: f64 = 0.9;
+
 /// The shortest run of above-threshold bins that counts as a signal band.
 const MIN_BAND_HZ: f64 = 200.0;
 
@@ -99,6 +113,23 @@ pub fn measure_cutoff_hz_at(audio: &AudioBuffer, drop_db: f64) -> f64 {
         .iter()
         .copied()
         .fold(0.0f64, f64::max);
+    let peak_bin = spectrum.smoothed[2..=top_bin]
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(index, _)| index + 2)
+        .unwrap_or(0);
+    if peak <= spectrum.dc_power * DC_FLOOR_RATIO {
+        return 0.0;
+    }
+    if peak_bin <= 8 {
+        let low_end = top_bin.min(8);
+        let low_sum: f64 = spectrum.smoothed[2..=low_end].iter().sum();
+        let total_sum: f64 = spectrum.smoothed[2..=top_bin].iter().sum();
+        if total_sum > 0.0 && low_sum / total_sum >= LOW_BAND_SHARE {
+            return 0.0;
+        }
+    }
     if peak <= 0.0 {
         return 0.0;
     }
@@ -125,6 +156,7 @@ struct Spectrum {
     smoothed: Vec<f64>,
     bin_width: f64,
     band_top_hz: f64,
+    dc_power: f64,
 }
 
 impl Spectrum {
@@ -200,11 +232,13 @@ fn averaged_spectrum(audio: &AudioBuffer) -> Option<Spectrum> {
     let top_bin = ((band_top_hz / bin_width).floor() as usize).min(bins - 1);
     // DC sits in bins 0 and 1 under the periodic Hann window. Zero both before
     // smoothing, so an offset cannot become the peak or lift the bins beside it.
+    let dc_power = power[0] + power.get(1).copied().unwrap_or(0.0);
     power[0] = 0.0;
     if power.len() > 1 {
         power[1] = 0.0;
     }
     Some(Spectrum {
+        dc_power,
         // Only in-band bins enter the smoothing. Nothing above the band can lift
         // the peak or the threshold at the band edge.
         smoothed: moving_average(&power[..=top_bin], SMOOTH_BINS),
@@ -440,6 +474,39 @@ mod tests {
             cutoff > 3_000.0 && cutoff <= 4_000.0,
             "a short 8 kHz signal measured at {cutoff} Hz"
         );
+    }
+
+    #[test]
+    fn a_constant_signal_has_no_cutoff() {
+        for rate in [8_000u32, 44_100, 48_000, 96_000, 192_000] {
+            for level in [0.5f32, 0.001] {
+                let frames = (rate * 2) as usize;
+                let audio = AudioBuffer::new(rate, vec![vec![level; frames]]);
+                assert_eq!(
+                    measure_cutoff_hz(&audio),
+                    0.0,
+                    "a constant {level} at {rate} Hz reads no cutoff"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_three_hertz_sine_has_no_cutoff() {
+        use std::f64::consts::PI;
+
+        for rate in [8_000u32, 44_100, 48_000, 96_000, 192_000] {
+            let frames = (rate * 2) as usize;
+            let samples: Vec<f32> = (0..frames)
+                .map(|index| (2.0 * PI * 3.0 * index as f64 / f64::from(rate)).sin() as f32 * 0.5)
+                .collect();
+            let audio = AudioBuffer::new(rate, vec![samples]);
+            assert_eq!(
+                measure_cutoff_hz(&audio),
+                0.0,
+                "a 3 Hz sine at {rate} Hz reads no cutoff"
+            );
+        }
     }
 
     #[test]
