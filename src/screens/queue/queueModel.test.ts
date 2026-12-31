@@ -113,11 +113,13 @@ describe("queueModel", () => {
   it("holds the five second floor through a slow final chunk with no tick jump", () => {
     const t0 = 1_000_000;
     const end = smoothEtaEndMs(null, 90, t0, false);
+    expect(end).not.toBeNull();
+    const endMs = end as number;
     for (let now = t0; now <= t0 + 170_000; now += 1_000) {
-      expect(remainingSecondsFromEnd(end, now, false, t0, null)).not.toBeNull();
+      expect(remainingSecondsFromEnd(endMs, now, false, t0, null)).not.toBeNull();
     }
-    expect(remainingSecondsFromEnd(end, end - 10_000, false, t0, null)).toBe(10);
-    expect(remainingSecondsFromEnd(end, end + 61_000, false, t0, null)).toBe(5);
+    expect(remainingSecondsFromEnd(endMs, endMs - 10_000, false, t0, null)).toBe(10);
+    expect(remainingSecondsFromEnd(endMs, endMs + 61_000, false, t0, null)).toBe(5);
   });
 
   it("shows no dash when a throttled tick gap returns with the end still ahead", () => {
