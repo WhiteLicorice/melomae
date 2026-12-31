@@ -748,6 +748,38 @@ fn a_load_honours_the_cancel_flag() {
 }
 
 #[test]
+fn a_cancel_at_the_first_stage_check_stops_the_load_before_any_decode() {
+    let dir = TempDir::new("melomae-playback-cancel-first-stage");
+    let (input, output) = wav_pair(&dir);
+    let request = LoadRequest::new(input, output);
+    let cancel = AtomicBool::new(false);
+    let stages = std::sync::Mutex::new(Vec::new());
+    let error = Session::load(&request, &cancel, &|stage| {
+        if stage == LoadStage::CheckingFiles {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut seen) = stages.lock() {
+            seen.push(stage);
+        }
+    })
+    .expect_err("a cancel at the first stage check must stop the load");
+    assert!(
+        matches!(
+            error,
+            LoadError::Cancelled {
+                stage: LoadStage::CheckingFiles
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        *stages.lock().expect("stage list"),
+        vec![LoadStage::CheckingFiles],
+        "no later stage may start"
+    );
+}
+
+#[test]
 fn buffer_options_carry_the_budget_labels_and_the_x_room() {
     let options = BufferOptions {
         label_a: Some("one".to_string()),

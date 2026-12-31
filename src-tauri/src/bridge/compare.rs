@@ -2186,6 +2186,79 @@ mod tests {
     }
 
     #[test]
+    fn compare_close_sets_the_load_cancel_flag_before_the_gate_releases() {
+        let work = TestWorkspace::new("close-sets-flag");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let seam_entered = entered.clone();
+        let seam_release = release.clone();
+        let seam_saw = saw_cancel.clone();
+        service.set_compare_load_seam(Some(Arc::new(
+            move |request: &LoadRequest, cancel: &AtomicBool, on_stage: &dyn Fn(LoadStage)| {
+                seam_entered.store(true, Ordering::Relaxed);
+                while !seam_release.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        seam_saw.store(true, Ordering::Relaxed);
+                        return Err(LoadError::Cancelled {
+                            stage: LoadStage::DecodingInput,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Session::load(request, cancel, on_stage)
+            },
+        )));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("the load starts");
+        wait_until("the load entered the seam", || {
+            entered.load(Ordering::Relaxed)
+        });
+        service.close_compare().expect("close during the load");
+        let start = Instant::now();
+        while !saw_cancel.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            saw_cancel.load(Ordering::Relaxed),
+            "the load seam never saw the cancel flag while the gate stayed shut"
+        );
+        assert!(
+            !release.load(Ordering::Relaxed),
+            "the seam stopped on the flag, not on the gate"
+        );
+        release.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !sink.events().iter().any(|event| matches!(
+                event,
+                CompareEvent::State { .. } | CompareEvent::Failed { .. }
+            )),
+            "events after the cancel: {:?}",
+            sink.events()
+        );
+        assert_eq!(
+            sink.events()
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    CompareEvent::Closed { session_id, .. } if *session_id == ack.session_id
+                ))
+                .count(),
+            1,
+            "events: {:?}",
+            sink.events()
+        );
+    }
+
+    #[test]
     fn compare_close_during_the_load_sends_one_closed_event() {
         let work = TestWorkspace::new("close-during-load");
         let service = test_service(&work);
