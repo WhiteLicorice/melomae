@@ -145,6 +145,9 @@ function gpuSetupStatusInfo(cuda: CudaView): {
   if (cuda.consent === "declined") {
     return { label: "Declined", tone: "muted" };
   }
+  if (cuda.agreements.length === 0 && cuda.otherComponents.length === 0) {
+    return { label: "Not available", tone: "muted" };
+  }
   if (cuda.consent === "accepted") {
     return { label: "Accepted", tone: "ok" };
   }
@@ -932,13 +935,15 @@ export function SettingsForm({
                         label={gpuSetupStatusInfo(cuda).label}
                       />
                     ) : null}
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={onOpenNvidiaSetup}
-                    >
-                      Set up GPU
-                    </button>
+                    {cuda && cuda.agreements.length === 0 && cuda.otherComponents.length === 0 ? null : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={onOpenNvidiaSetup}
+                      >
+                        Set up GPU
+                      </button>
+                    )}
                   </>
                 )}
               </div>

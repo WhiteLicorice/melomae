@@ -88,7 +88,13 @@ const readyState = {
   },
   cuda: {
     consent: "not_asked",
-    agreements: [],
+    agreements: [
+      {
+        component: "CUDA Runtime 12.9.79 (cudart)",
+        agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+        url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+      },
+    ],
     otherComponents: [],
     installed: false,
     libDir: null,

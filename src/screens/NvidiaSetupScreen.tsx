@@ -80,6 +80,9 @@ function cudaHeaderChip(
   if (cuda.installed) {
     return { label: "Installed", tone: "ok" };
   }
+  if (cuda.agreements.length === 0 && cuda.otherComponents.length === 0) {
+    return { label: "Not available", tone: "muted" };
+  }
   if (cuda.consent === "declined") {
     return { label: "Declined", tone: "muted" };
   }
@@ -320,13 +323,13 @@ export function NvidiaSetupView({
         <h2 id="sec-nvidia-agreements" className="section-title">
           Agreements
         </h2>
-        <p className="body-text">
-          Melomae downloads these files from NVIDIA and Microsoft. Accepting agrees to each linked license.
-        </p>
-        {cuda.agreements.length === 0 ? (
-          <p className="muted-text">
-            No GPU components available for this platform.
+        {cuda.agreements.length > 0 ? (
+          <p className="body-text">
+            Melomae downloads these files from NVIDIA and Microsoft. Accepting agrees to each linked license.
           </p>
+        ) : null}
+        {cuda.agreements.length === 0 && cuda.otherComponents.length === 0 ? (
+          <p className="muted-text">Not available on this system.</p>
         ) : null}
         {cuda.agreements.length > 0 || cuda.otherComponents.length > 0 ? (
           <div className="nvidia-agreement-list">

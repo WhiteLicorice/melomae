@@ -555,6 +555,11 @@ def test_onnx_pins_match_the_fetched_cache():
     main_lib = fetch.library(tag_dir)
     if main_lib is None or not fetch.is_complete(tag_dir):
         pytest.skip("no complete ONNX Runtime cache in this checkout")
+    if main_lib.name != "onnxruntime.dll":
+        pytest.skip(
+            "the Windows ONNX Runtime archive is not in this cache; "
+            "the shared provider DLL is a Windows-only payload file"
+        )
     shared_lib = main_lib.parent / "onnxruntime_providers_shared.dll"
     assert shared_lib.is_file()
     assert hash_text(main_lib) == checker.ONNX_SHA256

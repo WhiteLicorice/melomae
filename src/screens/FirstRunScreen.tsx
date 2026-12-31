@@ -26,6 +26,7 @@ import {
 import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { StatusChip } from "../components/StatusChip";
 import type { OutputFormatView } from "../bindings";
+import { isWindowsPlatform } from "../platform";
 import { pickOutputFolder } from "./restore/triageModel";
 import "./FirstRunScreen.css";
 
@@ -582,6 +583,8 @@ export function FirstRunScreen({
   };
 
   const outputLabel = folderBasename(folderDraft);
+  const separator = isWindowsPlatform() ? "\\" : "/";
+  const folderPlaceholder = isWindowsPlatform() ? "D:\\Music\\Output" : "/Music/Output";
 
   return (
     <div className="setup-frame">
@@ -694,7 +697,7 @@ export function FirstRunScreen({
                       className="field-input setup-folder-input mono"
                       value={folderDraft}
                       aria-invalid={folderInvalid ? true : undefined}
-                      placeholder="D:\\Music\\Output"
+                      placeholder={folderPlaceholder}
                       onChange={(event) => {
                         setFolderDraft(event.target.value);
                         if (folderInvalid) {
@@ -721,7 +724,7 @@ export function FirstRunScreen({
               <div className="setup-tree">
                 <div className="setup-tree-col">
                   <span className="label-text">Input</span>
-                  <span className="setup-tree-path mono">Music\Artist\Song.mp3</span>
+                  <span className="setup-tree-path mono">{`Music${separator}Artist${separator}Song.mp3`}</span>
                 </div>
                 <span className="setup-tree-arrow" aria-hidden="true">
                   <svg
@@ -757,7 +760,7 @@ export function FirstRunScreen({
                 </span>
                 <div className="setup-tree-col">
                   <span className="label-text">Output</span>
-                  <span className="setup-tree-path mono">{`${outputLabel}\\Artist\\Song.${initialOutputFormat}`}</span>
+                  <span className="setup-tree-path mono">{`${outputLabel}${separator}Artist${separator}Song.${initialOutputFormat}`}</span>
                 </div>
               </div>
 

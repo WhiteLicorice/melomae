@@ -499,13 +499,13 @@ describe("NvidiaSetupView", () => {
 
   it("disables Accept and download when no agreements exist for the platform", () => {
     const props = makeProps({
-      cuda: { ...baseCuda, agreements: [] },
+      cuda: { ...baseCuda, agreements: [], otherComponents: [] },
     });
     render(<NvidiaSetupView {...props} />);
 
-    expect(
-      screen.getByText("No GPU components available for this platform."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Not available on this system.")).toBeInTheDocument();
+    expect(screen.getByText("Not available")).toBeInTheDocument();
+    expect(screen.queryByText(/Melomae downloads these files/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
   });
 

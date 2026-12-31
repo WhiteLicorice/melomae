@@ -140,6 +140,27 @@ describe("FirstRunScreen", () => {
     });
   });
 
+  it("uses the separator of this system in the first-run path preview", async () => {
+    const platformSpy = vi
+      .spyOn(window.navigator, "platform", "get")
+      .mockReturnValue("Linux x86_64");
+    try {
+      const props = makeProps({
+        initialStep: "outputFolder",
+        initialOutputFolder: "/Music/Restored",
+      });
+      render(<FirstRunScreen {...props} />);
+      expect(screen.getByText("Music/Artist/Song.mp3")).toBeInTheDocument();
+      expect(screen.getByText("Restored/Artist/Song.flac")).toBeInTheDocument();
+      expect(screen.getByLabelText("Output folder")).toHaveAttribute(
+        "placeholder",
+        "/Music/Output",
+      );
+    } finally {
+      platformSpy.mockRestore();
+    }
+  });
+
   it("shows an empty-folder error when Continue is pressed with blank path", async () => {
     const props = makeProps({ initialStep: "outputFolder", initialOutputFolder: "" });
     render(<FirstRunScreen {...props} />);
