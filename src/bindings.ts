@@ -951,12 +951,37 @@ export type OtherComponentView = {
 	license: string,
 };
 
-/**  The result of one output folder check. A failed check is a command error. */
+/**  Why one output folder check failed. The page switches on this value. */
+export type OutputFolderReason = 
+/**  The folder does not exist. */
+"missing" | 
+/**  The path is a file, not a folder. */
+"not_a_folder" | 
+/**  Melomae cannot write in the folder. */
+"no_write_access" | 
+/**  The drive of the folder is not there. */
+"drive_missing" | 
+/**  The disk is full. */
+"disk_full" | 
+/**  The probe file could not be removed. */
+"cleanup_failed";
+
+/**
+ *  The result of one output folder check. A folder problem is a typed
+ *  answer in this view, not a command error. Ticket 41.
+ */
 export type OutputFolderView = {
-	/**  The folder text the user picked. */
+	/**  The folder text the user picked, or the stored folder text. */
 	path: string,
-	/**  True when Melomae can write in the folder. A failed check returns an error. */
+	/**  True when Melomae can write in the folder. */
 	ok: boolean,
+	/**  Why the check failed. Null exactly when `ok` is true. */
+	reason?: OutputFolderReason | null,
+	/**
+	 *  One short text that names the folder, says what happened, and
+	 *  says what to do. The page shows it as the inline error.
+	 */
+	message: string,
 };
 
 /**  The output format word of the settings. */

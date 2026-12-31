@@ -217,9 +217,11 @@ impl BridgeService {
     }
 
     /// Check one output folder text. The folder text round-trips unchanged.
+    /// A folder problem is a typed answer in the view. Only a bad path
+    /// text fails here. Ticket 41.
     pub fn validate_output_folder(&self, text: &str) -> Result<OutputFolderView, CommandError> {
         let path = parse_bridge_path(text)?;
-        let mut view = check_output_folder(&path)?;
+        let mut view = check_output_folder(&path);
         view.path = text.to_string();
         Ok(view)
     }

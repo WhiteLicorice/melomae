@@ -26,8 +26,8 @@ pub use self::hub::{CollectSink, EventHub, EventSink, RecoveryGate};
 pub use self::types::*;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,23 +84,134 @@ pub fn parse_bridge_path(text: &str) -> Result<PathBuf, CommandError> {
     Ok(path)
 }
 
-/// Check an output folder by writing one probe file and deleting it. The
-/// check leaves no file in the folder. Task 41 reuses this one check.
-pub fn check_output_folder(path: &Path) -> Result<OutputFolderView, CommandError> {
-    if !path.is_dir() {
-        return Err(CommandError::new(
-            ErrorCode::OutputFolderInvalid,
-            format!("not an existing folder: {}", path.display()),
-        ));
+/// Counter for probe file names. One check in one process gets one
+/// name. Two checks at the same time never meet one probe file.
+static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The path form the probe uses. A Windows path longer than the old
+/// limit needs the verbatim form. Short paths stay unchanged.
+#[cfg(windows)]
+fn probe_base(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.len() <= 240 || text.starts_with(r"\\?\") {
+        return path.to_path_buf();
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{rest}"));
+    }
+    PathBuf::from(format!(r"\\?\{text}"))
+}
+
+#[cfg(not(windows))]
+fn probe_base(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+/// True when the drive or network share of the path is there. A
+/// relative path has no drive. It counts as there, so the answer for
+/// it stays `missing`.
+fn drive_root_exists(path: &Path) -> bool {
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(component.as_os_str()),
+            _ => break,
+        }
+    }
+    root.as_os_str().is_empty() || root.exists()
+}
+
+/// The typed reason for a missing path: the drive is gone, or only
+/// the folder is gone.
+fn missing_reason(path: &Path) -> OutputFolderReason {
+    if drive_root_exists(path) {
+        OutputFolderReason::Missing
+    } else {
+        OutputFolderReason::DriveMissing
+    }
+}
+
+/// Map one probe write error to its typed reason.
+fn write_error_reason(error: &std::io::Error, path: &Path) -> OutputFolderReason {
+    match error.kind() {
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            OutputFolderReason::DiskFull
+        }
+        std::io::ErrorKind::NotFound => missing_reason(path),
+        _ => OutputFolderReason::NoWriteAccess,
+    }
+}
+
+/// The one short message for one check answer. It names the folder.
+fn folder_check_message(
+    path: &Path,
+    reason: Option<OutputFolderReason>,
+    probe_name: &str,
+) -> String {
+    let folder = path.display();
+    match reason {
+        None => format!("Melomae can write in {folder}."),
+        Some(OutputFolderReason::Missing) => {
+            format!("The output folder {folder} does not exist. Create the folder, or pick an existing folder.")
+        }
+        Some(OutputFolderReason::NotAFolder) => {
+            format!("The output folder {folder} is a file, not a folder. Pick a folder.")
+        }
+        Some(OutputFolderReason::NoWriteAccess) => {
+            format!("Melomae cannot write in the output folder {folder}. Pick a folder Melomae can write to, or fix the folder permissions.")
+        }
+        Some(OutputFolderReason::DriveMissing) => {
+            format!("The drive for the output folder {folder} is not there. Connect the drive, or pick a folder on a drive that exists.")
+        }
+        Some(OutputFolderReason::DiskFull) => {
+            format!("The disk that holds the output folder {folder} is full. Free space on the disk, or pick a folder on another disk.")
+        }
+        Some(OutputFolderReason::CleanupFailed) => {
+            format!("Melomae could not remove its test file {probe_name} from the output folder {folder}. Remove that file by hand, then try again.")
+        }
+    }
+}
+
+fn folder_view(
+    path: &Path,
+    reason: Option<OutputFolderReason>,
+    probe_name: &str,
+) -> OutputFolderView {
+    OutputFolderView {
+        path: display_path(path),
+        ok: reason.is_none(),
+        reason,
+        message: folder_check_message(path, reason, probe_name),
+    }
+}
+
+/// Check one output folder by writing one probe file and deleting it.
+/// The check leaves no file in the folder, also after an error on the
+/// write. The check never creates the folder. A missing folder fails
+/// with `missing`, also below an existing folder. Attributes of the
+/// folder never decide the answer; the probe write does. Ticket 41
+/// reuses this one check in settings, setup, and the batch start.
+pub fn check_output_folder(path: &Path) -> OutputFolderView {
+    let base = probe_base(path);
+    match fs::metadata(&base) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return folder_view(path, Some(OutputFolderReason::NotAFolder), ""),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return folder_view(path, Some(OutputFolderReason::NoWriteAccess), "");
+        }
+        Err(_) => return folder_view(path, Some(missing_reason(path)), ""),
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let probe = path.join(format!(
-        ".melomae-write-check-{}-{stamp}",
+    let counter = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let probe_name = format!(
+        ".melomae-write-check-{}-{stamp}-{counter}",
         std::process::id()
-    ));
+    );
+    let probe = base.join(&probe_name);
     let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -110,24 +221,14 @@ pub fn check_output_folder(path: &Path) -> Result<OutputFolderView, CommandError
             file.write_all(b"melomae")
         });
     if let Err(error) = written {
-        return Err(CommandError::new(
-            ErrorCode::OutputFolderUnusable,
-            format!("cannot write in {}: {error}", path.display()),
-        ));
+        let _ = fs::remove_file(&probe);
+        let reason = write_error_reason(&error, path);
+        return folder_view(path, Some(reason), &probe_name);
     }
-    if let Err(error) = fs::remove_file(&probe) {
-        return Err(CommandError::new(
-            ErrorCode::OutputFolderUnusable,
-            format!(
-                "cannot remove the probe file in {}: {error}",
-                path.display()
-            ),
-        ));
+    match fs::remove_file(&probe) {
+        Ok(()) => folder_view(path, None, &probe_name),
+        Err(_) => folder_view(path, Some(OutputFolderReason::CleanupFailed), &probe_name),
     }
-    Ok(OutputFolderView {
-        path: display_path(path),
-        ok: true,
-    })
 }
 
 /// The text form of a path for views. The result is exact when the path
@@ -1353,9 +1454,15 @@ mod tests {
     fn output_folder_check_passes_a_usable_folder_and_leaves_no_file() {
         let work = TempWorkspace::new("outfolder");
         let folder = work.dir("out");
-        let view = check_output_folder(&folder).expect("usable folder passes");
+        let view = check_output_folder(&folder);
         assert_eq!(view.path, folder.to_string_lossy().into_owned());
         assert!(view.ok);
+        assert_eq!(view.reason, None);
+        assert!(
+            view.message.contains(&*folder.to_string_lossy()),
+            "{}",
+            view.message
+        );
         assert_eq!(
             fs::read_dir(&folder).expect("read dir").count(),
             0,
@@ -1364,36 +1471,245 @@ mod tests {
     }
 
     #[test]
-    fn output_folder_check_rejects_missing_and_file_paths() {
-        let work = TempWorkspace::new("outfolder-bad");
+    fn output_folder_check_reports_a_missing_folder_and_creates_nothing() {
+        let work = TempWorkspace::new("outfolder-missing");
         let missing = work.root.join("missing");
-        let error = check_output_folder(&missing).expect_err("missing folder must fail");
-        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-
-        let file = work.root.join("a-file.txt");
-        fs::write(&file, b"x").expect("write file");
-        let error = check_output_folder(&file).expect_err("file path must fail");
-        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        let view = check_output_folder(&missing);
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::Missing));
+        assert!(view.message.contains("does not exist"), "{}", view.message);
+        assert!(
+            view.message.contains(&*missing.to_string_lossy()),
+            "{}",
+            view.message
+        );
+        assert!(!missing.exists(), "the check must not create the folder");
     }
 
     #[test]
-    fn output_folder_errors_keep_raw_text_in_detail_only() {
+    fn output_folder_check_reports_missing_below_an_existing_folder() {
+        let work = TempWorkspace::new("outfolder-nested");
+        let existing = work.dir("here");
+        let nested = existing.join("one").join("two");
+        let view = check_output_folder(&nested);
+        assert_eq!(view.reason, Some(OutputFolderReason::Missing));
+        assert!(!existing.join("one").exists(), "no parent may be created");
+    }
+
+    #[test]
+    fn output_folder_check_reports_a_file_path() {
         let work = TempWorkspace::new("folder-message");
         let file = work.root.join("a-file.txt");
         fs::write(&file, b"x").expect("write file");
-        let error = check_output_folder(&file).expect_err("file is not a folder");
-        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        let view = check_output_folder(&file);
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::NotAFolder));
+        assert!(view.message.contains("a-file.txt"), "{}", view.message);
+        assert!(view.message.contains("not a folder"), "{}", view.message);
+    }
+
+    #[test]
+    fn output_folder_write_errors_map_to_typed_reasons() {
+        let work = TempWorkspace::new("folder-write-kinds");
+        let folder = work.dir("out");
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "full");
         assert_eq!(
-            error.message,
-            "That output folder is not usable. Pick a different folder."
+            write_error_reason(&full, &folder),
+            OutputFolderReason::DiskFull
         );
-        assert!(!error.message.contains("a-file.txt"));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            write_error_reason(&denied, &folder),
+            OutputFolderReason::NoWriteAccess
+        );
+        let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert_eq!(
+            write_error_reason(&gone, &folder.join("missing")),
+            OutputFolderReason::Missing
+        );
+    }
+
+    #[test]
+    fn output_folder_validate_service_returns_typed_answers() {
+        let work = TempWorkspace::new("folder-validate-service");
+        let service = service_in(&work);
+        let folder = work.dir("out");
+        let text = folder.to_string_lossy().into_owned();
+        let view = service
+            .validate_output_folder(&text)
+            .expect("a usable folder answers");
+        assert!(view.ok);
+        assert_eq!(view.path, text);
+
+        let missing_text = work.root.join("gone").to_string_lossy().into_owned();
+        let view = service
+            .validate_output_folder(&missing_text)
+            .expect("a missing folder answers typed, not an error");
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::Missing));
+        assert_eq!(view.path, missing_text);
+
+        let error = service
+            .validate_output_folder("relative/out")
+            .expect_err("a relative text fails path parsing");
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_reports_a_drive_that_is_not_there() {
+        let letter =
+            (b'A'..=b'Z').find(|byte| !Path::new(&format!("{}:\\", *byte as char)).exists());
+        let Some(letter) = letter else {
+            return;
+        };
+        let path = PathBuf::from(format!("{}:\\melomae-out", letter as char));
+        let view = check_output_folder(&path);
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::DriveMissing));
+        assert!(view.message.contains("drive"), "{}", view.message);
         assert!(
-            error.detail.contains("not an existing folder"),
+            view.message.contains(&*path.to_string_lossy()),
             "{}",
-            error.detail
+            view.message
         );
-        assert!(error.detail.contains("a-file.txt"), "{}", error.detail);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_handles_a_unicode_name() {
+        let work = TempWorkspace::new("outfolder-unicode");
+        let folder = work.dir("音楽🎵 café");
+        let view = check_output_folder(&folder);
+        assert!(view.ok, "{}", view.message);
+        assert_eq!(view.path, folder.to_string_lossy().into_owned());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_answers_for_a_drive_root_without_leaving_a_probe() {
+        let work = TempWorkspace::new("outfolder-root");
+        let mut root = work.root.clone();
+        while let Some(parent) = root.parent() {
+            root = parent.to_path_buf();
+        }
+        let view = check_output_folder(&root);
+        if view.ok {
+            assert_eq!(view.reason, None);
+        } else {
+            assert_eq!(view.reason, Some(OutputFolderReason::NoWriteAccess));
+            assert!(
+                view.message.contains(&*root.to_string_lossy()),
+                "{}",
+                view.message
+            );
+        }
+        let leftovers = fs::read_dir(&root)
+            .expect("read root")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".melomae-write-check-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no probe may stay in the drive root");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_ignores_the_readonly_attribute() {
+        let work = TempWorkspace::new("outfolder-readonly-attr");
+        let folder = work.dir("out");
+        let mut permissions = fs::metadata(&folder).expect("metadata reads").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&folder, permissions).expect("set readonly attribute");
+        let view = check_output_folder(&folder);
+        assert!(view.ok, "the attribute is not the answer: {}", view.message);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_handles_a_path_longer_than_260_characters() {
+        let work = TempWorkspace::new("outfolder-long");
+        let segment = "melomae-long-segment-0123456789";
+        let mut folder = work.root.clone();
+        while folder.as_os_str().len() <= 260 {
+            folder = folder.join(segment);
+            let verbatim = PathBuf::from(format!(r"\\?\{folder}", folder = folder.display()));
+            fs::create_dir_all(&verbatim).expect("create long segment");
+        }
+        assert!(folder.as_os_str().len() > 260);
+        let view = check_output_folder(&folder);
+        assert!(
+            view.ok,
+            "a long existing folder is usable: {}",
+            view.message
+        );
+        let verbatim = PathBuf::from(format!(r"\\?\{folder}", folder = folder.display()));
+        let leftovers = fs::read_dir(&verbatim)
+            .expect("read long folder")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".melomae-write-check-")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no probe may stay in the long folder");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_folder_check_reports_a_folder_without_write_permission() {
+        let work = TempWorkspace::new("outfolder-denied");
+        let folder = work.dir("denied");
+        let deny = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/deny")
+            .arg("*S-1-1-0:(OI)(CI)(W)")
+            .output()
+            .expect("icacls runs");
+        assert!(deny.status.success(), "icacls deny must succeed");
+        let view = check_output_folder(&folder);
+        assert!(!view.ok);
+        assert_eq!(view.reason, Some(OutputFolderReason::NoWriteAccess));
+        assert!(
+            view.message.contains(&*folder.to_string_lossy()),
+            "{}",
+            view.message
+        );
+        let restore = std::process::Command::new("icacls")
+            .arg(&folder)
+            .arg("/remove:d")
+            .arg("*S-1-1-0")
+            .output()
+            .expect("icacls runs again");
+        assert!(restore.status.success(), "icacls restore must succeed");
+        let view = check_output_folder(&folder);
+        assert!(view.ok, "rights are back: {}", view.message);
+    }
+
+    #[test]
+    fn output_folder_checks_at_the_same_time_do_not_disturb_each_other() {
+        let work = TempWorkspace::new("outfolder-concurrent");
+        let folder = work.dir("out");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let folder = folder.clone();
+            handles.push(std::thread::spawn(move || check_output_folder(&folder)));
+        }
+        for handle in handles {
+            let view = handle.join().expect("check thread finishes");
+            assert!(view.ok, "{}", view.message);
+        }
+        assert_eq!(
+            fs::read_dir(&folder).expect("read dir").count(),
+            0,
+            "no probe may stay after concurrent checks"
+        );
     }
 
     #[test]
