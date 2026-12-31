@@ -342,8 +342,12 @@ describe("FirstRunScreen", () => {
   });
 
   it("lets the user cancel a running speed test without a red banner and does not auto-start after restart (F3)", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
     const runBenchmark = vi.fn(
-      () => new Promise<BenchmarkView>(() => {}),
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
     );
     const props = makeProps({ initialStep: "benchmark", runBenchmark });
     const { unmount } = render(<FirstRunScreen {...props} />);
@@ -354,6 +358,19 @@ describe("FirstRunScreen", () => {
 
     fireEvent.click(cancelBtn);
     expect(props.cancelBenchmark).toHaveBeenCalledTimes(1);
+
+    // Wait for the backend command to finish before Retry appears.
+    expect(screen.getByText("Cancelling", { selector: ".status-chip" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+    act(() => {
+      rejectBench({
+        code: "cancelled",
+        message: "Speed test cancelled.",
+        detail: "Cancelled by user.",
+      });
+    });
 
     // Shows Retry and Continue with no red alert banner.
     expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
@@ -409,15 +426,77 @@ describe("FirstRunScreen", () => {
   });
 
   it("moves focus to Retry when the speed test ends by Cancel (R58 F2)", async () => {
-    const runBenchmark = vi.fn(() => new Promise<BenchmarkView>(() => {}));
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
+    );
     render(<FirstRunScreen {...makeProps({ initialStep: "benchmark", runBenchmark })} />);
 
     const cancelBtn = screen.getByRole("button", { name: "Cancel" });
     expect(document.activeElement).toBe(cancelBtn);
 
     fireEvent.click(cancelBtn);
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+    act(() => {
+      rejectBench({
+        code: "cancelled",
+        message: "Speed test cancelled.",
+        detail: "Cancelled by user.",
+      });
+    });
+
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     expect(document.activeElement).toBe(retryBtn);
+  });
+
+  it("keeps Cancelling and hides Retry across leaving step 3 and returning until the run ends", async () => {
+    let rejectBench!: (error: SetupCommandError) => void;
+    const runBenchmark = vi.fn(
+      () =>
+        new Promise<BenchmarkView>((_, reject) => {
+          rejectBench = reject;
+        }),
+    );
+    const props = makeProps({
+      initialStep: "benchmark",
+      initialOutputFolder: "D:\\Restored",
+      runBenchmark,
+    });
+    render(<FirstRunScreen {...props} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Cancelling", { selector: ".status-chip" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+    // Leave step 3 while cancelling and come back.
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("heading", { level: 1, name: "How fast" })).toBeInTheDocument();
+
+    // Must still show Cancelling, no Retry, and must not start a second benchmark.
+    expect(runBenchmark).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Cancelling", { selector: ".status-chip" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+
+    // Once the first run settles, Cancelled and Retry appear and focus lands on Retry.
+    act(() => {
+      rejectBench({
+        code: "cancelled",
+        message: "Speed test cancelled.",
+        detail: "Cancelled by user.",
+      });
+    });
+
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(retryBtn).toBeEnabled();
+    expect(document.activeElement).toBe(retryBtn);
+    expect(screen.getByText("Cancelled", { selector: ".status-chip" })).toBeInTheDocument();
   });
 
   it("moves focus to Retry when the speed test fails (R58 F2)", async () => {
