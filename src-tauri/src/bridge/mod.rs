@@ -1092,6 +1092,7 @@ mod tests {
         BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
         RestoreSettings,
     };
+    use melomae_core::pipeline::resume_file_for_db;
     use melomae_core::store::{HistoryResult, HistoryRow, Store, TriageItem, Verdict};
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1850,6 +1851,174 @@ mod tests {
             0,
             "no job may be created"
         );
+    }
+
+    #[test]
+    fn resume_refuses_when_the_stored_root_is_gone_and_keeps_every_file() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("resume-root-gone");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let album = input_dir.join("album");
+        fs::create_dir_all(&album).expect("album dir");
+        fs::copy(fixture_wav(), album.join("song.wav")).expect("copy fixture");
+        let job_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &album.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let output_file = output_dir.join("album").join("song.flac");
+        let temp_file = output_dir.join("album").join(".song.flac.melomae-1-2.tmp");
+        fs::create_dir_all(temp_file.parent().expect("temp parent")).expect("mirror dir");
+        fs::write(&temp_file, b"partial").expect("temp file");
+        service
+            .store_retry(|store| {
+                store.set_job_temp_path(job_id, Some(&temp_file.to_string_lossy()))
+            })
+            .expect("temp path records");
+        let resume_file = resume_file_for_db(&work.db_path(), job_id);
+        fs::create_dir_all(resume_file.parent().expect("resume parent")).expect("resume dir");
+        fs::write(&resume_file, b"chunks").expect("resume file");
+
+        fs::remove_dir_all(&output_dir).expect("delete the stored root");
+        let error = service
+            .resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("resume refuses the gone root");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("does not exist"), "{}", error.detail);
+        assert!(
+            error.detail.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.detail
+        );
+        let job = service
+            .store_retry(|store| store.job(job_id))
+            .expect("job reads");
+        assert_eq!(job.state, JobState::Queued, "no job state changes");
+        assert_eq!(
+            fs::read(&resume_file).expect("resume file stays"),
+            b"chunks"
+        );
+
+        // The root is back, only the Melomae-made mirror subfolder is
+        // gone. The resume starts, and the encode makes the subfolder
+        // again. That is not an error.
+        fs::create_dir_all(&output_dir).expect("restore the root alone");
+        let sink = Arc::new(CollectSink::default());
+        service
+            .resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                sink.clone(),
+            )
+            .expect("resume starts with the root back");
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        assert!(output_file.is_file(), "the mirror subfolder was made again");
+    }
+
+    #[test]
+    fn retry_refuses_when_the_recorded_root_is_gone() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("retry-root-gone");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let job_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        service
+            .store_retry(|store| store.transition_job(job_id, JobState::Failed))
+            .expect("job fails");
+        let resume_file = resume_file_for_db(&work.db_path(), job_id);
+        fs::create_dir_all(resume_file.parent().expect("resume parent")).expect("resume dir");
+        fs::write(&resume_file, b"chunks").expect("resume file");
+
+        fs::remove_dir_all(&output_dir).expect("delete the stored root");
+        let error = service
+            .retry_job_with_opener(
+                job_id,
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("retry refuses the gone root");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("does not exist"), "{}", error.detail);
+        assert!(
+            error.detail.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.detail
+        );
+        let jobs = service.list_jobs().expect("jobs list");
+        assert_eq!(jobs.len(), 1, "retry starts no new job row");
+        let job = service
+            .store_retry(|store| store.job(job_id))
+            .expect("job reads");
+        assert_eq!(job.state, JobState::Failed, "the old job keeps its state");
+        assert_eq!(
+            fs::read(&resume_file).expect("resume file stays"),
+            b"chunks"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resume_refuses_when_a_second_recorded_root_is_on_a_gone_drive() {
+        let letter =
+            (b'A'..=b'Z').find(|byte| !Path::new(&format!("{}:\\", *byte as char)).exists());
+        let Some(letter) = letter else {
+            return;
+        };
+        let (work, input_dir, output_dir) = setup_batch_workspace("resume-two-roots");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let here_id = insert_queued_job(
+            &service,
+            &input_dir,
+            &input_dir.join("song.wav"),
+            &output_dir,
+            false,
+        );
+        let gone_root = format!("{}:\\melomae-out", letter as char);
+        let song_text = input_dir.join("song.wav").to_string_lossy().into_owned();
+        let gone_id = service
+            .store_retry(|store| {
+                store.insert_jobs(&[(
+                    song_text.clone(),
+                    false,
+                    Some(format!("{gone_root}\\song.flac")),
+                    None,
+                )])
+            })
+            .expect("second job inserts")[0];
+
+        let error = service
+            .resume_batch_with_opener(
+                Arc::new(SlowOpener {
+                    delay: Duration::ZERO,
+                }),
+                Arc::new(CollectSink::default()),
+            )
+            .expect_err("resume refuses the gone drive root");
+        assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
+        assert!(error.detail.contains("is not there"), "{}", error.detail);
+        assert!(error.detail.contains(&gone_root), "{}", error.detail);
+        for job_id in [here_id, gone_id] {
+            let job = service
+                .store_retry(|store| store.job(job_id))
+                .expect("job reads");
+            assert_eq!(job.state, JobState::Queued, "no job state changes");
+        }
     }
 
     #[test]
