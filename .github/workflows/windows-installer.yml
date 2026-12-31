@@ -191,10 +191,32 @@ jobs:
           "PROOF_INPUT=$inputDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "PROOF_OUTPUT=$outputDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Plain first start
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Melomae\melomae.exe'
+          $since = Get-Date
+          $p = Start-Process $exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($p.HasExited) {
+            Write-Host "app exited early with code $($p.ExitCode)"
+            Get-WinEvent -LogName Application -MaxEvents 30 -ErrorAction SilentlyContinue |
+              Where-Object { $_.TimeCreated -gt $since } |
+              ForEach-Object { Write-Host "$($_.TimeCreated) $($_.ProviderName) $($_.Id) $($_.Message)" }
+            exit 1
+          }
+          Write-Host "app alive after 15 seconds, pid $($p.Id)"
+          $p.Modules | Where-Object { $_.FileName -like "$env:LOCALAPPDATA\Melomae\*" } |
+            ForEach-Object { Write-Host "module: $($_.FileName)" }
+          Stop-Process -Id $p.Id -Force
+
       - name: First start and one CPU restore
         timeout-minutes: 20
         shell: pwsh
         run: |
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--disable-gpu'
           $env:PAYLOAD_EXE = Join-Path $env:LOCALAPPDATA 'Melomae\melomae.exe'
           $env:PAYLOAD_INPUT = $env:PROOF_INPUT
           $env:PAYLOAD_OUT = $env:PROOF_OUTPUT
