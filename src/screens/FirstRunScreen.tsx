@@ -15,6 +15,7 @@ import {
   type SetupStep,
   type SetupView,
 } from "../bridge/setupClient";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { StatusChip } from "../components/StatusChip";
 import "./FirstRunScreen.css";
 
@@ -27,6 +28,8 @@ interface FirstRunScreenProps {
   saveOutputFolder: (path: string) => Promise<void>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
+  refreshError?: SetupCommandError | null;
+  onRetryRefresh?: () => void;
   onFinished: () => void;
 }
 
@@ -192,6 +195,28 @@ function SpectrumPicture() {
   );
 }
 
+const BENCH_CANCELLED_KEY = "melomae:benchmark-cancelled:v1";
+
+function readBenchCancelled(): boolean {
+  try {
+    return window.localStorage.getItem(BENCH_CANCELLED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeBenchCancelled(cancelled: boolean): void {
+  try {
+    if (cancelled) {
+      window.localStorage.setItem(BENCH_CANCELLED_KEY, "1");
+    } else {
+      window.localStorage.removeItem(BENCH_CANCELLED_KEY);
+    }
+  } catch {
+    // Ignore storage failures in restricted test environments.
+  }
+}
+
 export function FirstRunScreen({
   initialStep,
   initialOutputFolder,
@@ -201,6 +226,8 @@ export function FirstRunScreen({
   saveOutputFolder,
   runBenchmark,
   cancelBenchmark,
+  refreshError = null,
+  onRetryRefresh,
   onFinished,
 }: FirstRunScreenProps) {
   const [step, setStep] = useState<SetupStep>(initialStep);
@@ -215,11 +242,18 @@ export function FirstRunScreen({
     initialBenchmark,
   );
   const [benchError, setBenchError] = useState<SetupCommandError | null>(null);
+  const [benchCancelled, setBenchCancelled] = useState<boolean>(
+    () => initialBenchmark === null && readBenchCancelled(),
+  );
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelBenchBtnRef = useRef<HTMLButtonElement | null>(null);
+  const benchResultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const hasTransitionedRef = useRef(false);
+  const wasBenchRunningRef = useRef(false);
+  const wasBenchResultOpenRef = useRef(false);
   const benchRunIdRef = useRef(0);
   const benchAutoStartedRef = useRef(false);
 
@@ -251,48 +285,102 @@ export function FirstRunScreen({
   }, [benchRunning]);
 
   const startBenchmarkRun = useCallback(() => {
+    benchAutoStartedRef.current = true;
     const runId = ++benchRunIdRef.current;
+    writeBenchCancelled(false);
+    setBenchCancelled(false);
     setBenchRunning(true);
     setBenchError(null);
     setBenchResult(null);
     setBenchStage("opening");
     setElapsedSeconds(0);
+    const openingLabel = STAGE_LABELS.opening;
+    setAnnouncement((prev) =>
+      prev.startsWith("Step 3 of 3:") && !prev.includes(openingLabel)
+        ? `${prev}. ${openingLabel}`
+        : openingLabel,
+    );
 
     runBenchmark((stage) => {
       if (benchRunIdRef.current === runId) {
         setBenchStage(stage);
+        const label = STAGE_LABELS[stage];
+        setAnnouncement((prev) =>
+          prev === label || prev.endsWith(`. ${label}`) ? prev : label,
+        );
       }
     })
       .then((result) => {
         if (benchRunIdRef.current === runId) {
           setBenchResult(result);
           setBenchRunning(false);
+          setAnnouncement("Result ready");
         }
       })
       .catch((caught: unknown) => {
         if (benchRunIdRef.current === runId) {
-          setBenchError(
-            toSetupError(
-              caught,
-              "The speed test failed. Retry or continue.",
-            ),
+          const err = toSetupError(
+            caught,
+            "The speed test failed. Retry or continue.",
           );
+          if (err.code === "cancelled") {
+            writeBenchCancelled(true);
+            setBenchCancelled(true);
+            setBenchError(null);
+            setAnnouncement("Cancelled");
+          } else {
+            setBenchError(err);
+            setAnnouncement("");
+          }
           setBenchRunning(false);
         }
       });
   }, [runBenchmark]);
+
+  const handleCancelBenchmark = useCallback(() => {
+    benchRunIdRef.current += 1;
+    writeBenchCancelled(true);
+    setBenchRunning(false);
+    setBenchError(null);
+    setBenchCancelled(true);
+    setAnnouncement("Cancelled");
+    void cancelBenchmark().catch(() => {});
+  }, [cancelBenchmark]);
 
   useEffect(() => {
     if (step !== "benchmark") {
       benchAutoStartedRef.current = false;
       return;
     }
-    if (benchResult !== null || benchError !== null || benchAutoStartedRef.current) {
+    if (
+      benchResult !== null ||
+      benchError !== null ||
+      benchCancelled ||
+      benchAutoStartedRef.current
+    ) {
       return;
     }
     benchAutoStartedRef.current = true;
     startBenchmarkRun();
-  }, [step, benchResult, benchError, startBenchmarkRun]);
+  }, [step, benchResult, benchError, benchCancelled, startBenchmarkRun]);
+
+  const isBenchRunning = step === "benchmark" && benchRunning;
+  const isBenchResultOpen =
+    step === "benchmark" && !benchRunning && benchResult !== null;
+
+  useEffect(() => {
+    if (isBenchRunning && !wasBenchRunningRef.current) {
+      cancelBenchBtnRef.current?.focus();
+    }
+    wasBenchRunningRef.current = isBenchRunning;
+  }, [isBenchRunning]);
+
+  useEffect(() => {
+    if (isBenchResultOpen && !wasBenchResultOpenRef.current) {
+      benchResultHeadingRef.current?.focus();
+    }
+    wasBenchResultOpenRef.current = isBenchResultOpen;
+  }, [isBenchResultOpen]);
 
   useEffect(() => {
     const runIdRef = benchRunIdRef;
@@ -361,6 +449,7 @@ export function FirstRunScreen({
     setStepError(null);
     try {
       await completeStep("benchmark");
+      writeBenchCancelled(false);
       onFinished();
     } catch (caught: unknown) {
       setStepError(toSetupError(caught, "Melomae could not save setup progress. Try again."));
@@ -411,6 +500,10 @@ export function FirstRunScreen({
             })}
           </ol>
         </header>
+
+        {refreshError !== null ? (
+          <ErrorAlert error={refreshError} onRetry={onRetryRefresh} />
+        ) : null}
 
         <section className="panel setup-card" aria-labelledby={`heading-setup-${step}`}>
           <h1
@@ -575,6 +668,12 @@ export function FirstRunScreen({
                 </div>
               ) : null}
 
+              {!benchRunning && benchCancelled ? (
+                <div>
+                  <StatusChip tone="muted" label="Cancelled" />
+                </div>
+              ) : null}
+
               {!benchRunning && benchError !== null ? (
                 <div className="panel error-banner" role="alert">
                   <p className="body-text">{benchError.message}</p>
@@ -587,7 +686,13 @@ export function FirstRunScreen({
 
               {!benchRunning && benchResult !== null ? (
                 <div className="setup-bench-results">
-                  <span className="label-text">4-minute track</span>
+                  <h2
+                    ref={benchResultHeadingRef}
+                    className="label-text setup-result-heading"
+                    tabIndex={-1}
+                  >
+                    4-minute track
+                  </h2>
                   <div className="setup-metric-grid">
                     {benchResult.cpuMinutes !== null ? (
                       <div className="setup-metric-tile">
@@ -624,7 +729,17 @@ export function FirstRunScreen({
                   Back
                 </button>
                 <div className="setup-actions-right">
-                  {!benchRunning && benchError !== null ? (
+                  {benchRunning ? (
+                    <button
+                      ref={cancelBenchBtnRef}
+                      type="button"
+                      className="btn"
+                      onClick={handleCancelBenchmark}
+                    >
+                      Cancel
+                    </button>
+                  ) : null}
+                  {!benchRunning && (benchError !== null || benchCancelled) ? (
                     <button
                       type="button"
                       className="btn"

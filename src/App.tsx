@@ -6,6 +6,7 @@ import {
 } from "./bridge/setupClient";
 import { AppShell, type RouteId } from "./components/AppShell";
 import { ErrorAlert } from "./components/ErrorAlert";
+import { ListErrorAlert } from "./components/ListErrorAlert";
 import { AboutScreen } from "./screens/AboutScreen";
 import { FirstRunScreen } from "./screens/FirstRunScreen";
 import { HistoryScreen } from "./screens/HistoryScreen";
@@ -39,16 +40,40 @@ function AppContent() {
     appState,
     error,
     appStateError,
+    jobsError,
+    triageError,
     refresh,
+    refreshJobs,
+    refreshTriage,
     setup,
     setupLoaded,
+    setupError,
+    retrySetup,
     saveSettings,
     completeSetupStep,
     runBenchmark,
     cancelBenchmark,
   } = useApp();
 
-  if (appState !== null && setupLoaded && !isSetupComplete(setup)) {
+  const refreshError = appStateError ?? error;
+
+  if (appState !== null && !setupLoaded) {
+    if (setupError !== null) {
+      return (
+        <AppShell route={route} onNavigate={navigate}>
+          <ErrorAlert
+            title="Could not load setup"
+            titleId="heading-setup-error"
+            error={setupError}
+            onRetry={() => void retrySetup()}
+          />
+        </AppShell>
+      );
+    }
+    return null;
+  }
+
+  if (appState !== null && !isSetupComplete(setup)) {
     const initialStep = firstIncompleteStep(setup?.completedSteps ?? []) ?? "caveat";
     return (
       <FirstRunScreen
@@ -62,12 +87,12 @@ function AppContent() {
         }}
         runBenchmark={runBenchmark}
         cancelBenchmark={cancelBenchmark}
+        refreshError={refreshError}
+        onRetryRefresh={() => void refresh()}
         onFinished={() => navigate("restore")}
       />
     );
   }
-
-  const refreshError = appStateError ?? error;
 
   return (
     <AppShell route={route} onNavigate={navigate}>
@@ -83,6 +108,14 @@ function AppContent() {
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
           ) : null}
+          <ListErrorAlert
+            error={jobsError}
+            onRetry={() => void refreshJobs().catch(() => {})}
+          />
+          <ListErrorAlert
+            error={triageError}
+            onRetry={() => void refreshTriage().catch(() => {})}
+          />
           {selectScreen(route)}
         </>
       )}

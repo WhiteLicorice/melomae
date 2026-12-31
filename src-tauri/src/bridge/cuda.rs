@@ -6,21 +6,70 @@ use std::sync::Arc;
 
 use melomae_core::cuda_download::{
     agreements as cuda_agreements, consent_from_store, default_plan, ensure_cuda_libraries,
-    record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe, DownloadProgress,
-    EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
+    free_space, record_consent, CudaConsent, CudaDevice, CudaDownloadError, CudaProbe,
+    DownloadProgress, EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
 };
 use melomae_core::store::Store;
 
 use super::hub::EventHub;
 use super::types::{
     BridgeEventPayload, CommandError, ConsentView, CudaAck, CudaAgreementView, CudaView,
+    OtherComponentView,
     DownloadProgressView, DownloadStageView, EnsureKindView, EnsureOutcomeView, ErrorCode,
     EventStage, RunKind, UseCpuReasonView,
 };
 use super::{
-    display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, EventSink,
+    display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, ClaimKind,
+    EventSink,
     RunningCuda,
 };
+
+/// The plan archives that no agreement covers, named with publisher
+/// and license. The name and version come from the plan component
+/// text. The publisher and license map by component name.
+fn other_components() -> Vec<OtherComponentView> {
+    let covered: Vec<&str> = cuda_agreements()
+        .iter()
+        .map(|agreement| agreement.component)
+        .collect();
+    default_plan()
+        .archives
+        .iter()
+        .filter(|archive| !covered.contains(&archive.component.as_str()))
+        .map(|archive| {
+            let (name, version) = split_component_version(&archive.component);
+            let (publisher, license) = match name.as_str() {
+                "ONNX Runtime" => ("Microsoft", "MIT"),
+                _ => ("", ""),
+            };
+            OtherComponentView {
+                name,
+                version,
+                publisher: publisher.to_string(),
+                license: license.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Split a plan component text into its name and version tokens. The
+/// version token starts with a digit and holds a dot. Text after the
+/// version drops out of the name.
+fn split_component_version(component: &str) -> (String, String) {
+    let mut name: Vec<&str> = Vec::new();
+    let mut version = String::new();
+    for token in component.split_whitespace() {
+        let is_version = version.is_empty()
+            && token.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && token.contains('.');
+        if is_version {
+            version = token.to_string();
+        } else if version.is_empty() {
+            name.push(token);
+        }
+    }
+    (name.join(" "), version)
+}
 
 fn download_progress_view(progress: DownloadProgress) -> DownloadProgressView {
     DownloadProgressView {
@@ -85,6 +134,15 @@ impl BridgeService {
     pub fn get_cuda_state(&self) -> Result<CudaView, CommandError> {
         let consent = self.store_retry(consent_from_store)?;
         let lib_dir = self.installed_cuda_lib_dir();
+        let installed = lib_dir.is_some();
+        let download_bytes = if installed {
+            0
+        } else {
+            default_plan()
+                .archives
+                .iter()
+                .fold(0u64, |total, archive| total.saturating_add(archive.size))
+        };
         Ok(CudaView {
             consent: match consent {
                 CudaConsent::NotAsked => ConsentView::NotAsked,
@@ -99,8 +157,11 @@ impl BridgeService {
                     url: agreement.url.to_string(),
                 })
                 .collect(),
-            installed: lib_dir.is_some(),
+            other_components: other_components(),
+            installed,
             lib_dir: lib_dir.as_deref().map(display_path),
+            download_bytes: Some(download_bytes),
+            free_disk_bytes: free_space(&self.cache_dir),
         })
     }
 
@@ -123,13 +184,16 @@ impl BridgeService {
     }
 
     fn clear_cuda_slot(&self, attempt_id: i64) {
-        let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|run| run.attempt_id == attempt_id)
         {
-            *slot = None;
+            let mut slot = self.cuda_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|run| run.attempt_id == attempt_id)
+            {
+                *slot = None;
+            }
         }
+        self.release_run(attempt_id);
     }
 
     /// Start the CUDA download. No download starts before the stored
@@ -172,6 +236,7 @@ impl BridgeService {
                 ));
             }
             let attempt_id = self.mint_attempt();
+            self.claim_run(attempt_id, ClaimKind::Cuda)?;
             let hub = Arc::new(EventHub::new(attempt_id, RunKind::Cuda));
             hub.add_sink(sink);
             let cancel = Arc::new(AtomicBool::new(false));

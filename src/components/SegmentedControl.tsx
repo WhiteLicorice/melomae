@@ -14,6 +14,7 @@ interface SegmentedControlProps<T extends string> {
   options: ReadonlyArray<SegmentedOption<T>>;
   value: T;
   disabled?: boolean;
+  busy?: boolean;
   onChange: (value: T) => void;
 }
 
@@ -25,6 +26,7 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   disabled = false,
+  busy = false,
   onChange,
 }: SegmentedControlProps<T>) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -51,7 +53,7 @@ export function SegmentedControl<T extends string>({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (enabledIndices.length === 0) {
+    if (busy || enabledIndices.length === 0) {
       return;
     }
     const activeIndex = refs.current.findIndex(
@@ -104,6 +106,7 @@ export function SegmentedControl<T extends string>({
             role="radio"
             aria-checked={selected}
             disabled={optionDisabled}
+            aria-disabled={busy && !optionDisabled ? "true" : undefined}
             tabIndex={index === focusableIndex ? 0 : -1}
             className={
               selected
@@ -111,7 +114,7 @@ export function SegmentedControl<T extends string>({
                 : "segmented-option"
             }
             onClick={() => {
-              if (!optionDisabled && option.value !== value) {
+              if (!busy && !optionDisabled && option.value !== value) {
                 onChange(option.value);
               }
             }}

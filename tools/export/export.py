@@ -62,7 +62,6 @@ def ensure_checkpoint(path=None) -> Path | None:
     if env_path:
         candidates.append(Path(env_path))
     candidates.append(CACHE / CHECKPOINT_NAME)
-    candidates.append(Path(r"C:\Lab\Apollo\Apollo\pytorch_model.bin"))
     for candidate in candidates:
         if candidate.is_file() and sha256_file(candidate) == CHECKPOINT_SHA256:
             return candidate

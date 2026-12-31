@@ -45,6 +45,13 @@ Run the tests. They fail because the bridge does not exist.
 - [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 
+## Notes from review R33
+
+- F3 (raw text for wrong arguments): no Rust change. The page sends typed arguments. The shared provider maps every error that is not a `CommandError` to a fixed user message and keeps the raw text in `detail`. Lane U covers this with a test.
+- F8 (reload near the end of a run): lane U repairs it in the provider. No Rust change.
+- F1 (names that are not valid Unicode): lane X commit `edf6889` and lane J commit `05fca4d` fix the core. Neither is in `lane/commands` yet. The bridge decoy test follows their integration.
+- F10 (split commit held other changes): recorded. No action.
+
 ## Verify
 
 ```powershell

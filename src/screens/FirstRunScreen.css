@@ -240,6 +240,10 @@
   gap: var(--space-sm);
 }
 
+.setup-result-heading {
+  margin: 0;
+}
+
 .setup-metric-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));

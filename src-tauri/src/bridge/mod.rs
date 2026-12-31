@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod hub;
 pub mod scan;
 pub mod settings;
+pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
@@ -219,14 +220,18 @@ pub fn compute_model_state(model_path: &Path) -> ModelView {
 }
 
 fn worker_failed_error(panic: Box<dyn std::any::Any + Send>, kind: RunKind) -> CommandError {
-    let detail = if let Some(text) = panic.downcast_ref::<&str>() {
+    CommandError::new(worker_failure_code(kind), panic_detail(panic))
+}
+
+/// The raw panic text for the detail field of a failure.
+fn panic_detail(panic: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = panic.downcast_ref::<&str>() {
         format!("worker thread panicked: {text}")
     } else if let Some(text) = panic.downcast_ref::<String>() {
         format!("worker thread panicked: {text}")
     } else {
         "worker thread panicked".to_string()
-    };
-    CommandError::new(worker_failure_code(kind), detail)
+    }
 }
 
 /// The failure code of one run kind. Its message names that kind.
@@ -375,6 +380,11 @@ pub struct BridgeService {
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<GpuCacheEntry>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
+    benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
+    link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
+    #[cfg(test)]
+    notice_root_for_test: Mutex<Option<PathBuf>>,
+    run_claim: Mutex<Option<(i64, ClaimKind)>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -383,6 +393,15 @@ type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
 
 fn default_reveal_opener() -> Arc<RevealOpener> {
     Arc::new(|_| Ok(()))
+}
+
+/// The kind of run that holds the single run claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimKind {
+    Batch,
+    Scan,
+    Cuda,
+    Benchmark,
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -436,6 +455,11 @@ impl BridgeService {
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
             reveal_opener: Mutex::new(default_reveal_opener()),
+            benchmark_slot: Mutex::new(None),
+            link_opener: Mutex::new(None),
+            #[cfg(test)]
+            notice_root_for_test: Mutex::new(None),
+            run_claim: Mutex::new(None),
         })
     }
 
@@ -452,6 +476,38 @@ impl BridgeService {
 
     fn mint_attempt(&self) -> i64 {
         self.next_attempt.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Claim the single run slot for `attempt_id`. A batch, a retry,
+    /// a scan, a CUDA setup, and the setup benchmark exclude each
+    /// other. The check and the claim share one lock hold, so no gap
+    /// lets two starters pass together.
+    fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((holder, holder_kind)) = *held {
+            let code = match (kind, holder_kind) {
+                (ClaimKind::Batch, ClaimKind::Benchmark) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Benchmark, ClaimKind::Batch) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Benchmark, _) => ErrorCode::BenchmarkRunning,
+                (ClaimKind::Batch, _) => ErrorCode::BatchAlreadyRunning,
+                (ClaimKind::Scan, _) => ErrorCode::ScanAlreadyRunning,
+                (ClaimKind::Cuda, _) => ErrorCode::CudaAlreadyRunning,
+            };
+            return Err(CommandError::new(
+                code,
+                format!("run attempt {holder} is running"),
+            ));
+        }
+        *held = Some((attempt_id, kind));
+        Ok(())
+    }
+
+    /// Release the run claim of `attempt_id` when it still holds it.
+    fn release_run(&self, attempt_id: i64) {
+        let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        if held.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+            *held = None;
+        }
     }
 
     fn lock_store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -1740,6 +1796,97 @@ mod tests {
         assert!(cancel.load(Ordering::SeqCst));
     }
 
+    #[test]
+    fn cuda_view_reports_remaining_download_bytes_and_free_disk_space() {
+        let work = TempWorkspace::new("cuda-sizes");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let total: u64 = plan
+            .archives
+            .iter()
+            .fold(0u64, |sum, archive| sum.saturating_add(archive.size));
+        assert_eq!(view.download_bytes, Some(total));
+        assert!(
+            view.free_disk_bytes.is_some_and(|bytes| bytes > 0),
+            "free disk bytes: {:?}",
+            view.free_disk_bytes
+        );
+        let lib_dir = work.root.join("cache").join(plan.tag).join("lib");
+        fs::create_dir_all(&lib_dir).expect("lib dir");
+        fs::write(lib_dir.join(runtime_library_name()), b"fake").expect("fake runtime");
+        let view = service.get_cuda_state().expect("cuda state installed");
+        assert!(view.installed);
+        assert_eq!(view.download_bytes, Some(0));
+    }
+
+    #[test]
+    fn run_claim_excludes_every_pair_and_releases_only_for_the_holder() {
+        let work = TempWorkspace::new("run-claim");
+        let service = service_in(&work);
+        service.claim_run(10, ClaimKind::Batch).expect("batch claims");
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("benchmark beside a batch");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        let error = service
+            .claim_run(12, ClaimKind::Scan)
+            .expect_err("scan beside a batch");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        let error = service
+            .claim_run(13, ClaimKind::Cuda)
+            .expect_err("cuda beside a batch");
+        assert_eq!(error.code, ErrorCode::CudaAlreadyRunning);
+        service.release_run(999);
+        let error = service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect_err("a foreign release keeps the claim");
+        assert_eq!(error.code, ErrorCode::BatchAlreadyRunning);
+        service.release_run(10);
+
+        service
+            .claim_run(11, ClaimKind::Benchmark)
+            .expect("benchmark claims after release");
+        let error = service
+            .claim_run(12, ClaimKind::Batch)
+            .expect_err("batch beside a benchmark");
+        assert_eq!(error.code, ErrorCode::BenchmarkRunning);
+        service.release_run(11);
+        service.claim_run(13, ClaimKind::Cuda).expect("cuda claims");
+        service.release_run(13);
+    }
+
+    #[test]
+    fn cuda_view_other_components_cover_every_plan_archive() {
+        let work = TempWorkspace::new("cuda-other");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let agreements = melomae_core::cuda_download::agreements();
+        for archive in &plan.archives {
+            let in_agreements = agreements
+                .iter()
+                .any(|agreement| agreement.component == archive.component);
+            let in_other = view.other_components.iter().any(|other| {
+                archive.component.starts_with(&other.name)
+                    && archive.component.contains(&other.version)
+            });
+            assert!(
+                in_agreements ^ in_other,
+                "archive {} is covered exactly once",
+                archive.component
+            );
+        }
+        let onnx = view
+            .other_components
+            .iter()
+            .find(|other| other.name == "ONNX Runtime")
+            .expect("onnx runtime is listed");
+        assert_eq!(onnx.version, "1.31.1");
+        assert_eq!(onnx.publisher, "Microsoft");
+        assert_eq!(onnx.license, "MIT");
+    }
+
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {
         BridgeEventPayload::BatchProgress {
             event: PipelineEventView {
@@ -1889,13 +2036,12 @@ mod tests {
 
     #[cfg(any(windows, unix))]
     #[test]
-    fn core_scan_stores_a_lossy_path_for_a_non_unicode_name() {
-        // Characterization proof for lane T point 7. The core stores
-        // to_string_lossy text (triage/mod.rs:197), so a file whose name is
-        // not valid Unicode gets a row with a different path. The bridge
-        // must not edit the core for this. It only refuses whole batch
-        // items whose text path is not an existing file.
-        let work = TempWorkspace::new("nonunicode");
+    fn scan_refuses_a_non_unicode_name_and_leaves_the_decoy_untouched() {
+        // R33 F1 after the lane X and lane J fixes. The scan gives the
+        // invalid name no row and shows the reason. A decoy file at the
+        // lossy spelling keeps its bytes. No path in the store names it.
+        let work = TempWorkspace::new("nonunicode-decoy");
+        let service = service_in(&work);
         let music = work.dir("music");
         let original = non_unicode_wav_path(&music);
         assert!(
@@ -1903,29 +2049,58 @@ mod tests {
             "fixture name must not be valid Unicode"
         );
         fs::write(&original, b"not audio").expect("create non-Unicode file");
+        let decoy = PathBuf::from(original.to_string_lossy().into_owned());
+        fs::write(&decoy, b"DECOY").expect("decoy writes");
+        fs::copy(fixture_wav(), music.join("good.wav")).expect("good file copies");
 
-        let store = Store::open(work.db_path()).expect("store opens");
-        let cancelled = AtomicBool::new(false);
-        let mut sink = |_: melomae_core::triage::ScanProgress| {};
-        let report = melomae_core::triage::scan_roots(
-            &store,
-            std::slice::from_ref(&music),
-            &mut sink,
-            &cancelled,
-        )
-        .expect("scan completes");
-        assert_eq!(report.scanned, 1);
-        let rows = store.triage_items().expect("rows read");
-        assert_eq!(rows.len(), 1);
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_scan(vec![music.to_string_lossy().into_owned()], sink.clone())
+            .expect("scan starts");
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(&event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        let report = sink
+            .events()
+            .iter()
+            .find_map(|event| match &event.payload {
+                BridgeEventPayload::ScanFinished { report } => Some(report.clone()),
+                _ => None,
+            })
+            .expect("scan report");
         assert!(
-            rows[0].path.contains('\u{FFFD}'),
-            "stored path must show the lossy replacement: {:?}",
-            rows[0].path
+            report
+                .skips
+                .iter()
+                .any(|skip| skip.reason.contains("not valid Unicode")),
+            "the user sees the refusal reason: {:?}",
+            report.skips
         );
-        assert_ne!(Path::new(&rows[0].path), original.as_path());
+
+        let rows = service
+            .store
+            .lock()
+            .expect("store lock")
+            .triage_items()
+            .expect("rows read");
         assert!(
-            !Path::new(&rows[0].path).exists(),
-            "the stored path is a different path"
+            rows.iter().any(|row| row.path.ends_with("good.wav")),
+            "the good file got a row: {rows:?}"
+        );
+        // The decoy is a real file with a valid (odd) name. It earns its
+        // own unreadable row at its own size. The bad file earns none.
+        let lossy_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.path.contains('\u{FFFD}'))
+            .collect();
+        assert_eq!(lossy_rows.len(), 1, "only the decoy row: {rows:?}");
+        assert_eq!(lossy_rows[0].size_bytes, 5, "the row is the decoy file");
+        assert_eq!(
+            fs::read(&decoy).expect("decoy reads"),
+            b"DECOY",
+            "the decoy file keeps its bytes"
         );
     }
 

@@ -19,7 +19,6 @@ import type {
   CudaView,
   Envelope,
   JobView,
-  ModelState,
   RetryAck,
   RunKind,
   RunningView,
@@ -37,7 +36,7 @@ import {
   type BridgeState,
 } from "./reducer";
 import {
-  createMockSetupClient,
+  createTauriSetupClient,
   type BenchmarkStage,
   type BenchmarkView,
   type LinkId,
@@ -119,6 +118,8 @@ export interface AppContextValue {
   setCudaConsent: (accepted: boolean) => Promise<CudaView>;
   setup: SetupView | null;
   setupLoaded: boolean;
+  setupError: CommandError | null;
+  retrySetup: () => Promise<void>;
   completeSetupStep: (step: SetupStep) => Promise<SetupView>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
@@ -142,6 +143,7 @@ export function AppStateProvider({
   const [appState, setAppState] = useState<AppStateView | null>(null);
   const [setup, setSetup] = useState<SetupView | null>(null);
   const [setupLoaded, setSetupLoaded] = useState(false);
+  const [setupError, setSetupError] = useState<CommandError | null>(null);
   const [error, setError] = useState<CommandError | null>(null);
   const [appStateError, setAppStateError] = useState<CommandError | null>(null);
   const [bridge, setBridge] = useState<BridgeState>(createBridgeState);
@@ -154,16 +156,13 @@ export function AppStateProvider({
   const [historyVersion, setHistoryVersion] = useState(0);
 
   const aliveRef = useRef(true);
-  const modelStateRef = useRef<ModelState | null>(null);
   const defaultSetupClientRef = useRef<SetupClient | null>(null);
   const getSetupClient = useCallback((): SetupClient => {
     if (setupClientProp) {
       return setupClientProp;
     }
     if (defaultSetupClientRef.current === null) {
-      defaultSetupClientRef.current = createMockSetupClient({
-        getModelState: () => modelStateRef.current,
-      });
+      defaultSetupClientRef.current = createTauriSetupClient();
     }
     return defaultSetupClientRef.current;
   }, [setupClientProp]);
@@ -295,7 +294,6 @@ export function AppStateProvider({
     const seq = ++appStateSeqRef.current;
     try {
       const state = await loadAppState();
-      modelStateRef.current = state.model.state;
       if (aliveRef.current && seq === appStateSeqRef.current) {
         setError(null);
         setAppStateError(null);
@@ -498,6 +496,26 @@ export function AppStateProvider({
     [attachRun],
   );
 
+  const loadSetup = useCallback(async (): Promise<void> => {
+    try {
+      const loaded = await getSetupClient().getSetup();
+      if (aliveRef.current) {
+        setSetupError(null);
+        setSetup(loaded);
+        setSetupLoaded(true);
+      }
+    } catch (caught: unknown) {
+      if (aliveRef.current) {
+        setSetupError(
+          toCommandError(
+            caught,
+            "Melomae could not read setup progress. Try again.",
+          ),
+        );
+      }
+    }
+  }, [getSetupClient]);
+
   const refresh = useCallback(async (): Promise<void> => {
     setError(null);
     try {
@@ -505,6 +523,7 @@ export function AppStateProvider({
       if (!aliveRef.current) {
         return;
       }
+      void loadSetup();
       void refreshJobs().catch(() => {});
       void refreshTriage().catch(() => {});
       if (state.running.length > 0) {
@@ -517,7 +536,7 @@ export function AppStateProvider({
         setAppStateError(err);
       }
     }
-  }, [attachRunning, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
+  }, [attachRunning, loadSetup, refreshJobs, refreshTriage, reloadAppStateSnapshot]);
 
   useEffect(() => {
     let active = true;
@@ -527,7 +546,6 @@ export function AppStateProvider({
         if (!active || seq !== appStateSeqRef.current) {
           return;
         }
-        modelStateRef.current = state.model.state;
         setError(null);
         setAppStateError(null);
         setAppState(state);
@@ -543,20 +561,7 @@ export function AppStateProvider({
           setRoute("queue");
           window.location.hash = "#/queue";
         }
-        void getSetupClient()
-          .getSetup()
-          .then((loaded) => {
-            if (active) {
-              setSetup(loaded);
-              setSetupLoaded(true);
-            }
-          })
-          .catch(() => {
-            if (active) {
-              setSetup({ completedSteps: [], benchmark: null });
-              setSetupLoaded(true);
-            }
-          });
+        void loadSetup();
         void refreshJobs().catch(() => {});
         void refreshTriage().catch(() => {});
         if (state.running.length > 0) {
@@ -573,7 +578,7 @@ export function AppStateProvider({
     return () => {
       active = false;
     };
-  }, [attachRunning, getSetupClient, refreshJobs, refreshTriage]);
+  }, [attachRunning, loadSetup, refreshJobs, refreshTriage]);
 
   const startScan = useCallback(
     (roots: string[]): Promise<ScanAck> =>
@@ -729,6 +734,8 @@ export function AppStateProvider({
       setCudaConsent,
       setup,
       setupLoaded,
+      setupError,
+      retrySetup: loadSetup,
       completeSetupStep,
       runBenchmark,
       cancelBenchmark,
@@ -767,6 +774,8 @@ export function AppStateProvider({
       setCudaConsent,
       setup,
       setupLoaded,
+      setupError,
+      loadSetup,
       completeSetupStep,
       runBenchmark,
       cancelBenchmark,

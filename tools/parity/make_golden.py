@@ -1,16 +1,16 @@
 """Build the task 04 parity golden with the stock Apollo inference script.
 
 This is a development tool. The verify gate does not run it. Run it once, in the
-conda environment that holds torch, with byte-code writing off so the Apollo
-clone stays read-only:
+conda environment that holds torch. Pass the stock inference script with
+``--inference``. The script comes from the upstream repository named in
+``tools/export/vendor/PROVENANCE.md`` at the pinned commit there:
 
-    set PYTHONDONTWRITEBYTECODE=1
-    conda run -n look2hear_win python tools/parity/make_golden.py
+    conda run -n look2hear_win python tools/parity/make_golden.py --inference <inference.py>
 
 The tool builds an 18 s stereo input from three copies of the committed input
-``tools/parity/input_wav.wav``, runs the stock ``C:\\Lab\\Apollo\\inference.py``
-on it with the task 04 chunk settings, and writes ``golden.wav`` beside this
-file with its SHA-256 in ``golden.wav.sha256``.
+``tools/parity/input_wav.wav``, runs the stock script on it with the task 04
+chunk settings, and writes ``golden.wav`` beside this file with its SHA-256 in
+``golden.wav.sha256``. The committed ``golden.wav`` stays the reference.
 
 The input build matches the Rust parity test: both read the source WAV to
 44.1 kHz float frames and concatenate the frames three times. The source is a
@@ -31,9 +31,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 DEFAULT_SOURCE = HERE / "input_wav.wav"
-DEFAULT_INFERENCE = Path(r"C:\Lab\Apollo\inference.py")
-DEFAULT_CHECKPOINT = Path(r"C:\Lab\Apollo\Apollo\pytorch_model.bin")
+DEFAULT_CHECKPOINT = HERE.parent / "export" / ".cache" / "pytorch_model.bin"
 DEFAULT_OUTPUT = HERE / "golden.wav"
+
+UPSTREAM_REPO = "https://github.com/JusperLee/Apollo"
+PINNED_COMMIT = "e84bcacc59d5455f05d86a5c97dd4aeb3c14dbb6"
 
 SAMPLE_RATE = 44_100
 COPIES = 3
@@ -89,13 +91,29 @@ def run_stock(inference, input_path, output_path, checkpoint, chunk_seconds, ove
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
-    parser.add_argument("--inference", type=Path, default=DEFAULT_INFERENCE)
+    parser.add_argument(
+        "--inference",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the stock inference.py, required. The file comes from "
+            f"{UPSTREAM_REPO} at commit {PINNED_COMMIT}."
+        ),
+    )
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--chunk-seconds", type=float, default=6.0)
     parser.add_argument("--overlap-seconds", type=float, default=1.0)
     parser.add_argument("--chunk-pad-seconds", type=float, default=1.0)
     arguments = parser.parse_args(argv)
+
+    if arguments.inference is None:
+        parser.error(
+            "--inference is required. Pass the stock inference.py from "
+            f"{UPSTREAM_REPO} at commit {PINNED_COMMIT}. "
+            "See tools/export/vendor/PROVENANCE.md. "
+            "The committed tools/parity/golden.wav stays the reference."
+        )
 
     for label, path in (
         ("source", arguments.source),

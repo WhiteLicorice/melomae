@@ -251,6 +251,119 @@ describe("NvidiaSetupView", () => {
     );
   });
 
+  it("shows download size and free disk space beside the buttons when provided", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        downloadBytes: 1.5 * 1024 * 1024 * 1024,
+        freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getByText("Download 1.5 GB")).toBeInTheDocument();
+    expect(screen.getByText("Free 42.3 GB")).toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{
+          ...baseCuda,
+          downloadBytes: 850 * 1024 * 1024,
+          freeDiskBytes: null,
+        }}
+      />,
+    );
+    expect(screen.getByText("Download 850.0 MB")).toBeInTheDocument();
+    expect(screen.queryByText(/^Free /)).not.toBeInTheDocument();
+  });
+
+  it("announces download stage changes without byte counts and focuses Cancel then Result heading (F4, F5)", () => {
+    const props = makeProps({ cuda: { ...baseCuda, consent: "accepted" } });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    const acceptBtn = screen.getByRole("button", { name: "Accept and download" });
+    acceptBtn.focus();
+
+    const progressEvent = (stage: "downloading" | "verifying" | "extracting", seq: number, bytesDone: number): Envelope => ({
+      jobId: null,
+      runKind: "cuda",
+      attemptId: 2,
+      seq,
+      stage,
+      payload: {
+        kind: "cudaProgress",
+        progress: {
+          stage,
+          archiveIndex: 1,
+          archiveCount: 6,
+          bytesDone,
+          bytesTotal: 100 * 1024 * 1024,
+        },
+      },
+    });
+
+    rerender(<NvidiaSetupView {...props} latestEvent={progressEvent("downloading", 1, 1024 * 1024)} />);
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancelBtn);
+
+    const live = screen.getByRole("status");
+    expect(live).toHaveAttribute("aria-live", "polite");
+    expect(live).toHaveTextContent("Downloading");
+    expect(live).not.toHaveTextContent("MB");
+
+    rerender(<NvidiaSetupView {...props} latestEvent={progressEvent("downloading", 2, 50 * 1024 * 1024)} />);
+    expect(live).toHaveTextContent("Downloading");
+    expect(live).not.toHaveTextContent("50");
+
+    rerender(<NvidiaSetupView {...props} latestEvent={progressEvent("verifying", 3, 100 * 1024 * 1024)} />);
+    expect(live).toHaveTextContent("Verifying");
+
+    rerender(<NvidiaSetupView {...props} latestEvent={progressEvent("extracting", 4, 100 * 1024 * 1024)} />);
+    expect(live).toHaveTextContent("Extracting");
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" }}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 5,
+          stage: "finished",
+          payload: {
+            kind: "cudaFinished",
+            outcome: { kind: "ready", libDir: "C:\\cuda\\lib", reason: null },
+          },
+        }}
+      />,
+    );
+    const resultHeading = screen.getByRole("heading", { level: 2, name: "Result" });
+    expect(document.activeElement).toBe(resultHeading);
+    expect(live).toHaveTextContent("Ready");
+    expect(screen.getAllByRole("status")).toHaveLength(1);
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{ ...baseCuda, consent: "accepted", installed: false }}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 3,
+          seq: 1,
+          stage: "finished",
+          payload: {
+            kind: "cudaFinished",
+            outcome: { kind: "use_cpu", libDir: null, reason: "no_cuda_device" },
+          },
+        }}
+      />,
+    );
+    expect(live).toHaveTextContent("Using CPU");
+  });
+
   it("disables Accept and download when no agreements exist for the platform", () => {
     const props = makeProps({
       cuda: { ...baseCuda, agreements: [] },
@@ -261,5 +374,40 @@ describe("NvidiaSetupView", () => {
       screen.getByText("No GPU components available for this platform."),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
+  });
+
+  it("hides download size, disables Accept and download, shows Installed, and keeps Use CPU when installed (F6)", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        consent: "accepted",
+        installed: true,
+        libDir: "C:\\cuda\\lib",
+        downloadBytes: 0,
+        freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getByText("Installed")).toBeInTheDocument();
+    expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
+    expect(screen.getByText("Free 42.3 GB")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Use CPU" })).toBeEnabled();
+
+    // Also omit Download 0 B even when not installed.
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{
+          ...baseCuda,
+          installed: false,
+          downloadBytes: 0,
+          freeDiskBytes: null,
+        }}
+      />,
+    );
+    expect(screen.queryByText(/^Download /)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeEnabled();
   });
 });

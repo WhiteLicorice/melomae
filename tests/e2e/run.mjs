@@ -194,7 +194,26 @@ async function stopProcessTree(child) {
       killer.on("error", () => resolvePromise());
     });
   } else {
-    child.kill("SIGTERM");
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Process already exited.
+      }
+    }
+    const deadline = Date.now() + 1500;
+    while (Date.now() < deadline && child.exitCode === null) {
+      await sleep(50);
+    }
+    if (child.exitCode === null) {
+      try {
+        process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+    }
   }
 }
 
@@ -668,6 +687,7 @@ function spawnDriver() {
   return spawn(TAURI_DRIVER, driverArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    detached: process.platform !== "win32",
   });
 }
 
@@ -971,14 +991,24 @@ async function run() {
     if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
+    const changedReports = [];
+    for (const { dir, snap } of beforeSnapshots) {
+      const after = snapshotDirectory(dir);
+      if (!mapsEqual(snap, after)) {
+        const diff = diffMaps(snap, after);
+        changedReports.push(`${dir}: ${diff.join(", ")}`);
+      }
+    }
+    if (changedReports.length > 0) {
+      console.error(`Real app data folder changed during E2E: ${changedReports.join("; ")}`);
+      if (!process.exitCode) {
+        process.exitCode = 1;
+      }
+    }
   }
 
-  for (const { dir, snap } of beforeSnapshots) {
-    const after = snapshotDirectory(dir);
-    if (!mapsEqual(snap, after)) {
-      const diff = diffMaps(snap, after);
-      throw new Error(`Real app data folder changed during E2E (${dir}): ${diff.join(", ")}`);
-    }
+  if (process.exitCode === 1) {
+    throw new Error("Real app data folder changed during E2E");
   }
 
   console.log(`E2E passed. Measurements written to ${REPORT_FILE}`);

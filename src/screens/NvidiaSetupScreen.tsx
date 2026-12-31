@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   CudaAck,
@@ -122,6 +122,10 @@ export function NvidiaSetupView({
 }: NvidiaSetupViewProps) {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasProgressOpenRef = useRef(false);
+  const wasResultOpenRef = useRef(false);
 
   const progress =
     latestEvent?.payload.kind === "cudaProgress"
@@ -134,6 +138,32 @@ export function NvidiaSetupView({
   const streamError =
     latestEvent?.payload.kind === "failed" ? latestEvent.payload.error : null;
 
+  const isProgressOpen = progress !== null;
+  const isResultOpen = progress === null && finished !== null;
+
+  useEffect(() => {
+    if (isProgressOpen && !wasProgressOpenRef.current) {
+      cancelBtnRef.current?.focus();
+    }
+    wasProgressOpenRef.current = isProgressOpen;
+  }, [isProgressOpen]);
+
+  useEffect(() => {
+    if (isResultOpen && !wasResultOpenRef.current) {
+      resultHeadingRef.current?.focus();
+    }
+    wasResultOpenRef.current = isResultOpen;
+  }, [isResultOpen]);
+
+  const stageAnnouncement =
+    progress !== null
+      ? STAGE_LABELS[progress.stage]
+      : finished !== null
+        ? finished.kind === "ready"
+          ? "Ready"
+          : "Using CPU"
+        : "";
+
   const chip = cudaHeaderChip(cuda, latestEvent);
   const progressPercent =
     progress && progress.bytesTotal > 0
@@ -141,7 +171,7 @@ export function NvidiaSetupView({
       : null;
 
   const handleAccept = async () => {
-    if (busy || cuda.agreements.length === 0) {
+    if (busy || cuda.installed || cuda.agreements.length === 0) {
       return;
     }
     setBusy(true);
@@ -209,9 +239,29 @@ export function NvidiaSetupView({
   };
 
   const activeError = actionError ?? streamError;
+  const sizeParts: string[] = [];
+  if (
+    !cuda.installed &&
+    typeof cuda.downloadBytes === "number" &&
+    Number.isFinite(cuda.downloadBytes) &&
+    cuda.downloadBytes > 0
+  ) {
+    sizeParts.push(`Download ${formatBytes(cuda.downloadBytes)}`);
+  }
+  if (
+    typeof cuda.freeDiskBytes === "number" &&
+    Number.isFinite(cuda.freeDiskBytes) &&
+    cuda.freeDiskBytes >= 0
+  ) {
+    sizeParts.push(`Free ${formatBytes(cuda.freeDiskBytes)}`);
+  }
 
   return (
     <section className="screen" aria-labelledby="heading-nvidia-setup">
+      <div className="sr-only" role="status" aria-live="polite">
+        {stageAnnouncement}
+      </div>
+
       <div className="back-row">
         <button type="button" className="link-btn" onClick={onBack}>
           Back to Settings
@@ -294,6 +344,7 @@ export function NvidiaSetupView({
           </div>
           <div className="nvidia-actions">
             <button
+              ref={cancelBtnRef}
               type="button"
               className="btn"
               onClick={() => void handleCancel()}
@@ -306,7 +357,12 @@ export function NvidiaSetupView({
 
       {progress === null && finished !== null ? (
         <section className="panel" aria-labelledby="sec-nvidia-result">
-          <h2 id="sec-nvidia-result" className="section-title">
+          <h2
+            ref={resultHeadingRef}
+            id="sec-nvidia-result"
+            className="section-title"
+            tabIndex={-1}
+          >
             Result
           </h2>
           <div className="nvidia-end-row">
@@ -357,7 +413,7 @@ export function NvidiaSetupView({
           <button
             type="button"
             className="btn"
-            disabled={busy || cuda.agreements.length === 0}
+            disabled={busy || cuda.installed || cuda.agreements.length === 0}
             onClick={() => void handleAccept()}
           >
             Accept and download
@@ -370,6 +426,15 @@ export function NvidiaSetupView({
           >
             Use CPU
           </button>
+          {sizeParts.length > 0 ? (
+            <div className="nvidia-size-meta">
+              {sizeParts.map((part) => (
+                <span key={part} className="muted-text mono tabular">
+                  {part}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>
