@@ -1163,6 +1163,8 @@ pub enum LinkId {
     CcBySa4,
     /// The Melomae source repository.
     MelomaeSource,
+    /// The Melomae website.
+    MelomaeWebsite,
     /// The GNU GPL version 3 license text.
     Gpl3,
     /// The third-party notices file.
