@@ -15,7 +15,7 @@ The Windows installer keeps the GNU GPL and the terms of Microsoft at the same t
 
 ## Context
 
-- The Windows installer ships the ten DLL files of the Visual C++ runtime beside the app (ticket 27). ONNX Runtime needs four of them. Without them, the app does not restore on a computer that lacks the runtime.
+- Before the owner decision, the plan was to ship the ten DLL files of the Visual C++ runtime beside the app (ticket 27). ONNX Runtime needs four of them. The owner decided on 2026-12-31 that the installer ships no Microsoft file and that the app shows a message when the runtime is missing.
 - Microsoft permits it. The Distributable List of Visual Studio 2022 states: "If you have a validly licensed copy of such software, you may copy and distribute with your program the unmodified form of the files listed below, subject to the License Terms for the software." Source: https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
 - The FAQ of the GNU GPL (entry `WindowsRuntimeAndGPL`) states: "You may not distribute these libraries in compiled DLL form with the program." The System Library exception ends when the files ship with the program. Source, a copy of the FAQ change of 2011-12-12: https://lists.nongnu.org/archive/html/www-commits/2011-12/msg00118.html. The live page did not answer on 2026-12-31. Read it before this ticket closes.
 - `LICENSE-EXCEPTIONS` grants an additional permission under section 7 for named NVIDIA libraries only (ticket 66).

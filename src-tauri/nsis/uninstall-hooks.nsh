@@ -1,64 +1,162 @@
-; Uninstall hooks for Melomae (ticket 27).
+; Uninstall hooks for Melomae (ticket 27, R75 fixes).
 ;
-; The Tauri NSIS template removes the program files, the shortcuts,
-; and the registry keys in every uninstall. It removes the app data
-; folders only when the Delete app data check box is selected or
-; the uninstaller runs with the DELETEAPPDATA switch. The template
-; guards that removal with the update mode, so an update keeps the
-; app data folders.
+; The template removes the app data folders only for the Delete
+; app data check box, /DELETEAPPDATA, or /UPDATE. This hook keeps
+; the database always. It removes the GPU runtime folders and
+; the resume folder beside the database in a normal uninstall.
+; It removes nothing in an update.
 ;
-; Two folders hold data that a fresh install can make again. The
-; downloaded GPU runtime is large. The files of stopped restores
-; are large. A user who uninstalls expects the disk space back.
-; The post uninstall hook below removes those folders in every
-; uninstall that is not an update. It keeps the database with the
-; history and the settings. It keeps the rest of the app data and
-; cache folders.
+; An update starts the uninstaller in place: the reinstall page
+; runs it from the install folder with _?=. A normal uninstall
+; starts a copy from a temp folder (NSIS exehead Main.c lines
+; 329 to 419). The hook compares $EXEDIR $INSTDIR. Equal keeps
+; the files. Unequal removes them. No decision keeps them.
+; The compare needs no case folding. StrCmp without the case
+; flag uses lstrcmpi in a Unicode build (NSIS exehead exec.c,
+; EW_STRCMP case).
 ;
-; The hook removes only exact folder paths that the app itself
-; uses. Each path in the macro calls below has a literal folder
-; name. No path comes from a setting. The hook calls no removal
-; when the exact path is a junction or a symbolic link. The
-; kernel32 call reads the file attributes of the exact path. The
-; reparse point bit in the attributes (0x400, decimal 1024) marks
-; a junction or a symbolic link. A missing path reads back -1 and
-; the hook skips it.
+; Removal enumerates each exact folder. A reparse entry gets
+; removed itself. Its target never opens. The recursive delete
+; follows a junction inside the folder (NSIS util.c myDelete,
+; FindFirstFile with recursion and no reparse check).
+; Each entry gets a GetFileAttributesW check. Bit 1024 marks a
+; junction or a symbolic link. The exact folder itself gets the
+; same check first. A parent junction is not checked: its target
+; holds our own files, so removal through it is correct.
 ;
-; The paths:
-;   GPU runtime, installed set:
-;     $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
-;   GPU runtime, download archives:
-;     $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
-;   Stopped restores of the app, beside the database:
-;     $APPDATA\io.github.whitelicorice.melomae\resume
-;   Stopped restores of the command line entry point:
-;     $TEMP\melomae-resume
-;
-; An update runs the uninstaller with the UPDATE switch. The
-; template sets the update mode variable from that switch. The
-; hook then does nothing. The check box block of the template
-; also stays inactive during an update.
-;
-; The hook never touches an output folder or an input file. No
-; removed path comes from a setting. The output folder is a
-; setting in the database, and the database stays.
+; The template removes the app folders with a recursive delete
+; when the check box stands set. That delete follows links. The
+; PREUNINSTALL hook keeps the box state in our variable and sets
+; the template state to 0. The POSTUNINSTALL hook then removes
+; the app folders with the safe walk and repeats the registry
+; deletes of the template block. Nothing deletes before the
+; app-running check of the template. An update never enters
+; this path.
+
+Var MelomaeKeepFiles
+Var MelomaeDeleteAppData
+
+Function un.MelomaeTrimSlash
+  ; $R0 in and out. Removes trailing backslashes. Keeps one char.
+  ${While} $R0 != ""
+    StrCpy $R3 "0"
+    ${Do}
+      StrCpy $R2 $R0 1 $R3
+      ${If} $R2 == ""
+        ${Break}
+      ${EndIf}
+      IntOp $R3 $R3 + 1
+    ${Loop}
+    ${If} $R3 <= 1
+      ${Break}
+    ${EndIf}
+    StrCpy $R2 $R0 1 -1
+    ${If} $R2 != "\"
+      ${Break}
+    ${EndIf}
+    IntOp $R3 $R3 - 1
+    StrCpy $R0 $R0 $R3
+  ${EndWhile}
+FunctionEnd
+
+Function un.MelomaeDeleteTree
+  ; $R0 holds the exact folder. The caller checked it is no link.
+  ; Recursion deletes children before their folder. The path and
+  ; the find handle stay on the stack across each recursive call.
+  ClearErrors
+  FindFirst $R1 $R2 "$R0\*.*"
+  ${IfNot} ${Errors}
+    ${Do}
+      ${If} $R2 != "."
+      ${AndIf} $R2 != ".."
+        System::Call 'kernel32::GetFileAttributesW(w "$R0\$R2") i .r3'
+        ${If} $3 <> -1
+          IntOp $4 $3 & 1024
+          ${If} $4 <> 0
+            IntOp $4 $3 & 16
+            ${If} $4 <> 0
+              RMDir "$R0\$R2"
+            ${Else}
+              Delete "$R0\$R2"
+            ${EndIf}
+          ${Else}
+            IntOp $4 $3 & 16
+            ${If} $4 <> 0
+              Push $R0
+              Push $R1
+              StrCpy $R0 "$R0\$R2"
+              Call un.MelomaeDeleteTree
+              Pop $R1
+              Pop $R0
+            ${Else}
+              Delete "$R0\$R2"
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      ClearErrors
+      FindNext $R1 $R2
+    ${LoopUntil} ${Errors}
+    FindClose $R1
+  ${EndIf}
+  RMDir "$R0"
+FunctionEnd
 
 !macro MelomaeRemoveExactFolder path
   System::Call 'kernel32::GetFileAttributesW(w "${path}") i .r0'
   ${If} $0 <> -1
     IntOp $1 $0 & 1024
-    ${If} $1 = 0
-      RMDir /r "${path}"
+    ${If} $1 <> 0
+      IntOp $1 $0 & 16
+      ${If} $1 <> 0
+        RMDir "${path}"
+      ${Else}
+        Delete "${path}"
+      ${EndIf}
+    ${Else}
+      StrCpy $R0 "${path}"
+      Call un.MelomaeDeleteTree
     ${EndIf}
   ${EndIf}
 !macroend
 
+!macro NSIS_HOOK_PREUNINSTALL
+  StrCpy $MelomaeDeleteAppData $DeleteAppDataCheckboxState
+  StrCpy $DeleteAppDataCheckboxState "0"
+!macroend
+
 !macro NSIS_HOOK_POSTUNINSTALL
+  StrCpy $MelomaeKeepFiles "1"
   ${If} $UpdateMode <> 1
+    ${If} $EXEDIR != ""
+    ${AndIf} $INSTDIR != ""
+      StrCpy $R0 $EXEDIR
+      Call un.MelomaeTrimSlash
+      StrCpy $R5 $R0
+      StrCpy $R0 $INSTDIR
+      Call un.MelomaeTrimSlash
+      StrCpy $R1 $R0
+      StrCpy $R0 $R5
+      ${If} $R0 != $R1
+        StrCpy $MelomaeKeepFiles "0"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $MelomaeKeepFiles = 0
     SetShellVarContext current
     !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
     !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
     !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae\resume
-    !insertmacro MelomaeRemoveExactFolder $TEMP\melomae-resume
+  ${EndIf}
+  ${If} $MelomaeDeleteAppData = 1
+  ${AndIf} $UpdateMode <> 1
+    DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty SHCTX "${MANUKEY}"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty HKCU "${MANUKEY}"
+    SetShellVarContext current
+    !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae
+    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae
   ${EndIf}
 !macroend
