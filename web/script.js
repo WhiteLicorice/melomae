@@ -225,9 +225,7 @@
       item.deedLabel +
       '</a> · <a href="' +
       item.source +
-      '">archive.org</a> · Excerpt, changed: trimmed to 25 seconds, ' +
-      "level-matched, re-encoded to AAC. The Restrung version is made by " +
-      "Melomae from the 64 kb/s MP3.";
+      '">archive.org</a> · <a href="audio/LICENSES.md">Excerpt, changed</a>';
     if (!loading) {
       playButton.textContent = playing ? "Pause" : "Play";
     }
