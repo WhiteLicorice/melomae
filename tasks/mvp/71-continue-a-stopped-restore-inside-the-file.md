@@ -32,6 +32,7 @@ Continue a restore from its last finished chunk after the app closed, crashed, o
 8. Limit the disk use. One hour in stereo needs about 1.3 GB (computed from the sample format, plus the overlap). When the disk has too little space or a write fails, the restore goes on without the file. It must never fail for this reason.
 9. The progress event and the ETA start at the first chunk that is not stored yet.
 10. A retry of a failed job starts from zero.
+11. An exit handler that a later shell adds must not go through the user cancel path, because a cancel ends the job and deletes the file while an exit must keep both for the next start.
 
 ## Out of scope
 
