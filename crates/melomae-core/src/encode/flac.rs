@@ -82,10 +82,10 @@ const OFFSET_MIN_FRAME_SIZE: u64 = 12;
 const OFFSET_MAX_FRAME_SIZE: u64 = 15;
 const OFFSET_MD5: u64 = 26;
 
-/// The sink never errors (R46 F1). A cancel and a write failure both make
-/// it discard bits, because the frame writer unwraps a destination error
-/// and would panic. The writer reads the recorded state after each frame
-/// and returns the failure itself.
+// The sink never errors (R46 F1). A cancel and a write failure both make
+// it discard bits, because the frame writer unwraps a destination error
+// and would panic. The writer reads the recorded state after each frame
+// and returns the failure itself.
 
 /// A bit sink that streams into the writer and checks the cancel flag per write.
 ///
