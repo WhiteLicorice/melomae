@@ -657,10 +657,19 @@ export function RestoreScreenView({
         return;
       }
       const target = event.target as HTMLElement | null;
+      const isNavKey =
+        event.key === "ArrowDown" ||
+        event.key === "ArrowUp" ||
+        event.key === "PageDown" ||
+        event.key === "PageUp" ||
+        event.key === "Home" ||
+        event.key === "End";
+      const inDataRow = Boolean(target?.closest("[data-row-index]"));
       if (
-        target?.tagName === "INPUT" ||
-        target?.tagName === "SELECT" ||
-        target?.tagName === "BUTTON"
+        (target?.tagName === "INPUT" ||
+          target?.tagName === "SELECT" ||
+          target?.tagName === "BUTTON") &&
+        !(isNavKey && inDataRow)
       ) {
         return;
       }
@@ -1507,6 +1516,9 @@ export function RestoreScreenView({
                                 onClick={(event) => {
                                   event.stopPropagation();
                                   setFocusedRow(index);
+                                  event.currentTarget
+                                    .closest<HTMLElement>("[role='row']")
+                                    ?.focus();
                                   handleRowSelection(index, event.shiftKey);
                                 }}
                                 onChange={() => {}}

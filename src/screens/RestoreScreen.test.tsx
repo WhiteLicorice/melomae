@@ -1405,4 +1405,35 @@ describe("RestoreScreen", () => {
     expect(screen.queryByRole("region", { name: "Details for first.mp3" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(row0);
   });
+
+  it("moves focus to the row on checkbox click so arrows, Home, End, and Page keys work (F4)", async () => {
+    const rows = Array.from({ length: 20 }, (_, idx) =>
+      makeRow({
+        path: `D:\\Music\\track-${String(idx).padStart(2, "0")}.mp3`,
+        verdict: "lossless",
+      }),
+    );
+    renderScreen({ triageItems: rows });
+
+    const box1 = screen.getByRole("checkbox", { name: "Select track-01.mp3" });
+    const row1 = box1.closest("[role='row']") as HTMLElement;
+    fireEvent.click(box1);
+    expect(document.activeElement).toBe(row1);
+
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("data-row-index")).toBe("2");
+
+    fireEvent.keyDown(document.activeElement!, { key: "PageDown" });
+    await waitFor(() => {
+      expect(Number(document.activeElement?.getAttribute("data-row-index"))).toBeGreaterThan(2);
+    });
+
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement?.getAttribute("data-row-index")).toBe("0");
+
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-row-index")).toBe("19");
+    });
+  });
 });
