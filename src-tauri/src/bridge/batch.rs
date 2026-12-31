@@ -259,7 +259,10 @@ impl BridgeService {
             let view = check_output_folder(root);
             if !view.ok {
                 let reason = view.reason.expect("a failed check carries its reason");
-                return Err(CommandError::new(reason.error_code(), view.message));
+                return Err(CommandError::folder_refusal(
+                    reason.error_code(),
+                    view.message,
+                ));
             }
         }
         Ok(())
@@ -274,7 +277,10 @@ impl BridgeService {
                     let view = check_output_folder(&path);
                     if !view.ok {
                         let reason = view.reason.expect("a failed check carries its reason");
-                        return Err(CommandError::new(reason.error_code(), view.message));
+                        return Err(CommandError::folder_refusal(
+                            reason.error_code(),
+                            view.message,
+                        ));
                     }
                 }
                 path

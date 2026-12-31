@@ -1718,8 +1718,13 @@ mod tests {
             .set_settings(patch.as_object().expect("object"))
             .expect_err("a missing folder refuses the save");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("does not exist"), "{}", error.detail);
-        assert!(error.detail.contains(&missing_text), "{}", error.detail);
+        assert!(
+            error.message.contains("does not exist"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(&missing_text), "{}", error.message);
+        assert!(error.detail.is_empty(), "{}", error.detail);
         let settings = service.get_settings().expect("settings read");
         assert_eq!(settings.output_folder, Some(good_text));
         assert_eq!(
@@ -1735,7 +1740,8 @@ mod tests {
             .set_settings(patch.as_object().expect("object"))
             .expect_err("a file path refuses the save");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("not a folder"), "{}", error.detail);
+        assert!(error.message.contains("not a folder"), "{}", error.message);
+        assert!(error.detail.is_empty(), "{}", error.detail);
         assert_eq!(
             service.get_settings().expect("settings read").output_folder,
             Some(good.to_string_lossy().into_owned())
@@ -1840,12 +1846,17 @@ mod tests {
             .start_batch(vec![item], Arc::new(CollectSink::default()))
             .expect_err("the batch start refuses the gone folder");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("does not exist"), "{}", error.detail);
         assert!(
-            error.detail.contains(&*output_dir.to_string_lossy()),
+            error.message.contains("does not exist"),
             "{}",
-            error.detail
+            error.message
         );
+        assert!(
+            error.message.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.message
+        );
+        assert!(error.detail.is_empty(), "{}", error.detail);
         assert_eq!(
             service.list_jobs().expect("jobs list").len(),
             0,
@@ -1891,12 +1902,17 @@ mod tests {
             )
             .expect_err("resume refuses the gone root");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("does not exist"), "{}", error.detail);
         assert!(
-            error.detail.contains(&*output_dir.to_string_lossy()),
+            error.message.contains("does not exist"),
             "{}",
-            error.detail
+            error.message
         );
+        assert!(
+            error.message.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.message
+        );
+        assert!(error.detail.is_empty(), "{}", error.detail);
         let job = service
             .store_retry(|store| store.job(job_id))
             .expect("job reads");
@@ -1953,12 +1969,17 @@ mod tests {
             )
             .expect_err("retry refuses the gone root");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("does not exist"), "{}", error.detail);
         assert!(
-            error.detail.contains(&*output_dir.to_string_lossy()),
+            error.message.contains("does not exist"),
             "{}",
-            error.detail
+            error.message
         );
+        assert!(
+            error.message.contains(&*output_dir.to_string_lossy()),
+            "{}",
+            error.message
+        );
+        assert!(error.detail.is_empty(), "{}", error.detail);
         let jobs = service.list_jobs().expect("jobs list");
         assert_eq!(jobs.len(), 1, "retry starts no new job row");
         let job = service
@@ -2011,8 +2032,9 @@ mod tests {
             )
             .expect_err("resume refuses the gone drive root");
         assert_eq!(error.code, ErrorCode::OutputFolderInvalid);
-        assert!(error.detail.contains("is not there"), "{}", error.detail);
-        assert!(error.detail.contains(&gone_root), "{}", error.detail);
+        assert!(error.message.contains("is not there"), "{}", error.message);
+        assert!(error.message.contains(&gone_root), "{}", error.message);
+        assert!(error.detail.is_empty(), "{}", error.detail);
         for job_id in [here_id, gone_id] {
             let job = service
                 .store_retry(|store| store.job(job_id))
