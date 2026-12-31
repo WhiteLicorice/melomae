@@ -617,7 +617,6 @@ full, below.
 | Component | Version | License | Note |
 | --- | --- | --- | --- |
 | Apollo model (apollo.onnx) | c68bd80f | CC-BY-SA-4.0 | The restoration model. See models/NOTICE.md. |
-| Microsoft Visual C++ Redistributable Runtime | 14.52 | LicenseRef-Microsoft-VC-Redistributable | Windows only. The bundler copies the DLL files unmodified from the Microsoft.VC143.CRT folder of the Visual Studio redistributable folder into the installer. |
 | onnxruntime | 1.31.1 | MIT | The shared library the installer bundles (Stack section J). |
 
 ## License and notice texts
@@ -1648,29 +1647,6 @@ Components covered by this text:
 
 ```
 MIT OR Apache-2.0 OR Zlib
-```
-
-### License text
-
-Components covered by this text:
-
-- Microsoft Visual C++ Redistributable Runtime 14.52 (`Microsoft.VC143.CRT (Visual Studio 2022 Redistribution)`)
-
-```
-Microsoft Visual C++ Redistributable Runtime (Windows)
-
-The DLL files in this installer are unmodified copies from the
-Microsoft.VC143.CRT folder of the Visual Studio redistributable
-folder (VC\Redist\MSVC\<version>\x64\Microsoft.VC143.CRT).
-
-The Distributable List for Visual Studio 2022 states: "If you have
-a validly licensed copy of such software, you may copy and
-distribute with your program the unmodified form of the files
-listed below, subject to the License Terms for the software."
-The list includes the files in the redistributable subfolders,
-except the debug folders.
-
-Source: https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
 ```
 
 ### License text
@@ -24789,5 +24765,4 @@ The license text for each identifier below is at the given URL.
 - CC-BY-SA-4.0: https://creativecommons.org/licenses/by-sa/4.0/legalcode.en
 - CC0-1.0: https://creativecommons.org/publicdomain/zero/1.0/legalcode.en
 - LGPL-2.1-or-later: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
-- LicenseRef-Microsoft-VC-Redistributable: https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
 - MIT-0: https://spdx.org/licenses/MIT-0.html

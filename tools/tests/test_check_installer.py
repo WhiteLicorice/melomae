@@ -50,17 +50,13 @@ def resource_targets(conf: dict) -> set[str]:
 def test_windows_config_bundles_the_checker_list():
     checker = load_checker()
     conf = bundle_conf("tauri.windows.conf.json")
-    listed = (
-        set(checker.PAYLOAD_FILES)
-        - {"melomae.exe", "uninstall.exe"}
-        - set(checker.VC_RUNTIME_FILES)
-    )
+    listed = set(checker.PAYLOAD_FILES) - {"melomae.exe", "uninstall.exe"}
     assert resource_targets(conf) == listed
 
 
-def test_windows_config_bundles_the_vc_runtime():
+def test_windows_config_ships_no_vc_runtime():
     conf = bundle_conf("tauri.windows.conf.json")
-    assert conf["bundle"]["windows"]["bundleVCRuntime"] is True
+    assert not conf["bundle"]["windows"].get("bundleVCRuntime", False)
 
 
 def test_windows_config_uses_nsis_per_user_and_the_bootstrapper():
@@ -256,7 +252,7 @@ def test_asinvoker_manifest_passes(tmp_path: Path):
     assert checker.installer_findings(installer, payload) == []
 
 
-EXPECTED_VC_RUNTIME_FILES = (
+FORBIDDEN_VC_RUNTIME_FILES = (
     "concrt140.dll",
     "msvcp140.dll",
     "msvcp140_1.dll",
@@ -270,10 +266,29 @@ EXPECTED_VC_RUNTIME_FILES = (
 )
 
 
-def test_vc_runtime_list_matches_the_redistributable_folder():
+def test_no_vc_runtime_file_stands_in_the_payload_list():
     checker = load_checker()
-    assert tuple(checker.VC_RUNTIME_FILES) == EXPECTED_VC_RUNTIME_FILES
-    assert set(EXPECTED_VC_RUNTIME_FILES) <= set(checker.PAYLOAD_FILES)
+    for name in FORBIDDEN_VC_RUNTIME_FILES:
+        assert name not in checker.PAYLOAD_FILES
+
+
+def test_vc_runtime_file_in_payload_fails(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    (tmp_path / "msvcp140.dll").write_bytes(b"fake runtime")
+    findings = checker.payload_findings(tmp_path)
+    assert any("Visual C++" in item for item in findings)
+
+
+def test_vc_runtime_product_text_in_payload_fails(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    marker = "Microsoft\u00ae C Runtime Library".encode("utf-16le")
+    (tmp_path / "melomae.exe").write_bytes(b"MZ" + marker + b"\x00")
+    findings = checker.payload_findings(tmp_path)
+    assert any("Visual C++" in item for item in findings)
 
 
 def test_hook_keeps_files_for_an_installer_started_uninstall():
@@ -358,10 +373,26 @@ def test_import_scan_finds_a_missing_dll(tmp_path: Path):
     checker = load_checker()
     bodies = make_payload(tmp_path, checker)
     pin_payload_hashes(tmp_path, checker, bodies)
-    (tmp_path / "melomae.exe").write_bytes(make_pe(["MSVCP140.dll"]))
-    (tmp_path / "msvcp140.dll").unlink()
+    (tmp_path / "melomae.exe").write_bytes(make_pe(["CONCRT140.dll"]))
     findings = checker.payload_findings(tmp_path)
-    assert any("msvcp140.dll" in item.lower() and "import" in item for item in findings)
+    assert any("concrt140.dll" in item.lower() and "import" in item for item in findings)
+
+
+def test_import_of_the_four_system_vc_names_passes(tmp_path: Path):
+    checker = load_checker()
+    bodies = make_payload(tmp_path, checker)
+    pin_payload_hashes(tmp_path, checker, bodies)
+    (tmp_path / "melomae.exe").write_bytes(
+        make_pe(
+            [
+                "MSVCP140.dll",
+                "MSVCP140_1.dll",
+                "VCRUNTIME140.dll",
+                "VCRUNTIME140_1.dll",
+            ]
+        )
+    )
+    assert checker.payload_findings(tmp_path) == []
 
 
 def test_import_scan_accepts_system_dlls(tmp_path: Path):

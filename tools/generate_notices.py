@@ -54,12 +54,6 @@ RUNTIME_VERSION = "1.31.1"
 RUNTIME_TAG = f"v{RUNTIME_VERSION}"
 RUNTIME_DIR = REPO_ROOT / ".cache" / "onnxruntime" / RUNTIME_TAG
 
-# The Visual C++ runtime files the Windows installer bundles. The version is
-# the file version of the copies the release build ships, read from the DLL
-# files of the redistributable folder. The release tool checks the shipped
-# copies against the floor in that tool.
-VC_RUNTIME_VERSION = "14.52"
-
 # The components that no package manifest lists but the installer bundles
 # (Stack section J). The version of the model is the checkpoint revision.
 BUNDLED = [
@@ -75,34 +69,7 @@ BUNDLED = [
         "license": "CC-BY-SA-4.0",
         "note": "The restoration model. See models/NOTICE.md.",
     },
-    {
-        "name": "Microsoft Visual C++ Redistributable Runtime",
-        "version": VC_RUNTIME_VERSION,
-        "license": "LicenseRef-Microsoft-VC-Redistributable",
-        "note": (
-            "Windows only. The bundler copies the DLL files unmodified from "
-            "the Microsoft.VC143.CRT folder of the Visual Studio "
-            "redistributable folder into the installer."
-        ),
-    },
 ]
-
-# The terms that allow the copying, in the short form the notice reproduces.
-VC_RUNTIME_TERMS = """Microsoft Visual C++ Redistributable Runtime (Windows)
-
-The DLL files in this installer are unmodified copies from the
-Microsoft.VC143.CRT folder of the Visual Studio redistributable
-folder (VC\\Redist\\MSVC\\<version>\\x64\\Microsoft.VC143.CRT).
-
-The Distributable List for Visual Studio 2022 states: "If you have
-a validly licensed copy of such software, you may copy and
-distribute with your program the unmodified form of the files
-listed below, subject to the License Terms for the software."
-The list includes the files in the redistributable subfolders,
-except the debug folders.
-
-Source: https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
-"""
 
 # Native libraries that a crate vendors and links. The crate package does not
 # ship the library's license at its top level, so the generator reads it from
@@ -135,9 +102,6 @@ Source: the bundled amalgamation and https://www.sqlite.org/copyright.html
 
 # The license text for an identifier that has no file in the dependency trees.
 LICENSE_URLS = {
-    "LicenseRef-Microsoft-VC-Redistributable": (
-        "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution"
-    ),
     "CC-BY-SA-4.0": "https://creativecommons.org/licenses/by-sa/4.0/legalcode.en",
     "CC0-1.0": "https://creativecommons.org/publicdomain/zero/1.0/legalcode.en",
     "MIT-0": "https://spdx.org/licenses/MIT-0.html",
@@ -619,15 +583,6 @@ def build_notices(*, rust=None, scripts=None, runtime=None) -> str:
             filename=label,
             spdx="MIT" if label == "LICENSE" else None,
         )
-    add_text(
-        groups,
-        clean_text(VC_RUNTIME_TERMS),
-        component=(
-            "Microsoft Visual C++ Redistributable Runtime",
-            VC_RUNTIME_VERSION,
-        ),
-        filename="Microsoft.VC143.CRT (Visual Studio 2022 Redistribution)",
-    )
 
     identifiers = set()
     for component in rust + scripts + bundled:

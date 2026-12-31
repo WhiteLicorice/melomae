@@ -61,13 +61,10 @@ MODEL_SHA256 = "fdf62f6c0ba5daf3a38c1761443456e4656707218b91a19cdad41a5d4bad78b9
 ONNX_SHA256 = "cb2fa518b18356617f6f9f460c012501da2819ec7e5c1d80bd8f5de20492db0c"
 ONNX_SHARED_SHA256 = "8cea20be64259950cda8643af0ed42c2a424400fc3bb9bb29f9a35cee6b3419f"
 
-# The Visual C++ runtime DLLs of the redistributable folder. The
-# bundler copies every dll of that folder when bundleVCRuntime is
-# on. The whole folder ships on purpose. A list of single files
-# breaks at the next ONNX Runtime update, and the extra files
-# save about 1 MB. The files stand beside the exe, unmodified.
-# Their licence terms stand in THIRD_PARTY_NOTICES.md.
-VC_RUNTIME_FILES = (
+# The Visual C++ runtime file names. The installer ships no file
+# of the Visual C++ runtime (owner decision of 2026-12-31, ticket
+# 77). The check refuses a payload file with one of these names.
+FORBIDDEN_VC_RUNTIME_FILES = (
     "concrt140.dll",
     "msvcp140.dll",
     "msvcp140_1.dll",
@@ -80,10 +77,30 @@ VC_RUNTIME_FILES = (
     "vcruntime140_threads.dll",
 )
 
+# The version text of the Visual C++ runtime files. The check
+# refuses a payload file that holds one of these descriptions.
+FORBIDDEN_VC_RUNTIME_TEXT = (
+    "C Runtime Library",
+    "C/C++ Runtime Library",
+    "Concurrency Runtime Library",
+)
+
+# The Visual C++ runtime names the ONNX Runtime libraries import.
+# The installer ships none of them. The import scan treats these
+# four as a known requirement of the system, so the app can load
+# them from the system folders after the user installs the
+# Microsoft runtime.
+VC_RUNTIME_SYSTEM_DLLS = {
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+}
+
 # Windows system DLLs the loader finds in the system folders. An
 # import of one of these needs no payload file. The api-ms-win and
 # ext-ms-win prefixes count as system DLLs too. The Visual C++
-# runtime stays out of this set on purpose.
+# runtime names stand in VC_RUNTIME_SYSTEM_DLLS instead.
 SYSTEM_DLLS = {
     "advapi32.dll",
     "bcrypt.dll",
@@ -123,11 +140,10 @@ SYSTEM_DLLS = {
 }
 
 # Every file the Windows installer may install, relative to the
-# install folder. The bundler adds the exe, the uninstaller, and
-# the Visual C++ runtime files. The rest come from the bundle
-# resources. The app reads the model and the runtime library
-# beside the executable. It reads the notices from the resource
-# folder beside the executable.
+# install folder. The bundler adds the exe and the uninstaller.
+# The rest come from the bundle resources. The app reads the
+# model and the runtime library beside the executable. It reads
+# the notices from the resource folder beside the executable.
 PAYLOAD_FILES = (
     "melomae.exe",
     "uninstall.exe",
@@ -140,7 +156,6 @@ PAYLOAD_FILES = (
     "models/NOTICE.md",
     "onnxruntime/LICENSE",
     "onnxruntime/ThirdPartyNotices.txt",
-    *VC_RUNTIME_FILES,
 )
 
 def pinned_files() -> dict[str, str]:
@@ -318,6 +333,11 @@ def payload_findings(payload: Path) -> list[str]:
         findings.append(f"{relative}: missing from the payload")
     for relative in sorted(actual - listed):
         findings.append(f"{relative}: unlisted file in the payload")
+    for relative in sorted(actual):
+        if relative.rsplit("/", 1)[-1].lower() in FORBIDDEN_VC_RUNTIME_FILES:
+            findings.append(
+                f"{relative}: ships a Visual C++ runtime file"
+            )
     for relative, pin in sorted(pinned_files().items()):
         target = payload / relative
         if target.is_file():
@@ -343,6 +363,15 @@ def payload_findings(payload: Path) -> list[str]:
             findings.append(
                 f"{relative}: holds the user folder path of the build machine"
             )
+        vc_texts = [
+            text.encode(encoding)
+            for text in FORBIDDEN_VC_RUNTIME_TEXT
+            for encoding in ("utf-8", "utf-16le")
+        ]
+        if any(needle in data for needle in vc_texts):
+            findings.append(
+                f"{relative}: holds the product text of a Visual C++ runtime file"
+            )
         seen: set[str] = set()
         for imported in parse_imports(data):
             lowered = imported.lower()
@@ -352,6 +381,8 @@ def payload_findings(payload: Path) -> list[str]:
             if lowered in payload_names:
                 continue
             if lowered in SYSTEM_DLLS:
+                continue
+            if lowered in VC_RUNTIME_SYSTEM_DLLS:
                 continue
             if lowered.startswith(("api-ms-win-", "ext-ms-win-")):
                 continue

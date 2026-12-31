@@ -9,10 +9,11 @@ No release is published yet. To build from source, follow [CONTRIBUTING.md](CONT
 3. Double-click the `setup.exe` file. Windows may show a blue window, because the installer has no code signature yet. Click "More info", then "Run anyway".
 4. Click Install. Click Finish.
 5. Start Melomae from the Start menu.
+6. If Melomae asks for the Microsoft Visual C++ runtime, follow its button, or install it from `https://aka.ms/vc14/vc_redist.x64.exe`. Windows asks for administrator rights for that one.
 
 The installer never asks for administrator rights. Cancel it if Windows asks for them.
 
-Melomae needs the Microsoft WebView2 runtime. Windows 11 has it, and most Windows 10 machines too. The installer downloads it from Microsoft when it is missing. The Microsoft Visual C++ runtime files ship inside the installer. You need no separate download for them.
+Melomae needs the Microsoft WebView2 runtime. Windows 11 has it, and most Windows 10 machines too. The installer downloads it from Microsoft when it is missing.
 
 ## Update
 

@@ -48,31 +48,11 @@ def test_c_pathmap_flags_remap_and_quote():
     assert '"/pathmap:D:\\A B=/melomae"' in flags
 
 
-def test_vc_version_floor():
+def test_release_tool_has_no_vc_runtime_checks():
     tool = load_tool()
-    assert tool.vc_version_ok("14.44.35211.0")
-    assert tool.vc_version_ok(tool.VC_REDIST_MINIMUM)
-    assert not tool.vc_version_ok("14.30.30705.0")
-    assert not tool.vc_version_ok("not a version")
-
-
-GOOD_SIGNATURE_JSON = (
-    '{"Status": "Valid", "Signer": "CN=Microsoft Windows, '
-    'O=Microsoft Corporation, L=Redmond, S=Washington, C=US"}'
-)
-BAD_SIGNATURE_JSON = (
-    '{"Status": "NotSigned", "Signer": ""}'
-)
-
-
-def test_signature_result_parse():
-    tool = load_tool()
-    status, signer = tool.parse_signature_result(GOOD_SIGNATURE_JSON)
-    assert status == "Valid"
-    assert signer.startswith("CN=Microsoft Windows")
-    status, signer = tool.parse_signature_result(BAD_SIGNATURE_JSON)
-    assert status == "NotSigned"
-    assert signer == ""
+    assert not hasattr(tool, "vc_findings")
+    assert not hasattr(tool, "vc_version_ok")
+    assert not hasattr(tool, "parse_signature_result")
 
 
 def test_reinstall_shape_check(tmp_path: Path):
