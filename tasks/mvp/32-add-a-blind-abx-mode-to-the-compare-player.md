@@ -36,6 +36,7 @@ Let the user test whether they can hear the restoration, without knowing which v
 4. A component test runs three trials and checks the result screen.
 5. During a trial, a component test reads the accessible name of every element and finds no version identity and no gain offset.
 6. A component test ends a session at zero trials and finds no p-value.
+7. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 
 Run the tests. They fail because the mode does not exist.
 

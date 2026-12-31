@@ -48,6 +48,7 @@ Linux WebKitGTK plays audio through GStreamer, and its codec support depends on 
 5. With volume matching off, both versions play with no offset. The stored value survives a restart.
 6. A component test covers the loading state, the decode error state, and the over-limit state.
 7. A component test drives play, seek, and the switch from the keyboard, and reads the slider value text.
+8. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 
 Run the tests. They fail because the player does not exist.
 

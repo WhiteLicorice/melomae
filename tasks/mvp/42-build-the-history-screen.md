@@ -44,7 +44,7 @@ Let the user find a past restore, read what Melomae did to the file, and open th
 3. A component test filters by a file name and sees only the matching rows.
 4. A component test opens a row and copies the provenance value.
 5. A component test with a missing input file finds the Compare action disabled and reads the reason.
-6. An axe scan of the screen passes (task 40), when that task is done.
+6. An axe scan of the screen passes with the shared scan helper (task 40): each screen adds its own scan.
 7. A store test reads two pages and finds that they equal the newest rows of the full list, in order.
 
 Run the tests. They fail because the screen does not exist.
