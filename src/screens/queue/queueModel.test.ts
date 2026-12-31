@@ -67,6 +67,112 @@ describe("queueModel", () => {
     expect(smoothEtaEndMs(endSlow2, null, t0 + 20_000, true)).toBeNull();
   });
 
+  it("shows a dash in the sleep gap and adopts the next report at once", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 300, t0, false);
+    const wake = t0 + 3_600_000;
+    expect(remainingSecondsFromEnd(end, wake, false, t0)).toBeNull();
+    expect(formatEta(remainingSecondsFromEnd(end, wake, false, t0))).toBe("—");
+
+    const adopted = smoothEtaEndMs(end, 240, wake, false, t0);
+    expect(adopted).toBe(wake + 240_000);
+    expect(remainingSecondsFromEnd(adopted, wake)).toBe(240);
+  });
+
+  it("shows a dash in the clock-back gap and adopts the next report at once", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 300, t0, false);
+    const backNow = t0 - 3_600_000;
+    expect(remainingSecondsFromEnd(end, backNow, false, t0)).toBeNull();
+    expect(formatEta(remainingSecondsFromEnd(end, backNow, false, t0))).toBe("—");
+
+    const adopted = smoothEtaEndMs(end, 290, backNow, false, t0);
+    expect(adopted).toBe(backNow + 290_000);
+    expect(remainingSecondsFromEnd(adopted, backNow)).toBe(290);
+  });
+
+  it("adopts the next report at once after a forward clock jump past the end", () => {
+    const t0 = 1_000_000;
+    const end = smoothEtaEndMs(null, 65, t0, false);
+    const fwd = t0 + 155_000;
+    expect(remainingSecondsFromEnd(end, fwd, false, t0)).toBeNull();
+
+    const adopted = smoothEtaEndMs(end, 200, fwd, false, t0);
+    expect(adopted).toBe(fwd + 200_000);
+  });
+
+  it("keeps the smooth value for a small backward jitter inside the tolerance", () => {
+    const t0 = 1_000_000;
+    const end1 = smoothEtaEndMs(null, 65, t0, false);
+    const end2 = smoothEtaEndMs(end1, 50, t0 + 7_000, false, t0 + 10_000);
+    expect(end2).toBe(t0 + 61_000);
+    expect(end2).not.toBe(t0 + 57_000);
+    expect(remainingSecondsFromEnd(end2, t0 + 7_000, false, t0 + 10_000)).toBe(54);
+  });
+
+  it("shows a dash for an active job in the sleep gap", () => {
+    const t0 = 1_000_000;
+    const stream = {
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 5,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 5,
+        stage: "restoring" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: {
+            jobId: 1,
+            stage: "restoring" as const,
+            channel: 0,
+            chunk: 0,
+            chunks: 4,
+            channels: 1,
+            etaSeconds: 300,
+          },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage: null,
+    };
+    const derived = deriveQueueItems({
+      jobs: [
+        {
+          id: 1,
+          inputPath: "D:\\a.mp3",
+          restoreEnabled: true,
+          state: "restoring" as const,
+          createdAt: 1,
+          unsupportedFields: [],
+          clamped: 0,
+        },
+      ],
+      triageByPath: new Map(),
+      etaByJob: new Map([
+        [
+          1,
+          {
+            attemptId: 1,
+            endTimeMs: t0 + 300_000,
+            lastReportNowMs: t0,
+            exactZero: false,
+            hadFallback: false,
+          },
+        ],
+      ]),
+      outcomesByJob: new Map(),
+      streams: { "batch:1": stream },
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+      nowMs: t0 + 3_600_000,
+    });
+    expect(derived.items[0].etaText).toBe("—");
+  });
+
   it("tracks the 4-chunk CPU model-walk trace within one step at 75%", () => {
     const base = 10_000;
     // Chunk 1/4 (25%): no etaSeconds yet.

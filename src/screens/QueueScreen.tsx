@@ -222,6 +222,7 @@ export function QueueScreen() {
           event.etaSeconds,
           now,
           resetEta,
+          resetEta ? undefined : prevEta?.lastReportNowMs,
         );
         const exactZero =
           event.etaSeconds === 0
@@ -232,6 +233,7 @@ export function QueueScreen() {
         etaByJobRef.current.set(jobId, {
           attemptId: stream.attemptId,
           endTimeMs: nextEndTimeMs,
+          lastReportNowMs: now,
           exactZero,
           hadFallback,
         });
