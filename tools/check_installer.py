@@ -14,7 +14,8 @@ file is present that nobody listed. It fails when the hash of the
 model or a runtime library differs from its pin. It fails when the
 installer manifest asks for administrator rights. The manifest test
 reads the requestedExecutionLevel value from the installer bytes.
-A per user installer carries the level user.
+A per user installer carries the level asInvoker. NSIS writes
+that spelling for RequestExecutionLevel user.
 
 Use `--write-checksum` to write the SHA-256 checksum file beside
 the installer. The file name adds .sha256 to the installer name.
@@ -151,7 +152,10 @@ def installer_findings(
         findings.append(f"{installer}: cannot read this file")
         return findings
     level = execution_level(data)
-    if level != "user":
+    # NSIS writes the level "asInvoker" for RequestExecutionLevel
+    # user. Both spellings mean the installer runs as the current
+    # user with no administrator rights.
+    if level not in ("user", "asinvoker"):
         findings.append(
             f"{installer}: requestedExecutionLevel is {level!r}, not user"
         )

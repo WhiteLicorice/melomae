@@ -56,9 +56,9 @@
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
     SetShellVarContext current
-    ${MelomaeRemoveExactFolder} $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
-    ${MelomaeRemoveExactFolder} $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
-    ${MelomaeRemoveExactFolder} $APPDATA\io.github.whitelicorice.melomae\resume
-    ${MelomaeRemoveExactFolder} $TEMP\melomae-resume
+    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\v1.31.1-cuda12
+    !insertmacro MelomaeRemoveExactFolder $LOCALAPPDATA\io.github.whitelicorice.melomae\downloads\v1.31.1-cuda12
+    !insertmacro MelomaeRemoveExactFolder $APPDATA\io.github.whitelicorice.melomae\resume
+    !insertmacro MelomaeRemoveExactFolder $TEMP\melomae-resume
   ${EndIf}
 !macroend

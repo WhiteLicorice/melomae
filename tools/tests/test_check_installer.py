@@ -98,7 +98,7 @@ def test_uninstall_hook_pins_exact_folder_paths():
             assert text == 'RMDir /r "${path}"', text
     for line in hook.splitlines():
         text = line.strip()
-        if text.startswith("${MelomaeRemoveExactFolder}"):
+        if text.startswith("!insertmacro MelomaeRemoveExactFolder"):
             assert any(exact in text for exact in EXACT_UNINSTALL_PATHS), text
 
 
@@ -242,6 +242,16 @@ def test_user_manifest_and_size_pass(tmp_path: Path):
     pin_payload_hashes(payload, checker, bodies)
     installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
     installer.write_bytes(manifest_bytes("user", "utf-8"))
+    assert checker.installer_findings(installer, payload) == []
+
+
+def test_asinvoker_manifest_passes(tmp_path: Path):
+    checker = load_checker()
+    payload = tmp_path / "payload"
+    bodies = make_payload(payload, checker)
+    pin_payload_hashes(payload, checker, bodies)
+    installer = tmp_path / "Melomae_0.1.0_x64-setup.exe"
+    installer.write_bytes(manifest_bytes("asInvoker", "utf-16le"))
     assert checker.installer_findings(installer, payload) == []
 
 
