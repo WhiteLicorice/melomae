@@ -515,6 +515,132 @@ def test_zip_at_allowlisted_path_fails(tmp_path: Path):
     assert any("libwebkit2gtk-4.1.so.0" in item for item in findings), findings
 
 
+def make_link(target: Path | str, link: Path):
+    import os
+
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as error:
+        import pytest
+
+        pytest.skip(f"cannot create a symbolic link here: {error}")
+
+
+def test_dangling_link_at_allowlisted_path_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    make_link("missing-target.so", planted)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libwebkit2gtk-4.1.so.0" in item and "symbolic link" in item
+        for item in findings
+    ), findings
+
+
+def test_link_to_outside_clean_elf_at_allowlisted_path_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    outside = tmp_path / "outside.so"
+    outside.write_bytes(
+        make_elf(
+            ["libc.so.6"],
+            [(2, 28)],
+            soname="libwebkit2gtk-4.1.so.0",
+        )
+        + b"NVIDIA Corporation\n"
+    )
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    make_link(outside, planted)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libwebkit2gtk-4.1.so.0" in item and "symbolic link" in item
+        for item in findings
+    ), findings
+
+
+def test_relative_link_inside_payload_is_allowed(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    real = payload / "usr" / "lib" / "libreal.so.1"
+    real.write_bytes(make_elf(["libc.so.6"], [(2, 28)]))
+    link = payload / "usr" / "lib" / "liblink.so"
+    make_link("libreal.so.1", link)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert not any(
+        "liblink.so" in item and "symbolic link" in item for item in findings
+    ), findings
+
+
+def test_absolute_link_inside_payload_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    real = payload / "usr" / "lib" / "libreal.so.1"
+    real.write_bytes(make_elf(["libc.so.6"], [(2, 28)]))
+    link = payload / "usr" / "lib" / "libabs.so"
+    make_link(real, link)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libabs.so" in item and "symbolic link" in item for item in findings
+    ), findings
+
+
+def test_relative_link_outside_payload_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    outside = tmp_path / "outside.so"
+    outside.write_bytes(make_elf(["libc.so.6"], [(2, 28)]))
+    link = payload / "usr" / "lib" / "libevil.so"
+    make_link("../../outside.so", link)
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any(
+        "libevil.so" in item and "symbolic link" in item for item in findings
+    ), findings
+
+
+def test_allowlisted_driver_api_export_fails(tmp_path: Path):
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(
+        make_elf(
+            ["libc.so.6"],
+            [(2, 28)],
+            exports=["cuInit"],
+            soname="libwebkit2gtk-4.1.so.0",
+        )
+        + b"NVIDIA Corporation\n"
+    )
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert any("cuInit" in item for item in findings), findings
+
+
+def test_appended_zip_member_finding_at_allowlisted_path(tmp_path: Path):
+    import io
+    import zipfile
+
+    checker = load_checker()
+    payload, source, control = make_payload(tmp_path, checker)
+    elf = (
+        make_elf(
+            ["libc.so.6"],
+            [(2, 28)],
+            soname="libwebkit2gtk-4.1.so.0",
+        )
+        + b"NVIDIA Corporation\n"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("member.so", elf)
+    planted = payload / "usr" / "lib" / "libwebkit2gtk-4.1.so.0"
+    planted.write_bytes(elf + buffer.getvalue())
+    findings = checker.payload_findings(payload, source_root=source, control=control)
+    assert (
+        "usr/lib/libwebkit2gtk-4.1.so.0!member.so: NVIDIA company name"
+        in findings
+    ), findings
+
+
 def test_bundled_system_library_company_string_passes(tmp_path: Path):
     checker = load_checker()
     payload, source, control = make_payload(tmp_path, checker)

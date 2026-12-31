@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import os
 import re
 import struct
 import sys
@@ -466,8 +467,10 @@ def _allowlist_findings(relative: str, data: bytes) -> list[str]:
             exports = []
         for name in exports:
             lower = name.lower()
-            if any(fragment in lower for fragment in _no_nvidia.NAME_FRAGMENTS) or (
-                _no_nvidia.NAME_PATTERN.search(lower)
+            if (
+                any(fragment in lower for fragment in _no_nvidia.NAME_FRAGMENTS)
+                or _no_nvidia.NAME_PATTERN.search(lower)
+                or re.fullmatch(r"cu[A-Z][A-Za-z0-9_]*", name)
             ):
                 findings.append(
                     f"{relative}: NVIDIA export {name} in an"
@@ -485,6 +488,37 @@ def _allowlist_findings(relative: str, data: bytes) -> list[str]:
     return findings
 
 
+def _link_findings(
+    path: Path, relative: str, payload_resolved: Path
+) -> list[str]:
+    """The findings for one symbolic link entry in the payload.
+
+    A link belongs to the payload when its target stands
+    inside the payload. The target file then gets scanned at
+    its own path. A missing target, an absolute target, a
+    target outside the payload, and every link at the
+    excused system library path fail. The excused path must
+    hold a regular file.
+    """
+    findings: list[str] = []
+    if relative in COMPANY_ALLOWLIST_PATHS:
+        findings.append(f"{relative}: symbolic link at the excused path")
+    try:
+        target = os.readlink(path)
+    except OSError:
+        findings.append(f"{relative}: cannot read this symbolic link target")
+        return findings
+    if Path(target).is_absolute():
+        findings.append(f"{relative}: symbolic link with an absolute target")
+        return findings
+    resolved = (path.parent / target).resolve()
+    if not resolved.exists():
+        findings.append(f"{relative}: symbolic link to a missing target")
+    elif not resolved.is_relative_to(payload_resolved):
+        findings.append(f"{relative}: symbolic link outside the payload")
+    return findings
+
+
 def payload_findings(
     payload: Path,
     *,
@@ -498,7 +532,19 @@ def payload_findings(
     if not payload.is_dir():
         return [f"{payload}: payload folder does not exist"]
     findings: list[str] = []
-    files = sorted(path for path in payload.rglob("*") if path.is_file())
+    payload_resolved = payload.resolve()
+    files: list[Path] = []
+    entries: list[Path] = []
+    for root, dirnames, filenames in os.walk(payload):
+        for entry_name in dirnames + filenames:
+            entries.append(Path(root) / entry_name)
+    for path in sorted(entries):
+        if path.is_symlink():
+            relative = path.relative_to(payload).as_posix()
+            findings.extend(_link_findings(path, relative, payload_resolved))
+            continue
+        if path.is_file():
+            files.append(path)
 
     models = [path for path in files if path.name == "apollo.onnx"]
     resource_dir: Path | None = None
