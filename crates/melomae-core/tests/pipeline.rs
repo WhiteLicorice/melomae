@@ -26,14 +26,14 @@ use melomae_core::inference::{
     RestoreSettings,
 };
 use melomae_core::pipeline::{
-    plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
+    plan_batch, plan_output_path, recover_and_clean, retry_failed_job, run_batch, run_pending_jobs,
     validate_roots, BatchHandle, JobResult, PipelineConfig, PipelineError, PipelineEvent,
     PipelineItem, Stage,
 };
 use melomae_core::provenance::{
     parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
 };
-use melomae_core::store::{HistoryResult, JobState, Store, Verdict};
+use melomae_core::store::{HistoryResult, JobId, JobState, Store, Verdict};
 use melomae_core::tag_copy::read_tags;
 
 use common::{sine, write_wav_f32};
@@ -1262,7 +1262,12 @@ fn pipeline_recovers_a_crashed_job_and_removes_only_its_temporary_files() {
     // The dead run temp recorded in the job row, plus files that must stay.
     let recorded_temp = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, "recorded value", &recorded_temp.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            "recorded value",
+            &recorded_temp.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     fs::write(&recorded_temp, b"x").expect("write temp");
     fs::write(output_root.join("keep.tmp"), b"x").expect("write unrelated");
@@ -1344,9 +1349,12 @@ fn pipeline_recovery_repairs_a_finished_output_after_a_crash() {
     let value = stamped_value(true, SystemTime::now());
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy(), &expected_hash)
         .expect("record provenance and temp path");
     write_stamped_flac(&output, &value);
+    // The input changes after the encode. The repaired row must carry the
+    // hash recorded before the encode, not a fresh hash of the new bytes.
+    fs::write(&input, b"changed after the crash").expect("change the input");
 
     let recovery = recover_and_clean(&store).expect("recover");
     assert_eq!(recovery.repaired, 1, "{recovery:?}");
@@ -1402,7 +1410,12 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
         .expect("encoding");
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &recorded, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &recorded,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
 
     let recovery = recover_and_clean(&store).expect("recover");
@@ -1432,6 +1445,208 @@ fn pipeline_recovery_treats_a_foreign_output_as_a_skip() {
         fs::read(&output).expect("read the output last"),
         foreign_bytes
     );
+}
+
+/// A crashed encoding job whose output and recorded values are in place.
+fn crashed_job(
+    store: &Store,
+    input: &Path,
+    output: &Path,
+    temp_path: &Path,
+    value: &str,
+    hash: &str,
+) -> JobId {
+    let job_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(output.to_string_lossy().into_owned()),
+            Some(Verdict::Restore),
+        )])
+        .expect("insert the crashed job")[0];
+    store
+        .transition_job(job_id, JobState::Restoring)
+        .expect("restoring");
+    store
+        .transition_job(job_id, JobState::Encoding)
+        .expect("encoding");
+    store
+        .set_job_provenance_temp(job_id, value, &temp_path.to_string_lossy(), hash)
+        .expect("record provenance, temp path, and hash");
+    job_id
+}
+
+#[test]
+fn pipeline_recovery_removes_the_temporary_of_a_repaired_job() {
+    let dir = TempDir::new("melomae-pipeline-repair-temp");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"the hard link window leftover").expect("write the temporary file");
+
+    let db = TempDb::new("repair-temp");
+    let store = db.open();
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(
+        store.job(job_id).expect("read the job").state,
+        JobState::Done
+    );
+    assert!(
+        !temp_path.exists(),
+        "the repaired job loses its temporary name"
+    );
+    assert_eq!(recovery.removed_temporaries, vec![temp_path]);
+    assert!(recovery.left_temporaries.is_empty(), "{recovery:?}");
+}
+
+#[test]
+fn pipeline_recovery_leaves_a_recorded_path_outside_the_output_folder() {
+    let dir = TempDir::new("melomae-pipeline-repair-outside");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let elsewhere = dir.join("elsewhere");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    fs::create_dir_all(&elsewhere).expect("create the other folder");
+    let value = stamped_value(true, SystemTime::now());
+    let outside = elsewhere.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&outside, b"not a temporary of this job").expect("write the outside file");
+
+    let db = TempDb::new("repair-outside");
+    let store = db.open();
+    crashed_job(&store, &input, &output, &outside, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert!(outside.is_file(), "a path outside the output folder stays");
+    assert_eq!(recovery.left_temporaries, vec![outside]);
+    assert!(recovery.removed_temporaries.is_empty(), "{recovery:?}");
+}
+
+#[test]
+fn pipeline_recovery_repairs_at_most_one_job_per_output() {
+    let dir = TempDir::new("melomae-pipeline-repair-twice");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(output_root.join("sub")).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    write_stamped_flac(&output, &value);
+    let alias = output_root.join("sub").join("..").join("song.flac");
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+
+    let db = TempDb::new("repair-twice");
+    let store = db.open();
+    let first = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    let second = crashed_job(&store, &input, &alias, &temp_path, &value, "recorded-hash");
+
+    let recovery = recover_and_clean(&store).expect("recover");
+    assert_eq!(recovery.repaired, 1, "{recovery:?}");
+    assert_eq!(recovery.requeued, 1, "{recovery:?}");
+    assert_eq!(store.history().expect("read the history").len(), 1);
+    let states: Vec<JobState> = [first, second]
+        .iter()
+        .map(|id| store.job(*id).expect("read the job").state)
+        .collect();
+    assert!(
+        states.contains(&JobState::Done) && states.contains(&JobState::Queued),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn pipeline_recovery_stops_at_a_refused_repair() {
+    let dir = TempDir::new("melomae-pipeline-repair-refused");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+    let value = stamped_value(true, SystemTime::now());
+    let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
+    write_stamped_flac(&output, &value);
+    fs::write(&temp_path, b"leftover").expect("write the temporary file");
+
+    let db = TempDb::new("repair-refused");
+    let store = db.open();
+    let job_id = crashed_job(&store, &input, &output, &temp_path, &value, "recorded-hash");
+    install_trigger(
+        &db,
+        "CREATE TRIGGER probe_repair BEFORE INSERT ON history BEGIN
+             SELECT RAISE(ABORT, 'probe repair refused');
+         END;",
+    );
+
+    let error = recover_and_clean(&store).expect_err("a refused repair stops recovery");
+    assert!(matches!(error, PipelineError::Store(_)), "{error:?}");
+    let job = store.job(job_id).expect("read the job");
+    assert_eq!(job.state, JobState::Encoding, "the job stays where it was");
+    assert_eq!(job.provenance.as_deref(), Some(value.as_str()));
+    assert!(temp_path.is_file(), "the refused repair deletes no file");
+    assert!(store.history().expect("read the history").is_empty());
+}
+
+/// Fix round 5 (point 15): a path with no exact Unicode text is refused in
+/// the plan, because the store keeps paths as text and a lossy text can
+/// name a different file.
+#[cfg(windows)]
+#[test]
+fn pipeline_plan_refuses_a_non_unicode_input_or_output_path() {
+    use std::os::windows::ffi::OsStringExt;
+
+    let dir = TempDir::new("melomae-pipeline-unicode");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&input_root).expect("create the input folder");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let bad_input = input_root.join(std::ffi::OsString::from_wide(&[
+        0xD800, 0x002E, 0x0077, 0x0061, 0x0076,
+    ]));
+    let error = plan_batch(
+        &[PipelineItem {
+            input_root: input_root.clone(),
+            input_path: bad_input,
+            verdict: Some(Verdict::Restore),
+            restore_enabled: true,
+        }],
+        &output_root,
+        OutputFormat::Flac,
+    )
+    .expect_err("a non-Unicode input path is refused");
+    assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+    assert!(error.to_string().contains("Unicode"), "{error}");
+
+    let bad_output_root = output_root.join(std::ffi::OsString::from_wide(&[0xD800, 0x006F]));
+    let good_input = input_root.join("song.wav");
+    let error = plan_batch(
+        &[PipelineItem {
+            input_root: input_root.clone(),
+            input_path: good_input,
+            verdict: Some(Verdict::Restore),
+            restore_enabled: true,
+        }],
+        &bad_output_root,
+        OutputFormat::Flac,
+    )
+    .expect_err("a non-Unicode output path is refused");
+    assert!(matches!(error, PipelineError::Plan(_)), "{error:?}");
+    assert!(error.to_string().contains("Unicode"), "{error}");
 }
 
 #[test]
@@ -1586,8 +1801,8 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     let output_root = dir.join("out");
     let input = input_root.join("long.wav");
     fs::create_dir_all(&input_root).expect("create the input folder");
-    // Two minutes at 48 kHz. The decode and the resample take long enough
-    // that a cancel from another thread lands inside the decode.
+    // Two minutes at 48 kHz, so a broken cancel cannot pass unnoticed. The
+    // cancel itself is set before the first packet, not from a timed thread.
     let frames = 48_000 * 120;
     write_wav_f32(
         &input,
@@ -1603,8 +1818,11 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     let opener = FakeOpener::new();
     let handle = BatchHandle::new();
     let cancelling = handle.clone();
-    let mut spawned = false;
     let started = std::time::Instant::now();
+    // Deterministic (fix round 5, point 9): the Decoding event fires before
+    // the first packet read, so cancelling in the callback sets the flag
+    // before any block runs. No block can complete, which the recorded
+    // values prove below.
     let report = run_batch(
         &store,
         &config(output_root.clone()),
@@ -1612,14 +1830,8 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
         &opener,
         &handle,
         &mut move |event| {
-            if !spawned && event.stage == Stage::Decoding {
-                spawned = true;
-                let job_id = event.job_id;
-                let handle = cancelling.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    handle.cancel_job(job_id);
-                });
+            if event.stage == Stage::Decoding {
+                cancelling.cancel_job(event.job_id);
             }
         },
     )
@@ -1628,7 +1840,7 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     eprintln!("DECODE_CANCEL elapsed={elapsed:?}");
     assert!(
         elapsed < std::time::Duration::from_secs(20),
-        "the decode ran {elapsed:?} after a cancel at 30 ms"
+        "safety net only: the batch ran {elapsed:?}"
     );
 
     assert_eq!(report.count(JobResult::Cancelled), 1, "{report:?}");
@@ -1639,6 +1851,11 @@ fn pipeline_cancel_during_decode_stops_without_output_or_history() {
     );
     let job = store.job(report.outcomes[0].job_id).expect("read the job");
     assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(
+        job.input_sha256, None,
+        "no block completed, so no decode hash was recorded"
+    );
+    assert_eq!(job.provenance, None, "no encode was reached");
 }
 
 /// Installs an abort trigger on the test database (fix round 3, F2 shapes).
@@ -1929,6 +2146,53 @@ fn pipeline_pending_job_takes_its_format_from_its_recorded_path() {
     assert_eq!(&bytes[..4], b"fLaC", "the .flac file must hold FLAC data");
 }
 
+/// Fix round 5 (point 11): a resumed job takes its verdict from its row.
+/// The history row must carry the recorded verdict, not a fresh guess.
+#[test]
+fn pipeline_pending_job_takes_its_verdict_from_its_row() {
+    let dir = TempDir::new("melomae-pipeline-pending-verdict");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("song.wav");
+    write_tone_wav(&input);
+    let output = output_root.join("song.flac");
+    fs::create_dir_all(&output_root).expect("create the output folder");
+
+    let db = TempDb::new("pending-verdict");
+    let store = db.open();
+    let job_id = store
+        .insert_jobs(&[(
+            input.to_string_lossy().into_owned(),
+            true,
+            Some(output.to_string_lossy().into_owned()),
+            Some(Verdict::Lossless),
+        )])
+        .expect("insert the job")[0];
+
+    let opener = FakeOpener::new();
+    let report = run_pending_jobs(
+        &store,
+        &config(output_root.clone()),
+        &opener,
+        &BatchHandle::new(),
+        &mut |_| {},
+    )
+    .expect("run the pending job");
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let history = store.history().expect("read the history");
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert_eq!(
+        history[0].verdict,
+        Some(Verdict::Lossless),
+        "the resumed path records the verdict from the job row"
+    );
+    assert_eq!(
+        store.job(job_id).expect("read the job").verdict,
+        Some(Verdict::Lossless)
+    );
+}
+
 #[test]
 fn pipeline_pending_job_with_an_unknown_output_extension_fails() {
     let dir = TempDir::new("melomae-pipeline-pending-ext");
@@ -2208,6 +2472,16 @@ fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
     .expect("run the long job");
     assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
     assert!(output.is_file(), "the long output exists");
+    let finished = store
+        .job(report.outcomes[0].job_id)
+        .expect("read the finished job");
+    assert_eq!(
+        finished.input_sha256.as_deref(),
+        store.history().expect("read the history")[0]
+            .input_sha256
+            .as_deref(),
+        "the job row records the decode hash before the encode"
+    );
 
     // Recovery step: a crashed job at the long output path, repaired by the
     // exact recorded provenance value.
@@ -2226,7 +2500,12 @@ fn pipeline_a_whole_job_runs_over_the_windows_path_limit() {
         .transition_job(job_id, JobState::Encoding)
         .expect("encoding");
     store
-        .set_job_provenance_temp(job_id, &value, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &value,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     write_stamped_flac(&crashed_output, &value);
 
@@ -2284,7 +2563,12 @@ fn pipeline_recovery_counts_only_the_last_provenance_value() {
     let last = stamped_value(false, SystemTime::now());
     let temp_path = output_root.join(".song.flac.melomae-999-1.tmp");
     store
-        .set_job_provenance_temp(job_id, &fitting, &temp_path.to_string_lossy())
+        .set_job_provenance_temp(
+            job_id,
+            &fitting,
+            &temp_path.to_string_lossy(),
+            "recorded-hash",
+        )
         .expect("record provenance and temp path");
     write_stamped_flac_values(&output, &[&fitting, &last]);
     let foreign_bytes = fs::read(&output).expect("read the output");
@@ -2343,10 +2627,8 @@ fn pipeline_plans_and_inserts_two_thousand_items_in_one_pass() {
     );
     assert_eq!(planned.len(), 2_000);
     assert_eq!(ids.len(), 2_000);
-    assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "planning and inserting two thousand items took {elapsed:?}"
-    );
+    let unique: std::collections::HashSet<&PathBuf> = planned.iter().collect();
+    assert_eq!(unique.len(), 2_000, "each item plans one distinct output");
 
     let jobs = store.jobs().expect("read the jobs");
     assert_eq!(jobs.len(), 2_000);

@@ -6,6 +6,7 @@
 //! (RFC 7845 sections 4.2, 4.4, and 7).
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use opusic_c::{Application, Bitrate, Channels, Encoder, SampleRate};
 
@@ -29,8 +30,16 @@ const SERIAL: u32 = 0x4d45_4c4f;
 /// The output buffer for one packet, with margin over the largest useful 20 ms stereo packet.
 const MAX_PACKET: usize = 8_192;
 
-pub(super) fn write(writer: &mut dyn Write, source: &AudioBuffer) -> WriteResult {
-    let resampled = source.resample_to(OUTPUT_RATE);
+pub(super) fn write(
+    writer: &mut dyn Write,
+    source: &AudioBuffer,
+    cancel: &AtomicBool,
+) -> WriteResult {
+    // The resample covers the whole buffer. It takes the flag, so a cancel
+    // lands inside it and not after ten seconds of work (fix round 5, point 2).
+    let resampled = source
+        .resample_to_with_cancel(OUTPUT_RATE, cancel)
+        .ok_or(EncodeFailure::Cancelled)?;
     let channels = resampled.channel_count();
     let opus_channels = match channels {
         1 => Channels::Mono,
@@ -78,6 +87,9 @@ pub(super) fn write(writer: &mut dyn Write, source: &AudioBuffer) -> WriteResult
     let mut interleaved = vec![0f32; FRAME_SAMPLES * channels];
     let mut packet = vec![0u8; MAX_PACKET];
     for index in 0..packet_count {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EncodeFailure::Cancelled);
+        }
         let start = index * FRAME_SAMPLES;
         for (offset, sample) in interleaved.iter_mut().enumerate() {
             let frame = start + offset / channels;

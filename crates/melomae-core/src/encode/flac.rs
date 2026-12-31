@@ -4,14 +4,22 @@
 //! pure-Rust encoder covers the required depth and no C library is needed. Samples are rounded to
 //! the nearest 24-bit value with no dither. Samples outside the +/-1.0 range are clamped to the
 //! 24-bit rails, and the count of clamped samples is returned.
+//!
+//! The writer streams (fix round 5, point 16). It writes the STREAMINFO block first with the
+//! total sample count, encodes one block at a time through the public
+//! `flacenc::encode_fixed_size_frame`, writes each frame at once, and patches the frame sizes
+//! and the MD5 by seek at the end. A small window of frames encodes in parallel with scoped
+//! threads and writes in order. Nothing of the encoded stream is retained: peak memory is the
+//! audio buffer plus a small window. The bytes equal the former whole-stream writer.
 
 use std::fmt;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use flacenc::bitsink::{BitSink, ByteSink};
 use flacenc::component::BitRepr;
 use flacenc::error::{OutputError, Verify};
+use flacenc::source::{Context, Fill, FrameBuf};
 
 use crate::decode::AudioBuffer;
 
@@ -32,11 +40,24 @@ const MIN_SAMPLE: i32 = -8_388_608;
 /// How much encoded audio the streaming sink holds before it writes through.
 const FLUSH_BYTES: usize = 64 * 1024;
 
-/// Why the streaming sink stopped.
+/// Frames per parallel encode window. A window holds its frame buffers and frames (a few MB
+/// at most), so the bound stays far below 64 MB over the audio buffer.
+const WINDOW_FRAMES: usize = 16;
+
+/// File offsets inside the STREAMINFO block the final patch writes. The block starts after the
+/// 4 byte magic and its own 4 byte header: minimum frame size (3 bytes) at 12, maximum frame
+/// size (3 bytes) at 15, and the MD5 (16 bytes) at 26. The block sizes stay at the fixed block
+/// size and the total is correct from the first byte, so those never patch.
+const OFFSET_MIN_FRAME_SIZE: u64 = 12;
+const OFFSET_MAX_FRAME_SIZE: u64 = 15;
+const OFFSET_MD5: u64 = 26;
+
+/// Why the streaming sink stopped. A cancel never appears here: the sink
+/// discards bits on a cancel instead of erroring, because the frame writer
+/// unwraps a destination error and would panic. The writer checks the flag
+/// itself between frames.
 #[derive(Debug)]
 enum FlacSinkError {
-    /// The caller cancelled. Checked on every bit write.
-    Cancelled,
     /// The output writer failed.
     Io(std::io::Error),
 }
@@ -44,7 +65,6 @@ enum FlacSinkError {
 impl fmt::Display for FlacSinkError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => formatter.write_str("the caller cancelled the encode"),
             Self::Io(error) => write!(formatter, "{error}"),
         }
     }
@@ -53,7 +73,6 @@ impl fmt::Display for FlacSinkError {
 impl std::error::Error for FlacSinkError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Cancelled => None,
             Self::Io(error) => Some(error),
         }
     }
@@ -70,22 +89,27 @@ struct StreamingSink<'w, 'a> {
     writer: &'w mut dyn Write,
     cancel: &'a AtomicBool,
     buffer: ByteSink,
+    /// Set when the flag was seen. Bits after that point are discarded, so
+    /// the frame writer finishes the current frame into the void. The
+    /// caller checks the flag between frames and stops there.
+    cancelled: bool,
 }
 
 impl<'w, 'a> StreamingSink<'w, 'a> {
-    fn check(&self) -> Result<(), FlacSinkError> {
+    fn check(&mut self) -> bool {
         if self.cancel.load(Ordering::Relaxed) {
-            Err(FlacSinkError::Cancelled)
-        } else {
-            Ok(())
+            self.cancelled = true;
         }
+        self.cancelled
     }
 
     fn flush_aligned(&mut self) -> Result<(), FlacSinkError> {
         if self.buffer.len().is_multiple_of(8) && self.buffer.as_slice().len() >= FLUSH_BYTES {
-            self.writer
-                .write_all(self.buffer.as_slice())
-                .map_err(FlacSinkError::Io)?;
+            if !self.cancelled {
+                self.writer
+                    .write_all(self.buffer.as_slice())
+                    .map_err(FlacSinkError::Io)?;
+            }
             self.buffer.clear();
         }
         Ok(())
@@ -103,7 +127,9 @@ impl BitSink for StreamingSink<'_, '_> {
     type Error = FlacSinkError;
 
     fn align_to_byte(&mut self) -> Result<usize, Self::Error> {
-        self.check()?;
+        if self.check() {
+            return Ok(0);
+        }
         let pads = infallible(self.buffer.align_to_byte());
         self.flush_aligned()?;
         Ok(pads)
@@ -114,8 +140,9 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write_lsbs(val, n));
+        if !self.check() {
+            infallible(self.buffer.write_lsbs(val, n));
+        }
         Ok(())
     }
 
@@ -124,83 +151,34 @@ impl BitSink for StreamingSink<'_, '_> {
         val: T,
         n: usize,
     ) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write_msbs(val, n));
+        if !self.check() {
+            infallible(self.buffer.write_msbs(val, n));
+        }
         Ok(())
     }
 
     fn write<T: flacenc::bitsink::Bits>(&mut self, val: T) -> Result<(), Self::Error> {
-        self.check()?;
-        infallible(self.buffer.write(val));
+        if !self.check() {
+            infallible(self.buffer.write(val));
+        }
         Ok(())
     }
 }
 
-/// A sample source that stops the frame computation when the caller cancels.
-///
-/// The encoder computes every frame before it writes any of them. Checking
-/// only in the sink would leave that computation uninterruptible. The source
-/// checks the flag before each block read, so a cancel lands within one
-/// block of encoder work. The samples and their order stay the same, so the
-/// encoded bytes stay the same.
-struct CancelSource<'a> {
-    inner: flacenc::source::MemSource,
-    cancel: &'a AtomicBool,
-}
-
-impl flacenc::source::Source for CancelSource<'_> {
-    fn channels(&self) -> usize {
-        self.inner.channels()
-    }
-
-    fn bits_per_sample(&self) -> usize {
-        self.inner.bits_per_sample()
-    }
-
-    fn sample_rate(&self) -> usize {
-        self.inner.sample_rate()
-    }
-
-    fn read_samples<F: flacenc::source::Fill>(
-        &mut self,
-        block_size: usize,
-        dest: &mut F,
-    ) -> Result<usize, flacenc::error::SourceError> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(flacenc::error::SourceError::by_reason(
-                flacenc::error::SourceErrorReason::IO(None),
-            ));
-        }
-        self.inner.read_samples(block_size, dest)
-    }
-
-    fn len_hint(&self) -> Option<usize> {
-        self.inner.len_hint()
+fn map_sink_error(error: OutputError<StreamingSink<'_, '_>>) -> EncodeFailure {
+    match error {
+        OutputError::Sink(FlacSinkError::Io(io)) => EncodeFailure::Io(io),
+        other => EncodeFailure::Message(format!("the FLAC stream is malformed: {other}")),
     }
 }
 
-pub(super) fn write(
-    writer: &mut dyn Write,
+pub(super) fn write<W: Write + Seek>(
+    writer: &mut W,
     source: &AudioBuffer,
     cancel: &AtomicBool,
 ) -> WriteResult {
     let channels = source.channel_count();
     let frames = source.frames();
-
-    let mut samples = Vec::with_capacity(frames * channels);
-    let mut clamped = 0usize;
-    for frame in 0..frames {
-        if frame % 4096 == 0 && cancel.load(Ordering::Relaxed) {
-            return Err(EncodeFailure::Cancelled);
-        }
-        for channel in source.channels() {
-            let sample = channel[frame];
-            if !(-1.0..=1.0).contains(&sample) {
-                clamped += 1;
-            }
-            samples.push(quantize(sample));
-        }
-    }
 
     let config = flacenc::config::Encoder::default()
         .into_verified()
@@ -208,54 +186,143 @@ pub(super) fn write(
             EncodeFailure::Message(format!("the FLAC encoder config is invalid: {error}"))
         })?;
     let block_size = config.block_size;
-    let block = CancelSource {
-        inner: flacenc::source::MemSource::from_samples(
-            &samples,
-            channels,
-            BITS_PER_SAMPLE,
-            source.sample_rate() as usize,
-        ),
-        cancel,
-    };
-    let mut stream = match flacenc::encode_with_fixed_block_size(&config, block, block_size) {
-        Ok(stream) => stream,
-        Err(error) => {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(EncodeFailure::Cancelled);
-            }
-            return Err(EncodeFailure::Message(format!(
-                "the FLAC encoder failed: {error}"
-            )));
-        }
-    };
-    // flacenc lowers the STREAMINFO minimum block size to the shortest frame, which is the last,
-    // partial frame. A stream that uses the fixed blocking strategy must declare the same minimum
-    // and maximum block size, or a decoder reads it as variable-block and rejects the frame
-    // numbers. Restore the fixed-size declaration before writing.
-    stream
+
+    // The STREAMINFO object serves the header write and the per-frame calls. Its block sizes
+    // stay at the fixed block size and its total is the known frame count, as the former
+    // whole-stream writer left them after its reset.
+    let mut header =
+        flacenc::component::Stream::new(source.sample_rate() as usize, channels, BITS_PER_SAMPLE)
+            .map_err(|error| {
+            EncodeFailure::Message(format!("the FLAC stream info is invalid: {error}"))
+        })?;
+    header
         .stream_info_mut()
         .set_block_sizes(block_size, block_size)
         .map_err(|error| EncodeFailure::Message(format!("set the FLAC block sizes: {error}")))?;
-    let mut sink = StreamingSink {
-        writer,
-        cancel,
-        buffer: ByteSink::new(),
-    };
-    match stream.write(&mut sink) {
-        Ok(()) => {}
-        Err(OutputError::Sink(FlacSinkError::Cancelled)) => {
-            return Err(EncodeFailure::Cancelled);
+    header.stream_info_mut().set_total_samples(frames);
+
+    let mut context = Context::new(BITS_PER_SAMPLE, channels);
+    let mut interleaved = vec![0i32; block_size * channels];
+    let mut clamped = 0usize;
+    let mut min_frame_size = u32::MAX;
+    let mut max_frame_size = 0u32;
+
+    {
+        let mut sink = StreamingSink {
+            writer,
+            cancel,
+            buffer: ByteSink::new(),
+            cancelled: false,
+        };
+        // The magic and the STREAMINFO block header. The sink buffer is empty, so the bytes go to
+        // the writer directly. No metadata block follows, so STREAMINFO is the last block (0x80).
+        sink.writer
+            .write_all(&[0x66, 0x4C, 0x61, 0x43, 0x80, 0, 0, 34])
+            .map_err(EncodeFailure::Io)?;
+        header
+            .stream_info()
+            .write(&mut sink)
+            .map_err(map_sink_error)?;
+        let info = header.stream_info();
+
+        let mut block_start = 0usize;
+        while block_start < frames {
+            // Fill one window of frame buffers in order. The context fill updates the MD5 and the
+            // frame number in the same order the former reader did.
+            let mut window: Vec<(FrameBuf, usize)> = Vec::new();
+            while window.len() < WINDOW_FRAMES && block_start + window.len() * block_size < frames {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EncodeFailure::Cancelled);
+                }
+                let taken = block_size.min(frames - (block_start + window.len() * block_size));
+                let base = block_start + window.len() * block_size;
+                for local in 0..taken {
+                    for (channel, plane) in source.channels().iter().enumerate() {
+                        let sample = plane[base + local];
+                        if !(-1.0..=1.0).contains(&sample) {
+                            clamped += 1;
+                        }
+                        interleaved[local * channels + channel] = quantize(sample);
+                    }
+                }
+                let mut framebuf = FrameBuf::with_size(channels, block_size).map_err(|error| {
+                    EncodeFailure::Message(format!("create the FLAC frame buffer: {error}"))
+                })?;
+                (&mut framebuf, &mut context)
+                    .fill_interleaved(&interleaved[..taken * channels])
+                    .map_err(|error| {
+                        EncodeFailure::Message(format!("fill the FLAC frame buffer: {error}"))
+                    })?;
+                let frame_number = context.current_frame_number().unwrap_or(0);
+                window.push((framebuf, frame_number));
+            }
+
+            // Encode the window in parallel. Each frame encodes from its own buffer, so the
+            // results are the same frames the sequential loop produced.
+            let encoded: Vec<Result<flacenc::component::Frame, String>> =
+                std::thread::scope(|scope| {
+                    let config = &config;
+                    let info = &info;
+                    let handles: Vec<_> = window
+                        .iter()
+                        .map(|(framebuf, frame_number)| {
+                            scope.spawn(move || {
+                                flacenc::encode_fixed_size_frame(
+                                    config,
+                                    framebuf,
+                                    *frame_number,
+                                    info,
+                                )
+                                .map_err(|error| error.to_string())
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().expect("the encoder thread panicked"))
+                        .collect()
+                });
+
+            for frame in encoded {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EncodeFailure::Cancelled);
+                }
+                let frame = frame.map_err(|error| {
+                    EncodeFailure::Message(format!("the FLAC encoder failed: {error}"))
+                })?;
+                let frame_bytes = (frame.count_bits() / 8) as u32;
+                min_frame_size = min_frame_size.min(frame_bytes);
+                max_frame_size = max_frame_size.max(frame_bytes);
+                frame.write(&mut sink).map_err(map_sink_error)?;
+            }
+            block_start += window.len() * block_size;
         }
-        Err(OutputError::Sink(FlacSinkError::Io(error))) => {
-            return Err(EncodeFailure::Io(error));
-        }
-        Err(error) => {
-            return Err(EncodeFailure::Message(format!(
-                "the FLAC stream is malformed: {error}"
-            )));
+
+        if !sink.cancelled {
+            sink.writer.write_all(sink.buffer.as_slice())?;
         }
     }
-    sink.writer.write_all(sink.buffer.as_slice())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EncodeFailure::Cancelled);
+    }
+    // Patch the header fields that only the finished frames decide.
+    let patch = |writer: &mut W, offset: u64, bytes: &[u8]| -> Result<(), EncodeFailure> {
+        writer.seek(SeekFrom::Start(offset))?;
+        writer.write_all(bytes)?;
+        Ok(())
+    };
+    patch(
+        writer,
+        OFFSET_MIN_FRAME_SIZE,
+        &min_frame_size.to_be_bytes()[1..],
+    )?;
+    patch(
+        writer,
+        OFFSET_MAX_FRAME_SIZE,
+        &max_frame_size.to_be_bytes()[1..],
+    )?;
+    patch(writer, OFFSET_MD5, &context.md5_digest())?;
+    writer.flush()?;
     Ok(EncodeOutcome { clamped })
 }
 
@@ -284,8 +351,9 @@ mod tests {
     #[test]
     fn a_flac_stream_records_24_bit_samples() {
         let source = AudioBuffer::new(44_100, vec![vec![0.25; 16]]);
-        let mut bytes = Vec::new();
-        write(&mut bytes, &source, &AtomicBool::new(false)).expect("write the FLAC");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        write(&mut cursor, &source, &AtomicBool::new(false)).expect("write the FLAC");
+        let bytes = cursor.into_inner();
 
         assert_eq!(&bytes[0..4], b"fLaC");
         let block_header = &bytes[4..8];
@@ -315,8 +383,41 @@ mod tests {
     #[test]
     fn a_flac_reports_each_sample_outside_the_unit_range() {
         let source = AudioBuffer::new(44_100, vec![vec![1.5, -1.5, 0.5, 1.0, -1.0]]);
-        let mut bytes = Vec::new();
-        let outcome = write(&mut bytes, &source, &AtomicBool::new(false)).expect("write the FLAC");
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let outcome = write(&mut cursor, &source, &AtomicBool::new(false)).expect("write the FLAC");
         assert_eq!(outcome.clamped, 2);
+    }
+
+    #[test]
+    fn a_preset_flag_stops_the_writer_before_any_block() {
+        // Deterministic cancel pin (fix round 5, point 9): with the flag set
+        // before the first block, no frame buffer fills and the writer
+        // reaches no output byte. The timed latency test stays as a safety
+        // net only.
+        let source = AudioBuffer::new(44_100, vec![vec![0.25; 512]]);
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let error = write(&mut cursor, &source, &AtomicBool::new(true))
+            .expect_err("a preset flag cancels the write");
+        assert!(matches!(error, EncodeFailure::Cancelled), "{error:?}");
+        assert_eq!(
+            cursor.into_inner().len(),
+            8,
+            "only the magic and block header precede the first block check, so no frame byte ran"
+        );
+    }
+
+    #[test]
+    fn the_streaming_sink_discards_bits_when_the_flag_is_set() {
+        let mut bytes = Vec::new();
+        let mut sink = StreamingSink {
+            writer: &mut bytes,
+            cancel: &AtomicBool::new(true),
+            buffer: ByteSink::new(),
+            cancelled: false,
+        };
+        sink.write_lsbs(7u8, 3)
+            .expect("a set flag discards instead of erroring, so the frame writer cannot panic");
+        assert!(sink.cancelled, "the sink records the cancel");
+        assert!(bytes.is_empty(), "a discarded write reaches no writer");
     }
 }

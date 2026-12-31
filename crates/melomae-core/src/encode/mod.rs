@@ -228,7 +228,21 @@ fn encode_transaction(
     cancel: &AtomicBool,
     temporary_override: Option<&Path>,
 ) -> Result<(EncodeResult, Vec<String>), EncodeError> {
-    validate(source).map_err(|reason| EncodeError::new(target, reason))?;
+    match validate(source, cancel) {
+        Ok(()) => {}
+        Err(EncodeFailure::Cancelled) => return Ok((EncodeResult::Cancelled, Vec::new())),
+        Err(EncodeFailure::Message(reason)) => {
+            return Err(EncodeError::new(target, reason));
+        }
+        Err(EncodeFailure::Io(error)) => return Err(EncodeError::new(target, error.to_string())),
+    }
+
+    // A caller-supplied verbatim target loses its prefix here (fix round 5,
+    // point 7). Folder creation and the publish then see one resolved plain
+    // path. The publish re-adds the prefix for the rename itself.
+    let normalized =
+        normalize_target(target).map_err(|reason| EncodeError::new(target, reason.to_string()))?;
+    let target = normalized.as_path();
 
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
@@ -314,26 +328,31 @@ fn encode_transaction(
 /// Check the input against the output contract, and return the reason for the first problem.
 ///
 /// A non-finite sample means a failed numerical result upstream. It must not be written as
-/// silence, so it is rejected instead of replaced.
-fn validate(source: &AudioBuffer) -> Result<(), String> {
+/// silence, so it is rejected instead of replaced. The scan covers the whole buffer, so it
+/// checks the cancel flag per block (fix round 5, point 2).
+fn validate(source: &AudioBuffer, cancel: &AtomicBool) -> Result<(), EncodeFailure> {
+    let message = |text: String| EncodeFailure::Message(text);
     if source.frames() == 0 {
-        return Err("the input holds no frames".to_string());
+        return Err(message("the input holds no frames".to_string()));
     }
     if source.channel_count() == 0 {
-        return Err("the input holds no channels".to_string());
+        return Err(message("the input holds no channels".to_string()));
     }
     if source.sample_rate() != INPUT_SAMPLE_RATE {
-        return Err(format!(
+        return Err(message(format!(
             "the input sample rate is {} Hz, not {INPUT_SAMPLE_RATE} Hz",
             source.sample_rate()
-        ));
+        )));
     }
     for (channel, plane) in source.channels().iter().enumerate() {
         for (frame, sample) in plane.iter().enumerate() {
+            if frame.is_multiple_of(65_536) && cancel.load(Ordering::Relaxed) {
+                return Err(EncodeFailure::Cancelled);
+            }
             if !sample.is_finite() {
-                return Err(format!(
+                return Err(message(format!(
                     "the input holds a non-finite sample at channel {channel} frame {frame}: {sample}"
-                ));
+                )));
             }
         }
     }
@@ -355,7 +374,7 @@ fn write_stream(
     let outcome = match format {
         OutputFormat::Flac => flac::write(&mut writer, source, cancel),
         OutputFormat::Wav => wav::write(&mut writer, source),
-        OutputFormat::Opus => opus::write(&mut writer, source),
+        OutputFormat::Opus => opus::write(&mut writer, source, cancel),
     }?;
     writer.flush()?;
     Ok(outcome)
@@ -400,6 +419,14 @@ impl<W: Write> Write for CancellableWriter<'_, W> {
     fn flush(&mut self) -> std::io::Result<()> {
         self.check()?;
         self.inner.flush()
+    }
+}
+
+/// Seeking passes through for the FLAC header patch. The writes after a seek
+/// still check the flag.
+impl<W: Write + std::io::Seek> std::io::Seek for CancellableWriter<'_, W> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
     }
 }
 
@@ -479,6 +506,149 @@ mod publish_tests {
             "a relative path becomes absolute verbatim: {}",
             text(&relative)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_verbatim_form_resolves_dot_components() {
+        let text = |wide: &[u16]| String::from_utf16_lossy(wide);
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"D:\music\..\out\a.flac"))),
+            r"\\?\D:\out\a.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"C:\music\.\sub\..\a.flac"))),
+            r"\\?\C:\music\a.flac"
+        );
+        assert_eq!(
+            text(&verbatim_wide(Path::new(r"C:\music\sub\..\..\a.flac"))),
+            r"\\?\C:\a.flac"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_verbatim_form_matches_absolute_for_trailing_space_and_dot_names() {
+        // Windows decides these spellings. A folder name with a trailing
+        // space and a folder named `...` both stay as they are. The
+        // verbatim form must keep what `std::path::absolute` keeps.
+        let text = |wide: &[u16]| String::from_utf16_lossy(wide);
+        for spelled in [
+            r"C:\b\dir \x.flac",
+            r"C:\b\...\x.flac",
+            r"C:\b\realdir.\out.flac ",
+        ] {
+            let path = Path::new(spelled);
+            let absolute = std::path::absolute(path)
+                .expect("resolve the path")
+                .to_string_lossy()
+                .replace('/', "\\");
+            let expected = format!(r"\\?\{}", absolute);
+            assert_eq!(
+                text(&verbatim_wide(path)),
+                expected,
+                "the verbatim form matches absolute for {spelled}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_through_a_dotdot_component() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-dotdot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let out_dir = base.join("out");
+        fs::create_dir_all(out_dir.join("deep")).expect("create the folders");
+        let temporary = out_dir.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = out_dir.join("deep").join("..").join("out.flac");
+
+        publish(&temporary, &target).expect("publish through a .. component");
+
+        assert_eq!(
+            fs::read(out_dir.join("out.flac")).expect("read the target"),
+            b"finished"
+        );
+        assert!(
+            !temporary.exists(),
+            "the publish consumes the temporary name"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_through_a_dot_component() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-dot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).expect("create the folder");
+        let temporary = base.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = base.join(".").join("out.flac");
+
+        publish(&temporary, &target).expect("publish through a . component");
+
+        assert_eq!(
+            fs::read(base.join("out.flac")).expect("read the target"),
+            b"finished"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publish_with_trailing_dots_and_spaces_matches_the_standard_library() {
+        let base = std::env::temp_dir().join(format!(
+            "melomae-publish-trailing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let real_dir = base.join("realdir");
+        fs::create_dir_all(&real_dir).expect("create the folder");
+        // The standard library itself strips a trailing dot or space when
+        // it opens the path. The publish must land in the same place.
+        fs::write(base.join("realdir.").join("probe.txt"), b"probe")
+            .expect("write through the dotted spelling");
+        assert!(
+            real_dir.join("probe.txt").is_file(),
+            "the standard library reads the dotted spelling as the real folder"
+        );
+
+        let temporary = real_dir.join(".out.flac.melomae-1-1.tmp");
+        fs::write(&temporary, b"finished").expect("write the temporary file");
+        let target = base.join("realdir.").join("out.flac ");
+
+        publish(&temporary, &target).expect("publish with trailing dot and space");
+
+        assert_eq!(
+            fs::read(real_dir.join("out.flac")).expect("read the target"),
+            b"finished",
+            "the file lands where the standard library reads it"
+        );
+        for entry in fs::read_dir(&base).expect("list the base folder") {
+            let name = entry.expect("read the entry").file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with('.') && !name.ends_with(' '),
+                "no literal trailing-dot folder was created: {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
@@ -577,59 +747,97 @@ enum NoReplace {
     Io(std::io::Error),
 }
 
-/// Rename `temporary` to `target` in one step, without replacing.
+/// The encode target with any verbatim prefix removed and dots resolved.
 ///
-/// Windows: `MoveFileExW` with no flags. Without `MOVEFILE_REPLACE_EXISTING`
-/// the call fails when the destination exists. It works on FAT and exFAT.
-/// A destination error of `ERROR_FILE_EXISTS` or `ERROR_ALREADY_EXISTS`
-/// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
-/// system does not know the call, so the caller falls back. Both paths go
-/// in the verbatim form (fix round 4): a raw Win32 call refuses a path
-/// over the classic limit unless the program carries the long-path
-/// manifest entry, and Melomae has none. The standard library adds the
-/// prefix by itself, which is why the hard link fallback already worked
-/// over the limit.
-///
-/// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
-/// `EEXIST` when the destination exists. `ENOSYS`, `EINVAL`, and
-/// `EOPNOTSUPP` mean the kernel or file system does not know the flag,
-/// so the caller falls back.
-///
-/// Other systems report unsupported.
+/// Folder creation rejects a verbatim spelling (error 53 or 123), and the
+/// verbatim form turns off dot resolution, so a caller-supplied `\\?\` target
+/// becomes one plain absolute path here. The publish adds the prefix again
+/// for the rename itself. A device path under `\\.\` is refused, because it
+/// names a device and not a file Melomae may write.
+fn normalize_target(target: &Path) -> Result<PathBuf, EncodeFailure> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let is_sep = |unit: u16| unit == '\\' as u16 || unit == '/' as u16;
+        if wide.len() >= 4
+            && is_sep(wide[0])
+            && is_sep(wide[1])
+            && wide[2] == '?' as u16
+            && is_sep(wide[3])
+        {
+            let rest = &wide[4..];
+            let is_unc = rest.len() >= 4
+                && (rest[0] == 'U' as u16 || rest[0] == 'u' as u16)
+                && (rest[1] == 'N' as u16 || rest[1] == 'n' as u16)
+                && (rest[2] == 'C' as u16 || rest[2] == 'c' as u16)
+                && is_sep(rest[3]);
+            let plain: Vec<u16> = if is_unc {
+                let mut owned = vec!['\\' as u16, '\\' as u16];
+                owned.extend_from_slice(&rest[4..]);
+                owned
+            } else {
+                rest.to_vec()
+            };
+            let plain_path = PathBuf::from(OsString::from_wide(&plain));
+            return Ok(std::path::absolute(&plain_path)?);
+        }
+        if wide.len() >= 4
+            && is_sep(wide[0])
+            && is_sep(wide[1])
+            && wide[2] == '.' as u16
+            && is_sep(wide[3])
+        {
+            return Err(EncodeFailure::Message(
+                "the target is a device path, not a file. Choose a regular output file."
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(target.to_path_buf())
+}
+
 /// The verbatim wide form of `path`, for a raw Win32 call (fix round 4).
 ///
-/// A relative or rooted path first becomes absolute. Forward slashes
-/// become backslashes. A drive path gains the `\\?\` prefix. A UNC path
-/// `\\server\share` becomes `\\?\UNC\server\share`. A path that already
-/// carries the verbatim prefix, and a device path under `\\.\`, keeps its
-/// form.
+/// A raw Win32 call refuses a path over the classic limit unless the
+/// program carries the long-path manifest entry, and Melomae has none.
+/// The verbatim form has no limit. It also turns off the normalization the
+/// Win32 layer usually does, so the path is resolved first and the prefix
+/// is added after. Resolution is `std::path::absolute`, which asks
+/// Windows itself. Dot components resolve, and a folder name with a
+/// trailing space or a folder named `...` keeps the spelling Windows
+/// keeps. No segment rule of our own may second-guess that.
+///
+/// Forward slashes become backslashes. A drive path gains the `\\?\`
+/// prefix. A UNC path `\\server\share` becomes `\\?\UNC\server\share`. A
+/// path that already carries the verbatim prefix, and a device path under
+/// `\\.\`, keeps its form untouched.
 #[cfg(windows)]
 fn verbatim_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
 
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-    };
+    let slash = '\\' as u16;
+    let spelled: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| if unit == '/' as u16 { slash } else { unit })
+        .collect();
+    // Already verbatim (`\\?\...`) or a device path (`\\.\...`).
+    if spelled.starts_with(&[slash, slash, '?' as u16])
+        || spelled.starts_with(&[slash, slash, '.' as u16])
+    {
+        return spelled;
+    }
+
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let wide: Vec<u16> = absolute
         .as_os_str()
         .encode_wide()
-        .map(|unit| {
-            if unit == '/' as u16 {
-                '\\' as u16
-            } else {
-                unit
-            }
-        })
+        .map(|unit| if unit == '/' as u16 { slash } else { unit })
         .collect();
-    let slash = '\\' as u16;
-    // Already verbatim (`\\?\...`) or a device path (`\\.\...`).
-    if wide.starts_with(&[slash, slash, '?' as u16])
-        || wide.starts_with(&[slash, slash, '.' as u16])
-    {
-        return wide;
-    }
+
     let mut out = vec![slash, slash, '?' as u16, slash];
     if wide.starts_with(&[slash, slash]) {
         // UNC: `\\server\share` becomes `\\?\UNC\server\share`.
@@ -641,6 +849,14 @@ fn verbatim_wide(path: &Path) -> Vec<u16> {
     out
 }
 
+/// Rename `temporary` to `target` in one step, without replacing.
+///
+/// Windows: `MoveFileExW` with no flags. Without `MOVEFILE_REPLACE_EXISTING`
+/// the call fails when the destination exists. It works on FAT and exFAT.
+/// A destination error of `ERROR_FILE_EXISTS` or `ERROR_ALREADY_EXISTS`
+/// means the target sits there. `ERROR_NOT_SUPPORTED` means the file
+/// system does not know the call, so the caller falls back. Both paths go
+/// in the verbatim form of [`verbatim_wide`].
 #[cfg(windows)]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     extern "system" {
@@ -663,6 +879,11 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     }
 }
 
+/// Linux: `renameat2` with `RENAME_NOREPLACE`. The call fails with
+/// `EEXIST` (17) when the destination exists, and with `ENOTEMPTY` (39)
+/// when a directory sits there, so both mean the target exists. `ENOSYS`,
+/// `EINVAL`, and `EOPNOTSUPP` mean the kernel or file system does not know
+/// the flag, so the caller falls back.
 #[cfg(target_os = "linux")]
 fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     use std::ffi::CString;
@@ -702,12 +923,13 @@ fn rename_no_replace(temporary: &Path, target: &Path) -> NoReplace {
     }
     let error = std::io::Error::last_os_error();
     match error.raw_os_error() {
-        Some(17) => NoReplace::Exists,
+        Some(17 | 39) => NoReplace::Exists,
         Some(38 | 22 | 95) => NoReplace::Unsupported,
         _ => NoReplace::Io(error),
     }
 }
 
+/// Other systems have no no-replace rename. The caller falls back.
 #[cfg(not(any(windows, target_os = "linux")))]
 fn rename_no_replace(_temporary: &Path, _target: &Path) -> NoReplace {
     NoReplace::Unsupported
@@ -793,13 +1015,24 @@ mod tests {
 
     #[test]
     fn the_input_check_rejects_empty_wrong_rate_and_non_finite_inputs() {
+        let never = AtomicBool::new(false);
         let nan = AudioBuffer::new(44_100, vec![vec![0.0, f32::NAN, 0.0]]);
-        let reason = validate(&nan).expect_err("a NaN sample must be rejected");
+        let reason = validate(&nan, &never).expect_err("a NaN sample must be rejected");
+        let EncodeFailure::Message(reason) = reason else {
+            panic!("a NaN sample is a message failure, got {reason:?}");
+        };
         assert!(reason.contains("channel 0 frame 1"), "{reason}");
 
-        assert!(validate(&AudioBuffer::new(44_100, vec![Vec::new()])).is_err());
-        assert!(validate(&AudioBuffer::new(0, vec![vec![0.0]])).is_err());
-        assert!(validate(&AudioBuffer::new(48_000, vec![vec![0.0]])).is_err());
-        assert!(validate(&AudioBuffer::new(44_100, vec![vec![0.0; 4]])).is_ok());
+        assert!(validate(&AudioBuffer::new(44_100, vec![Vec::new()]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(0, vec![vec![0.0]]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(48_000, vec![vec![0.0]]), &never).is_err());
+        assert!(validate(&AudioBuffer::new(44_100, vec![vec![0.0; 4]]), &never).is_ok());
+
+        let cancelled = validate(
+            &AudioBuffer::new(44_100, vec![vec![0.0; 4]]),
+            &AtomicBool::new(true),
+        )
+        .expect_err("a set flag cancels the scan");
+        assert!(matches!(cancelled, EncodeFailure::Cancelled));
     }
 }

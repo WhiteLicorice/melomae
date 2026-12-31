@@ -115,19 +115,22 @@ const MIGRATION_4: &str = r#"
 ALTER TABLE triage_items ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 0;
 "#;
 
-/// Migration 5: `jobs` gains `verdict`, `settings`, `provenance`, and `temp_path`.
+/// Migration 5: `jobs` gains `verdict`, `settings`, `provenance`, `temp_path`, and `input_sha256`.
 ///
 /// The pipeline records what it knows while a job runs. The verdict belongs
 /// to the job from its insert. The settings text lands when the chunk choice
-/// is made. The provenance value and the encode temporary path land before
-/// the encode starts, so startup recovery after a crash can pair the output
-/// file with its job by the exact recorded value (fix round 3, F3 and F8).
-/// Every column is nullable. An older job row reads back with none of them.
+/// is made. The provenance value, the encode temporary path, and the input
+/// hash land before the encode starts. Startup recovery after a crash then
+/// pairs the output file with its job by the exact recorded value and writes
+/// the recorded hash, with no second read of the input (fix round 3, F3 and
+/// F8; fix round 5, point 1). Every column is nullable. An older job row
+/// reads back with none of them.
 const MIGRATION_5: &str = r#"
 ALTER TABLE jobs ADD COLUMN verdict TEXT;
 ALTER TABLE jobs ADD COLUMN settings TEXT;
 ALTER TABLE jobs ADD COLUMN provenance TEXT;
 ALTER TABLE jobs ADD COLUMN temp_path TEXT;
+ALTER TABLE jobs ADD COLUMN input_sha256 TEXT;
 "#;
 
 /// The row identifier of a job.
@@ -312,6 +315,8 @@ pub struct Job {
     pub provenance: Option<String>,
     /// The encode temporary path, recorded before the encode starts.
     pub temp_path: Option<String>,
+    /// The SHA-256 of the input the decode read, recorded before the encode.
+    pub input_sha256: Option<String>,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -513,7 +518,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -654,7 +659,7 @@ impl Store {
     /// Reads every job in insertion order.
     pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
              FROM jobs ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -711,21 +716,23 @@ impl Store {
         Ok(())
     }
 
-    /// Records the provenance value and the encode temporary path before the encode.
+    /// Records the provenance value, the encode temporary path, and the input hash.
     ///
-    /// Both land in one update. Startup recovery pairs a finished output with
-    /// its job by the exact recorded provenance value, and removes only the
-    /// recorded temporary file of a requeued job. An unknown job id returns
-    /// [`StoreError::JobNotFound`].
+    /// All three land in one update before the encode starts. Startup
+    /// recovery pairs a finished output with its job by the exact recorded
+    /// provenance value and writes the recorded hash, with no second read
+    /// of the input. It removes only the recorded temporary file of a
+    /// requeued job. An unknown job id returns [`StoreError::JobNotFound`].
     pub fn set_job_provenance_temp(
         &self,
         id: JobId,
         provenance: &str,
         temp_path: &str,
+        input_sha256: &str,
     ) -> Result<(), StoreError> {
         let changed = self.connection.execute(
-            "UPDATE jobs SET provenance = ?1, temp_path = ?2 WHERE id = ?3",
-            params![provenance, temp_path, id],
+            "UPDATE jobs SET provenance = ?1, temp_path = ?2, input_sha256 = ?3 WHERE id = ?4",
+            params![provenance, temp_path, input_sha256, id],
         )?;
         if changed == 0 {
             return Err(StoreError::JobNotFound(id));
@@ -795,7 +802,7 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let job = {
             let mut statement = transaction.prepare(
-                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256
                  FROM jobs WHERE id = ?1",
             )?;
             let mut rows = statement.query([id])?;
@@ -942,6 +949,7 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
         settings: row.get(8)?,
         provenance: row.get(9)?,
         temp_path: row.get(10)?,
+        input_sha256: row.get(11)?,
     })
 }
 
@@ -1463,7 +1471,13 @@ mod tests {
         while let Some(row) = rows.next().unwrap() {
             names.push(row.get::<_, String>(1).unwrap());
         }
-        for column in ["verdict", "settings", "provenance", "temp_path"] {
+        for column in [
+            "verdict",
+            "settings",
+            "provenance",
+            "temp_path",
+            "input_sha256",
+        ] {
             assert!(
                 names.iter().any(|name| name == column),
                 "jobs gains {column}"

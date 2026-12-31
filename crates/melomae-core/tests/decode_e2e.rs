@@ -97,3 +97,23 @@ fn e2e_decode_resampled_sweep_is_finite_and_ordered() {
         "the resampled sweep tail is unexpectedly quiet (rms {rms})"
     );
 }
+
+#[test]
+fn e2e_a_cancelled_decode_skips_the_hash_finish() {
+    use std::sync::atomic::AtomicBool;
+
+    use melomae_core::decode::{decode_file_with_sha256_cancel, DecodeErrorKind};
+
+    let dir = TempDir::new("melomae-e2e-cancel-hash");
+    let path = dir.join("cancel.wav");
+    write_wav_f32(&path, 48_000, &[sine(48_000, 440.0, 0.5, 48_000)]);
+
+    let error = decode_file_with_sha256_cancel(&path, &AtomicBool::new(true))
+        .expect_err("a set flag cancels the decode");
+    let (decode_error, hash) = error.into_parts();
+    assert_eq!(decode_error.kind(), DecodeErrorKind::Cancelled);
+    assert_eq!(
+        hash, None,
+        "a cancelled decode reads no tail for a discarded hash"
+    );
+}
