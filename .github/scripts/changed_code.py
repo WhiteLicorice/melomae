@@ -8,6 +8,9 @@ A change is a code change when at least one changed path is not a document.
 A document is a path that ends in `.md`. The generator output
 `THIRD_PARTY_NOTICES.md` and everything below `models/` is code. Everything
 below `web/` is a document because the docs job runs the landing page tests.
+A path with a file mode other than `000000`, `100644`, or `100755` on either
+side is code, so a symbolic link or submodule with a `.md` name runs the full
+check.
 
 For a push, the base is the newest ancestor of the pushed commit that has a
 successful push run of `verify.yml`. A skipped `verify` job still leaves a
@@ -29,6 +32,7 @@ import sys
 SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
 MAX_PAGES = 50
 PAGE_SIZE = 100
+ALLOWED_MODES = frozenset({"000000", "100644", "100755"})
 
 
 class ApiError(RuntimeError):
@@ -90,7 +94,7 @@ def merge_base(repo: str, base: str, head: str) -> str | None:
     return sha if valid_sha(sha) else None
 
 
-def changed_paths(repo: str, base: str, head: str) -> list[str] | None:
+def changed_entries(repo: str, base: str, head: str) -> list[tuple[str, str, str]] | None:
     if not commit_exists(repo, base) or not commit_exists(repo, head):
         return None
     result = git(
@@ -99,8 +103,9 @@ def changed_paths(repo: str, base: str, head: str) -> list[str] | None:
             "-c",
             "core.quotepath=false",
             "diff",
+            "--raw",
             "--no-renames",
-            "--name-only",
+            "--no-abbrev",
             "-z",
             base,
             head,
@@ -109,11 +114,22 @@ def changed_paths(repo: str, base: str, head: str) -> list[str] | None:
     )
     if result.returncode != 0:
         return None
-    return [
-        raw.decode("utf-8", "surrogateescape")
-        for raw in result.stdout.split(b"\0")
-        if raw
-    ]
+    tokens = result.stdout.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    entries: list[tuple[str, str, str]] = []
+    for index in range(0, len(tokens), 2):
+        header = tokens[index].decode("ascii", "replace")
+        path = tokens[index + 1].decode("utf-8", "surrogateescape")
+        if not header.startswith(":"):
+            return None
+        fields = header[1:].split(" ")
+        if len(fields) != 5:
+            return None
+        entries.append((path, fields[0], fields[1]))
+    return entries
 
 
 def fetch_successful_push_shas(repo_slug: str, runner=None) -> list[str]:
@@ -191,20 +207,25 @@ def decide(
         print("No usable base. Run the full check.")
         return True
 
-    paths = changed_paths(repo, base, head_sha)
-    if paths is None:
+    entries = changed_entries(repo, base, head_sha)
+    if entries is None:
         print("The diff failed. Run the full check.")
         return True
-    if not paths:
+    if not entries:
         print("The diff is empty. Run the full check.")
         return True
 
-    for path in paths:
+    for path, old_mode, new_mode in entries:
+        if old_mode not in ALLOWED_MODES or new_mode not in ALLOWED_MODES:
+            print(f"Code path changed: {path}")
+            return True
+
+    for path, _old_mode, _new_mode in entries:
         if not is_document(path):
             print(f"Code path changed: {path}")
             return True
 
-    print(f"Only documents changed ({len(paths)} paths). Run the docs job.")
+    print(f"Only documents changed ({len(entries)} paths). Run the docs job.")
     return False
 
 

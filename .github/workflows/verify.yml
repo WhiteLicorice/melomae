@@ -35,7 +35,7 @@ jobs:
 
   verify:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code != 'false'
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +125,7 @@ jobs:
 
   docs:
     needs: changes
-    if: needs.changes.outputs.code == 'false'
+    if: needs.changes.outputs.code == 'false' && needs.changes.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

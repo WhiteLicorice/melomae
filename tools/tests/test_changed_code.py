@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / ".github" / "scripts" / "changed_code.py"
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "verify.yml"
 
 
 @pytest.fixture(scope="session")
@@ -61,6 +63,27 @@ class Repo:
             (self.path / relative).unlink()
         self.git("add", "-A")
         self.git("commit", "--allow-empty", "-m", "test commit")
+        return self.git("rev-parse", "HEAD")
+
+    def blob(self, text: str) -> str:
+        result = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.path,
+            input=text.encode("utf-8"),
+            capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+        return result.stdout.decode("utf-8").strip()
+
+    def commit_entry(self, path: str, mode: str, content: str) -> str:
+        blob = self.blob(content)
+        self.git("update-index", "--add", "--cacheinfo", mode, blob, path)
+        self.git("commit", "-m", "test entry change")
+        return self.git("rev-parse", "HEAD")
+
+    def commit_gitlink(self, path: str, pointer: str) -> str:
+        self.git("update-index", "--add", "--cacheinfo", "160000", pointer, path)
+        self.git("commit", "-m", "test gitlink change")
         return self.git("rev-parse", "HEAD")
 
 
@@ -182,6 +205,61 @@ def test_design_md_is_not_code(changed_code, tmp_path):
     base = repo.commit({"DESIGN.md": "colors:\n"})
     head = repo.commit({"DESIGN.md": "colors:\nmore:\n"})
     assert decide_push(changed_code, repo, head, [base]) is False
+
+
+def test_symlink_guide_md_is_code(changed_code, tmp_path):
+    repo = Repo(tmp_path)
+    base = repo.commit({"README.md": "intro\n"})
+    head = repo.commit_entry("guide.md", "120000", "README.md")
+    assert decide_push(changed_code, repo, head, [base]) is True
+
+
+def test_submodule_docs_sub_md_is_code(changed_code, tmp_path):
+    repo = Repo(tmp_path)
+    first = repo.commit({"README.md": "one\n"})
+    second = repo.commit({"README.md": "two\n"})
+    base = repo.commit_gitlink("docs/sub.md", first)
+    head = repo.commit_gitlink("docs/sub.md", second)
+    assert decide_push(changed_code, repo, head, [base]) is True
+
+
+def test_readme_md_turns_into_symlink_is_code(changed_code, tmp_path):
+    repo = Repo(tmp_path)
+    base = repo.commit({"README.md": "intro\n"})
+    head = repo.commit_entry("README.md", "120000", "target.md")
+    assert decide_push(changed_code, repo, head, [base]) is True
+
+
+def workflow_job(text: str, name: str) -> str:
+    match = re.search(
+        rf"(?ms)^  {name}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+        text,
+    )
+    assert match, f"missing workflow job {name}"
+    return match.group(1)
+
+
+def workflow_if(text: str, name: str) -> str:
+    match = re.search(r"^    if: (.+)$", workflow_job(text, name), re.MULTILINE)
+    assert match, f"missing if for job {name}"
+    return match.group(1).strip()
+
+
+def test_verify_workflow_conditions_fail_closed():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert workflow_if(text, "verify") == "needs.changes.outputs.code != 'false'"
+    assert (
+        workflow_if(text, "docs")
+        == "needs.changes.outputs.code == 'false' && needs.changes.result == 'success'"
+    )
+    for name in ("verify", "docs"):
+        block = workflow_job(text, name)
+        assert re.search(r"^    needs: changes$", block, re.MULTILINE)
+        assert "always(" not in block
+        assert "failure(" not in block
+        assert "cancelled(" not in block
+    changes = workflow_job(text, "changes")
+    assert "continue-on-error" not in changes
 
 
 def test_only_web_is_not_code(changed_code, tmp_path):
