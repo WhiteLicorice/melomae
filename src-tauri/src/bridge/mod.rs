@@ -3416,7 +3416,7 @@ mod tests {
                 .expect("mp3 mtime after"),
             mp3_time
         );
-        let decoded = melomae_core::decode::decode_file(&output_dir.join("a.mp3"))
+        let decoded = melomae_core::decode::decode_file(output_dir.join("a.mp3"))
             .expect("the output decodes");
         assert_eq!(decoded.frames(), audio.frames());
     }
