@@ -134,7 +134,7 @@ function AppContent() {
         }}
         runBenchmark={runBenchmark}
         cancelBenchmark={cancelBenchmark}
-        refreshError={refreshError}
+        refreshError={refreshError ?? setupError}
         onRetryRefresh={() => void refresh()}
         onFinished={() => navigate("restore")}
       />
@@ -154,6 +154,9 @@ function AppContent() {
         <>
           {refreshError !== null ? (
             <ErrorAlert error={refreshError} onRetry={() => void refresh()} />
+          ) : null}
+          {setupError !== null ? (
+            <ErrorAlert error={setupError} onRetry={() => void retrySetup()} />
           ) : null}
           {route !== "queue" ? (
             <ListErrorAlert

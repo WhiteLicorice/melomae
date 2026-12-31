@@ -1776,4 +1776,54 @@ describe("App", () => {
       "opus",
     );
   });
+
+  it("shows a setup refresh error in the shell after setup has loaded", async () => {
+    window.location.hash = "#/queue";
+    let setupCalls = 0;
+    const pendingJobs = [
+      {
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        restoreEnabled: true,
+        state: "queued",
+        createdAt: 1,
+      },
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({ ...readyState, pendingJobs });
+      }
+      if (command === "get_setup") {
+        setupCalls++;
+        if (setupCalls === 1) {
+          return Promise.resolve({
+            completedSteps: ["caveat", "outputFolder", "benchmark"],
+            benchmark: null,
+          });
+        }
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not read setup progress. Try again.",
+          detail: "setup busy",
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve(pendingJobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "resume_batch") return Promise.resolve({ attemptId: 9 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(<App />);
+    const continueBtn = await screen.findByRole("button", { name: "Continue" });
+    fireEvent.click(continueBtn);
+    await waitFor(() => {
+      const matches = screen
+        .queryAllByRole("alert")
+        .filter((el) =>
+          el.textContent?.includes(
+            "Melomae could not read setup progress. Try again.",
+          ),
+        );
+      expect(matches).toHaveLength(1);
+    });
+  });
 });
