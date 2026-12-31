@@ -6,7 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   BenchmarkStage,
@@ -65,6 +65,11 @@ function makeProps(overrides: Partial<Parameters<typeof FirstRunScreen>[0]> = {}
 }
 
 describe("FirstRunScreen", () => {
+  // The paths in these tests are Windows paths, so the tests pass on each system.
+  beforeEach(() => {
+    vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+  });
+
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
