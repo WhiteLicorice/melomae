@@ -9,6 +9,7 @@ pub mod cuda;
 pub mod hub;
 pub mod scan;
 pub mod settings;
+pub mod setup;
 pub mod types;
 
 pub use self::batch::batch_report_view;
@@ -333,6 +334,10 @@ pub struct BridgeService {
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<bool>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
+    benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
+    link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
+    #[cfg(test)]
+    notice_root_for_test: Mutex<Option<PathBuf>>,
 }
 
 /// Shows one file in the file manager. Production wires the opener
@@ -379,6 +384,10 @@ impl BridgeService {
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
             reveal_opener: Mutex::new(default_reveal_opener()),
+            benchmark_slot: Mutex::new(None),
+            link_opener: Mutex::new(None),
+            #[cfg(test)]
+            notice_root_for_test: Mutex::new(None),
         })
     }
 
@@ -1356,6 +1365,30 @@ mod tests {
         let outcome = outcome.expect("cuda outcome");
         assert_eq!(outcome.kind, EnsureKindView::UseCpu);
         assert_eq!(outcome.reason, Some(UseCpuReasonView::NoCudaDevice));
+    }
+
+    #[test]
+    fn cuda_view_reports_remaining_download_bytes_and_free_disk_space() {
+        let work = TempWorkspace::new("cuda-sizes");
+        let service = service_in(&work);
+        let view = service.get_cuda_state().expect("cuda state");
+        let plan = melomae_core::cuda_download::default_plan();
+        let total: u64 = plan
+            .archives
+            .iter()
+            .fold(0u64, |sum, archive| sum.saturating_add(archive.size));
+        assert_eq!(view.download_bytes, Some(total));
+        assert!(
+            view.free_disk_bytes.is_some_and(|bytes| bytes > 0),
+            "free disk bytes: {:?}",
+            view.free_disk_bytes
+        );
+        let lib_dir = work.root.join("cache").join(plan.tag).join("lib");
+        fs::create_dir_all(&lib_dir).expect("lib dir");
+        fs::write(lib_dir.join(runtime_library_name()), b"fake").expect("fake runtime");
+        let view = service.get_cuda_state().expect("cuda state installed");
+        assert!(view.installed);
+        assert_eq!(view.download_bytes, Some(0));
     }
 
     fn progress_payload(chunk: usize, stage: EventStage) -> BridgeEventPayload {

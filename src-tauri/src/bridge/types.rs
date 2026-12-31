@@ -50,6 +50,12 @@ pub enum ErrorCode {
     WorkerFailed,
     /// The user cancelled this operation. Events carry this code only.
     Cancelled,
+    /// The setup speed benchmark did not finish.
+    BenchmarkFailed,
+    /// The setup speed benchmark already runs.
+    BenchmarkRunning,
+    /// The link or the notice file is not available.
+    LinkUnavailable,
     /// An unexpected failure with no narrower code.
     Internal,
 }
@@ -113,6 +119,15 @@ fn message_for(code: ErrorCode) -> &'static str {
             "Part of Melomae stopped unexpectedly. Start the batch again."
         }
         ErrorCode::Cancelled => "The operation was cancelled.",
+        ErrorCode::BenchmarkFailed => {
+            "The speed benchmark did not finish. Try again, or continue with the setup."
+        }
+        ErrorCode::BenchmarkRunning => {
+            "The speed benchmark is already running. Wait for it to finish or cancel it first."
+        }
+        ErrorCode::LinkUnavailable => {
+            "That link or file is not available. Reinstall Melomae to restore it."
+        }
         ErrorCode::Internal => "Something went wrong in Melomae. Try again.",
     }
 }
@@ -645,6 +660,10 @@ pub struct CudaView {
     pub installed: bool,
     /// The library folder text, when a finished set is installed.
     pub lib_dir: Option<String>,
+    /// Sum of the pinned archive sizes not installed yet, in bytes.
+    pub download_bytes: Option<u64>,
+    /// Free bytes on the drive that holds the CUDA cache folder.
+    pub free_disk_bytes: Option<u64>,
 }
 
 /// What startup recovery did. The page shows counts, never temp paths as actions.
@@ -866,6 +885,78 @@ pub enum BridgeEventPayload {
         /// The typed command error of the failed run.
         error: CommandError,
     },
+}
+
+/// One step of the first-run setup, in flow order.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, specta::Type,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum SetupStep {
+    /// The Apollo caveat screen.
+    Caveat,
+    /// The default output folder choice.
+    OutputFolder,
+    /// The 2 s restore speed benchmark.
+    Benchmark,
+}
+
+/// The measured restore speed for a 4-minute track, in minutes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkView {
+    /// Expected minutes for a 4-minute track on the CPU, one decimal.
+    pub cpu_minutes: f64,
+    /// Expected minutes for a 4-minute track on the GPU, or null when no GPU can be used.
+    pub gpu_minutes: Option<f64>,
+    /// A fixed user message when the GPU try failed.
+    pub gpu_failed: Option<String>,
+    /// ISO 8601 time of the measurement.
+    pub measured_at: String,
+}
+
+/// One stage of the running benchmark, sent on the command channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum BenchmarkStage {
+    /// Sessions are opening.
+    Opening,
+    /// The CPU restore runs.
+    Cpu,
+    /// The GPU restore runs.
+    Gpu,
+}
+
+/// The first-run setup state as the page reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupView {
+    /// Completed setup steps, in flow order.
+    pub completed_steps: Vec<SetupStep>,
+    /// The last stored benchmark, or null before one finishes.
+    pub benchmark: Option<BenchmarkView>,
+}
+
+/// One fixed link the setup and About screens open. The page sends no URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkId {
+    /// The Apollo source repository.
+    ApolloSource,
+    /// The Apollo model page.
+    ApolloModel,
+    /// The CC BY-SA 4.0 license text.
+    CcBySa4,
+    /// The Melomae source repository.
+    MelomaeSource,
+    /// The GNU GPL version 3 license text.
+    Gpl3,
+    /// The third-party notices file.
+    ThirdPartyNotices,
+    /// The Apollo model notice file.
+    ModelNotice,
+    /// The GPL version 3 additional permission file.
+    LicenseExceptions,
 }
 
 /// The one envelope of every progress event.

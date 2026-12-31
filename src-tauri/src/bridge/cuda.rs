@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use melomae_core::cuda_download::{
     agreements as cuda_agreements, consent_from_store, default_plan, ensure_cuda_libraries,
-    record_consent, CudaConsent, CudaDownloadError, CudaProbe, DownloadProgress, EnsureOutcome,
-    NvidiaSmiProbe, ProgressStage, UseCpuReason,
+    free_space, record_consent, CudaConsent, CudaDownloadError, CudaProbe, DownloadProgress,
+    EnsureOutcome, NvidiaSmiProbe, ProgressStage, UseCpuReason,
 };
 
 use super::hub::EventHub;
@@ -84,6 +84,15 @@ impl BridgeService {
     pub fn get_cuda_state(&self) -> Result<CudaView, CommandError> {
         let consent = self.store_retry(consent_from_store)?;
         let lib_dir = self.installed_cuda_lib_dir();
+        let installed = lib_dir.is_some();
+        let download_bytes = if installed {
+            0
+        } else {
+            default_plan()
+                .archives
+                .iter()
+                .fold(0u64, |total, archive| total.saturating_add(archive.size))
+        };
         Ok(CudaView {
             consent: match consent {
                 CudaConsent::NotAsked => ConsentView::NotAsked,
@@ -98,8 +107,10 @@ impl BridgeService {
                     url: agreement.url.to_string(),
                 })
                 .collect(),
-            installed: lib_dir.is_some(),
+            installed,
             lib_dir: lib_dir.as_deref().map(display_path),
+            download_bytes: Some(download_bytes),
+            free_disk_bytes: free_space(&self.cache_dir),
         })
     }
 

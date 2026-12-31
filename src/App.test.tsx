@@ -119,6 +119,88 @@ describe("App", () => {
     );
   });
 
+  it("shows ErrorAlert with Try again when getSetup fails instead of restarting at step 1 (F2)", async () => {
+    invokeMock.mockResolvedValue(readyState);
+    const setupClient: SetupClient = {
+      ...makeSetupClient({ completedSteps: ["caveat"], benchmark: null }),
+      getSetup: vi
+        .fn()
+        .mockRejectedValueOnce({
+          code: "store_error",
+          message: "Melomae could not read setup progress. Try again.",
+          detail: "sqlite locked",
+        })
+        .mockResolvedValueOnce({ completedSteps: ["caveat"], benchmark: null }),
+    };
+
+    render(<App setupClient={setupClient} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Melomae could not read setup progress. Try again.");
+    expect(screen.getByText("sqlite locked")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 1, name: "What it does" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+  });
+
+  it("shows refreshError inside FirstRun when a state refresh fails during setup (F2)", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls++;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            running: [{ kind: "batch", attemptId: 1, lastSeq: 0 }],
+          });
+        }
+        return Promise.reject({
+          code: "store_error",
+          message: "Melomae could not refresh its state. Try again.",
+          detail: "busy during setup",
+        });
+      }
+      if (command === "attach_batch") return Promise.resolve(null);
+      if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient({ completedSteps: [], benchmark: null })} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "What it does" }),
+    ).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Melomae could not refresh its state. Try again.");
+    expect(screen.getByText("busy during setup")).toBeInTheDocument();
+  });
+
+  it("does not flash Restore before getSetup finishes loading", async () => {
+    invokeMock.mockResolvedValue(readyState);
+    let resolveSetup!: (value: SetupView) => void;
+    const setupClient: SetupClient = {
+      ...makeSetupClient({ completedSteps: ["caveat"], benchmark: null }),
+      getSetup: vi.fn(
+        () =>
+          new Promise<SetupView>((resolve) => {
+            resolveSetup = resolve;
+          }),
+      ),
+    };
+
+    render(<App setupClient={setupClient} />);
+    await waitFor(() => {
+      expect(setupClient.getSetup).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole("heading", { level: 1, name: "Restore" })).not.toBeInTheDocument();
+
+    resolveSetup({ completedSteps: ["caveat"], benchmark: null });
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Where to save" }),
+    ).toBeInTheDocument();
+  });
+
   it("opens FirstRun without the sidebar on a fresh profile and resumes on step 2 after restart", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
@@ -360,6 +442,56 @@ describe("App", () => {
     await waitFor(() => {
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
       expect(stateCalls).toBe(3);
+    });
+  });
+
+  it("renders jobsError and triageError via ListErrorAlert with retry actions (R44 F1)", async () => {
+    let jobsCalls = 0;
+    let triageCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") {
+        jobsCalls++;
+        if (jobsCalls === 1) {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the queue. Try again.",
+            detail: "jobs db locked",
+          });
+        }
+        return Promise.resolve([]);
+      }
+      if (command === "list_triage_items") {
+        triageCalls++;
+        if (triageCalls === 1) {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the scanned files. Try again.",
+            detail: "triage db locked",
+          });
+        }
+        return Promise.resolve([]);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(<App setupClient={makeSetupClient(doneSetup)} />);
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Restore" }),
+    ).toBeInTheDocument();
+
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toHaveTextContent("Melomae could not read the queue. Try again.");
+    expect(alerts[1]).toHaveTextContent("Melomae could not read the scanned files. Try again.");
+
+    const retryButtons = screen.getAllByRole("button", { name: "Try again" });
+    fireEvent.click(retryButtons[0]);
+    fireEvent.click(retryButtons[1]);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(jobsCalls).toBe(2);
+      expect(triageCalls).toBe(2);
     });
   });
 

@@ -251,6 +251,33 @@ describe("NvidiaSetupView", () => {
     );
   });
 
+  it("shows download size and free disk space beside the buttons when provided", () => {
+    const props = makeProps({
+      cuda: {
+        ...baseCuda,
+        downloadBytes: 1.5 * 1024 * 1024 * 1024,
+        freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    expect(screen.getByText("Download 1.5 GB")).toBeInTheDocument();
+    expect(screen.getByText("Free 42.3 GB")).toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        cuda={{
+          ...baseCuda,
+          downloadBytes: 850 * 1024 * 1024,
+          freeDiskBytes: null,
+        }}
+      />,
+    );
+    expect(screen.getByText("Download 850.0 MB")).toBeInTheDocument();
+    expect(screen.queryByText(/^Free /)).not.toBeInTheDocument();
+  });
+
   it("disables Accept and download when no agreements exist for the platform", () => {
     const props = makeProps({
       cuda: { ...baseCuda, agreements: [] },

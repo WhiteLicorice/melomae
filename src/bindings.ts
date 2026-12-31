@@ -73,6 +73,20 @@ export const commands = {
 	cancelCudaDownload: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_cuda_download", undefined, options),
 	/** Attach a new Channel to the running download after a page reload. */
 	attachCudaDownload: (onEvent: Channel<Envelope>, options?: InvokeOptions) => __TAURI_INVOKE<number | null>("attach_cuda_download", { onEvent }, options),
+	/** Read the stored first-run setup state. */
+	getSetup: (options?: InvokeOptions) => __TAURI_INVOKE<SetupView>("get_setup", undefined, options),
+	/** Store one completed setup step and return the setup state. */
+	completeSetupStep: (step: SetupStep, options?: InvokeOptions) => __TAURI_INVOKE<SetupView>("complete_setup_step", { step }, options),
+	/** Run the 2 s restore benchmark and send each stage on the Channel. */
+	runBenchmark: (channel: Channel<BenchmarkStage>, options?: InvokeOptions) => __TAURI_INVOKE<BenchmarkView>("run_benchmark", { channel }, options),
+	/** Cancel the running benchmark at its next chunk. */
+	cancelBenchmark: (options?: InvokeOptions) => __TAURI_INVOKE<null>("cancel_benchmark", undefined, options),
+	/** Open one fixed link or notice file. */
+	openLink: (link: LinkId, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_link", { link }, options),
+	/** Open one NVIDIA agreement link. */
+	openCudaAgreement: (index: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_agreement", { index }, options),
+	/** Open the licenses folder of the installed CUDA library set. */
+	openCudaLicenses: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_licenses", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -176,6 +190,27 @@ export type BatchReportView = {
 	storeFailure?: CommandError | null,
 };
 
+/**  One stage of the running benchmark, sent on the command channel. */
+export type BenchmarkStage = 
+/**  Sessions are opening. */
+"opening" | 
+/**  The CPU restore runs. */
+"cpu" | 
+/**  The GPU restore runs. */
+"gpu";
+
+/**  The measured restore speed for a 4-minute track, in minutes. */
+export type BenchmarkView = {
+	/**  Expected minutes for a 4-minute track on the CPU, one decimal. */
+	cpuMinutes: number | null,
+	/**  Expected minutes for a 4-minute track on the GPU, or null when no GPU can be used. */
+	gpuMinutes?: number | null,
+	/**  A fixed user message when the GPU try failed. */
+	gpuFailed?: string | null,
+	/**  ISO 8601 time of the measurement. */
+	measuredAt: string,
+};
+
 /**  The payload of one progress envelope. The `kind` tag picks the variant. */
 export type BridgeEventPayload = 
 /**  One pipeline progress report. */
@@ -255,6 +290,10 @@ export type CudaView = {
 	installed: boolean,
 	/**  The library folder text, when a finished set is installed. */
 	libDir?: string | null,
+	/**  Sum of the pinned archive sizes not installed yet, in bytes. */
+	downloadBytes?: number | null,
+	/**  Free bytes on the drive that holds the CUDA cache folder. */
+	freeDiskBytes?: number | null,
 };
 
 /**  The configured device word. Auto picks the GPU when one can start. */
@@ -384,6 +423,12 @@ export type ErrorCode =
 "worker_failed" | 
 /**  The user cancelled this operation. Events carry this code only. */
 "cancelled" | 
+/**  The setup speed benchmark did not finish. */
+"benchmark_failed" | 
+/**  The setup speed benchmark already runs. */
+"benchmark_running" | 
+/**  The link or the notice file is not available. */
+"link_unavailable" | 
 /**  An unexpected failure with no narrower code. */
 "internal";
 
@@ -529,6 +574,25 @@ export type JobView = {
 	/**  The provenance value stamped into the output, when recorded. */
 	provenance?: string | null,
 };
+
+/**  One fixed link the setup and About screens open. The page sends no URL. */
+export type LinkId = 
+/**  The Apollo source repository. */
+"apolloSource" | 
+/**  The Apollo model page. */
+"apolloModel" | 
+/**  The CC BY-SA 4.0 license text. */
+"ccBySa4" | 
+/**  The Melomae source repository. */
+"melomaeSource" | 
+/**  The GNU GPL version 3 license text. */
+"gpl3" | 
+/**  The third-party notices file. */
+"thirdPartyNotices" | 
+/**  The Apollo model notice file. */
+"modelNotice" | 
+/**  The GPL version 3 additional permission file. */
+"licenseExceptions";
 
 /**  The model file state: ready, missing, or wrong hash. */
 export type ModelState = 
@@ -719,6 +783,23 @@ export type SettingsView = {
 	 *  the default for each. The settings screen shows a repair hint.
 	 */
 	invalidKeys: string[],
+};
+
+/**  One step of the first-run setup, in flow order. */
+export type SetupStep = 
+/**  The Apollo caveat screen. */
+"caveat" | 
+/**  The default output folder choice. */
+"outputFolder" | 
+/**  The 2 s restore speed benchmark. */
+"benchmark";
+
+/**  The first-run setup state as the page reads it. */
+export type SetupView = {
+	/**  Completed setup steps, in flow order. */
+	completedSteps: SetupStep[],
+	/**  The last stored benchmark, or null before one finishes. */
+	benchmark?: BenchmarkView | null,
 };
 
 /**  One triage row as the restore screen reads it. */

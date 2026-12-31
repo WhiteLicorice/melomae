@@ -15,6 +15,7 @@ import {
   type SetupStep,
   type SetupView,
 } from "../bridge/setupClient";
+import { ErrorAlert } from "../components/ErrorAlert";
 import { StatusChip } from "../components/StatusChip";
 import "./FirstRunScreen.css";
 
@@ -27,6 +28,8 @@ interface FirstRunScreenProps {
   saveOutputFolder: (path: string) => Promise<void>;
   runBenchmark: (onStage: (stage: BenchmarkStage) => void) => Promise<BenchmarkView>;
   cancelBenchmark: () => Promise<void>;
+  refreshError?: SetupCommandError | null;
+  onRetryRefresh?: () => void;
   onFinished: () => void;
 }
 
@@ -192,6 +195,28 @@ function SpectrumPicture() {
   );
 }
 
+const BENCH_CANCELLED_KEY = "melomae:benchmark-cancelled:v1";
+
+function readBenchCancelled(): boolean {
+  try {
+    return window.localStorage.getItem(BENCH_CANCELLED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeBenchCancelled(cancelled: boolean): void {
+  try {
+    if (cancelled) {
+      window.localStorage.setItem(BENCH_CANCELLED_KEY, "1");
+    } else {
+      window.localStorage.removeItem(BENCH_CANCELLED_KEY);
+    }
+  } catch {
+    // Ignore storage failures in restricted test environments.
+  }
+}
+
 export function FirstRunScreen({
   initialStep,
   initialOutputFolder,
@@ -201,6 +226,8 @@ export function FirstRunScreen({
   saveOutputFolder,
   runBenchmark,
   cancelBenchmark,
+  refreshError = null,
+  onRetryRefresh,
   onFinished,
 }: FirstRunScreenProps) {
   const [step, setStep] = useState<SetupStep>(initialStep);
@@ -215,6 +242,9 @@ export function FirstRunScreen({
     initialBenchmark,
   );
   const [benchError, setBenchError] = useState<SetupCommandError | null>(null);
+  const [benchCancelled, setBenchCancelled] = useState<boolean>(
+    () => initialBenchmark === null && readBenchCancelled(),
+  );
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
@@ -251,7 +281,10 @@ export function FirstRunScreen({
   }, [benchRunning]);
 
   const startBenchmarkRun = useCallback(() => {
+    benchAutoStartedRef.current = true;
     const runId = ++benchRunIdRef.current;
+    writeBenchCancelled(false);
+    setBenchCancelled(false);
     setBenchRunning(true);
     setBenchError(null);
     setBenchResult(null);
@@ -271,28 +304,47 @@ export function FirstRunScreen({
       })
       .catch((caught: unknown) => {
         if (benchRunIdRef.current === runId) {
-          setBenchError(
-            toSetupError(
-              caught,
-              "The speed test failed. Retry or continue.",
-            ),
+          const err = toSetupError(
+            caught,
+            "The speed test failed. Retry or continue.",
           );
+          if (err.code === "cancelled") {
+            writeBenchCancelled(true);
+            setBenchCancelled(true);
+            setBenchError(null);
+          } else {
+            setBenchError(err);
+          }
           setBenchRunning(false);
         }
       });
   }, [runBenchmark]);
+
+  const handleCancelBenchmark = useCallback(() => {
+    benchRunIdRef.current += 1;
+    writeBenchCancelled(true);
+    setBenchRunning(false);
+    setBenchError(null);
+    setBenchCancelled(true);
+    void cancelBenchmark().catch(() => {});
+  }, [cancelBenchmark]);
 
   useEffect(() => {
     if (step !== "benchmark") {
       benchAutoStartedRef.current = false;
       return;
     }
-    if (benchResult !== null || benchError !== null || benchAutoStartedRef.current) {
+    if (
+      benchResult !== null ||
+      benchError !== null ||
+      benchCancelled ||
+      benchAutoStartedRef.current
+    ) {
       return;
     }
     benchAutoStartedRef.current = true;
     startBenchmarkRun();
-  }, [step, benchResult, benchError, startBenchmarkRun]);
+  }, [step, benchResult, benchError, benchCancelled, startBenchmarkRun]);
 
   useEffect(() => {
     const runIdRef = benchRunIdRef;
@@ -361,6 +413,7 @@ export function FirstRunScreen({
     setStepError(null);
     try {
       await completeStep("benchmark");
+      writeBenchCancelled(false);
       onFinished();
     } catch (caught: unknown) {
       setStepError(toSetupError(caught, "Melomae could not save setup progress. Try again."));
@@ -411,6 +464,10 @@ export function FirstRunScreen({
             })}
           </ol>
         </header>
+
+        {refreshError !== null ? (
+          <ErrorAlert error={refreshError} onRetry={onRetryRefresh} />
+        ) : null}
 
         <section className="panel setup-card" aria-labelledby={`heading-setup-${step}`}>
           <h1
@@ -575,6 +632,12 @@ export function FirstRunScreen({
                 </div>
               ) : null}
 
+              {!benchRunning && benchCancelled ? (
+                <div>
+                  <StatusChip tone="muted" label="Cancelled" />
+                </div>
+              ) : null}
+
               {!benchRunning && benchError !== null ? (
                 <div className="panel error-banner" role="alert">
                   <p className="body-text">{benchError.message}</p>
@@ -624,7 +687,16 @@ export function FirstRunScreen({
                   Back
                 </button>
                 <div className="setup-actions-right">
-                  {!benchRunning && benchError !== null ? (
+                  {benchRunning ? (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={handleCancelBenchmark}
+                    >
+                      Cancel
+                    </button>
+                  ) : null}
+                  {!benchRunning && (benchError !== null || benchCancelled) ? (
                     <button
                       type="button"
                       className="btn"

@@ -209,6 +209,21 @@ export function NvidiaSetupView({
   };
 
   const activeError = actionError ?? streamError;
+  const sizeParts: string[] = [];
+  if (
+    typeof cuda.downloadBytes === "number" &&
+    Number.isFinite(cuda.downloadBytes) &&
+    cuda.downloadBytes >= 0
+  ) {
+    sizeParts.push(`Download ${formatBytes(cuda.downloadBytes)}`);
+  }
+  if (
+    typeof cuda.freeDiskBytes === "number" &&
+    Number.isFinite(cuda.freeDiskBytes) &&
+    cuda.freeDiskBytes >= 0
+  ) {
+    sizeParts.push(`Free ${formatBytes(cuda.freeDiskBytes)}`);
+  }
 
   return (
     <section className="screen" aria-labelledby="heading-nvidia-setup">
@@ -370,6 +385,15 @@ export function NvidiaSetupView({
           >
             Use CPU
           </button>
+          {sizeParts.length > 0 ? (
+            <div className="nvidia-size-meta">
+              {sizeParts.map((part) => (
+                <span key={part} className="muted-text mono tabular">
+                  {part}
+                </span>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

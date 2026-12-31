@@ -371,7 +371,7 @@ describe("SettingsForm", () => {
     expect(screen.getByText("Installed")).toBeInTheDocument();
   });
 
-  it("restores the saved output folder value when saving fails while keeping the error visible (F1)", async () => {
+  it("restores the saved output folder value and shows an inline field error with aria-invalid and focus (F1, F7)", async () => {
     const onSave = vi.fn(async () => {
       throw {
         code: "output_folder_unusable",
@@ -393,11 +393,92 @@ describe("SettingsForm", () => {
     fireEvent.change(input, { target: { value: "D:\\Music\\Rejected" } });
     fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
 
-    expect(
-      await screen.findByText("Melomae cannot write to this folder. Choose another folder."),
-    ).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Melomae cannot write to this folder. Choose another folder.",
+    );
     expect(screen.getByText("Permission denied (os error 5)")).toBeInTheDocument();
     expect(input).toHaveValue("D:\\Music\\Initial");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input.getAttribute("aria-describedby")).toContain("error-output-folder");
+    expect(input.closest("section")).toContainElement(alert);
+    expect(input).toHaveFocus();
+  });
+
+  it("keeps newer folder text typed while an earlier folder save is still running (F6)", async () => {
+    let resolveFirst!: (value: SettingsView) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    fireEvent.change(input, { target: { value: "D:\\Music\\First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
+    expect(onSave).toHaveBeenCalledWith({ outputFolder: "D:\\Music\\First" });
+
+    fireEvent.change(input, { target: { value: "D:\\Music\\Second" } });
+
+    resolveFirst({
+      ...baseSettings,
+      outputFolder: "D:\\Music\\First",
+    });
+
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Music\\Second");
+  });
+
+  it("uses aria-disabled instead of disabled while saving so focused controls keep focus (F8)", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const formatGroup = screen.getByRole("radiogroup", { name: "Output format" });
+    const opusRadio = within(formatGroup).getByRole("radio", { name: "Opus" });
+    const volumeSwitch = screen.getByRole("switch", {
+      name: "Equal loudness when comparing",
+    });
+
+    opusRadio.focus();
+    fireEvent.click(opusRadio);
+
+    expect(opusRadio).not.toBeDisabled();
+    expect(opusRadio).toHaveAttribute("aria-disabled", "true");
+    expect(volumeSwitch).not.toBeDisabled();
+    expect(volumeSwitch).toHaveAttribute("aria-disabled", "true");
+
+    // Guard blocks a second save while the first is in flight.
+    fireEvent.click(volumeSwitch);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    resolveSave({ ...baseSettings, outputFormat: "opus" });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(opusRadio).not.toHaveAttribute("aria-disabled", "true");
+    expect(volumeSwitch).not.toHaveAttribute("aria-disabled", "true");
   });
 
   it("syncs with updated settings props without overwriting a dirty folder draft (F2)", () => {
