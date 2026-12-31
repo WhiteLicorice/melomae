@@ -2,7 +2,7 @@
 
 [Back to README](README.md) · [Landing page](web/index.html) · [Contributing](CONTRIBUTING.md)
 
-Follow Evensong.mp3 from your folder to the shelf. Evensong is a small MP3 with a thin top end. You keep the original. Melomae writes the fuller copy into the output folder you pick. It refuses an output folder inside the input folder.
+Follow Evensong.mp3 from your folder to the shelf. Evensong is a small MP3 with a thin top end. You keep the original. Melomae writes the fuller copy into the output folder you pick.
 
 ## Evensong comes home
 
@@ -94,6 +94,7 @@ The finished Evensong lands in the output folder you picked, on the same shelf p
 - The new high notes are generated, so the result is an approximation. Apollo writes plausible detail from patterns in its training data.
 - A verdict is an estimate from one cutoff reading. You decide per file.
 - An existing output file stops that file. Delete it or pick another output folder.
+- An output folder inside the input folder gets refused. Pick a folder outside it.
 - Restore time grows with file length. A one-hour song takes far longer than a short one on the CPU.
 - Sound louder than an integer format can hold gets trimmed to fit. The job report counts the trimmed samples.
 
