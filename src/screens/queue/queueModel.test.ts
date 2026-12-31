@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   STALL_TIMEOUT_MS,
   deriveQueueItems,
@@ -9,6 +10,7 @@ import {
   friendlyLocationError,
   parseProvenanceDevice,
   smoothEta,
+  stageMeta,
   verdictDisplay,
 } from "./queueModel";
 
@@ -176,5 +178,17 @@ describe("queueModel", () => {
       detail: "null output_path",
     });
     expect(none).toBe("Could not open file location. No output file exists.");
+  });
+
+  it("shares verdict labels with VERDICT_META and uses slashed-ring for cancelled stage", () => {
+    for (const verdict of VERDICT_ORDER) {
+      expect(verdictDisplay(verdict).label).toBe(VERDICT_META[verdict].label);
+    }
+    expect(stageMeta("cancelled")).toEqual({
+      label: "Cancelled",
+      bucket: "cancelled",
+      tone: "muted",
+      shape: "slashed-ring",
+    });
   });
 });

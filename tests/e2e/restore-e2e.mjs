@@ -214,7 +214,9 @@ async function checkLayout(browser, label) {
     const h1 = document.querySelector("h1");
     const grid = document.querySelector(".restore-grid");
     const header = document.querySelector(".restore-grid-header");
-    const firstRow = document.querySelector(".restore-row");
+    const firstRow =
+      document.querySelector(".restore-row:not(.restore-row-unreadable)") ??
+      document.querySelector(".restore-row");
     const bar = document.querySelector(".restore-bottom-bar");
     const formatSelect = document.querySelector(".restore-bar-select");
     const outputBtn = document.querySelector(".restore-output-btn");
@@ -465,6 +467,13 @@ async function run() {
     });
 
     await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(() =>
+          Boolean(window.__TAURI_INTERNALS__?.invoke),
+        ),
+      { timeout: 15000, timeoutMsg: "window.__TAURI_INTERNALS__.invoke did not initialize" },
+    );
     // Mark real FirstRun setup steps complete in e2e-data/melomae.db so Restore opens on launch.
     await browser.execute(async () => {
       const invoke = window.__TAURI_INTERNALS__.invoke;

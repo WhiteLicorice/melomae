@@ -53,11 +53,15 @@ const doneSetup: SetupView = {
 };
 
 const invokeMock = vi.hoisted(() => vi.fn());
+const createdChannels = vi.hoisted(() => [] as Array<{ onmessage: ((msg: unknown) => void) | null }>);
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   Channel: class {
-    onmessage: unknown = null;
+    onmessage: ((msg: unknown) => void) | null = null;
+    constructor() {
+      createdChannels.push(this);
+    }
   },
 }));
 
@@ -98,6 +102,7 @@ describe("App", () => {
 
   beforeEach(() => {
     invokeMock.mockReset();
+    createdChannels.length = 0;
     window.location.hash = "";
   });
 
@@ -740,6 +745,146 @@ describe("App", () => {
       expect(screen.queryByText("Loading")).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("shows jobsError once on every route across the app", async () => {
+    const routes: Array<{ hash: string; heading: string }> = [
+      { hash: "#/restore", heading: "Restore" },
+      { hash: "#/queue", heading: "Queue" },
+      { hash: "#/history", heading: "History" },
+      { hash: "#/settings", heading: "Settings" },
+      { hash: "#/about", heading: "About" },
+      { hash: "#/nvidia-setup", heading: "NVIDIA GPU setup" },
+    ];
+    for (const { hash, heading } of routes) {
+      cleanup();
+      window.location.hash = hash;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") return Promise.resolve(readyState);
+        if (command === "list_jobs") {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the queue. Try again.",
+            detail: "jobs locked",
+          });
+        }
+        if (command === "list_triage_items") return Promise.resolve([]);
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+      render(<App setupClient={makeSetupClient(doneSetup)} />);
+      expect(
+        await screen.findByRole("heading", { level: 1, name: heading }),
+      ).toBeInTheDocument();
+      const alerts = await screen.findAllByRole("alert");
+      expect(
+        alerts.filter((el) =>
+          el.textContent?.includes("Melomae could not read the queue. Try again."),
+        ),
+        `jobsError count on ${hash}`,
+      ).toHaveLength(1);
+    }
+  });
+
+  it("shows triageError once on Restore and Queue, and zero times on other routes", async () => {
+    const routes: Array<{ hash: string; heading: string; expected: number }> = [
+      { hash: "#/restore", heading: "Restore", expected: 1 },
+      { hash: "#/queue", heading: "Queue", expected: 1 },
+      { hash: "#/history", heading: "History", expected: 0 },
+      { hash: "#/settings", heading: "Settings", expected: 0 },
+      { hash: "#/about", heading: "About", expected: 0 },
+      { hash: "#/nvidia-setup", heading: "NVIDIA GPU setup", expected: 0 },
+    ];
+    for (const { hash, heading, expected } of routes) {
+      cleanup();
+      window.location.hash = hash;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") return Promise.resolve(readyState);
+        if (command === "list_jobs") return Promise.resolve([]);
+        if (command === "list_triage_items") {
+          return Promise.reject({
+            code: "store_error",
+            message: "Melomae could not read the scanned files. Try again.",
+            detail: "triage locked",
+          });
+        }
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+      render(<App setupClient={makeSetupClient(doneSetup)} />);
+      expect(
+        await screen.findByRole("heading", { level: 1, name: heading }),
+      ).toBeInTheDocument();
+      await waitFor(() => {
+        const matches = screen
+          .queryAllByRole("alert")
+          .filter((el) =>
+            el.textContent?.includes(
+              "Melomae could not read the scanned files. Try again.",
+            ),
+          );
+        expect(matches, `triageError count on ${hash}`).toHaveLength(expected);
+      });
+    }
+  });
+
+  it("shows a failed scan error once on every route across the app", async () => {
+    const routes: Array<{ hash: string; heading: string }> = [
+      { hash: "#/restore", heading: "Restore" },
+      { hash: "#/queue", heading: "Queue" },
+      { hash: "#/history", heading: "History" },
+      { hash: "#/settings", heading: "Settings" },
+      { hash: "#/about", heading: "About" },
+      { hash: "#/nvidia-setup", heading: "NVIDIA GPU setup" },
+    ];
+    for (const { hash, heading } of routes) {
+      cleanup();
+      createdChannels.length = 0;
+      window.location.hash = hash;
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") {
+          return Promise.resolve({
+            ...readyState,
+            running: [{ kind: "scan", attemptId: 9, lastSeq: 0 }],
+          });
+        }
+        if (command === "attach_scan") return Promise.resolve(9);
+        if (command === "list_jobs" || command === "list_triage_items") {
+          return Promise.resolve([]);
+        }
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+      render(<App setupClient={makeSetupClient(doneSetup)} />);
+      expect(
+        await screen.findByRole("heading", { level: 1, name: heading }),
+      ).toBeInTheDocument();
+      await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+      act(() => {
+        createdChannels[0].onmessage?.({
+          jobId: null,
+          runKind: "scan",
+          attemptId: 9,
+          seq: 1,
+          stage: "failed",
+          payload: {
+            kind: "failed",
+            error: {
+              code: "scan_failed",
+              message: "Melomae could not finish scanning. Try again.",
+              detail: "permission denied",
+            },
+          },
+        });
+      });
+      await waitFor(() => {
+        const matches = screen
+          .queryAllByRole("alert")
+          .filter((el) =>
+            el.textContent?.includes(
+              "Melomae could not finish scanning. Try again.",
+            ),
+          );
+        expect(matches, `scanError count on ${hash}`).toHaveLength(1);
+      });
     }
   });
 });

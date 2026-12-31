@@ -298,6 +298,20 @@
   grid-area: verdict;
 }
 
+.queue-verdict-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2xs);
+  max-width: 100%;
+}
+
+.queue-verdict-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
 .queue-verdict-text {
   overflow: hidden;
   text-overflow: ellipsis;

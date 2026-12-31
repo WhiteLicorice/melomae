@@ -1598,7 +1598,7 @@ describe("RestoreScreen", () => {
     expect(screen.queryByText("Cannot decode")).not.toBeInTheDocument();
     expect(screen.getByText("Dropped tags: ISRC")).toBeInTheDocument();
     expect(screen.getByText("Dropped 3 tags")).toBeInTheDocument();
-    expect(screen.getByText("Ran on CPU")).toBeInTheDocument();
+    expect(screen.getByText("CPU instead of GPU")).toBeInTheDocument();
     expect(screen.getByText("Tag warning")).toBeInTheDocument();
 
     fireEvent.click(
@@ -1883,5 +1883,71 @@ describe("RestoreScreen", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("button", { name: "Add folder" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Add files" })).toBeDisabled();
+  });
+
+  it("keeps triageError and scan error visible even when an action error occurs", async () => {
+    mockOpenDialog.mockRejectedValueOnce(new Error("picker down"));
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      triageError: {
+        code: "store_error",
+        message: "Melomae could not read the scanned files. Try again.",
+        detail: "triage locked",
+      },
+      bridge: {
+        streams: {
+          scan: {
+            key: "scan",
+            jobId: null,
+            attemptId: 2,
+            lastSeq: 1,
+            latest: {
+              jobId: null,
+              runKind: "scan",
+              attemptId: 2,
+              seq: 1,
+              stage: "failed",
+              payload: {
+                kind: "failed",
+                error: {
+                  code: "scan_failed",
+                  message: "Melomae could not finish scanning. Try again.",
+                  detail: "scan io error",
+                },
+              },
+            },
+            latestByStage: {},
+            fallbackMessage: null,
+          },
+        },
+        processStartId: 1,
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add folder" }));
+    expect(
+      await screen.findByText("Melomae could not open the folder picker."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Melomae could not read the scanned files. Try again."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Melomae could not finish scanning. Try again."),
+    ).toBeInTheDocument();
+  });
+
+  it("does not mark the saved output folder invalid when the Browse dialog throws", async () => {
+    mockOpenDialog.mockRejectedValueOnce(new Error("dialog crashed"));
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      appState: makeAppState({
+        settings: makeSettings({ outputFolder: "D:\\Output" }),
+      }),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Output folder: D:\\Output" }));
+    expect(
+      await screen.findByText("Melomae could not open the folder picker."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Output folder invalid")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
 });

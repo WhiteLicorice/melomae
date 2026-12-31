@@ -3,6 +3,7 @@ import { useState } from "react";
 import { HelpTip } from "../../components/HelpTip";
 import { ProgressBar } from "../../components/ProgressBar";
 import { StatusChip } from "../../components/StatusChip";
+import { VerdictShape } from "../restore/VerdictShape";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
 import { useCopyFeedback } from "./useCopyFeedback";
 
@@ -72,9 +73,10 @@ export function ActiveJobCard({
             {item.formatLabel ? (
               <span className="queue-meta-text tabular">{item.formatLabel}</span>
             ) : null}
-            {verdict ? (
-              <span className="queue-meta-text">
-                <span aria-hidden="true">{verdict.shape}</span> {verdict.label}
+            {verdict && item.verdict ? (
+              <span className="queue-meta-text queue-verdict-chip">
+                <VerdictShape verdict={item.verdict} />
+                <span className="queue-verdict-label">{verdict.label}</span>
               </span>
             ) : null}
             {isConnecting ? (

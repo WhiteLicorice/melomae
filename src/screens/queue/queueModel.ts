@@ -12,6 +12,7 @@ import type {
 } from "../../bindings";
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
+import { VERDICT_META } from "../restore/triageModel";
 
 /**
  * Stall timeout for a running job with no incoming event.
@@ -203,17 +204,18 @@ export function formatBitrateCodec(
 }
 
 export function verdictDisplay(verdict: VerdictView): VerdictInfo {
+  const label = VERDICT_META[verdict].label;
   switch (verdict) {
     case "restore":
-      return { label: "Can restore", shape: "●" };
+      return { label, shape: "●" };
     case "low-benefit":
-      return { label: "Little to gain", shape: "◐" };
+      return { label, shape: "◐" };
     case "suspect-lossless":
-      return { label: "Looks converted", shape: "◇" };
+      return { label, shape: "◇" };
     case "lossless":
-      return { label: "Already full bandwidth", shape: "■" };
+      return { label, shape: "■" };
     case "unreadable":
-      return { label: "Can't read", shape: "⊗" };
+      return { label, shape: "⊗" };
   }
 }
 
@@ -237,7 +239,7 @@ export function stageMeta(stage: JobStateView | EventStage): StageMeta {
     case "failed":
       return { label: "Failed", bucket: "failed", tone: "danger", shape: "cross" };
     case "cancelled":
-      return { label: "Cancelled", bucket: "cancelled", tone: "muted", shape: "ring" };
+      return { label: "Cancelled", bucket: "cancelled", tone: "muted", shape: "slashed-ring" };
     case "scanning":
     case "downloading":
       return { label: "Waiting", bucket: "waiting", tone: "muted", shape: "ring" };

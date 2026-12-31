@@ -40,6 +40,7 @@ function AppContent() {
     route,
     navigate,
     appState,
+    bridge,
     error,
     appStateError,
     jobsError,
@@ -56,6 +57,10 @@ function AppContent() {
   } = useApp();
 
   const refreshError = appStateError ?? error;
+  const scanError =
+    bridge.streams.scan?.latest?.payload.kind === "failed"
+      ? bridge.streams.scan.latest.payload.error
+      : null;
   const isInitialLoading =
     (appState === null && error === null) ||
     (appState !== null && !setupLoaded && setupError === null);
@@ -137,6 +142,9 @@ function AppContent() {
               error={jobsError}
               onRetry={() => void refreshJobs().catch(() => {})}
             />
+          ) : null}
+          {route !== "restore" && scanError !== null ? (
+            <ErrorAlert error={scanError} />
           ) : null}
           {selectScreen(route)}
         </>

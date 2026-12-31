@@ -409,11 +409,20 @@ async function run() {
     // 2. Real restore-off batch (3 short WAVs -> FLAC, no model needed)
     await browser.execute(
       async (folder, rootDir, files) => {
-        await window.__TAURI_INTERNALS__.invoke("set_settings", {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        await invoke("set_settings", {
           patch: { outputFolder: folder, outputFormat: "flac" },
         });
+        await new Promise((resolveDone, rejectDone) => {
+          const scanCb = window.__TAURI_INTERNALS__.transformCallback((raw) => {
+            const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+            if (event?.payload?.kind === "scanFinished") resolveDone();
+            else if (event?.payload?.kind === "failed") rejectDone(new Error(JSON.stringify(event.payload.error)));
+          });
+          invoke("start_scan", { roots: [rootDir], onEvent: `__CHANNEL__:${scanCb}` }).catch(rejectDone);
+        });
         const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
-        await window.__TAURI_INTERNALS__.invoke("start_batch", {
+        await invoke("start_batch", {
           items: files.map((inputPath) => ({
             inputRoot: rootDir,
             inputPath,
@@ -447,11 +456,20 @@ async function run() {
     // 3. Real single Cancel + "Cancel all" on 3 long WAVs -> Opus, assert 0 output files left
     await browser.execute(
       async (folder, rootDir, files) => {
-        await window.__TAURI_INTERNALS__.invoke("set_settings", {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        await invoke("set_settings", {
           patch: { outputFolder: folder, outputFormat: "opus" },
         });
+        await new Promise((resolveDone, rejectDone) => {
+          const scanCb = window.__TAURI_INTERNALS__.transformCallback((raw) => {
+            const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+            if (event?.payload?.kind === "scanFinished") resolveDone();
+            else if (event?.payload?.kind === "failed") rejectDone(new Error(JSON.stringify(event.payload.error)));
+          });
+          invoke("start_scan", { roots: [rootDir], onEvent: `__CHANNEL__:${scanCb}` }).catch(rejectDone);
+        });
         const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
-        await window.__TAURI_INTERNALS__.invoke("start_batch", {
+        await invoke("start_batch", {
           items: files.map((inputPath) => ({
             inputRoot: rootDir,
             inputPath,
@@ -890,11 +908,20 @@ async function run() {
     await markSetupComplete(browser);
     await browser.execute(
       async (folder, rootDir, files) => {
-        await window.__TAURI_INTERNALS__.invoke("set_settings", {
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        await invoke("set_settings", {
           patch: { outputFolder: folder, outputFormat: "opus" },
         });
+        await new Promise((resolveDone, rejectDone) => {
+          const scanCb = window.__TAURI_INTERNALS__.transformCallback((raw) => {
+            const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+            if (event?.payload?.kind === "scanFinished") resolveDone();
+            else if (event?.payload?.kind === "failed") rejectDone(new Error(JSON.stringify(event.payload.error)));
+          });
+          invoke("start_scan", { roots: [rootDir], onEvent: `__CHANNEL__:${scanCb}` }).catch(rejectDone);
+        });
         const id = window.__TAURI_INTERNALS__.transformCallback(() => {});
-        await window.__TAURI_INTERNALS__.invoke("start_batch", {
+        await invoke("start_batch", {
           items: files.map((inputPath) => ({
             inputRoot: rootDir,
             inputPath,

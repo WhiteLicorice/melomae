@@ -2,6 +2,7 @@ import { useState, type KeyboardEvent } from "react";
 
 import { HelpTip } from "../../components/HelpTip";
 import { StatusChip } from "../../components/StatusChip";
+import { VerdictShape } from "../restore/VerdictShape";
 import { verdictDisplay, type QueueJobItem } from "./queueModel";
 import { useCopyFeedback } from "./useCopyFeedback";
 
@@ -74,13 +75,7 @@ export function QueueJobRow({
 
       <div className="queue-row-meta-group">
         <div className="queue-row-col queue-row-col-status">
-          {isCancelled ? (
-            <span className="status-chip status-chip-muted">
-              <span aria-hidden="true">⊘</span> {item.stageLabel}
-            </span>
-          ) : (
-            <StatusChip tone={item.tone} shape={item.shape} label={item.stageLabel} />
-          )}
+          <StatusChip tone={item.tone} shape={item.shape} label={item.stageLabel} />
         </div>
 
         <div className="queue-row-col queue-row-col-device">
@@ -94,9 +89,10 @@ export function QueueJobRow({
         </div>
 
         <div className="queue-row-col queue-row-col-verdict">
-          {verdict ? (
-            <span className="queue-meta-text queue-verdict-text" title={verdict.label}>
-              <span aria-hidden="true">{verdict.shape}</span> {verdict.label}
+          {verdict && item.verdict ? (
+            <span className="queue-meta-text queue-verdict-text queue-verdict-chip" title={verdict.label}>
+              <VerdictShape verdict={item.verdict} />
+              <span className="queue-verdict-label">{verdict.label}</span>
             </span>
           ) : null}
         </div>

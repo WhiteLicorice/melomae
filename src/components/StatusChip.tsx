@@ -1,5 +1,5 @@
 export type StatusTone = "ok" | "warn" | "danger" | "muted";
-export type StatusShape = "dot" | "ring" | "open-dot" | "triangle" | "cross";
+export type StatusShape = "dot" | "ring" | "open-dot" | "triangle" | "cross" | "slashed-ring";
 
 const SHAPE_GLYPHS: Record<StatusShape, string> = {
   dot: "●",
@@ -7,6 +7,7 @@ const SHAPE_GLYPHS: Record<StatusShape, string> = {
   "open-dot": "◌",
   triangle: "▲",
   cross: "✕",
+  "slashed-ring": "⊘",
 };
 
 const DEFAULT_SHAPES: Record<StatusTone, StatusShape> = {

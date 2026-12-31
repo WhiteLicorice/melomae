@@ -111,7 +111,7 @@ function outcomeReasonInfo(outcome: JobOutcomeView): {
         return { summary: trimmed, detail: null };
       }
       return {
-        summary: /cpu/i.test(trimmed) ? "Ran on CPU" : "Fallback used",
+        summary: /cpu/i.test(trimmed) ? "CPU instead of GPU" : "Fallback used",
         detail: trimmed,
       };
     }
@@ -947,11 +947,17 @@ export function RestoreScreenView({
       if (!picked) {
         return;
       }
-      await onValidateOutputFolder(picked);
-      await onSaveSettings({ outputFolder: picked });
+      try {
+        await onValidateOutputFolder(picked);
+        await onSaveSettings({ outputFolder: picked });
+      } catch (caught: unknown) {
+        setFolderError(
+          toCommandError(caught, "Melomae cannot write to this folder."),
+        );
+      }
     } catch (caught: unknown) {
-      setFolderError(
-        toCommandError(caught, "Melomae cannot write to this folder."),
+      setActionError(
+        toCommandError(caught, "Melomae could not open the folder picker."),
       );
     } finally {
       pickerOpenRef.current = false;
@@ -1101,13 +1107,6 @@ export function RestoreScreenView({
     scanState.done !== null && scanState.total !== null && scanState.total > 0
       ? Math.min(100, Math.round((scanState.done / scanState.total) * 100))
       : null;
-
-  const otherError =
-    actionError ??
-    folderError ??
-    scanState.error ??
-    batchState.report?.storeFailure ??
-    null;
 
   const virtualRows = virtualizer.getVirtualItems();
 
@@ -1265,14 +1264,16 @@ export function RestoreScreenView({
         ) : null}
       </header>
 
-      {otherError !== null ? (
-        <ErrorAlert error={otherError} />
-      ) : (
-        <ListErrorAlert
-          error={triageError}
-          onRetry={() => void onRefreshTriage().catch(() => {})}
-        />
-      )}
+      {actionError !== null ? <ErrorAlert error={actionError} /> : null}
+      {folderError !== null ? <ErrorAlert error={folderError} /> : null}
+      {scanState.error !== null ? <ErrorAlert error={scanState.error} /> : null}
+      {batchState.report?.storeFailure ? (
+        <ErrorAlert error={batchState.report.storeFailure} />
+      ) : null}
+      <ListErrorAlert
+        error={triageError}
+        onRetry={() => void onRefreshTriage().catch(() => {})}
+      />
 
       {scanState.finishedReport?.cancelled ? (
         <div className="panel warn-banner" role="status">
