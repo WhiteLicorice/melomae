@@ -72,6 +72,14 @@ struct SinkGate {
     delivered_up_to: i64,
 }
 
+/// Test-only pause inside `add_sink`, after the watermark is set and
+/// before the replay sends. A test arms it to force the attach and
+/// live-emit interleaving deterministically.
+#[cfg(test)]
+pub(crate) static REPLAY_PAUSE: Mutex<
+    Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+> = Mutex::new(None);
+
 pub struct EventHub {
     attempt_id: i64,
     run_kind: RunKind,
@@ -126,12 +134,20 @@ impl EventHub {
     ///
     /// The push, the replay collection, and the watermark share one
     /// `attach_lock` hold with the sequence assignment and the sink
-    /// snapshot of `send_now`. A new sink therefore gets each event
-    /// once and in sequence order: events in flight at attach time
-    /// arrive through the replay, and every later event arrives live
-    /// after the replay. The sends themselves run under the sink gate,
-    /// never under `attach_lock`, so a blocked send to another sink
-    /// does not hold an attach.
+    /// snapshot of `send_now`. The new sink gate is taken inside that
+    /// hold and kept through the replay sends. A live delivery to the
+    /// new sink therefore cannot slip between the watermark and the
+    /// replay: it waits on the gate until the replay is out, then
+    /// lands after it. A new sink gets each event once and in sequence
+    /// order. Events in flight at attach time arrive through the
+    /// replay. Every later event arrives live after the replay. A
+    /// blocked send to another sink does not hold an attach, because
+    /// the delivery phase of `send_now` holds neither lock.
+    ///
+    /// Lock order: `attach_lock` before the sink gate, always. The
+    /// replay sends hold both and take no other hub lock. `send_now`
+    /// takes the gate per sink after its `attach_lock` phase, so no
+    /// path waits on `attach_lock` while holding a gate.
     pub fn add_sink(&self, sink: Arc<dyn EventSink>) {
         let entry = Arc::new(SinkEntry {
             sink,
@@ -140,54 +156,58 @@ impl EventHub {
                 delivered_up_to: 0,
             }),
         });
-        let replay: Vec<Envelope> = {
-            let _attach = self.attach_lock.lock().unwrap_or_else(|p| p.into_inner());
-            self.sinks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(entry.clone());
-            let mut replay: Vec<Envelope> = self
-                .latest
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .values()
-                .cloned()
-                .collect();
-            // A fallback message can sit behind later progress of the same
-            // stage. Keep the last message of each job in the replay too.
-            for message in self
-                .latest_message
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .values()
-            {
-                if !replay.iter().any(|event| event.seq == message.seq) {
-                    replay.push(message.clone());
-                }
-            }
-            replay.sort_by_key(|event| event.seq);
-            let watermark = self.seq.load(Ordering::SeqCst);
-            entry
-                .gate
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .watermark = watermark;
-            replay
-        };
-        let mut open = true;
+        let _attach = self.attach_lock.lock().unwrap_or_else(|p| p.into_inner());
+        self.sinks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(entry.clone());
+        let mut replay: Vec<Envelope> = self
+            .latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        // A fallback message can sit behind later progress of the same
+        // stage. Keep the last message of each job in the replay too.
+        for message in self
+            .latest_message
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
         {
-            let mut gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
-            for event in replay {
-                if event.seq <= gate.delivered_up_to {
-                    continue;
-                }
-                if !entry.sink.send(event.clone()) {
-                    open = false;
-                    break;
-                }
-                gate.delivered_up_to = event.seq;
+            if !replay.iter().any(|event| event.seq == message.seq) {
+                replay.push(message.clone());
             }
         }
+        replay.sort_by_key(|event| event.seq);
+        let watermark = self.seq.load(Ordering::SeqCst);
+        let mut gate = entry.gate.lock().unwrap_or_else(|p| p.into_inner());
+        gate.watermark = watermark;
+        #[cfg(test)]
+        {
+            let pause = REPLAY_PAUSE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some((entered, release)) = pause {
+                let _ = entered.send(());
+                let _ = release.recv();
+            }
+        }
+        let mut open = true;
+        for event in replay {
+            if event.seq <= gate.delivered_up_to {
+                continue;
+            }
+            if !entry.sink.send(event.clone()) {
+                open = false;
+                break;
+            }
+            gate.delivered_up_to = event.seq;
+        }
+        drop(gate);
+        drop(_attach);
         if !open {
             self.drop_entry(&entry);
         }
@@ -484,5 +504,131 @@ impl RecoveryGate {
 impl Default for RecoveryGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_attach_paused_before_its_replay_keeps_every_event_in_order() {
+        let hub = Arc::new(EventHub::new_with_window(
+            77,
+            RunKind::Batch,
+            Duration::from_secs(3600),
+        ));
+        let first_sink = Arc::new(CollectSink::default());
+        hub.add_sink(first_sink.clone());
+        hub.emit(
+            None,
+            EventStage::Decoding,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "first"),
+            },
+        );
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *REPLAY_PAUSE.lock().expect("pause slot") = Some((entered_tx, release_rx));
+
+        let late = Arc::new(CollectSink::default());
+        let hub_attach = hub.clone();
+        let late_in = late.clone();
+        let attach_thread = std::thread::spawn(move || hub_attach.add_sink(late_in));
+        entered_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the attach pauses after its watermark");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let hub_emit = hub.clone();
+        let emit_thread = std::thread::spawn(move || {
+            hub_emit.emit(
+                None,
+                EventStage::Restoring,
+                BridgeEventPayload::Failed {
+                    error: CommandError::new(ErrorCode::Internal, "second"),
+                },
+            );
+            let _ = done_tx.send(());
+        });
+        // Give the emitter its chance to run into the attach window.
+        // Before the fix it delivers the live event into the gap. After
+        // the fix it waits for the replay and this receive times out.
+        let _ = done_rx.recv_timeout(Duration::from_millis(300));
+        let _ = release_tx.send(());
+        attach_thread.join().expect("the attach finishes");
+        emit_thread.join().expect("the emit finishes");
+
+        let seqs: Vec<i64> = late.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            seqs,
+            vec![1, 2],
+            "the late sink gets the replay event, then the live event, once each"
+        );
+    }
+
+    /// A sink that attaches another sink from inside its own send,
+    /// once. The attach runs while the delivery holds the delivery
+    /// lock and this sink gate. It must not wait on either.
+    struct AttachingSink {
+        hub: std::sync::OnceLock<Arc<EventHub>>,
+        inner: Arc<CollectSink>,
+        attached: std::sync::atomic::AtomicBool,
+        received: Mutex<Vec<i64>>,
+    }
+
+    impl EventSink for AttachingSink {
+        fn send(&self, event: Envelope) -> bool {
+            self.received.lock().expect("received lock").push(event.seq);
+            if !self.attached.swap(true, Ordering::SeqCst) {
+                if let Some(hub) = self.hub.get() {
+                    hub.add_sink(self.inner.clone());
+                }
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn an_attach_from_inside_a_send_does_not_deadlock() {
+        let hub = Arc::new(EventHub::new_with_window(
+            78,
+            RunKind::Batch,
+            Duration::from_secs(3600),
+        ));
+        let inner = Arc::new(CollectSink::default());
+        let outer = Arc::new(AttachingSink {
+            hub: std::sync::OnceLock::new(),
+            inner: inner.clone(),
+            attached: std::sync::atomic::AtomicBool::new(false),
+            received: Mutex::new(Vec::new()),
+        });
+        let _ = outer.hub.set(hub.clone());
+        hub.add_sink(outer.clone());
+        hub.emit(
+            None,
+            EventStage::Decoding,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "first"),
+            },
+        );
+        hub.emit(
+            None,
+            EventStage::Restoring,
+            BridgeEventPayload::Failed {
+                error: CommandError::new(ErrorCode::Internal, "second"),
+            },
+        );
+        assert_eq!(
+            *outer.received.lock().expect("received lock"),
+            vec![1, 2],
+            "the outer sink got both events"
+        );
+        let inner_seqs: Vec<i64> = inner.events().iter().map(|event| event.seq).collect();
+        assert_eq!(
+            inner_seqs,
+            vec![1, 2],
+            "the sink attached from inside the send replays then follows live"
+        );
     }
 }
