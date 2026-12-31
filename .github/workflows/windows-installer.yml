@@ -128,10 +128,15 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           Get-ChildItem $installDir | ForEach-Object { Write-Host "file: $($_.Name) $($_.Length)" }
-          $expected = @('melomae.exe','uninstall.exe','apollo.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','LICENSE-EXCEPTIONS','THIRD_PARTY_NOTICES.md','msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll')
+          $expected = @('melomae.exe','uninstall.exe','apollo.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','LICENSE-EXCEPTIONS','THIRD_PARTY_NOTICES.md')
           foreach ($name in $expected) {
             if (-not (Test-Path (Join-Path $installDir $name))) { throw "missing in install folder: $name" }
           }
+          $forbiddenVc = @('concrt140.dll','msvcp140.dll','msvcp140_1.dll','msvcp140_2.dll','msvcp140_atomic_wait.dll','msvcp140_codecvt_ids.dll','vccorlib140.dll','vcruntime140.dll','vcruntime140_1.dll','vcruntime140_threads.dll')
+          foreach ($name in $forbiddenVc) {
+            if (Test-Path (Join-Path $installDir $name)) { throw "ships a Visual C++ runtime file: $name" }
+          }
+          Write-Host 'no Visual C++ runtime file in the install folder'
           $entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -Recurse -ErrorAction SilentlyContinue |
             Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).DisplayName -eq 'Melomae' } |
             Select-Object -First 1
