@@ -26,3 +26,4 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 
 [dev-dependencies]
 cargo_metadata = "0.23.1"
+flacenc = "0.5.1"
