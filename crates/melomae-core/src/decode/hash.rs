@@ -178,6 +178,7 @@ mod tests {
             &scratch.0,
             Box::new(source),
             &std::sync::atomic::AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert_eq!(audio.frames(), samples as usize);
