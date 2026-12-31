@@ -34,6 +34,16 @@ export function formatAxeViolations(violations) {
     .join("\n");
 }
 
+export function assertNonEmptyPage(label, snapshot) {
+  const textLength = Number(snapshot?.textLength ?? 0);
+  const elementCount = Number(snapshot?.elementCount ?? 0);
+  if (textLength === 0 && elementCount === 0) {
+    throw new Error(
+      `Accessibility scan failed for ${label}: page is empty (no visible text or semantic elements).`,
+    );
+  }
+}
+
 export function assertAxeGate(label, results) {
   const violations = (results?.violations ?? []).filter(isAxeGateViolation);
   if (violations.length > 0) {
@@ -51,6 +61,19 @@ export async function injectAxe(browser) {
 }
 
 export async function scanPageAxe(browser, label) {
+  const snapshot = await browser.execute(() => {
+    const body = document.body;
+    if (!body) {
+      return { textLength: 0, elementCount: 0 };
+    }
+    return {
+      textLength: (body.innerText ?? body.textContent ?? "").trim().length,
+      elementCount: body.querySelectorAll(
+        "button, a, input, select, textarea, img, svg, h1, h2, h3, [role]",
+      ).length,
+    };
+  });
+  assertNonEmptyPage(label, snapshot);
   await injectAxe(browser);
   await browser.execute(() => {
     window.__melomaeAxeResults = null;

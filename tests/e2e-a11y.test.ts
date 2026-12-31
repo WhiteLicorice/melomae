@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertAxeGate,
+  assertNonEmptyPage,
   formatAxeViolations,
   isAxeGateViolation,
 // @ts-expect-error plain ESM helper module with no .d.ts file
@@ -70,5 +71,34 @@ describe("E2E axe gate", () => {
     expect(text).toMatch(/color-contrast/);
     expect(text).toMatch(/Contrast probe/);
     expect(text).toMatch(/insufficient color contrast/);
+  });
+
+  it("fails an invalid role violation with its own rule", () => {
+    expect(() =>
+      assertAxeGate("role probe", {
+        violations: [
+          {
+            id: "aria-roles",
+            impact: "critical",
+            help: "ARIA roles used must conform to valid values",
+            nodes: [
+              {
+                target: ["#role-probe"],
+                html: "<div id=\"role-probe\" role=\"bogus-role\">Role</div>",
+                failureSummary: "Fix all of the following: Role must be one of the valid ARIA roles",
+              },
+            ],
+          },
+        ],
+      }),
+    ).toThrow(/aria-roles/);
+  });
+
+  it("fails an empty page", () => {
+    expect(() => assertNonEmptyPage("empty", { textLength: 0, elementCount: 0 })).toThrow(/empty/i);
+    expect(() => assertNonEmptyPage("blank whitespace", { textLength: 0, elementCount: 0 })).toThrow(
+      /empty/i,
+    );
+    expect(() => assertNonEmptyPage("has content", { textLength: 5, elementCount: 1 })).not.toThrow();
   });
 });

@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -8,76 +9,330 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
+import type {
+  AppStateView,
+  CudaView,
+  Envelope,
+  JobView,
+  TriageView,
+} from "../bindings";
+import { AppStateProvider } from "../bridge/AppStateProvider";
+import { createBridgeState, type BridgeState } from "../bridge/reducer";
+import type {
+  BenchmarkStage,
+  BenchmarkView,
+  SetupCommandError,
+  SetupClient,
+  SetupView,
+} from "../bridge/setupClient";
 import { AppShell } from "../components/AppShell";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { scanScreen } from "../test/a11y";
+import { AboutView } from "./AboutScreen";
+import { FirstRunScreen } from "./FirstRunScreen";
+import { HistoryScreen } from "./HistoryScreen";
+import { NvidiaSetupView } from "./NvidiaSetupScreen";
+import { QueueScreen } from "./QueueScreen";
+import { RestoreScreenView } from "./RestoreScreen";
 
 const invokeMock = vi.hoisted(() => vi.fn());
+const mockOpenDialog = vi.hoisted(() => vi.fn());
+const mockOnDragDropEvent = vi.hoisted(() => vi.fn());
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   Channel: class {
-    onmessage: unknown = null;
+    onmessage: ((e: Envelope) => void) | null = null;
   },
 }));
 
-const readyState = {
-  processStartId: 42,
-  recovery: null,
-  recoveryPending: false,
-  pendingJobs: [],
-  running: [],
-  settings: {
-    outputFolder: null,
-    outputFormat: "flac",
-    restoreDefault: true,
-    device: "auto",
-    volumeMatching: true,
-    invalidKeys: [],
-  },
-  device: { configured: "auto", gpuAvailable: false },
-  model: {
-    state: "ready",
-    path: "apollo.onnx",
-    expectedSha256: "pin",
-    actualSha256: "pin",
-  },
-  cuda: {
-    consent: "not_asked",
-    agreements: [],
-    installed: false,
-    libDir: null,
-  },
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: (...args: unknown[]) => mockOpenDialog(...args),
+}));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: (...args: unknown[]) => mockOnDragDropEvent(...args),
+  }),
+}));
+
+const readyCuda: CudaView = {
+  consent: "not_asked",
+  agreements: [
+    {
+      component: "CUDA Runtime 12.9.79 (cudart)",
+      agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+      url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+    },
+    {
+      component: "cuDNN 9.27.0.42 (cuda12)",
+      agreement: "NVIDIA SDK License Agreement and cuDNN Supplement",
+      url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/LICENSE.txt",
+    },
+  ],
+  otherComponents: [
+    {
+      name: "ONNX Runtime",
+      version: "1.22.0",
+      license: "MIT",
+    },
+  ],
+  installed: false,
+  libDir: null,
+  downloadBytes: 512 * 1024 * 1024,
+  freeDiskBytes: 20 * 1024 * 1024 * 1024,
 };
 
-function mockReadyInvoke() {
+function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
+  return {
+    processStartId: 42,
+    recovery: null,
+    recoveryPending: false,
+    pendingJobs: [],
+    running: [],
+    settings: {
+      outputFolder: "D:\\Output",
+      outputFormat: "flac",
+      restoreDefault: true,
+      device: "auto",
+      volumeMatching: true,
+      invalidKeys: [],
+    },
+    device: { configured: "auto", gpuAvailable: false, nvidiaGpu: true },
+    model: {
+      state: "ready",
+      path: "apollo.onnx",
+      expectedSha256: "pin",
+      actualSha256: "pin",
+    },
+    cuda: readyCuda,
+    ...overrides,
+  };
+}
+
+function makeSetupClient(overrides?: Partial<SetupClient>): SetupClient {
+  const completed: SetupView = {
+    completedSteps: ["caveat", "outputFolder", "benchmark"],
+    benchmark: {
+      cpuMinutes: 12.0,
+      gpuMinutes: 1.0,
+      gpuFailed: null,
+      measuredAt: "2026-12-31T00:00:00Z",
+    },
+  };
+  return {
+    getSetup: vi.fn().mockResolvedValue(completed),
+    completeSetupStep: vi.fn().mockResolvedValue(completed),
+    runBenchmark: vi.fn().mockResolvedValue(completed.benchmark!),
+    cancelBenchmark: vi.fn().mockResolvedValue(undefined),
+    openLink: vi.fn().mockResolvedValue(undefined),
+    openCudaAgreement: vi.fn().mockResolvedValue(undefined),
+    openCudaLicenses: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+const FIVE_VERDICT_ROWS: TriageView[] = [
+  {
+    path: "D:\\Music\\a-restore.mp3",
+    sizeBytes: 4_000_000,
+    modifiedAt: 1_700_000_000,
+    container: "mp3",
+    codec: "mp3",
+    bitrateKbps: 128,
+    sampleRateHz: 44100,
+    bitDepth: null,
+    durationSeconds: 185,
+    spectralCutoffHz: 16200,
+    verdict: "restore",
+    reason: null,
+    scannedAt: 1_700_000_100,
+  },
+  {
+    path: "D:\\Music\\b-high.mp3",
+    sizeBytes: 5_000_000,
+    modifiedAt: 1_700_000_000,
+    container: "mp3",
+    codec: "mp3",
+    bitrateKbps: 320,
+    sampleRateHz: 44100,
+    bitDepth: null,
+    durationSeconds: 204,
+    spectralCutoffHz: 20015,
+    verdict: "low-benefit",
+    reason: null,
+    scannedAt: 1_700_000_100,
+  },
+  {
+    path: "D:\\Music\\c-converted.flac",
+    sizeBytes: 18_000_000,
+    modifiedAt: 1_700_000_000,
+    container: "flac",
+    codec: "flac",
+    bitrateKbps: 720,
+    sampleRateHz: 44100,
+    bitDepth: 16,
+    durationSeconds: 241,
+    spectralCutoffHz: 16350,
+    verdict: "suspect-lossless",
+    reason: null,
+    scannedAt: 1_700_000_100,
+  },
+  {
+    path: "D:\\Music\\d-full.flac",
+    sizeBytes: 22_000_000,
+    modifiedAt: 1_700_000_000,
+    container: "flac",
+    codec: "flac",
+    bitrateKbps: 980,
+    sampleRateHz: 44100,
+    bitDepth: 16,
+    durationSeconds: 199,
+    spectralCutoffHz: 22050,
+    verdict: "lossless",
+    reason: null,
+    scannedAt: 1_700_000_100,
+  },
+  {
+    path: "D:\\Music\\e-corrupt.mp3",
+    sizeBytes: 1_000_000,
+    modifiedAt: 1_700_000_000,
+    container: "mp3",
+    codec: null,
+    bitrateKbps: null,
+    sampleRateHz: null,
+    bitDepth: null,
+    durationSeconds: null,
+    spectralCutoffHz: null,
+    verdict: "unreadable",
+    reason: "Invalid frame header at byte 0\ndetail line 2",
+    scannedAt: 1_700_000_100,
+  },
+];
+
+function makeJob(overrides: Partial<JobView>): JobView {
+  return {
+    id: 1,
+    inputPath: "D:\\Music\\track-01.mp3",
+    outputPath: "D:\\Output\\track-01.flac",
+    restoreEnabled: true,
+    state: "queued",
+    error: null,
+    createdAt: 1700000000,
+    verdict: "restore",
+    settings: null,
+    provenance: null,
+    unsupportedFields: [],
+    clamped: 0,
+    ...overrides,
+  };
+}
+
+function makeScanBridge(envelope: Envelope): BridgeState {
+  return {
+    processStartId: 42,
+    streams: {
+      scan: {
+        key: "scan",
+        jobId: null,
+        attemptId: 1,
+        lastSeq: envelope.seq,
+        latest: envelope,
+        latestByStage: { [envelope.stage]: envelope },
+        fallbackMessage: null,
+      },
+    },
+  };
+}
+
+function mockReadyInvoke(opts?: {
+  appState?: AppStateView;
+  jobs?: JobView[];
+  triage?: TriageView[];
+}) {
+  const appState = opts?.appState ?? makeAppState();
   invokeMock.mockImplementation((command: string) => {
     if (command === "get_app_state") {
-      return Promise.resolve(readyState);
+      return Promise.resolve(appState);
     }
-    if (command === "list_jobs" || command === "list_triage_items") {
-      return Promise.resolve([]);
+    if (command === "list_jobs") {
+      return Promise.resolve(opts?.jobs ?? []);
+    }
+    if (command === "list_triage_items") {
+      return Promise.resolve(opts?.triage ?? []);
     }
     if (command === "set_settings") {
-      return Promise.resolve(readyState.settings);
+      return Promise.resolve(appState.settings);
+    }
+    if (command === "attach_batch") {
+      return Promise.resolve(appState.running[0]?.attemptId ?? null);
     }
     return Promise.reject(new Error(`Unexpected command: ${command}`));
   });
 }
 
-describe("accessibility scans of the shell and Settings", () => {
-  afterEach(() => {
-    cleanup();
-  });
+describe("accessibility scans of all screens and states", () => {
+  const originalClientHeight = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientHeight",
+  );
+  const originalClientWidth = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "clientWidth",
+  );
+  const originalOffsetHeight = Object.getOwnPropertyDescriptor(
+    HTMLElement.prototype,
+    "offsetHeight",
+  );
 
   beforeEach(() => {
     invokeMock.mockReset();
+    mockOpenDialog.mockReset();
+    mockOnDragDropEvent.mockReset();
+    mockOnDragDropEvent.mockResolvedValue(vi.fn());
     window.location.hash = "";
     mockReadyInvoke();
+
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList?.contains("restore-grid-viewport")) return 460;
+        if (this.classList?.contains("queue-list-viewport")) return 480;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.classList?.contains("restore-grid-viewport")) return 800;
+        if (this.classList?.contains("queue-list-viewport")) return 800;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList?.contains("queue-list-slot") ? 52 : 0;
+      },
+    });
+  });
+
+  afterEach(() => {
+    if (originalOffsetHeight) {
+      Object.defineProperty(HTMLElement.prototype, "offsetHeight", originalOffsetHeight);
+    }
+    if (originalClientHeight) {
+      Object.defineProperty(HTMLElement.prototype, "clientHeight", originalClientHeight);
+    }
+    if (originalClientWidth) {
+      Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+    }
+    cleanup();
+    vi.useRealTimers();
   });
 
   it("scans the shell and every destination in the ready state", async () => {
-    render(<App />);
+    render(<App setupClient={makeSetupClient()} />);
     const nav = await screen.findByRole("navigation", { name: "Primary" });
 
     for (const label of ["Restore", "Queue", "History", "Settings"] as const) {
@@ -89,26 +344,364 @@ describe("accessibility scans of the shell and Settings", () => {
     }
   });
 
-  it("scans Settings with a tooltip open", async () => {
-    render(<App />);
-    const nav = await screen.findByRole("navigation", { name: "Primary" });
-    fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
-    await screen.findByRole("heading", { level: 1, name: "Settings" });
+  it("scans Restore empty, list, scan in progress, error, and Details open", async () => {
+    const baseProps = {
+      appState: makeAppState(),
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn().mockResolvedValue(makeAppState().settings),
+      onValidateOutputFolder: vi.fn().mockResolvedValue({ path: "D:\\Output", ok: true }),
+      onNavigateQueue: vi.fn(),
+      onNavigateSettings: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue([]),
+      initialRoots: ["D:\\Music"],
+    };
 
-    const trigger = screen.getByRole("button", {
-      name: "Help: Default output folder",
-    });
-    fireEvent.click(trigger);
-    expect(trigger).toHaveAttribute("aria-expanded", "true");
-    expect(document.getElementById("tip-output-folder")).not.toHaveAttribute("hidden");
+    // Empty
+    const { rerender } = render(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView {...baseProps} bridge={createBridgeState()} triageItems={[]} />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "Restore" })).toBeInTheDocument();
+    await scanScreen(document.body);
 
+    // List with all 5 verdicts
+    rerender(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          {...baseProps}
+          bridge={createBridgeState()}
+          triageItems={FIVE_VERDICT_ROWS}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("a-restore.mp3")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Row Details open
+    fireEvent.click(screen.getByRole("button", { name: "Details for e-corrupt.mp3" }));
+    expect(screen.getByRole("region", { name: "Details for e-corrupt.mp3" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Scan in progress
+    rerender(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          {...baseProps}
+          bridge={makeScanBridge({
+            jobId: null,
+            runKind: "scan",
+            attemptId: 1,
+            seq: 2,
+            stage: "scanning",
+            payload: {
+              kind: "scanProgress",
+              progress: { kind: "visiting", found: null, done: 3, total: 10 },
+            },
+          })}
+          triageItems={FIVE_VERDICT_ROWS}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Error state (triageError + scan error)
+    rerender(
+      <AppShell route="restore" onNavigate={() => {}}>
+        <RestoreScreenView
+          {...baseProps}
+          bridge={makeScanBridge({
+            jobId: null,
+            runKind: "scan",
+            attemptId: 1,
+            seq: 3,
+            stage: "failed",
+            payload: {
+              kind: "failed",
+              error: {
+                code: "store_error",
+                message: "Scan failed. Try again.",
+                detail: "permission denied",
+              },
+            },
+          })}
+          triageItems={[]}
+          triageError={{
+            code: "store_error",
+            message: "Melomae could not load your files. Try again.",
+            detail: "database is locked",
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getAllByRole("alert").length).toBeGreaterThanOrEqual(1);
     await scanScreen(document.body);
   });
 
-  it("scans Settings with a save error shown", async () => {
+  it("scans Queue empty, active, mixed, and dialog open", async () => {
+    // Empty
+    mockReadyInvoke({ jobs: [] });
+    const { unmount: unmountEmpty } = render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="queue" onNavigate={() => {}}>
+          <QueueScreen />
+        </AppShell>
+      </AppStateProvider>,
+    );
+    expect(await screen.findByText("No jobs")).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmountEmpty();
+
+    // Active
+    mockReadyInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 7, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 1, state: "restoring", inputPath: "D:\\Music\\active.mp3" }),
+        makeJob({ id: 2, state: "queued", inputPath: "D:\\Music\\waiting.mp3" }),
+      ],
+    });
+    const { unmount: unmountActive } = render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="queue" onNavigate={() => {}}>
+          <QueueScreen />
+        </AppShell>
+      </AppStateProvider>,
+    );
+    expect(await screen.findByText("active.mp3")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Dialog open (Cancel all jobs?)
+    fireEvent.click(screen.getByRole("button", { name: "Cancel all" }));
+    expect(await screen.findByRole("dialog", { name: "Cancel all jobs?" })).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmountActive();
+
+    // Mixed (done, failed, cancelled, queued, restoring)
+    mockReadyInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 8, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 1, state: "restoring", inputPath: "D:\\Music\\run.mp3" }),
+        makeJob({ id: 2, state: "queued", inputPath: "D:\\Music\\wait.mp3" }),
+        makeJob({ id: 3, state: "done", inputPath: "D:\\Music\\ok.mp3" }),
+        makeJob({
+          id: 4,
+          state: "failed",
+          inputPath: "D:\\Music\\bad.mp3",
+          error: "Could not decode input",
+        }),
+        makeJob({ id: 5, state: "cancelled", inputPath: "D:\\Music\\stop.mp3" }),
+      ],
+    });
+    render(
+      <AppStateProvider setupClient={makeSetupClient()}>
+        <AppShell route="queue" onNavigate={() => {}}>
+          <QueueScreen />
+        </AppShell>
+      </AppStateProvider>,
+    );
+    expect(await screen.findByText("run.mp3")).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans First run steps 1, 2, 3, and a failed speed test", async () => {
+    const baseFirstRun = {
+      initialOutputFolder: "D:\\Output",
+      initialBenchmark: null,
+      completeStep: vi.fn(async () => ({ completedSteps: ["caveat" as const], benchmark: null })),
+      validateOutputFolder: vi.fn(async (path: string) => ({ path, ok: true })),
+      saveOutputFolder: vi.fn(async () => {}),
+      cancelBenchmark: vi.fn(async () => {}),
+      onFinished: vi.fn(),
+    };
+
+    // Step 1: caveat
+    const { unmount: unmount1 } = render(
+      <FirstRunScreen
+        {...baseFirstRun}
+        initialStep="caveat"
+        runBenchmark={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "What it does" })).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount1();
+
+    // Step 2: output folder
+    const { unmount: unmount2 } = render(
+      <FirstRunScreen
+        {...baseFirstRun}
+        initialStep="outputFolder"
+        runBenchmark={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "Where to save" })).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount2();
+
+    // Step 3: benchmark running
+    let resolveBench!: (value: BenchmarkView) => void;
+    const { unmount: unmount3 } = render(
+      <FirstRunScreen
+        {...baseFirstRun}
+        initialStep="benchmark"
+        runBenchmark={(onStage: (stage: BenchmarkStage) => void) =>
+          new Promise<BenchmarkView>((resolve) => {
+            onStage("cpu");
+            resolveBench = resolve;
+          })
+        }
+      />,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "How fast" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Step 3: benchmark done
+    await act(async () => {
+      resolveBench({
+        cpuMinutes: 12.0,
+        gpuMinutes: 1.0,
+        gpuFailed: null,
+        measuredAt: "2026-12-31T00:00:00Z",
+      });
+    });
+    expect(await screen.findByText("12.0 min")).toBeInTheDocument();
+    await scanScreen(document.body);
+    unmount3();
+
+    // Failed speed test
+    const benchError: SetupCommandError = {
+      code: "benchmark_failed",
+      message: "The speed test failed. Retry or continue.",
+      detail: "runtime error",
+    };
+    render(
+      <FirstRunScreen
+        {...baseFirstRun}
+        initialStep="benchmark"
+        runBenchmark={vi.fn().mockRejectedValueOnce(benchError)}
+      />,
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(benchError.message);
+    await scanScreen(document.body);
+  });
+
+  it("scans GPU setup: not set up, download in progress, no NVIDIA GPU, and failed", async () => {
+    const baseProps = {
+      onSetConsent: vi.fn().mockResolvedValue({ ...readyCuda, consent: "accepted" }),
+      onStartDownload: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelDownload: vi.fn().mockResolvedValue(undefined),
+      onOpenAgreement: vi.fn().mockResolvedValue(undefined),
+      onOpenLicenses: vi.fn().mockResolvedValue(undefined),
+      onBack: vi.fn(),
+    };
+
+    // Not set up
+    const { rerender } = render(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={readyCuda}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={null}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "NVIDIA GPU setup" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Download in progress
+    rerender(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={{ ...readyCuda, consent: "accepted" }}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={{
+            jobId: null,
+            runKind: "cuda",
+            attemptId: 1,
+            seq: 2,
+            stage: "downloading",
+            payload: {
+              kind: "cudaProgress",
+              progress: {
+                stage: "downloading",
+                archiveIndex: 1,
+                archiveCount: 3,
+                bytesDone: 100 * 1024 * 1024,
+                bytesTotal: 512 * 1024 * 1024,
+              },
+            },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("progressbar", { name: "GPU library download" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // No NVIDIA GPU
+    rerender(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={readyCuda}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: false }}
+          latestEvent={null}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("No NVIDIA GPU")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Failed
+    rerender(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={readyCuda}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={{
+            jobId: null,
+            runKind: "cuda",
+            attemptId: 1,
+            seq: 3,
+            stage: "failed",
+            payload: {
+              kind: "failed",
+              error: {
+                code: "download_failed",
+                message: "Download failed. Try again.",
+                detail: "HTTP 503",
+              },
+            },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("Download failed. Try again.");
+    await scanScreen(document.body);
+  });
+
+  it("scans Settings with a tooltip open, save error shown, and model Details open", async () => {
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {
-        return Promise.resolve(readyState);
+        return Promise.resolve(
+          makeAppState({
+            model: {
+              state: "missing",
+              path: "D:\\Melomae\\apollo.onnx",
+              expectedSha256: "abc",
+              actualSha256: null,
+            },
+          }),
+        );
       }
       if (command === "list_jobs" || command === "list_triage_items") {
         return Promise.resolve([]);
@@ -123,17 +716,83 @@ describe("accessibility scans of the shell and Settings", () => {
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 
-    render(<App />);
+    render(<App setupClient={makeSetupClient()} />);
     const nav = await screen.findByRole("navigation", { name: "Primary" });
     fireEvent.click(within(nav).getByRole("button", { name: "Settings" }));
-    const formatGroup = await screen.findByRole("radiogroup", {
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+
+    // Tooltip open
+    const trigger = screen.getByRole("button", {
+      name: "Help: Default output folder",
+    });
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await scanScreen(document.body);
+    fireEvent.click(trigger);
+
+    // Model Details open
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(document.getElementById("model-details")).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    // Save error
+    const formatGroup = screen.getByRole("radiogroup", {
       name: "Output format",
     });
     fireEvent.click(within(formatGroup).getByRole("radio", { name: "Opus" }));
-
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Melomae could not save your settings. Try again.",
     );
+    await scanScreen(document.body);
+  });
+
+  it("scans About before and after NVIDIA acceptance", async () => {
+    const baseAbout = {
+      version: "0.1.0",
+      onOpenLink: vi.fn().mockResolvedValue(undefined),
+      onOpenCudaAgreement: vi.fn().mockResolvedValue(undefined),
+      onOpenCudaLicenses: vi.fn().mockResolvedValue(undefined),
+      onBack: vi.fn(),
+    };
+    const { rerender } = render(
+      <AppShell route="about" onNavigate={() => {}}>
+        <AboutView {...baseAbout} cuda={readyCuda} />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "About" })).toBeInTheDocument();
+    await scanScreen(document.body);
+
+    rerender(
+      <AppShell route="about" onNavigate={() => {}}>
+        <AboutView
+          {...baseAbout}
+          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda" }}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { name: "NVIDIA" })).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans History", async () => {
+    render(
+      <AppShell route="history" onNavigate={() => {}}>
+        <HistoryScreen />
+      </AppShell>,
+    );
+    expect(screen.getByRole("heading", { level: 1, name: "History" })).toBeInTheDocument();
+    await scanScreen(document.body);
+  });
+
+  it("scans the Loading page", async () => {
+    vi.useFakeTimers();
+    invokeMock.mockImplementation(() => new Promise(() => {}));
+    render(<App setupClient={makeSetupClient()} />);
+    await act(async () => {
+      vi.advanceTimersByTime(1100);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Loading");
+    vi.useRealTimers();
     await scanScreen(document.body);
   });
 
@@ -143,11 +802,10 @@ describe("accessibility scans of the shell and Settings", () => {
       message: "Melomae could not save to its database. Try again.",
       detail: "database is locked (raw detail)",
     });
-    render(<App />);
+    render(<App setupClient={makeSetupClient()} />);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Melomae could not save to its database. Try again.",
     );
-
     await scanScreen(document.body);
   });
 
@@ -165,7 +823,6 @@ describe("accessibility scans of the shell and Settings", () => {
         />
       </AppShell>,
     );
-
     expect(screen.getByRole("dialog", { name: "Cancel batch?" })).toBeInTheDocument();
     await scanScreen(document.body);
   });

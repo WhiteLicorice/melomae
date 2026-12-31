@@ -36,14 +36,26 @@ export function formatViolations(violations: axe.Result[]): string {
     .join("\n");
 }
 
+const INTERACTIVE_OR_CONTENT_SELECTOR =
+  "button, a, input, select, textarea, img, svg, h1, h2, h3, [role]";
+
 /**
- * One-line accessibility scan for a screen test. Fails on serious and critical
- * findings and on landmark structure findings. Prints the rule, element, and
- * reason for each failure.
+ * One-line accessibility scan for a screen test. Fails on an empty page, on
+ * serious and critical findings, and on landmark structure findings. Prints
+ * the rule, element, and reason for each failure.
  */
 export async function scanScreen(
   container: Element = document.body,
 ): Promise<void> {
+  const textLength = (container.textContent ?? "").trim().length;
+  const elementCount = container.querySelectorAll(
+    INTERACTIVE_OR_CONTENT_SELECTOR,
+  ).length;
+  if (textLength === 0 && elementCount === 0) {
+    throw new Error(
+      "Accessibility scan failed: page is empty (no visible text or semantic elements).",
+    );
+  }
   const results = await axe.run(container, {
     rules: {
       "color-contrast": { enabled: false },

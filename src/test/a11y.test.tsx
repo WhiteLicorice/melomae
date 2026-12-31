@@ -56,6 +56,20 @@ describe("scanScreen component accessibility gate", () => {
     await expect(scanScreen(document.body)).rejects.toThrow(/landmark-no-duplicate-main/);
   });
 
+  it("fails an invalid role for its own reason", async () => {
+    render(
+      <main>
+        <div role="bogus-role">Click</div>
+      </main>,
+    );
+
+    await expect(scanScreen(document.body)).rejects.toThrow(/aria-roles/);
+  });
+
+  it("fails an empty page", async () => {
+    await expect(scanScreen(document.body)).rejects.toThrow(/empty/i);
+  });
+
   it("declares the layout rules that jsdom cannot check and leaves them to the E2E scan", () => {
     expect(JSDOM_UNCHECKED_RULES).toEqual(["color-contrast", "target-size"]);
   });
