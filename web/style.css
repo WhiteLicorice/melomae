@@ -16,6 +16,9 @@
   --paper-ink: #FFF0DA;
   --white: #FFFFFF;
   --sea: #8FD3BF;
+  --night: #083F37;
+  --night-deep: #062E28;
+  --head-line: #FFF9EE;
 }
 body { margin: 0; }
 a { color: var(--gold); }
@@ -105,6 +108,27 @@ a:hover { text-decoration-thickness: 3px; }
 .foot { position: relative; max-width: 1180px; box-sizing: border-box; width: 100%; margin: 0 auto; padding: 0 28px 36px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px 28px; font-size: 17px; color: var(--cream); }
 .foot-links { display: flex; gap: 22px; }
 .foot-link { color: var(--cream); }
+
+.section-hear { background: var(--night); color: var(--cream); padding: 92px 0; }
+.hear-wrap { display: flex; flex-direction: column; gap: 26px; }
+.h2-hear { margin: 0; font: 700 clamp(38px, 6vw, 76px)/1 'Texturina', Georgia, serif; color: var(--gold); text-wrap: balance; }
+.song-pick { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 10px; }
+.song-btn { font: 700 18px/1.15 'Texturina', Georgia, serif; border: 2px solid var(--cream); border-radius: 6px; background: transparent; color: var(--cream); min-height: 48px; padding: 12px 16px; text-align: left; cursor: pointer; }
+.song-btn[aria-pressed="true"] { background: var(--gold); border-color: var(--gold); color: var(--ink); }
+.hear-pic { position: relative; border-radius: 8px; overflow: hidden; background: var(--night-deep); aspect-ratio: 3/1; cursor: pointer; touch-action: manipulation; }
+.hear-img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; }
+.hear-img.is-on { opacity: 1; }
+.hear-freq { position: absolute; left: 10px; font: 600 14px/1 system-ui, sans-serif; color: var(--cream); text-shadow: 0 0 4px var(--night-deep), 0 0 4px var(--night-deep); }
+.hear-freq-top { top: 10px; }
+.hear-freq-mid { top: 47%; }
+.hear-head { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--head-line); left: 0; }
+.hear-bar { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+.hear-play { min-width: 112px; cursor: pointer; border: 0; }
+.hear-ver { display: flex; flex-direction: column; justify-content: center; gap: 3px; padding-top: 8px; padding-bottom: 8px; }
+.hear-ver-label { font: 600 12px/1 system-ui, sans-serif; }
+.hear-note { margin: 0; min-height: 1.5em; }
+.hear-credit { margin: 0; font-size: 16px; }
+.hear-credit a { color: var(--gold); }
 
 @media (max-width: 700px) {
   .lute { width: 120%; right: -50%; }

@@ -97,14 +97,23 @@ def test_css_urls_exist_and_stay_local() -> None:
     assert "@font-face" in css
 
 
-def test_anchors_stay_relative_or_on_the_repository() -> None:
+CREDIT_HOSTS = (
+    "https://archive.org/",
+    "https://creativecommons.org/",
+)
+
+
+def test_anchors_stay_relative_or_credit_the_repository() -> None:
     parser = parse_page()
     assert parser.anchors, "the page has links"
     for reference in parser.anchors:
         if reference.startswith(("http://", "https://")):
-            assert reference == REPO_URL or reference.startswith(REPO_URL + "/"), (
-                f"link leaves the repository: {reference}"
+            allowed = (
+                reference == REPO_URL
+                or reference.startswith(REPO_URL + "/")
+                or reference.startswith(CREDIT_HOSTS)
             )
+            assert allowed, f"link leaves the allowed hosts: {reference}"
 
 
 def test_no_banned_word_in_text_files() -> None:
@@ -146,6 +155,58 @@ def test_share_picture_is_1200_by_630() -> None:
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     width, height = struct.unpack(">II", data[16:24])
     assert (width, height) == (1200, 630)
+
+
+AUDIO_DIR = WEB / "audio"
+README = REPO_ROOT / "README.md"
+SONGS = (
+    ("tellmyma", "Tell My Ma", "Hanging Stones", "https://creativecommons.org/licenses/by-sa/3.0/"),
+    ("karjala", "Karjala", "Valkyrend Variete", "https://creativecommons.org/licenses/by-sa/3.0/"),
+    ("barthelasse", "La Barthelasse", "Stefano Baldan", "https://creativecommons.org/licenses/by/4.0/"),
+    ("willow", "The Willow Tree", "Fern Vale", "https://creativecommons.org/licenses/by-sa/4.0/"),
+)
+
+
+def test_clips_exist_and_fit_under_eight_megabytes() -> None:
+    total = 0
+    for slug, _title, _artist, _deed in SONGS:
+        for version in ("mp3", "melomae"):
+            clip = AUDIO_DIR / f"{slug}-{version}.m4a"
+            assert clip.is_file(), f"missing clip: {clip.relative_to(REPO_ROOT)}"
+            assert clip.stat().st_size > 0
+    for path in AUDIO_DIR.iterdir():
+        if path.is_file():
+            total += path.stat().st_size
+    assert total < 8_000_000, f"web/audio holds {total} bytes"
+
+
+def test_each_clip_has_a_licence_entry() -> None:
+    licences = (AUDIO_DIR / "LICENSES.md").read_text(encoding="utf-8")
+    for slug, title, artist, deed in SONGS:
+        assert title in licences, f"{slug}: title missing from LICENSES.md"
+        assert artist in licences, f"{slug}: artist missing from LICENSES.md"
+        assert deed in licences, f"{slug}: licence link missing from LICENSES.md"
+        assert f"{slug}-mp3.m4a" in licences, f"{slug}: mp3 clip missing from LICENSES.md"
+        assert f"{slug}-melomae.m4a" in licences, f"{slug}: melomae clip missing from LICENSES.md"
+
+
+def test_no_audio_loads_at_page_load() -> None:
+    text = INDEX.read_text(encoding="utf-8")
+    parser = parse_page()
+    assert all(".m4a" not in reference for reference in parser.loads)
+    assert "<audio" not in text.lower()
+    assert 'id="hear"' in text
+    assert "Hear the missing strings" in text
+    assert "Tell My Ma" in text
+    assert "Hanging Stones" in text
+
+
+def test_readme_licence_table_lists_the_clips() -> None:
+    licence = README.read_text(encoding="utf-8").split("## License", 1)[1].split("## Attribution", 1)[0]
+    assert "web/audio" in licence
+    assert "CC BY-SA 3.0" in licence
+    assert "CC BY 4.0" in licence
+    assert "CC BY-SA 4.0" in licence
 
 
 def test_workflow_runs_only_when_dispatched() -> None:
