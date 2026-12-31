@@ -16,15 +16,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use clap::{Args, ValueEnum};
-use melomae_core::decode::{decode_file, AudioBuffer};
+use melomae_core::decode::{decode_file_with_sha256_cancel, AudioBuffer};
 use melomae_core::encode::{encode, EncodeResult, OutputFormat as EncodeFormat};
 use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape, MAX_CHUNK_SECONDS,
     MIN_CHUNK_SECONDS,
 };
+use melomae_core::inference::resume::{
+    cli_resume_path, current_threads, describe_choice, reusable_sizes, sweep_stale_cli_files,
+    ResumeRequest,
+};
 use melomae_core::inference::{
-    chunk_override_error, chunk_settings, restore_on_device, vram_bytes, Device as CoreDevice,
-    Fallback, InferenceError, OnnxOpener, RestoreOutcome, RestoreProgress, RestoreSettings,
+    chunk_choice, chunk_override_error, restore_on_device_with_resume, vram_bytes, BackendOpener,
+    Device as CoreDevice, Fallback, InferenceError, OnnxOpener, RestoreOutcome, RestoreProgress,
+    RestoreSettings, CHUNK_PAD_SECONDS, OVERLAP_SECONDS, SAMPLE_RATE,
 };
 use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -181,6 +186,11 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     // Reject an output the CLI must not write before any input is read or model is loaded.
     preflight_output(&args.input, &args.output).map_err(Failure::Message)?;
 
+    // Sweep stale CLI resume files first. A killed run leaves its file behind, and
+    // the next start of any CLI command removes files older than seven days.
+    let resume_dir = cli_resume_directory();
+    sweep_stale_cli_files(&resume_dir);
+
     let model = resolve(
         args.model.as_deref(),
         DEFAULT_MODEL_NAME,
@@ -196,8 +206,10 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     )
     .map_err(Failure::Message)?;
 
-    // Decode first, so a bad input reports before the model is loaded.
-    let audio = decode_file(&args.input).map_err(|error| stage_error(error.to_string()))?;
+    // Decode first, so a bad input reports before the model is loaded. The decode
+    // also hashes the input file, and the hash keys the resume file (ticket 71).
+    let (audio, input_hash) = decode_file_with_sha256_cancel(&args.input, &CANCELLED)
+        .map_err(|error| stage_error(error.into_parts().0.to_string()))?;
     check_cancelled()?;
 
     // Read the source tags before the model runs. A source whose tags cannot be
@@ -220,17 +232,41 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
     // The chunk depends on the device that runs, because a GPU run sizes from the VRAM (task 08
     // scope 5) and a CPU run sizes from the free system memory (task 05). The chooser prints its
     // numbers when a device is opened, and a fallback chooses the CPU numbers for its own run.
-    let opener = OnnxOpener { runtime, model };
+    let opener = OnnxOpener::new(runtime, model);
+    let resume_request = ResumeRequest {
+        file: cli_resume_path(&resume_dir, &args.input, &args.output, &input_hash),
+        input_sha256: input_hash,
+        parts: opener.resume_parts(),
+        threads: current_threads(),
+        sample_rate: audio.sample_rate(),
+    };
     let settings_for = |device: CoreDevice| -> Result<RestoreSettings, InferenceError> {
-        let (settings, budget_line) =
-            chunk_settings(args.chunk_seconds, shape, device, || match device {
-                CoreDevice::Gpu => choose_gpu_chunk(
-                    vram_bytes(opener.cuda_folder()),
-                    host_available_bytes(),
-                    shape,
-                ),
-                _ => choose_chunk_for_machine(shape),
-            })?;
+        let choice = chunk_choice(args.chunk_seconds, || match device {
+            CoreDevice::Gpu => choose_gpu_chunk(
+                vram_bytes(opener.cuda_folder()),
+                host_available_bytes(),
+                shape,
+            ),
+            _ => choose_chunk_for_machine(shape),
+        })?;
+        let mut settings = RestoreSettings {
+            chunk_seconds: Some(choice.seconds()),
+            overlap_seconds: OVERLAP_SECONDS,
+            chunk_pad_seconds: CHUNK_PAD_SECONDS,
+        };
+        let mut budget_line: Option<String> = None;
+        // A recorded chunk stands when it still fits (ticket 71 scope 4). A fixed
+        // chunk skips the reuse, and the header match decides at store open.
+        if args.chunk_seconds.is_none() {
+            let fresh = settings.chunk_sizes()?.expect("the choice chunks");
+            if let Some(recorded) = reusable_sizes(&resume_request, device, fresh) {
+                if recorded != fresh {
+                    settings.chunk_seconds = Some(recorded.chunk as f64 / f64::from(SAMPLE_RATE));
+                    budget_line = Some(describe_choice(shape, device, choice, recorded));
+                }
+            }
+        }
+        let budget_line = budget_line.unwrap_or_else(|| choice.describe(shape, device));
         eprintln!("melomae-cli: chunk budget: {budget_line}");
         Ok(settings)
     };
@@ -261,7 +297,7 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         );
     };
 
-    let report = restore_on_device(
+    let report = restore_on_device_with_resume(
         &opener,
         args.device.as_core(),
         audio.channels(),
@@ -269,8 +305,12 @@ fn execute(args: &RestoreArgs) -> Result<(), Failure> {
         &mut progress,
         &mut on_fallback,
         &CANCELLED,
-    )
-    .map_err(|error| Failure::Message(error.to_string()))?;
+        Some(&resume_request),
+    );
+    // The restore call returned, so the job is over for the CLI. A kill inside the
+    // restore never reaches this line, and the next start resumes from the file.
+    let _ = std::fs::remove_file(&resume_request.file);
+    let report = report.map_err(|error| Failure::Message(error.to_string()))?;
     check_cancelled()?;
 
     eprintln!("melomae-cli: ran on device {}", report.device.label());
@@ -455,6 +495,19 @@ fn resolve_in(
     Ok(path)
 }
 
+/// The folder that holds the CLI resume files. It is the `melomae-resume` folder under
+/// the temp folder. The `MELOMAE_RESUME_DIR` override works in debug builds and tests
+/// only, as the other path overrides do. A release build ignores it.
+fn cli_resume_directory() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("MELOMAE_RESUME_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    std::env::temp_dir().join("melomae-resume")
+}
+
 /// The directory that holds the running executable.
 fn executable_directory() -> Option<PathBuf> {
     std::env::current_exe()
@@ -470,7 +523,7 @@ mod tests {
         file_reserve_bytes, predicted_gpu_host_peak_bytes, predicted_gpu_peak_bytes,
         predicted_peak_bytes,
     };
-    use melomae_core::inference::{chunk_choice, ChunkChoice};
+    use melomae_core::inference::{chunk_choice, chunk_settings, ChunkChoice};
 
     /// The crate directory, which holds files a test can resolve.
     fn crate_directory() -> PathBuf {
@@ -498,10 +551,10 @@ mod tests {
         // The crate directory holds no CUDA libraries, so the provider is not available: `auto`
         // runs the CPU and `gpu` must be a fallback, not a panic (SRS §6.3).
         use melomae_core::inference::BackendOpener as _;
-        let opener = OnnxOpener {
-            runtime: crate_directory().join("Cargo.toml"),
-            model: crate_directory().join("Cargo.toml"),
-        };
+        let opener = OnnxOpener::new(
+            crate_directory().join("Cargo.toml"),
+            crate_directory().join("Cargo.toml"),
+        );
         assert!(!opener.gpu_available());
         let error = match opener.open(CoreDevice::Gpu) {
             Ok(_) => panic!("a GPU request must fail to start"),
