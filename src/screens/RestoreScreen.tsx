@@ -307,9 +307,7 @@ export function RestoreScreenView({
     }
     return initial;
   });
-  const seenPathsRef = useRef<Set<string>>(
-    new Set(triageItems.map((row) => row.path)),
-  );
+  const touchedPathsRef = useRef<Set<string>>(new Set());
   const [verdictFilter, setVerdictFilter] = useState<VerdictView | null>(null);
   const [resultFilter, setResultFilter] = useState<JobResultView | null>(null);
   const [openDetailPath, setOpenDetailPath] = useState<string | null>(null);
@@ -346,24 +344,37 @@ export function RestoreScreenView({
     }
   }, [appState, restoreTouched]);
 
-  // Apply SRS §4.5 defaults only to newly discovered rows; never overwrite user toggles.
+  // Apply SRS §4.5 defaults to untouched rows on every rescan; keep user choices for touched rows.
   useEffect(() => {
-    const additions: string[] = [];
     const present = new Set<string>();
     for (const row of triageItems) {
       present.add(row.path);
-      if (!seenPathsRef.current.has(row.path)) {
-        seenPathsRef.current.add(row.path);
-        if (isSelectable(row) && defaultSelectedForVerdict(row.verdict)) {
-          additions.push(row.path);
-        }
+    }
+    for (const p of touchedPathsRef.current) {
+      if (!present.has(p)) {
+        touchedPathsRef.current.delete(p);
       }
     }
     setSelectedPaths((prev) => {
-      let changed = additions.length > 0;
+      let changed = false;
       const next = new Set(prev);
-      for (const p of additions) {
-        next.add(p);
+      for (const row of triageItems) {
+        if (!isSelectable(row)) {
+          if (next.delete(row.path)) {
+            changed = true;
+          }
+          continue;
+        }
+        if (!touchedPathsRef.current.has(row.path)) {
+          const shouldSelect = defaultSelectedForVerdict(row.verdict);
+          if (shouldSelect && !next.has(row.path)) {
+            next.add(row.path);
+            changed = true;
+          } else if (!shouldSelect && next.has(row.path)) {
+            next.delete(row.path);
+            changed = true;
+          }
+        }
       }
       for (const p of prev) {
         if (!present.has(p)) {
@@ -647,6 +658,7 @@ export function RestoreScreenView({
     if (!isSelectable(row)) {
       return;
     }
+    touchedPathsRef.current.add(row.path);
     anchorPathRef.current = row.path;
     setSelectedPaths((prev) => {
       const next = new Set(prev);
@@ -671,6 +683,12 @@ export function RestoreScreenView({
       const startIndex = anchorIndex === -1 ? targetIndex : anchorIndex;
       const lo = Math.min(startIndex, targetIndex);
       const hi = Math.max(startIndex, targetIndex);
+      for (let i = lo; i <= hi; i++) {
+        const row = visibleRows[i];
+        if (row && isSelectable(row)) {
+          touchedPathsRef.current.add(row.path);
+        }
+      }
       setSelectedPaths((prev) => {
         const next = new Set(prev);
         for (let i = lo; i <= hi; i++) {
@@ -703,6 +721,9 @@ export function RestoreScreenView({
   const handleHeaderToggle = useCallback(() => {
     if (visibleSelectable.length === 0) {
       return;
+    }
+    for (const row of visibleSelectable) {
+      touchedPathsRef.current.add(row.path);
     }
     setSelectedPaths((prev) => {
       const next = new Set(prev);
@@ -743,6 +764,9 @@ export function RestoreScreenView({
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
         event.preventDefault();
+        for (const row of visibleSelectable) {
+          touchedPathsRef.current.add(row.path);
+        }
         setSelectedPaths((prev) => {
           const next = new Set(prev);
           for (const row of visibleSelectable) {

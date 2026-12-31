@@ -1722,4 +1722,132 @@ describe("RestoreScreen", () => {
       "Jazz · Output already exists",
     );
   });
+
+  it("updates untouched rows to new verdict defaults on rescan while preserving all four touch kinds (F9)", () => {
+    const mkProps = (triageItems: TriageView[]) => ({
+      appState: makeAppState(),
+      bridge: createBridgeState(),
+      triageItems,
+      onStartScan: vi.fn().mockResolvedValue({ attemptId: 1 }),
+      onCancelScan: vi.fn().mockResolvedValue(null),
+      onStartBatch: vi.fn().mockResolvedValue({ attemptId: 2 }),
+      onSaveSettings: vi.fn(),
+      onValidateOutputFolder: vi.fn(),
+      onNavigateQueue: vi.fn(),
+      onRefreshTriage: vi.fn().mockResolvedValue(triageItems),
+    });
+
+    // 1. Untouched rows follow new verdict defaults in both directions; single toggle persists.
+    const uToRestore = makeRow({ path: "D:\\Music\\a.mp3", verdict: "lossless" });
+    const uToLossless = makeRow({ path: "D:\\Music\\b.mp3", verdict: "restore" });
+    const singleOn = makeRow({ path: "D:\\Music\\c.mp3", verdict: "lossless" });
+    const singleOff = makeRow({ path: "D:\\Music\\d.mp3", verdict: "restore" });
+
+    const r1 = render(
+      <RestoreScreenView
+        {...mkProps([uToRestore, uToLossless, singleOn, singleOff])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select a.mp3" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select b.mp3" })).toBeChecked();
+    // Single toggles: turn c.mp3 ON and d.mp3 OFF.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select c.mp3" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select d.mp3" }));
+    expect(screen.getByRole("checkbox", { name: "Select c.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select d.mp3" })).not.toBeChecked();
+
+    r1.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\a.mp3", verdict: "restore" }),
+          makeRow({ path: "D:\\Music\\b.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\c.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\d.mp3", verdict: "restore" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select a.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select b.mp3" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select c.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select d.mp3" })).not.toBeChecked();
+    r1.unmount();
+
+    // 2. Range selection counts as a touch.
+    const r2 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\r1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\r2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const r1Box = screen.getByRole("checkbox", { name: "Select r1.mp3" });
+    fireEvent.click(r1Box); // anchor + toggle r1 ON
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown", shiftKey: true });
+    expect(screen.getByRole("checkbox", { name: "Select r2.mp3" })).toBeChecked();
+    r2.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\r1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\r2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select r2.mp3" })).toBeChecked();
+    r2.unmount();
+
+    // 3. Header checkbox counts as a touch.
+    const r3 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\h1.mp3", verdict: "restore" }),
+          makeRow({ path: "D:\\Music\\h2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    // First click selects all visible (partial -> all).
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select visible files" }));
+    expect(screen.getByRole("checkbox", { name: "Select h2.mp3" })).toBeChecked();
+    // Rescan flips h1 to lossless and h2 to restore, then back; header-touched rows keep ON.
+    r3.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\h1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\h2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select h1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select h2.mp3" })).toBeChecked();
+    r3.unmount();
+
+    // 4. Ctrl+A counts as a touch.
+    const r4 = render(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\k1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\k2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    const grid = screen.getByRole("grid", { name: "Files" });
+    const row0 = grid.querySelector("[data-row-index='0']") as HTMLElement;
+    act(() => {
+      row0.focus();
+    });
+    fireEvent.keyDown(row0, { key: "a", ctrlKey: true });
+    expect(screen.getByRole("checkbox", { name: "Select k1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select k2.mp3" })).toBeChecked();
+    r4.rerender(
+      <RestoreScreenView
+        {...mkProps([
+          makeRow({ path: "D:\\Music\\k1.mp3", verdict: "lossless" }),
+          makeRow({ path: "D:\\Music\\k2.mp3", verdict: "lossless" }),
+        ])}
+      />,
+    );
+    expect(screen.getByRole("checkbox", { name: "Select k1.mp3" })).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "Select k2.mp3" })).toBeChecked();
+    r4.unmount();
+  });
 });
