@@ -618,6 +618,33 @@ describe("QueueScreen", () => {
     );
   });
 
+  it("shows Copy failed when clipboard writeText throws synchronously (F25)", async () => {
+    const writeText = vi.fn<() => Promise<void>>(() => {
+      throw new Error("sync clipboard error");
+    });
+    Object.assign(navigator, { clipboard: { writeText } });
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 32,
+          inputPath: "D:\\Music\\sync-throw.mp3",
+          state: "failed",
+          error: "decode error: bad header",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    const row = await screen.findByRole("article", { name: "sync-throw.mp3" });
+    fireEvent.click(within(row).getByRole("button", { name: "Details" }));
+    fireEvent.click(within(row).getByRole("button", { name: "Copy" }));
+    expect(await within(row).findByRole("button", { name: "Copy failed" })).toBeInTheDocument();
+  });
+
   it("detects a stalled event stream after 3 minutes and reconnects", async () => {
     vi.useFakeTimers();
     const attachSpy = vi.fn(async () => 11);

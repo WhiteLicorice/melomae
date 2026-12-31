@@ -36,10 +36,14 @@ export function useCopyFeedback() {
         showTransient("failed");
         return;
       }
-      void navigator.clipboard.writeText(text).then(
-        () => showTransient("copied"),
-        () => showTransient("failed"),
-      );
+      try {
+        void navigator.clipboard.writeText(text).then(
+          () => showTransient("copied"),
+          () => showTransient("failed"),
+        );
+      } catch {
+        showTransient("failed");
+      }
     },
     [showTransient],
   );
