@@ -336,11 +336,11 @@ impl CompareShared {
     /// an attach retargets every later event, stages included.
     pub(crate) fn resolve_sink(&self, session_id: i64) -> Option<Arc<dyn CompareSink>> {
         {
-            let slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(slot) = slot
-                .as_ref()
-                .filter(|slot| slot.session_id == session_id)
-            {
+            let slot = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(slot) = slot.as_ref().filter(|slot| slot.session_id == session_id) {
                 return Some(slot.sink.clone());
             }
         }
@@ -364,7 +364,10 @@ impl CompareShared {
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match pending.as_mut().filter(|pending| pending.session_id == session_id) {
+        match pending
+            .as_mut()
+            .filter(|pending| pending.session_id == session_id)
+        {
             Some(pending) => {
                 pending.stage = Some(stage);
                 Some(pending.sink.clone())
@@ -992,7 +995,11 @@ impl BridgeService {
                 reason: CompareClosedReason::Replaced,
             });
         }
-        *self.compare.pending.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingLoad {
+        *self
+            .compare
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(PendingLoad {
             session_id,
             sink: sink.clone(),
             stage: None,
@@ -2203,8 +2210,9 @@ mod tests {
                 Session::load(request, cancel, on_stage)
             },
         )));
-        let sinks: Vec<Arc<CollectCompareSink>> =
-            (0..OPENS).map(|_| Arc::new(CollectCompareSink::default())).collect();
+        let sinks: Vec<Arc<CollectCompareSink>> = (0..OPENS)
+            .map(|_| Arc::new(CollectCompareSink::default()))
+            .collect();
         let mut handles = Vec::new();
         for sink in &sinks {
             let service = service.clone();
