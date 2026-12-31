@@ -1950,4 +1950,31 @@ describe("RestoreScreen", () => {
     expect(screen.queryByText("Output folder invalid")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
   });
+
+  it("keeps the format select focusable with aria-disabled while saving", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSaveSettings = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+    renderScreen({
+      triageItems: FIVE_VERDICT_FIXTURES.slice(0, 1),
+      onSaveSettings,
+    });
+    const select = screen.getByRole("combobox", { name: "Output format" });
+    select.focus();
+    fireEvent.change(select, { target: { value: "wav" } });
+
+    expect(select).not.toBeDisabled();
+    expect(select).toHaveAttribute("aria-disabled", "true");
+    expect(document.activeElement).toBe(select);
+
+    await act(async () => {
+      resolveSave(makeSettings({ outputFormat: "wav" }));
+    });
+    expect(select).not.toHaveAttribute("aria-disabled");
+    expect(document.activeElement).toBe(select);
+  });
 });

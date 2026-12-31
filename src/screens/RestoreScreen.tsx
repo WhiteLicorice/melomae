@@ -328,6 +328,7 @@ export function RestoreScreenView({
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
+  const savingFormatRef = useRef<boolean>(false);
   const scanActiveRef = useRef<boolean>(false);
   const scanStartingRef = useRef<boolean>(false);
 
@@ -967,6 +968,10 @@ export function RestoreScreenView({
 
   const handleFormatChange = useCallback(
     async (format: OutputFormatView) => {
+      if (savingFormatRef.current) {
+        return;
+      }
+      savingFormatRef.current = true;
       setSavingFormat(true);
       setActionError(null);
       try {
@@ -976,6 +981,7 @@ export function RestoreScreenView({
           toCommandError(caught, "Melomae could not save the output format."),
         );
       } finally {
+        savingFormatRef.current = false;
         setSavingFormat(false);
       }
     },
@@ -1768,12 +1774,14 @@ export function RestoreScreenView({
                   aria-label="Output format"
                   className="field-select restore-bar-select"
                   value={outputFormat}
-                  disabled={savingFormat}
-                  onChange={(event) =>
-                    void handleFormatChange(
-                      event.target.value as OutputFormatView,
-                    )
-                  }
+                  aria-disabled={savingFormat ? "true" : undefined}
+                  onChange={(event) => {
+                    if (!savingFormat) {
+                      void handleFormatChange(
+                        event.target.value as OutputFormatView,
+                      );
+                    }
+                  }}
                 >
                   <option value="flac">FLAC</option>
                   <option value="wav">WAV</option>
