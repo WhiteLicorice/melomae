@@ -1670,9 +1670,9 @@ export function AppStateProvider({
           setAppStateError(err);
         } else if (appStateRetryTimerRef.current === null) {
           // A follow-up reload after a stored choice stays quiet. An
-          // error that stood before stays as it was. One more reload
-          // comes after a short delay, so a stale snapshot does not
-          // stand forever.
+          // error that stood before stays as it was. Quiet reloads
+          // repeat each second until one succeeds, so a stale
+          // snapshot does not stand forever.
           appStateRetryTimerRef.current = window.setTimeout(() => {
             appStateRetryTimerRef.current = null;
             if (aliveRef.current) {
