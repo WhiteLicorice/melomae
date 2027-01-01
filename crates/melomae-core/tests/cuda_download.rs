@@ -28,7 +28,7 @@ const PROVIDER_DLL: &str = "onnxruntime_providers_cuda.dll";
 
 /// Remove stale cache folders of one label below `base`. A folder
 /// counts as ours only when its name carries the label prefix and an
-/// all-numeric tail after it, the shape `TempCache::new` makes. Only
+/// tail of three numbers after it, the shape `TempCache::new` makes. Only
 /// a folder whose last change is more than one hour old goes, because
 /// a second run may be active. A failed delete is not an error.
 fn sweep_old_caches(base: &Path, label: &str) {
@@ -43,9 +43,10 @@ fn sweep_old_caches(base: &Path, label: &str) {
         let Some(tail) = name.strip_prefix(&prefix) else {
             continue;
         };
-        let numeric_tail = !tail.is_empty()
-            && tail
-                .split('-')
+        let parts: Vec<&str> = tail.split('-').collect();
+        let numeric_tail = parts.len() == 3
+            && parts
+                .iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
         if !numeric_tail {
             continue;
