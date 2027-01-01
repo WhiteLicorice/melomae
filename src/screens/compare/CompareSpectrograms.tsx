@@ -4,8 +4,10 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 
 import {
   buildColorRamp,
+  buildDisplayLut,
   buildFrequencyTicks,
   decodeBase64Bytes,
+  pairMaxByte,
   readSpectrogramPalette,
   renderSpectrogramCanvas,
   type CompareSpectrogram,
@@ -118,7 +120,10 @@ export function CompareSpectrograms({
       return;
     }
     const palette = readSpectrogramPalette(host);
-    const lut = buildColorRamp(palette.bg, palette.mid, palette.hi);
+    const lut = buildDisplayLut(
+      buildColorRamp(palette.bg, palette.mid, palette.hi),
+      pairMaxByte(decoded.source, decoded.restored),
+    );
     renderSpectrogramCanvas(
       sourceCanvas,
       decoded.source,

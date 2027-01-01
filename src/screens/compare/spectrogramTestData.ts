@@ -1,26 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
-import { commands } from "../../bindings";
-
-export type CompareSpectrogramStub = {
-  columns: number;
-  rows: number;
-  maxHz: number;
-  source: string;
-  restored: string;
-};
-
-/**
- * Installs a test-only stub of commands.getCompareSpectrogram onto the
- * imported bindings object so tests route through the mocked Tauri invoke
- * without editing the generated src/bindings.ts file.
- */
-export function installSpectrogramStub(
-  invokeFn: (cmd: string, args?: unknown) => Promise<unknown>,
-): void {
-  (commands as Record<string, unknown>).getCompareSpectrogram = () =>
-    invokeFn("get_compare_spectrogram");
-}
+import type { CompareSpectrogram } from "../../bindings";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -55,7 +35,7 @@ export function makeSyntheticSpectrogram(options?: {
   maxHz?: number;
   cutoffHz?: number;
   seed?: number;
-}): CompareSpectrogramStub {
+}): CompareSpectrogram {
   const columns = options?.columns ?? 600;
   const rows = options?.rows ?? 160;
   const maxHz = options?.maxHz ?? 22050;
