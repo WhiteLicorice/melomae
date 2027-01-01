@@ -2128,6 +2128,70 @@ mod tests {
     }
 
     #[test]
+    fn finish_job_refuses_a_skip_reason_that_disagrees_with_the_history_row() {
+        let db = TempDb::new("skip-reason-coherence");
+        let store = Store::open(db.path()).unwrap();
+        let row = |result: HistoryResult| HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result,
+            recorded_at: 1_700_000_600,
+            restore_ran: None,
+            device: None,
+            bitrate_kbps: None,
+        };
+
+        // A reason with a Restored row is incoherent.
+        let restored_id = store.insert_job("/music/a.mp3", true).unwrap();
+        let error = store
+            .finish_job(
+                restored_id,
+                Some(&row(HistoryResult::Restored)),
+                JobState::Done,
+                None,
+                None,
+                Some("exists already"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::IncoherentFinish { .. }),
+            "a reason with a restored row is refused as incoherent, got {error:?}"
+        );
+        let job = store.job(restored_id).unwrap();
+        assert_eq!(job.state, JobState::Queued, "the refusal changes no state");
+        assert_eq!(job.skip_reason, None, "the refusal writes no reason");
+
+        // A Skipped row with no reason is incoherent.
+        let skipped_id = store.insert_job("/music/a.mp3", true).unwrap();
+        let error = store
+            .finish_job(
+                skipped_id,
+                Some(&row(HistoryResult::Skipped)),
+                JobState::Done,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::IncoherentFinish { .. }),
+            "a skipped row with no reason is refused as incoherent, got {error:?}"
+        );
+        let job = store.job(skipped_id).unwrap();
+        assert_eq!(job.state, JobState::Queued, "the refusal changes no state");
+        assert_eq!(job.skip_reason, None, "the refusal writes no reason");
+
+        assert!(
+            store.history().unwrap().is_empty(),
+            "a refusal writes no history row"
+        );
+    }
+
+    #[test]
     fn migration_4_opens_a_store_of_each_earlier_version_with_its_other_rows_intact() {
         for version in [1, 2, 3] {
             let db = earlier_version_db("migrate4", version);

@@ -1007,8 +1007,8 @@ export type JobView = {
 	/**  The provenance value stamped into the output, when recorded. */
 	provenance?: string | null,
 	/**
-	 *  Why the job skipped, when it skipped. The store holds no skip
-	 *  reason. A restarted app reads none here.
+	 *  Why the job skipped, when it skipped. Since schema 9 the store
+	 *  holds the reason on the job row. A restarted app reads it here.
 	 */
 	skipReason?: string | null,
 	/**

@@ -238,6 +238,22 @@ describe("bridge reducer", () => {
     expect(chunkReport.streams["batch:9"]?.fallbackMessage).toBeNull();
   });
 
+  it("does not store a restoring message with a chunk and no device as a fallback", () => {
+    const withChunk = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("restoring", "half-way note", { chunk: 3 }),
+    );
+    expect(withChunk.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
+
+  it("does not store a restoring message with a device and no chunk as a fallback", () => {
+    const withDevice = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("restoring", "half-way note", { device: "cpu" }),
+    );
+    expect(withDevice.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
+
   it("keeps a real fallback notice when the job then fails", () => {
     let state = createBridgeState();
     state = applyEnvelope(

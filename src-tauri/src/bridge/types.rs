@@ -687,8 +687,8 @@ pub struct JobView {
     pub settings: Option<String>,
     /// The provenance value stamped into the output, when recorded.
     pub provenance: Option<String>,
-    /// Why the job skipped, when it skipped. The store holds no skip
-    /// reason. A restarted app reads none here.
+    /// Why the job skipped, when it skipped. Since schema 9 the store
+    /// holds the reason on the job row. A restarted app reads it here.
     pub skip_reason: Option<String>,
     /// Tag fields the output format could not hold. The store holds no
     /// unsupported field list. A restarted app reads none here.
