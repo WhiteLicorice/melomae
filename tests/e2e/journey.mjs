@@ -379,6 +379,219 @@ function assertCleanTelemetry(entry) {
   }
 }
 
+async function scanViaInvoke(browser, roots) {
+  return browser.execute(async (scanRoots) => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    const transformCb = window.__TAURI_INTERNALS__.transformCallback;
+    return await new Promise((resolveDone) => {
+      const onEvent = transformCb((raw) => {
+        const event = raw && typeof raw === "object" && "message" in raw ? raw.message : raw;
+        if (!event || typeof event !== "object") return;
+        if (
+          event?.payload?.kind === "scanFinished" ||
+          event?.payload?.kind === "failed"
+        ) {
+          invoke("list_triage_items")
+            .then((items) =>
+              resolveDone({ ok: event.payload.kind === "scanFinished", event, items }),
+            )
+            .catch((err) => resolveDone({ ok: false, error: String(err) }));
+        }
+      });
+      invoke("start_scan", {
+        roots: scanRoots,
+        onEvent: `__CHANNEL__:${onEvent}`,
+      }).catch((err) => resolveDone({ ok: false, error: JSON.stringify(err) }));
+    });
+  }, roots);
+}
+
+async function encodeBothSongs(browser, expectedJobs) {
+  await browser.waitUntil(
+    async () => (await browser.$$(".restore-row")).length === 2,
+    { timeout: 15000, timeoutMsg: "Restore rows did not render" },
+  );
+  const boxes = await browser.$$(".restore-row input[type='checkbox']");
+  for (const box of boxes) {
+    if (!(await box.isSelected())) {
+      await box.click();
+      await sleep(100);
+    }
+  }
+  const restoreSwitch = await browser.$(
+    "input[role='switch'][aria-label='Restore']",
+  );
+  if (await restoreSwitch.isSelected()) {
+    await restoreSwitch.click();
+    await browser.waitUntil(async () => !(await restoreSwitch.isSelected()), {
+      timeout: 5000,
+      timeoutMsg: "Restore switch did not turn off",
+    });
+  }
+  const startBtn = await browser.$(
+    "//button[starts-with(normalize-space(.),'Encode ')]",
+  );
+  await browser.waitUntil(async () => await startBtn.isEnabled(), {
+    timeout: 5000,
+    timeoutMsg: "Encode button stayed disabled",
+  });
+  await startBtn.click();
+  await browser.waitUntil(
+    async () => (await browser.$("h1").getText().catch(() => "")) === "Queue",
+    { timeout: 15000, timeoutMsg: "Did not navigate to Queue" },
+  );
+  await browser.waitUntil(
+    async () => {
+      const jobs = await browser.execute(() =>
+        window.__TAURI_INTERNALS__.invoke("list_jobs"),
+      );
+      return (
+        Array.isArray(jobs) &&
+        jobs.length >= expectedJobs &&
+        jobs.every((job) =>
+          ["done", "failed", "cancelled", "skipped"].includes(job.state),
+        )
+      );
+    },
+    { timeout: 60000, timeoutMsg: "Encode jobs did not finish" },
+  );
+  return browser.execute(() => window.__TAURI_INTERNALS__.invoke("list_jobs"));
+}
+
+// Scan root scenario. A nested folder with one song name in two albums
+// must mirror into both albums after a Settings round trip and after a
+// cold restart. Encode only jobs need no model file.
+async function runScanRootPhase() {
+  if (existsSync(E2E_DATA_DIR)) {
+    rmSync(E2E_DATA_DIR, { recursive: true, force: true });
+  }
+  const workDir = join(E2E_DATA_DIR, "scanroot-work");
+  const musicDir = join(workDir, "Music");
+  const outputDir = join(workDir, "output");
+  mkdirSync(join(musicDir, "AlbumA"), { recursive: true });
+  mkdirSync(join(musicDir, "AlbumB"), { recursive: true });
+  mkdirSync(outputDir, { recursive: true });
+  writeSineWav(join(musicDir, "AlbumA", "song.wav"), 1.5, 44100, 2);
+  writeSineWav(join(musicDir, "AlbumB", "song.wav"), 1.5, 44100, 2);
+
+  const albumAOut = join(outputDir, "AlbumA", "song.flac");
+  const albumBOut = join(outputDir, "AlbumB", "song.flac");
+  const flatOut = join(outputDir, "song.flac");
+  const summarize = (jobs) => ({
+    jobs: jobs.map((job) => ({
+      inputPath: job.inputPath,
+      outputPath: job.outputPath,
+      state: job.state,
+    })),
+    albumAExists: existsSync(albumAOut),
+    albumBExists: existsSync(albumBOut),
+    flatExists: existsSync(flatOut),
+  });
+  const assertMirrored = (summary, label) => {
+    if (!summary.albumAExists || !summary.albumBExists || summary.flatExists) {
+      throw new Error(
+        `Mirrored outputs wrong ${label}: ${JSON.stringify(summary)}`,
+      );
+    }
+    const states = summary.jobs.map((job) => job.state);
+    if (states.some((state) => state !== "done")) {
+      throw new Error(`Jobs not done ${label}: ${JSON.stringify(summary.jobs)}`);
+    }
+  };
+
+  let ports = allocPorts();
+  let driver = spawnDriver(ports);
+  let browser = null;
+  const result = { musicDir, outputDir, rows: [], afterSettings: null, afterRestart: null };
+  try {
+    await waitForDriver(`http://${HOST}:${ports.driverPort}`);
+    browser = await startSession(ports.driverPort);
+    await waitForFile(join(E2E_DATA_DIR, "melomae.db"));
+    await browser.execute(async (folder) => {
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      await invoke("set_settings", {
+        patch: { outputFolder: folder, outputFormat: "flac" },
+      });
+      for (const step of ["caveat", "outputFolder", "benchmark"]) {
+        await invoke("complete_setup_step", { step });
+      }
+    }, outputDir);
+    await browser.refresh();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000, timeoutMsg: "App shell did not render in scan root phase" },
+    );
+
+    const scanResult = await scanViaInvoke(browser, [musicDir]);
+    if (!scanResult.ok) {
+      throw new Error(`Scan failed in scan root phase: ${JSON.stringify(scanResult)}`);
+    }
+    if (scanResult.items.length !== 2) {
+      throw new Error(
+        `Expected 2 scanned files, got ${scanResult.items.length}: ${JSON.stringify(scanResult.items)}`,
+      );
+    }
+    for (const item of scanResult.items) {
+      if (item.scanRoot !== musicDir) {
+        throw new Error(
+          `Row scanRoot mismatch: got ${JSON.stringify(item.scanRoot)}, want ${musicDir}`,
+        );
+      }
+    }
+    result.rows = scanResult.items.map((item) => ({
+      path: item.path,
+      scanRoot: item.scanRoot,
+    }));
+
+    const navButton = async (label) =>
+      browser.$(`//nav[@aria-label='Primary']//button[normalize-space(.)='${label}']`);
+    await (await navButton("Settings")).click();
+    await browser.waitUntil(
+      async () => (await browser.$("h1").getText().catch(() => "")) === "Settings",
+      { timeout: 15000, timeoutMsg: "Settings did not open in scan root phase" },
+    );
+    await (await navButton("Restore")).click();
+    await browser.waitUntil(
+      async () => (await browser.$("h1").getText().catch(() => "")) === "Restore",
+      { timeout: 15000, timeoutMsg: "Restore did not reopen in scan root phase" },
+    );
+
+    const jobsAfterSettings = await encodeBothSongs(browser, 2);
+    await browser.saveScreenshot(join(SHOT_DIR, "06-scanroot-queue.png"));
+    result.afterSettings = summarize(jobsAfterSettings);
+    assertMirrored(result.afterSettings, "after the Settings round trip");
+
+    rmSync(join(outputDir, "AlbumA"), { recursive: true, force: true });
+    rmSync(join(outputDir, "AlbumB"), { recursive: true, force: true });
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(600);
+
+    ports = allocPorts();
+    driver = spawnDriver(ports);
+    await waitForDriver(`http://${HOST}:${ports.driverPort}`);
+    browser = await startSession(ports.driverPort);
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000, timeoutMsg: "App shell did not render after restart" },
+    );
+
+    const jobsAfterRestart = await encodeBothSongs(browser, 4);
+    result.afterRestart = summarize(jobsAfterRestart);
+    assertMirrored(result.afterRestart, "after the restart");
+    await browser.saveScreenshot(join(SHOT_DIR, "07-scanroot-restart-queue.png"));
+  } finally {
+    if (browser) {
+      await browser.deleteSession().catch(() => {});
+    }
+    await stopProcessTree(driver);
+  }
+  return result;
+}
+
 async function run() {
   assertE2eBinary(APP_BINARY);
   if (!existsSync(TAURI_DRIVER)) {
@@ -476,10 +689,14 @@ async function run() {
     if (cancelBtns.length > 0) {
       await cancelBtns[0].click();
       measurements.speedTestCancelledOrFailed = "cancelled";
+      // Continue renders during the cancel but stays disabled until the
+      // benchmark unwinds. Wait for the enabled button, not its presence.
       await browser.waitUntil(
-        async () =>
-          (await browser.$$("//button[normalize-space(.)='Continue']")).length > 0,
-        { timeout: 15000, timeoutMsg: "Continue did not appear after cancelling speed test" },
+        async () => {
+          const btns = await browser.$$("//button[normalize-space(.)='Continue']");
+          return btns.length > 0 && (await btns[0].isEnabled());
+        },
+        { timeout: 90000, timeoutMsg: "Continue did not enable after cancelling speed test" },
       );
     } else {
       measurements.speedTestCancelledOrFailed = "no-model-alert";
@@ -679,6 +896,15 @@ async function run() {
       );
       measurements.restartRuns.push({ run: restartRun, heading, headingsSeen: tRestart.headingsSeen });
     }
+
+    // 9. Scan root scenario. A fresh database, a nested folder, a
+    // Settings round trip, then a cold restart. Both encodes must mirror.
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    await sleep(600);
+    measurements.scanRootScenario = await runScanRootPhase();
 
     writeFileSync(REPORT_FILE, JSON.stringify(measurements, null, 2));
   } finally {
