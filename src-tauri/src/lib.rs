@@ -235,7 +235,7 @@ fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> 
             "Melomae could not open the database at {path} because a folder has that name. Move or rename the folder, then start again."
         ),
         StartupFailureKind::DatabaseInUse => format!(
-            "Melomae could not open the database at {path} because another program is using it or Melomae has no permission. Close other copies of Melomae and check the file and folder permissions, then start again."
+            "Melomae could not open the database at {path}. Another program may be using it, Melomae may have no permission, or it may be a link to a missing folder. Close other copies of Melomae and check the file, then start again."
         ),
         StartupFailureKind::DatabaseReadOnly => format!(
             "Melomae could not open the database at {path} because the file is read-only. Check that the database file is not read-only and that the folder can be written, then start again."
@@ -1308,7 +1308,10 @@ mod tests {
                 StartupFailureKind::DatabaseIsFolder,
                 "because a folder has that name",
             ),
-            (StartupFailureKind::DatabaseInUse, "another program"),
+            (
+                StartupFailureKind::DatabaseInUse,
+                "Another program may be using it",
+            ),
             (StartupFailureKind::DatabaseReadOnly, "read-only"),
             (StartupFailureKind::DatabaseDiskFull, "disk is full"),
             (
@@ -1328,10 +1331,14 @@ mod tests {
                 "{kind:?} must name its case with {phrase}: {message}"
             );
             assert!(
-                message.matches(". ").count() <= 1,
-                "{kind:?} must use two short sentences at most: {message}"
+                message.matches(". ").count() <= 2,
+                "{kind:?} must use three short sentences at most: {message}"
             );
         }
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DatabaseInUse, path),
+            "Melomae could not open the database at D:/Users/Ada/AppData/Roaming/Melomae/melomae.db. Another program may be using it, Melomae may have no permission, or it may be a link to a missing folder. Close other copies of Melomae and check the file, then start again."
+        );
         assert_eq!(
             startup_failure_message(StartupFailureKind::DatabaseMigration, path),
             "Melomae could not update the database at D:/Users/Ada/AppData/Roaming/Melomae/melomae.db. Keep the file, and report the problem on the Melomae GitHub page."
