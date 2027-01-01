@@ -1503,6 +1503,7 @@ mod tests {
             .store_retry(|store| {
                 store.upsert_triage_item(&melomae_core::store::TriageItem {
                     path: path_text.clone(),
+                    scan_root: Some(input_dir.to_string_lossy().into_owned()),
                     size_bytes: 4,
                     modified_at: 0,
                     analysis_version: 1,

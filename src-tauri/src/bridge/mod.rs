@@ -402,6 +402,10 @@ fn job_view(job: &Job) -> JobView {
 fn triage_view(item: &TriageItem) -> TriageView {
     TriageView {
         path: item.path.clone(),
+        scan_root: item
+            .scan_root
+            .as_deref()
+            .map(|root| display_path(Path::new(root))),
         size_bytes: item.size_bytes,
         modified_at: item.modified_at,
         container: item.container.clone(),
@@ -1499,6 +1503,7 @@ mod tests {
             .store_retry(|store| {
                 store.upsert_triage_item(&TriageItem {
                     path: path_text.clone(),
+                    scan_root: Some(input_dir.to_string_lossy().into_owned()),
                     size_bytes,
                     modified_at,
                     analysis_version: 1,
@@ -3045,6 +3050,256 @@ mod tests {
         assert_eq!(report.outcomes[0].result, JobResultView::Restored);
     }
 
+    /// Run one scan to its finished event and read the triage rows back.
+    fn scan_and_list(service: &Arc<BridgeService>, roots: &[PathBuf]) -> Vec<TriageView> {
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_scan(
+                roots
+                    .iter()
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .collect(),
+                sink.clone(),
+            )
+            .expect("scan starts");
+        wait_for("scan finished event", || {
+            sink.events()
+                .iter()
+                .any(|event| matches!(event.payload, BridgeEventPayload::ScanFinished { .. }))
+        });
+        service.list_triage_items().expect("triage rows list")
+    }
+
+    /// Whether two path texts name one folder, by components.
+    fn same_folder_text(left: &str, right: &Path) -> bool {
+        let parts = |path: &Path| {
+            path.components()
+                .map(|part| {
+                    let text = part.as_os_str().to_string_lossy().into_owned();
+                    if cfg!(windows) {
+                        text.to_lowercase()
+                    } else {
+                        text
+                    }
+                })
+                .collect::<Vec<String>>()
+        };
+        parts(Path::new(left)) == parts(right)
+    }
+
+    fn assert_row_root(row: &TriageView, root: &Path) {
+        let stored = row.scan_root.as_deref().expect("the row holds a scan root");
+        assert!(
+            same_folder_text(stored, root),
+            "row {} holds root {stored}, want {}",
+            row.path,
+            root.display()
+        );
+    }
+
+    #[test]
+    fn scan_writes_the_added_folder_as_the_root_on_each_row() {
+        let work = TempWorkspace::new("scan-root-rows");
+        let service = service_in(&work);
+        let music = work.dir("music");
+        for album in ["AlbumA", "AlbumB"] {
+            let dir = music.join(album);
+            fs::create_dir_all(&dir).expect("album dir creates");
+            fs::copy(fixture_wav(), dir.join("song.wav")).expect("song copies");
+        }
+        fs::write(music.join("AlbumA").join("broken.wav"), b"not audio")
+            .expect("broken fixture writes");
+
+        let rows = scan_and_list(&service, std::slice::from_ref(&music));
+        assert_eq!(rows.len(), 3, "two songs and one unreadable file: {rows:?}");
+        for row in &rows {
+            assert_row_root(row, &music);
+        }
+    }
+
+    #[test]
+    fn scan_writes_a_single_file_as_its_own_root() {
+        let work = TempWorkspace::new("scan-root-file");
+        let service = service_in(&work);
+        let music = work.dir("music");
+        let album = music.join("AlbumA");
+        fs::create_dir_all(&album).expect("album dir creates");
+        let file = album.join("song.wav");
+        fs::copy(fixture_wav(), &file).expect("song copies");
+
+        let rows = scan_and_list(&service, std::slice::from_ref(&file));
+        assert_eq!(rows.len(), 1);
+        assert_row_root(&rows[0], &file);
+    }
+
+    #[test]
+    fn overlapping_scans_keep_the_outermost_root_in_both_orders() {
+        for outer_first in [true, false] {
+            let work = TempWorkspace::new("scan-root-overlap");
+            let service = service_in(&work);
+            let music = work.dir("music");
+            let inner = music.join("AlbumA");
+            fs::create_dir_all(&inner).expect("album dir creates");
+            fs::copy(fixture_wav(), inner.join("song.wav")).expect("song copies");
+            let roots: Vec<PathBuf> = if outer_first {
+                vec![music.clone(), inner]
+            } else {
+                vec![inner, music.clone()]
+            };
+
+            let rows = scan_and_list(&service, &roots);
+            assert_eq!(rows.len(), 1, "outer first: {outer_first}");
+            assert_row_root(&rows[0], &music);
+        }
+    }
+
+    #[test]
+    fn a_second_scan_widens_but_never_narrows_the_row_root() {
+        let work = TempWorkspace::new("scan-root-second");
+        let service = service_in(&work);
+        let music = work.dir("music");
+        let inner = music.join("AlbumA");
+        fs::create_dir_all(&inner).expect("album dir creates");
+        fs::copy(fixture_wav(), inner.join("song.wav")).expect("song copies");
+
+        let rows = scan_and_list(&service, std::slice::from_ref(&inner));
+        assert_row_root(&rows[0], &inner);
+
+        let rows = scan_and_list(&service, std::slice::from_ref(&music));
+        assert_row_root(&rows[0], &music);
+
+        let rows = scan_and_list(&service, std::slice::from_ref(&inner));
+        assert_row_root(&rows[0], &music);
+    }
+
+    #[test]
+    fn a_fresh_service_batches_into_the_mirrored_folders() {
+        let work = TempWorkspace::new("scan-root-fresh-batch");
+        let music = work.dir("music");
+        for album in ["AlbumA", "AlbumB"] {
+            let dir = music.join(album);
+            fs::create_dir_all(&dir).expect("album dir creates");
+            fs::copy(fixture_wav(), dir.join("song.wav")).expect("song copies");
+        }
+        let output_dir = work.dir("output");
+
+        let first = service_in(&work);
+        let scanned = scan_and_list(&first, std::slice::from_ref(&music));
+        assert_eq!(scanned.len(), 2);
+        drop(first);
+
+        // A fresh service over the same database stands in for a restart.
+        // No screen state survives it. The rows must still carry the root.
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let rows = service.list_triage_items().expect("triage rows list");
+        assert_eq!(rows.len(), 2);
+        let items: Vec<BatchItemInput> = rows
+            .iter()
+            .map(|row| {
+                assert_row_root(row, &music);
+                BatchItemInput {
+                    input_root: row.scan_root.clone().expect("the row holds a scan root"),
+                    input_path: row.path.clone(),
+                    restore_enabled: false,
+                }
+            })
+            .collect();
+
+        let preview = service.preview_batch(&items).expect("preview answers");
+        assert!(
+            preview.errors.is_empty(),
+            "preview errors: {:?}",
+            preview.errors
+        );
+        let planned: Vec<String> = preview
+            .planned
+            .iter()
+            .map(|plan| plan.output_path.clone())
+            .collect();
+        for album in ["AlbumA", "AlbumB"] {
+            let want = output_dir.join(album).join("song.flac");
+            assert!(
+                planned.iter().any(|got| same_folder_text(got, &want)),
+                "planned outputs hold the {album} mirror: {planned:?}"
+            );
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(true));
+        let batch_sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                items,
+                Arc::new(BlockingOpener { entered, release }),
+                batch_sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("batch finished event", || {
+            finished_batch(&batch_sink).is_some()
+        });
+        let report = finished_batch(&batch_sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 2);
+        for album in ["AlbumA", "AlbumB"] {
+            let want = output_dir.join(album).join("song.flac");
+            assert!(
+                want.is_file(),
+                "the {album} output exists: {}",
+                want.display()
+            );
+            assert!(
+                report.outcomes.iter().any(|outcome| outcome
+                    .output_path
+                    .as_deref()
+                    .is_some_and(|got| same_folder_text(got, &want))),
+                "an outcome names the {album} output: {:?}",
+                report.outcomes
+            );
+        }
+        assert!(
+            !output_dir.join("song.flac").exists(),
+            "no flat output stands at the output root"
+        );
+    }
+
+    #[test]
+    fn an_output_inside_the_scan_root_is_refused_after_a_restart() {
+        let work = TempWorkspace::new("scan-root-inside");
+        let music = work.dir("music");
+        let album = music.join("AlbumA");
+        fs::create_dir_all(&album).expect("album dir creates");
+        fs::copy(fixture_wav(), album.join("song.wav")).expect("song copies");
+        let inside = work.dir("music").join("out");
+        fs::create_dir_all(&inside).expect("inside dir creates");
+
+        let first = service_in(&work);
+        let scanned = scan_and_list(&first, std::slice::from_ref(&music));
+        assert_eq!(scanned.len(), 1);
+        drop(first);
+
+        let service = service_in(&work);
+        set_output_folder(&service, &inside);
+        // The item carries the parent folder, the root a screen with no
+        // stored root would send. The store root must still refuse.
+        let item = BatchItemInput {
+            input_root: album.to_string_lossy().into_owned(),
+            input_path: scanned[0].path.clone(),
+            restore_enabled: false,
+        };
+        let preview = service
+            .preview_batch(std::slice::from_ref(&item))
+            .expect("preview answers");
+        assert!(
+            preview.errors.iter().any(|error| {
+                let text = format!("{} {}", error.message, error.detail);
+                text.contains("sits inside") && text.contains("out")
+            }),
+            "the preview refuses the output inside the scan root: {:?}",
+            preview.errors
+        );
+        assert!(preview.planned.is_empty());
+    }
+
     #[test]
     fn batch_and_scan_lists_refuse_more_than_the_cap() {
         let work = TempWorkspace::new("list-caps");
@@ -3104,6 +3359,7 @@ mod tests {
                 .store_retry(|store| {
                     store.upsert_triage_item(&TriageItem {
                         path: path_text.clone(),
+                        scan_root: Some(input_root.to_string_lossy().into_owned()),
                         size_bytes: 0,
                         modified_at: 0,
                         analysis_version: 1,
@@ -3207,6 +3463,7 @@ mod tests {
             store
                 .upsert_triage_item(&TriageItem {
                     path: input_path.to_string_lossy().into_owned(),
+                    scan_root: Some(input_dir.to_string_lossy().into_owned()),
                     size_bytes: 4,
                     modified_at: 1,
                     analysis_version: 1,

@@ -5154,6 +5154,7 @@ mod tests {
             .store_retry(|store| {
                 store.upsert_triage_item(&melomae_core::store::TriageItem {
                     path: text.clone(),
+                    scan_root: Some(batch_dir.to_string_lossy().into_owned()),
                     size_bytes: i64::try_from(meta.len()).unwrap_or(0),
                     modified_at,
                     analysis_version: 1,
@@ -5281,6 +5282,7 @@ mod tests {
                 .store_retry(|store| {
                     store.upsert_triage_item(&melomae_core::store::TriageItem {
                         path: text.clone(),
+                        scan_root: Some(batch_dir.to_string_lossy().into_owned()),
                         size_bytes: i64::try_from(meta.len()).unwrap_or(0),
                         modified_at,
                         analysis_version: 1,

@@ -9,7 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -29,7 +29,10 @@ import type {
 import { toCommandError } from "../bridge/errors";
 import type { BridgeState } from "../bridge/reducer";
 import { createBridgeState } from "../bridge/reducer";
-import { RestoreScreenView } from "./RestoreScreen";
+import {
+  RestoreScreenView as RestoreScreenViewBase,
+  type RestoreScreenViewProps,
+} from "./RestoreScreen";
 import {
   attachDropListener,
   buildBatchItems,
@@ -55,6 +58,44 @@ vi.mock("@tauri-apps/api/webview", () => ({
     onDragDropEvent: (...args: unknown[]) => mockOnDragDropEvent(...args),
   }),
 }));
+
+type RestoreScreenViewOwnProps = Omit<
+  RestoreScreenViewProps,
+  | "selectedPaths"
+  | "touchedPaths"
+  | "onSelectionChange"
+  | "restoreEnabledChoice"
+  | "onRestoreEnabledChoiceChange"
+>;
+
+/**
+ * A stateful stand-in for the app state holder. Each mount owns fresh
+ * choices. A rerender of the same mount keeps them, as a remounted screen
+ * in the app reads the holder choices back.
+ */
+function RestoreScreenView(props: RestoreScreenViewOwnProps) {
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [touchedPaths, setTouchedPaths] = useState<Set<string>>(new Set());
+  const [restoreEnabledChoice, setRestoreEnabledChoice] =
+    useState<boolean | null>(null);
+  const handleSelectionChange = useCallback(
+    (selected: Set<string>, touched: Set<string>) => {
+      setSelectedPaths(selected);
+      setTouchedPaths(touched);
+    },
+    [],
+  );
+  return (
+    <RestoreScreenViewBase
+      {...props}
+      selectedPaths={selectedPaths}
+      touchedPaths={touchedPaths}
+      onSelectionChange={handleSelectionChange}
+      restoreEnabledChoice={restoreEnabledChoice}
+      onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
+    />
+  );
+}
 
 function makeSettings(overrides: Partial<SettingsView> = {}): SettingsView {
   return {
@@ -100,6 +141,7 @@ function makeAppState(overrides: Partial<AppStateView> = {}): AppStateView {
 function makeRow(overrides: Partial<TriageView> = {}): TriageView {
   return {
     path: "D:\\Music\\Album\\01.mp3",
+    scanRoot: "D:\\Music",
     sizeBytes: 4_000_000,
     modifiedAt: 1_700_000_000,
     container: "mp3",
@@ -233,7 +275,6 @@ function renderScreen(overrides: {
   onNavigateQueue?: () => void;
   onNavigateSettings?: () => void;
   onRefreshTriage?: () => Promise<TriageView[]>;
-  initialRoots?: string[];
   triageError?: { code: "store_error"; message: string; detail: string } | null;
   startError?: CommandError | null;
   onReportStartError?: (error: CommandError) => void;
@@ -343,7 +384,6 @@ function renderScreen(overrides: {
         onNavigateQueue={onNavigateQueue}
         onNavigateSettings={onNavigateSettings}
         onRefreshTriage={onRefreshTriage}
-        initialRoots={overrides.initialRoots}
         startError={overrides.startError ?? null}
         onReportStartError={overrides.onReportStartError}
         onClearStartError={overrides.onClearStartError}
@@ -415,24 +455,40 @@ describe("triageModel helpers", () => {
     );
   });
 
-  it("resolves inputRoot safely across Windows and POSIX paths and builds verdict-free batch items", () => {
+  it("resolves inputRoot from the stored scan root and builds verdict-free batch items", () => {
     expect(
-      resolveInputRoot("D:\\Music\\Rock\\01.mp3", ["D:\\Music"]),
+      resolveInputRoot(
+        makeRow({ path: "D:\\Music\\Rock\\01.mp3", scanRoot: "D:\\Music" }),
+      ),
     ).toBe("D:\\Music");
     expect(
-      resolveInputRoot("d:\\music\\rock\\01.mp3", ["D:\\Music", "D:\\Music\\Rock"]),
+      resolveInputRoot(
+        makeRow({ path: "d:\\music\\rock\\01.mp3", scanRoot: "D:\\Music" }),
+      ),
     ).toBe("D:\\Music");
     expect(
-      resolveInputRoot("/home/user/music/a.flac", ["/home/user/music"]),
+      resolveInputRoot(
+        makeRow({
+          path: "/home/user/music/a.flac",
+          scanRoot: "/home/user/music",
+        }),
+      ),
     ).toBe("/home/user/music");
     expect(
-      resolveInputRoot("D:\\Single\\song.opus", ["D:\\Single\\song.opus"]),
+      resolveInputRoot(
+        makeRow({
+          path: "D:\\Single\\song.opus",
+          scanRoot: "D:\\Single\\song.opus",
+        }),
+      ),
     ).toBe("D:\\Single\\song.opus");
-    expect(resolveInputRoot("D:\\Unlisted\\song.opus", [])).toBe("D:\\Unlisted");
+    expect(() =>
+      resolveInputRoot(makeRow({ scanRoot: null })),
+    ).toThrow();
 
     const rows = FIVE_VERDICT_FIXTURES;
     const selected = new Set([rows[0].path, rows[4].path]);
-    const items = buildBatchItems(rows, selected, ["D:\\Music"], true);
+    const items = buildBatchItems(rows, selected, true);
     expect(items).toEqual([
       {
         inputRoot: "D:\\Music",
@@ -441,6 +497,22 @@ describe("triageModel helpers", () => {
       },
     ]);
     expect("verdict" in items[0]).toBe(false);
+  });
+
+  it("builds batch items from the scan root stored on each row", () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\AlbumA\\song.mp3", scanRoot: "D:\\Music" }),
+      makeRow({ path: "D:\\Music\\AlbumB\\song.mp3", scanRoot: "D:\\Music" }),
+    ];
+    const selected = new Set(rows.map((row) => row.path));
+    expect(buildBatchItems(rows, selected, false)).toEqual([
+      { inputRoot: "D:\\Music", inputPath: rows[0].path, restoreEnabled: false },
+      { inputRoot: "D:\\Music", inputPath: rows[1].path, restoreEnabled: false },
+    ]);
+    expect(resolveInputRoot(rows[0])).toBe("D:\\Music");
+    expect(() =>
+      resolveInputRoot(makeRow({ path: "D:\\Music\\AlbumA\\song.mp3", scanRoot: null })),
+    ).toThrow();
   });
 
   it("wires Tauri dialog pickers with folder and audio filters", async () => {
@@ -497,6 +569,134 @@ describe("triageModel helpers", () => {
 
     stop();
     expect(unlisten).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Restore choices across a route change", () => {
+  beforeEach(() => {
+    mockOpenDialog.mockReset();
+    mockOnDragDropEvent.mockReset();
+    mockOnDragDropEvent.mockResolvedValue(vi.fn());
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("restore-grid-viewport") ? 460 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains("restore-grid-viewport") ? 800 : 0;
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the cleared song and the restore switch off after a round trip to Settings", async () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\AlbumA\\song.mp3", scanRoot: "D:\\Music" }),
+      makeRow({ path: "D:\\Music\\AlbumB\\song.mp3", scanRoot: "D:\\Music" }),
+    ];
+    const onStartBatch = vi.fn(async () => ({ attemptId: 9 }));
+
+    // The harness holds the choices above the route switch, as the app
+    // state holder does. The screen itself unmounts on every switch.
+    function RouteHarness() {
+      const [route, setRoute] = useState<"restore" | "settings">("restore");
+      const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+      const [touchedPaths, setTouchedPaths] = useState<Set<string>>(new Set());
+      const [restoreEnabledChoice, setRestoreEnabledChoice] =
+        useState<boolean | null>(null);
+      return (
+        <>
+          <button type="button" onClick={() => setRoute("settings")}>
+            Open Settings
+          </button>
+          <button type="button" onClick={() => setRoute("restore")}>
+            Open Restore
+          </button>
+          {route === "settings" ? (
+            <p>Settings screen</p>
+          ) : (
+            <RestoreScreenViewBase
+              appState={makeAppState()}
+              bridge={createBridgeState()}
+              triageItems={rows}
+              onStartScan={vi.fn(async () => ({ attemptId: 1 }))}
+              onCancelScan={vi.fn(async () => null)}
+              onStartBatch={onStartBatch}
+              onSaveSettings={vi.fn(async (patch: SettingsPatch) =>
+                makeSettings({ outputFolder: patch.outputFolder ?? "D:\\Output" }),
+              )}
+              onValidateOutputFolder={vi.fn(async (path: string) => ({
+                path,
+                ok: true,
+              }))}
+              onNavigateQueue={vi.fn()}
+              onRefreshTriage={vi.fn(async () => rows)}
+              selectedPaths={selectedPaths}
+              touchedPaths={touchedPaths}
+              onSelectionChange={(selected, touched) => {
+                setSelectedPaths(selected);
+                setTouchedPaths(touched);
+              }}
+              restoreEnabledChoice={restoreEnabledChoice}
+              onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
+              onOpenLink={vi.fn(async () => {})}
+            />
+          )}
+        </>
+      );
+    }
+
+    render(<RouteHarness />);
+
+    const albumACheckbox = await screen.findByLabelText(
+      "Select song.mp3 in AlbumA",
+    );
+    const albumBCheckbox = await screen.findByLabelText(
+      "Select song.mp3 in AlbumB",
+    );
+    await waitFor(() => {
+      expect(albumACheckbox).toBeChecked();
+      expect(albumBCheckbox).toBeChecked();
+    });
+
+    fireEvent.click(albumACheckbox);
+    await waitFor(() => expect(albumACheckbox).not.toBeChecked());
+
+    const restoreSwitch = screen.getByRole("switch", { name: "Restore" });
+    expect(restoreSwitch).toBeChecked();
+    fireEvent.click(restoreSwitch);
+    await waitFor(() => expect(restoreSwitch).not.toBeChecked());
+    expect(
+      screen.getByRole("button", { name: /Encode 1/ }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }));
+    expect(await screen.findByText("Settings screen")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Select song.mp3 in AlbumA")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Restore" }));
+    const albumAAfter = await screen.findByLabelText("Select song.mp3 in AlbumA");
+    const albumBAfter = await screen.findByLabelText("Select song.mp3 in AlbumB");
+    expect(albumAAfter).not.toBeChecked();
+    expect(albumBAfter).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Restore" })).not.toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: /Encode 1/ }));
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledTimes(1));
+    expect(onStartBatch).toHaveBeenCalledWith([
+      {
+        inputRoot: "D:\\Music",
+        inputPath: "D:\\Music\\AlbumB\\song.mp3",
+        restoreEnabled: false,
+      },
+    ]);
   });
 });
 
@@ -721,7 +921,6 @@ describe("RestoreScreen", () => {
     const onNavigateQueue = vi.fn();
     renderScreen({
       triageItems: FIVE_VERDICT_FIXTURES,
-      initialRoots: ["D:\\Music"],
       onStartBatch,
       onNavigateQueue,
     });
@@ -993,7 +1192,6 @@ describe("RestoreScreen", () => {
 
     renderScreen({
       triageItems: FIVE_VERDICT_FIXTURES,
-      initialRoots: ["D:\\Music"],
       onStartBatch,
       onNavigateQueue,
     });
@@ -1029,7 +1227,6 @@ describe("RestoreScreen", () => {
     const onOpenLink = vi.fn(async () => {});
     renderScreen({
       triageItems: FIVE_VERDICT_FIXTURES,
-      initialRoots: ["D:\\Music"],
       onStartBatch,
       onNavigateQueue,
       onOpenLink,
@@ -1187,7 +1384,6 @@ describe("RestoreScreen", () => {
   it("shows relative folder under file names, hides it at root, and disambiguates multiple roots", () => {
     // Single root: subfolder shown, file directly in root has no second line.
     const single = renderScreen({
-      initialRoots: ["D:\\Music"],
       triageItems: [
         makeRow({ path: "D:\\Music\\01.mp3", verdict: "restore" }),
         makeRow({ path: "D:\\Music\\Album\\01.mp3", verdict: "restore" }),
@@ -1205,10 +1401,17 @@ describe("RestoreScreen", () => {
 
     // Two roots with the same relative folder path: root name is prepended.
     const multi = renderScreen({
-      initialRoots: ["D:\\RootA", "D:\\RootB"],
       triageItems: [
-        makeRow({ path: "D:\\RootA\\Rock\\01.mp3", verdict: "restore" }),
-        makeRow({ path: "D:\\RootB\\Rock\\01.mp3", verdict: "restore" }),
+        makeRow({
+          path: "D:\\RootA\\Rock\\01.mp3",
+          scanRoot: "D:\\RootA",
+          verdict: "restore",
+        }),
+        makeRow({
+          path: "D:\\RootB\\Rock\\01.mp3",
+          scanRoot: "D:\\RootB",
+          verdict: "restore",
+        }),
       ],
     });
     expect(
@@ -1223,12 +1426,19 @@ describe("RestoreScreen", () => {
     expect(folders).toEqual(["RootA\\Rock", "RootB\\Rock"]);
     multi.unmount();
 
-    // Same file names without knownRoots (e.g. cold restart from SQLite).
+    // Same file names with no scan root on the rows still differ.
     const noRoots = renderScreen({
-      initialRoots: [],
       triageItems: [
-        makeRow({ path: "D:\\Alpha\\Rock\\01.mp3", verdict: "restore" }),
-        makeRow({ path: "D:\\Beta\\Rock\\01.mp3", verdict: "restore" }),
+        makeRow({
+          path: "D:\\Alpha\\Rock\\01.mp3",
+          scanRoot: null,
+          verdict: "restore",
+        }),
+        makeRow({
+          path: "D:\\Beta\\Rock\\01.mp3",
+          scanRoot: null,
+          verdict: "restore",
+        }),
       ],
     });
     expect(
@@ -1809,13 +2019,20 @@ describe("RestoreScreen", () => {
     });
   });
 
-  it("disambiguates duplicate file names when one row is in a known root and one is not", () => {
-    const matched = makeRow({ path: "D:\\Root\\01.mp3", verdict: "restore" });
-    const unmatched = makeRow({ path: "E:\\Other\\01.mp3", verdict: "restore" });
+  it("disambiguates duplicate file names when one row has a scan root and one does not", () => {
+    const matched = makeRow({
+      path: "D:\\Root\\01.mp3",
+      scanRoot: "D:\\Root",
+      verdict: "restore",
+    });
+    const unmatched = makeRow({
+      path: "E:\\Other\\01.mp3",
+      scanRoot: null,
+      verdict: "restore",
+    });
 
     // Order 1: matched first, unmatched second.
     const first = renderScreen({
-      initialRoots: ["D:\\Root"],
       triageItems: [matched, unmatched],
     });
     expect(
@@ -1828,7 +2045,6 @@ describe("RestoreScreen", () => {
 
     // Order 2: unmatched first, matched second.
     const second = renderScreen({
-      initialRoots: ["D:\\Root"],
       triageItems: [unmatched, matched],
     });
     expect(
@@ -1842,14 +2058,15 @@ describe("RestoreScreen", () => {
     // Subfolder collision where matched label matches unmatched parent name.
     const subMatched = makeRow({
       path: "D:\\Root\\Rock\\01.mp3",
+      scanRoot: "D:\\Root",
       verdict: "restore",
     });
     const subUnmatched = makeRow({
       path: "E:\\Other\\Rock\\01.mp3",
+      scanRoot: null,
       verdict: "restore",
     });
     const third = renderScreen({
-      initialRoots: ["D:\\Root"],
       triageItems: [subMatched, subUnmatched],
     });
     expect(
@@ -2024,7 +2241,6 @@ describe("RestoreScreen", () => {
     ];
 
     renderScreen({
-      initialRoots: ["D:\\Music"],
       triageItems: [singleSub, dupA, dupB],
       bridge: makeBatchFinishedBridge(outcomes),
     });
@@ -2373,7 +2589,6 @@ describe("RestoreScreen", () => {
         onValidateOutputFolder={vi.fn()}
         onNavigateQueue={vi.fn()}
         onRefreshTriage={vi.fn().mockResolvedValue([])}
-        initialRoots={["D:\\Music"]}
       />,
     );
     expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
@@ -2438,7 +2653,6 @@ describe("RestoreScreen", () => {
         onValidateOutputFolder={vi.fn()}
         onNavigateQueue={vi.fn()}
         onRefreshTriage={vi.fn().mockResolvedValue([])}
-        initialRoots={["D:\\Music"]}
       />,
     );
     expect(screen.queryByText("Cancelling")).not.toBeInTheDocument();
@@ -2995,7 +3209,6 @@ describe("RestoreScreen", () => {
       onNavigateQueue: vi.fn(),
       onNavigateSettings: vi.fn(),
       onRefreshTriage: vi.fn().mockResolvedValue([]),
-      initialRoots: ["D:\\Music"],
       onReportOutputFolderError,
     };
 

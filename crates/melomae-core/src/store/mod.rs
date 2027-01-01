@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -182,6 +182,20 @@ WHERE result = 'restored';
 const MIGRATION_7: &str = r#"
 ALTER TABLE jobs ADD COLUMN bitrate_kbps INTEGER;
 ALTER TABLE history ADD COLUMN bitrate_kbps INTEGER;
+"#;
+
+/// Migration 8: `triage_items` gains `scan_root`, and old rows go.
+///
+/// Each row records the folder or file the user added for that scan. The
+/// mirrored output layout then survives a route change and a restart. An
+/// older row holds no scan root. No rule here invents one from the file
+/// path, because a parent folder root would write a flat layout with no
+/// message. Every cached row goes, as in migration 2. The jobs, history,
+/// and settings tables keep their rows. The user scans a folder again to
+/// fill the rows.
+const MIGRATION_8: &str = r#"
+ALTER TABLE triage_items ADD COLUMN scan_root TEXT;
+DELETE FROM triage_items;
 "#;
 
 /// The row identifier of a job.
@@ -415,6 +429,10 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TriageItem {
     pub path: String,
+    /// The folder or file the user added for the scan that wrote this row.
+    /// `None` only on a row no scan wrote, or on an older row a caller built
+    /// by hand. Migration 8 deletes each older row.
+    pub scan_root: Option<String>,
     pub size_bytes: i64,
     pub modified_at: i64,
     pub analysis_version: i64,
@@ -719,8 +737,8 @@ impl Store {
             "INSERT INTO triage_items (
                  path, size_bytes, modified_at, container, codec, bitrate_kbps,
                  sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                 verdict, reason, scanned_at, analysis_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                 verdict, reason, scanned_at, analysis_version, scan_root)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(path) DO UPDATE SET
                  size_bytes = excluded.size_bytes,
                  modified_at = excluded.modified_at,
@@ -734,7 +752,8 @@ impl Store {
                  verdict = excluded.verdict,
                  reason = excluded.reason,
                  scanned_at = excluded.scanned_at,
-                 analysis_version = excluded.analysis_version",
+                 analysis_version = excluded.analysis_version,
+                 scan_root = excluded.scan_root",
             params![
                 item.path,
                 item.size_bytes,
@@ -750,6 +769,7 @@ impl Store {
                 item.reason,
                 item.scanned_at,
                 item.analysis_version,
+                item.scan_root,
             ],
         )?;
         Ok(())
@@ -760,7 +780,7 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT path, size_bytes, modified_at, container, codec, bitrate_kbps,
                     sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                    verdict, reason, scanned_at, analysis_version
+                    verdict, reason, scanned_at, analysis_version, scan_root
              FROM triage_items WHERE path = ?1",
         )?;
         let mut rows = statement.query([path])?;
@@ -775,7 +795,7 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT path, size_bytes, modified_at, container, codec, bitrate_kbps,
                     sample_rate_hz, bit_depth, duration_seconds, spectral_cutoff_hz,
-                    verdict, reason, scanned_at, analysis_version
+                    verdict, reason, scanned_at, analysis_version, scan_root
              FROM triage_items ORDER BY path",
         )?;
         let mut rows = statement.query([])?;
@@ -1240,6 +1260,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 7 {
         transaction.execute_batch(MIGRATION_7)?;
     }
+    if from < 8 {
+        transaction.execute_batch(MIGRATION_8)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -1289,6 +1312,7 @@ fn triage_item_from_row(row: &Row<'_>) -> Result<TriageItem, StoreError> {
         reason: row.get(11)?,
         scanned_at: row.get(12)?,
         analysis_version: row.get(13)?,
+        scan_root: row.get(14)?,
     })
 }
 
@@ -1478,11 +1502,124 @@ mod tests {
         let store = Store::open(db.path()).expect("open the store");
         assert_eq!(
             store.schema_version().unwrap(),
-            7,
-            "migration 7 is the one new migration"
+            8,
+            "the store opens at the current version"
         );
         assert!(columns(&store, "jobs").contains(&"bitrate_kbps".to_string()));
         assert!(columns(&store, "history").contains(&"bitrate_kbps".to_string()));
+    }
+
+    #[test]
+    fn migration_8_adds_the_scan_root_and_clears_old_triage_rows() {
+        let db = TempDb::new("migrate8");
+        {
+            let connection = Connection::open(db.path()).unwrap();
+            connection.execute_batch(MIGRATION_1).unwrap();
+            connection.execute_batch(MIGRATION_2).unwrap();
+            connection.execute_batch(MIGRATION_3).unwrap();
+            connection.execute_batch(MIGRATION_4).unwrap();
+            connection.execute_batch(MIGRATION_5).unwrap();
+            connection.execute_batch(MIGRATION_6).unwrap();
+            connection.execute_batch(MIGRATION_7).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA user_version = 7;
+                     INSERT INTO settings (key, value) VALUES ('output_dir', '/music/out');
+                     INSERT INTO jobs (input_path, output_path, restore_enabled, state, created_at)
+                     VALUES ('/music/a.mp3', '/music/out/a.flac', 1, 'done', 1700000000);
+                     INSERT INTO history
+                         (input_path, input_sha256, output_path, verdict, result, recorded_at)
+                     VALUES ('/music/a.mp3', 'abc', '/music/out/a.flac', 'restore',
+                             'restored', 1700000000);
+                     INSERT INTO triage_items
+                         (path, size_bytes, modified_at, verdict, scanned_at, analysis_version)
+                     VALUES ('/music/a.mp3', 4200000, 1700000000, 'restore', 1700000000, 2)",
+                )
+                .unwrap();
+        }
+
+        let store = Store::open(db.path()).unwrap();
+
+        assert_eq!(
+            store.schema_version().unwrap(),
+            8,
+            "migration 8 is the one new migration"
+        );
+        assert!(
+            columns(&store, "triage_items").contains(&"scan_root".to_string()),
+            "triage_items gains scan_root"
+        );
+        assert!(
+            store.triage_items().unwrap().is_empty(),
+            "migration 8 clears rows that hold no scan root"
+        );
+        assert_eq!(
+            store.setting("output_dir").unwrap().as_deref(),
+            Some("/music/out"),
+            "migration 8 keeps the settings rows"
+        );
+        assert_eq!(
+            store.job(1).unwrap().input_path,
+            "/music/a.mp3",
+            "migration 8 keeps the job rows"
+        );
+        assert_eq!(
+            store.history().unwrap().len(),
+            1,
+            "migration 8 keeps the history rows"
+        );
+    }
+
+    #[test]
+    fn triage_items_round_trip_the_scan_root_and_update_it_in_place() {
+        let db = TempDb::new("triage-root");
+        let store = Store::open(db.path()).unwrap();
+        let item = TriageItem {
+            path: "/music/album/a.mp3".to_string(),
+            scan_root: Some("/music".to_string()),
+            size_bytes: 4_200_000,
+            modified_at: 1_700_000_000,
+            container: Some("MP3".to_string()),
+            codec: Some("mp3".to_string()),
+            bitrate_kbps: Some(128),
+            sample_rate_hz: Some(44_100),
+            bit_depth: None,
+            duration_seconds: Some(180.0),
+            spectral_cutoff_hz: Some(16_000.0),
+            verdict: Verdict::Restore,
+            reason: None,
+            scanned_at: 1_700_000_100,
+            analysis_version: 2,
+        };
+        store.upsert_triage_item(&item).unwrap();
+        assert_eq!(
+            store.triage_item("/music/album/a.mp3").unwrap(),
+            Some(item.clone()),
+            "the scan root reads back"
+        );
+
+        let moved = TriageItem {
+            scan_root: Some("/other".to_string()),
+            ..item.clone()
+        };
+        store.upsert_triage_item(&moved).unwrap();
+        assert_eq!(
+            store.triage_item("/music/album/a.mp3").unwrap(),
+            Some(moved),
+            "an upsert replaces the scan root in place"
+        );
+
+        let rootless = TriageItem {
+            path: "/music/b.mp3".to_string(),
+            scan_root: None,
+            ..item
+        };
+        store.upsert_triage_item(&rootless).unwrap();
+        assert_eq!(
+            store.triage_item("/music/b.mp3").unwrap(),
+            Some(rootless),
+            "a row with no scan root reads back with none"
+        );
     }
 
     #[test]
@@ -1510,7 +1647,7 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(db.path()).expect("open the old database");
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert_eq!(
             store.setting("output_format").unwrap().as_deref(),
             Some("opus"),
@@ -1585,7 +1722,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1603,6 +1740,7 @@ mod tests {
             "reason",
             "scanned_at",
             "analysis_version",
+            "scan_root",
         ] {
             assert!(
                 triage.iter().any(|name| name == column),
@@ -1664,7 +1802,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1739,7 +1877,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1853,15 +1991,15 @@ mod tests {
     }
 
     #[test]
-    fn migration_4_opens_a_store_of_each_earlier_version_with_its_rows_intact() {
+    fn migration_4_opens_a_store_of_each_earlier_version_with_its_other_rows_intact() {
         for version in [1, 2, 3] {
             let db = earlier_version_db("migrate4", version);
             let store = Store::open(db.path()).unwrap();
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                7,
-                "a version {version} store opens at version 7"
+                8,
+                "a version {version} store opens at version 8"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -1880,24 +2018,13 @@ mod tests {
                 Some("aaa111"),
                 "version {version} keeps its history values"
             );
-            if version == 1 {
-                // Migration 2 clears cached triage rows. That rule stays in force.
-                assert!(
-                    store.triage_items().unwrap().is_empty(),
-                    "migration 2 clears the version 1 triage rows"
-                );
-            } else {
-                let row = store
-                    .triage_item("/music/a.wav")
-                    .unwrap()
-                    .expect("the triage row stays intact");
-                assert_eq!(row.verdict, Verdict::Restore, "version {version}");
-                assert_eq!(row.spectral_cutoff_hz, Some(16_000.0), "version {version}");
-                assert_eq!(
-                    row.analysis_version, 0,
-                    "version {version} gets the migration 4 default"
-                );
-            }
+            // Migration 8 clears each cached triage row, because an older
+            // row holds no scan root. Migration 2 already cleared the
+            // version 1 rows. The settings, jobs, and history rows stay.
+            assert!(
+                store.triage_items().unwrap().is_empty(),
+                "version {version} triage rows go with no scan root"
+            );
         }
     }
 
@@ -1908,8 +2035,8 @@ mod tests {
             let store = Store::open(db.path()).unwrap();
             assert_eq!(
                 store.schema_version().unwrap(),
-                7,
-                "a version {version} store opens at version 7"
+                8,
+                "a version {version} store opens at version 8"
             );
             let job = store.job(1).unwrap();
             assert_eq!(
@@ -1941,7 +2068,7 @@ mod tests {
 
         let fresh = TempDb::new("migrate5-fresh");
         let store = Store::open(fresh.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
         let mut names = Vec::new();
         let mut rows = statement.query([]).unwrap();
@@ -2030,7 +2157,7 @@ mod tests {
         let db = version5_db_with_history("migrate6");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         let rows = store.history().unwrap();
         let by_name = |name: &str| {
             rows.iter()
@@ -2487,6 +2614,7 @@ mod tests {
         let store = Store::open(db.path()).unwrap();
         let item = TriageItem {
             path: "/music/a.mp3".to_string(),
+            scan_root: Some("/music".to_string()),
             size_bytes: 4_200_000,
             modified_at: 1_700_000_000,
             container: Some("MP3".to_string()),
@@ -2525,6 +2653,7 @@ mod tests {
         let store = Store::open(db.path()).unwrap();
         let make_item = |path: &str| TriageItem {
             path: path.to_string(),
+            scan_root: None,
             size_bytes: 10,
             modified_at: 1_700_000_000,
             container: Some("MP3".to_string()),

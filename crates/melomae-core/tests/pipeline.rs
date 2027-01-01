@@ -387,6 +387,31 @@ fn pipeline_validate_roots_rejects_equal_and_nested_output_roots() {
 }
 
 #[test]
+fn pipeline_validate_roots_sees_only_the_root_it_is_given() {
+    // The defect this pins: after a route change the screen sent each
+    // file parent folder as the root. An output folder inside the true
+    // scan root but outside that parent folder then passed this check.
+    // The check stays exact for the root it receives. The store now
+    // supplies the true scan root, so the refusal fires.
+    let dir = TempDir::new("melomae-pipeline-roots-given");
+    let music = dir.join("Music");
+    let album = music.join("AlbumA");
+    let output_inside = music.join("out");
+    fs::create_dir_all(&album).expect("create the album folder");
+    fs::create_dir_all(&output_inside).expect("create the output folder");
+
+    validate_roots(&album, &output_inside)
+        .expect("a parent folder root misses the nested output folder");
+
+    let error = validate_roots(&music, &output_inside)
+        .expect_err("the true scan root refuses the nested output folder");
+    assert!(
+        error.to_string().contains("outside the input folder"),
+        "{error}"
+    );
+}
+
+#[test]
 fn pipeline_runs_real_small_files_end_to_end_with_a_fake_restore() {
     let dir = TempDir::new("melomae-pipeline-e2e-light");
     let input_root = dir.join("in");

@@ -300,7 +300,11 @@ export interface RestoreScreenViewProps {
   onNavigateQueue: () => void;
   onNavigateSettings?: () => void;
   onRefreshTriage: () => Promise<TriageView[]>;
-  initialRoots?: string[];
+  selectedPaths: ReadonlySet<string>;
+  touchedPaths: ReadonlySet<string>;
+  onSelectionChange: (selected: Set<string>, touched: Set<string>) => void;
+  restoreEnabledChoice: boolean | null;
+  onRestoreEnabledChoiceChange: (enabled: boolean) => void;
   startError?: CommandError | null;
   onReportStartError?: (error: CommandError) => void;
   onClearStartError?: () => void;
@@ -330,7 +334,11 @@ export function RestoreScreenView({
   onNavigateQueue,
   onNavigateSettings,
   onRefreshTriage,
-  initialRoots = [],
+  selectedPaths,
+  touchedPaths,
+  onSelectionChange,
+  restoreEnabledChoice,
+  onRestoreEnabledChoiceChange,
   startError = null,
   onReportStartError,
   onClearStartError,
@@ -346,17 +354,9 @@ export function RestoreScreenView({
   onSaveOutputFormat,
   onOpenLink,
 }: RestoreScreenViewProps) {
-  const [knownRoots, setKnownRoots] = useState<string[]>(initialRoots);
-  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => {
-    const initial = new Set<string>();
-    for (const row of triageItems) {
-      if (isSelectable(row) && defaultSelectedForVerdict(row.verdict)) {
-        initial.add(row.path);
-      }
-    }
-    return initial;
-  });
-  const touchedPathsRef = useRef<Set<string>>(new Set());
+  // The scan root, selection, and restore choice come from props. The app
+  // state holder owns the choices, so a route change keeps them. The scan
+  // root stands on each row from the store, so a restart keeps it too.
   // While a pressed start waits, show the songs of that press and keep the
   // rows fixed until the start succeeds or fails.
   const selectionLocked = startPending && pendingStartItems !== null;
@@ -385,10 +385,8 @@ export function RestoreScreenView({
   const alertsRef = useRef<HTMLDivElement | null>(null);
   const alertRetryPendingRef = useRef(false);
   const recoverAfterAlertRetryRef = useRef(false);
-  const [restoreEnabled, setRestoreEnabled] = useState<boolean>(
-    () => appState?.settings.restoreDefault ?? true,
-  );
-  const [restoreTouched, setRestoreTouched] = useState(false);
+  const restoreEnabled =
+    restoreEnabledChoice ?? appState?.settings.restoreDefault ?? true;
   const [batchStartAccepted, setBatchStartAccepted] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [cancellingScan, setCancellingScan] = useState(false);
@@ -425,53 +423,42 @@ export function RestoreScreenView({
   const gridRowFocusedRef = useRef<boolean>(false);
   const focusedPathRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (!restoreTouched && appState !== null) {
-      setRestoreEnabled(appState.settings.restoreDefault);
-    }
-  }, [appState, restoreTouched]);
-
-  // Apply SRS §4.5 defaults to untouched rows on every rescan; keep user choices for touched rows.
+  // Apply SRS §4.5 defaults to untouched rows on every rescan; keep user
+  // choices for touched rows. The choices live in the app state holder.
+  // A remounted screen reads them back, so a cleared song stays cleared.
   useEffect(() => {
     const present = new Set<string>();
     for (const row of triageItems) {
       present.add(row.path);
     }
-    for (const p of touchedPathsRef.current) {
-      if (!present.has(p)) {
-        touchedPathsRef.current.delete(p);
+    const nextTouched = new Set<string>();
+    for (const p of touchedPaths) {
+      if (present.has(p)) {
+        nextTouched.add(p);
       }
     }
-    setSelectedPaths((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      for (const row of triageItems) {
-        if (!isSelectable(row)) {
-          if (next.delete(row.path)) {
-            changed = true;
-          }
-          continue;
-        }
-        if (!touchedPathsRef.current.has(row.path)) {
-          const shouldSelect = defaultSelectedForVerdict(row.verdict);
-          if (shouldSelect && !next.has(row.path)) {
-            next.add(row.path);
-            changed = true;
-          } else if (!shouldSelect && next.has(row.path)) {
-            next.delete(row.path);
-            changed = true;
-          }
-        }
+    const nextSelected = new Set<string>();
+    for (const row of triageItems) {
+      if (!isSelectable(row)) {
+        continue;
       }
-      for (const p of prev) {
-        if (!present.has(p)) {
-          next.delete(p);
-          changed = true;
+      if (nextTouched.has(row.path)) {
+        if (selectedPaths.has(row.path)) {
+          nextSelected.add(row.path);
         }
+      } else if (defaultSelectedForVerdict(row.verdict)) {
+        nextSelected.add(row.path);
       }
-      return changed ? next : prev;
-    });
-  }, [triageItems]);
+    }
+    const setsMatch = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+      a.size === b.size && [...a].every((p) => b.has(p));
+    if (
+      !setsMatch(nextSelected, selectedPaths) ||
+      !setsMatch(nextTouched, touchedPaths)
+    ) {
+      onSelectionChange(nextSelected, nextTouched);
+    }
+  }, [triageItems, selectedPaths, touchedPaths, onSelectionChange]);
 
   // Refresh stored triage items on mount.
   useEffect(() => {
@@ -541,13 +528,6 @@ export function RestoreScreenView({
       setResultFilter(null);
       try {
         await onStartScan(roots);
-        setKnownRoots((prev) => {
-          const next = new Set(prev);
-          for (const root of roots) {
-            next.add(root);
-          }
-          return [...next];
-        });
       } catch (caught: unknown) {
         setActionError(
           toCommandError(caught, "Melomae could not start the scan. Try again."),
@@ -667,8 +647,8 @@ export function RestoreScreenView({
   }, [safeFocusedIndex, fallbackFocusIndex, visibleRows.length]);
 
   const folderLabels = useMemo(
-    () => buildFolderLabels(triageItems, knownRoots),
-    [triageItems, knownRoots],
+    () => buildFolderLabels(triageItems),
+    [triageItems],
   );
 
   // When two rows share a file name and both have an outcome reason, keep the
@@ -764,22 +744,24 @@ export function RestoreScreenView({
     [virtualizer, visibleRows, setFocusedRow],
   );
 
-  const toggleSingleRow = useCallback((row: TriageView) => {
-    if (selectionLocked || !isSelectable(row)) {
-      return;
-    }
-    touchedPathsRef.current.add(row.path);
-    anchorPathRef.current = row.path;
-    setSelectedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(row.path)) {
-        next.delete(row.path);
-      } else {
-        next.add(row.path);
+  const toggleSingleRow = useCallback(
+    (row: TriageView) => {
+      if (selectionLocked || !isSelectable(row)) {
+        return;
       }
-      return next;
-    });
-  }, [selectionLocked]);
+      anchorPathRef.current = row.path;
+      const nextTouched = new Set(touchedPaths);
+      nextTouched.add(row.path);
+      const nextSelected = new Set(selectedPaths);
+      if (nextSelected.has(row.path)) {
+        nextSelected.delete(row.path);
+      } else {
+        nextSelected.add(row.path);
+      }
+      onSelectionChange(nextSelected, nextTouched);
+    },
+    [selectionLocked, selectedPaths, touchedPaths, onSelectionChange],
+  );
 
   const selectRangeTo = useCallback(
     (targetIndex: number) => {
@@ -793,24 +775,18 @@ export function RestoreScreenView({
       const startIndex = anchorIndex === -1 ? targetIndex : anchorIndex;
       const lo = Math.min(startIndex, targetIndex);
       const hi = Math.max(startIndex, targetIndex);
+      const nextTouched = new Set(touchedPaths);
+      const nextSelected = new Set(selectedPaths);
       for (let i = lo; i <= hi; i++) {
         const row = visibleRows[i];
         if (row && isSelectable(row)) {
-          touchedPathsRef.current.add(row.path);
+          nextTouched.add(row.path);
+          nextSelected.add(row.path);
         }
       }
-      setSelectedPaths((prev) => {
-        const next = new Set(prev);
-        for (let i = lo; i <= hi; i++) {
-          const row = visibleRows[i];
-          if (row && isSelectable(row)) {
-            next.add(row.path);
-          }
-        }
-        return next;
-      });
+      onSelectionChange(nextSelected, nextTouched);
     },
-    [selectionLocked, visibleRows],
+    [selectionLocked, visibleRows, selectedPaths, touchedPaths, onSelectionChange],
   );
 
   const handleRowSelection = useCallback(
@@ -832,23 +808,25 @@ export function RestoreScreenView({
     if (selectionLocked || visibleSelectable.length === 0) {
       return;
     }
+    const nextTouched = new Set(touchedPaths);
+    const nextSelected = new Set(selectedPaths);
     for (const row of visibleSelectable) {
-      touchedPathsRef.current.add(row.path);
-    }
-    setSelectedPaths((prev) => {
-      const next = new Set(prev);
+      nextTouched.add(row.path);
       if (allVisibleSelected) {
-        for (const row of visibleSelectable) {
-          next.delete(row.path);
-        }
+        nextSelected.delete(row.path);
       } else {
-        for (const row of visibleSelectable) {
-          next.add(row.path);
-        }
+        nextSelected.add(row.path);
       }
-      return next;
-    });
-  }, [selectionLocked, visibleSelectable, allVisibleSelected]);
+    }
+    onSelectionChange(nextSelected, nextTouched);
+  }, [
+    selectionLocked,
+    visibleSelectable,
+    allVisibleSelected,
+    selectedPaths,
+    touchedPaths,
+    onSelectionChange,
+  ]);
 
   const handleGridKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -877,16 +855,13 @@ export function RestoreScreenView({
         if (selectionLocked) {
           return;
         }
+        const nextTouched = new Set(touchedPaths);
+        const nextSelected = new Set(selectedPaths);
         for (const row of visibleSelectable) {
-          touchedPathsRef.current.add(row.path);
+          nextTouched.add(row.path);
+          nextSelected.add(row.path);
         }
-        setSelectedPaths((prev) => {
-          const next = new Set(prev);
-          for (const row of visibleSelectable) {
-            next.add(row.path);
-          }
-          return next;
-        });
+        onSelectionChange(nextSelected, nextTouched);
         return;
       }
 
@@ -991,6 +966,9 @@ export function RestoreScreenView({
       selectRangeTo,
       selectionLocked,
       toggleSingleRow,
+      selectedPaths,
+      touchedPaths,
+      onSelectionChange,
     ],
   );
 
@@ -1285,12 +1263,7 @@ export function RestoreScreenView({
           throw saveError;
         }
       }
-      const items = buildBatchItems(
-        triageItems,
-        selectedPaths,
-        knownRoots,
-        restoreEnabled,
-      );
+      const items = buildBatchItems(triageItems, selectedPaths, restoreEnabled);
       await onStartBatch(items);
       setBatchStartAccepted(true);
       if (mountedRef.current) {
@@ -1326,7 +1299,6 @@ export function RestoreScreenView({
     disabledReason,
     triageItems,
     selectedPaths,
-    knownRoots,
     restoreEnabled,
     onStartBatch,
     onNavigateQueue,
@@ -2154,8 +2126,7 @@ export function RestoreScreenView({
                   className="switch-input"
                   checked={restoreEnabled}
                   onChange={(event) => {
-                    setRestoreTouched(true);
-                    setRestoreEnabled(event.target.checked);
+                    onRestoreEnabledChoiceChange(event.target.checked);
                   }}
                 />
               </label>
@@ -2242,6 +2213,11 @@ export function RestoreScreen() {
     saveOutputFormat,
     restoreStartPending,
     pendingStartItems,
+    restoreSelectedPaths,
+    restoreTouchedPaths,
+    setRestoreSelection,
+    restoreEnabledChoice,
+    setRestoreEnabledChoice,
     startBatchAfterSave,
     startScan,
     saveSettings,
@@ -2277,6 +2253,11 @@ export function RestoreScreen() {
       formatSaveError={formatSaveError}
       startPending={restoreStartPending}
       pendingStartItems={pendingStartItems}
+      selectedPaths={restoreSelectedPaths}
+      touchedPaths={restoreTouchedPaths}
+      onSelectionChange={setRestoreSelection}
+      restoreEnabledChoice={restoreEnabledChoice}
+      onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
       onValidateOutputFolder={handleValidateOutputFolder}
       onNavigateQueue={handleNavigateQueue}
       onNavigateSettings={handleNavigateSettings}

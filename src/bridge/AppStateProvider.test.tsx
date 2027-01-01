@@ -170,6 +170,64 @@ describe("AppStateProvider", () => {
     errSpy.mockRestore();
   });
 
+  it("keeps the Restore choices when the screen consumer unmounts and mounts again", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    function ChoicesProbe() {
+      const app = useApp();
+      return (
+        <div>
+          <span data-testid="choice-selected">
+            {[...app.restoreSelectedPaths].join(",")}
+          </span>
+          <span data-testid="choice-touched">
+            {[...app.restoreTouchedPaths].join(",")}
+          </span>
+          <span data-testid="choice-restore">
+            {String(app.restoreEnabledChoice)}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              app.setRestoreSelection(new Set(["D:\\Music\\a.mp3"]), new Set(["D:\\Music\\a.mp3"]));
+              app.setRestoreEnabledChoice(false);
+            }}
+          >
+            Make choices
+          </button>
+        </div>
+      );
+    }
+
+    const tree = (mounted: boolean) => (
+      <AppStateProvider>{mounted ? <ChoicesProbe /> : <p>Other screen</p>}</AppStateProvider>
+    );
+    const { rerender } = render(tree(true));
+    await waitFor(() => {
+      expect(screen.getByTestId("choice-selected")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Make choices" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("choice-restore")).toHaveTextContent("false");
+    });
+
+    rerender(tree(false));
+    expect(await screen.findByText("Other screen")).toBeInTheDocument();
+
+    rerender(tree(true));
+    await waitFor(() => {
+      expect(screen.getByTestId("choice-selected")).toHaveTextContent("D:\\Music\\a.mp3");
+      expect(screen.getByTestId("choice-touched")).toHaveTextContent("D:\\Music\\a.mp3");
+      expect(screen.getByTestId("choice-restore")).toHaveTextContent("false");
+    });
+  });
+
   it("starts a scan once, drops a duplicate attach channel, and refreshes triage on finish", async () => {
     let triageCalls = 0;
     const triageRows = [
