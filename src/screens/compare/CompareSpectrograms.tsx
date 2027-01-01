@@ -7,7 +7,6 @@ import {
   buildDisplayLut,
   buildFrequencyTicks,
   decodeBase64Bytes,
-  pairMaxByte,
   readSpectrogramPalette,
   renderSpectrogramCanvas,
   type CompareSpectrogram,
@@ -122,7 +121,6 @@ export function CompareSpectrograms({
     const palette = readSpectrogramPalette(host);
     const lut = buildDisplayLut(
       buildColorRamp(palette.bg, palette.mid, palette.hi),
-      pairMaxByte(decoded.source, decoded.restored),
     );
     renderSpectrogramCanvas(
       sourceCanvas,

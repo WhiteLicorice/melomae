@@ -781,12 +781,12 @@ export function AppStateProvider({
           compareDeferredEndStateRef.current = event.state;
           return;
         }
+        const isActiveBlind = (event.state.blind ?? null) !== null;
+        if (isActiveBlind) {
+          compareSpecFetchedRef.current = null;
+          compareSpecReqIdRef.current += 1;
+        }
         setCompare((prev) => {
-          const isActiveBlind = (event.state.blind ?? null) !== null;
-          if (isActiveBlind) {
-            compareSpecFetchedRef.current = null;
-            compareSpecReqIdRef.current += 1;
-          }
           return {
             ...prev,
             status: "ready",
@@ -1429,7 +1429,11 @@ export function AppStateProvider({
         ) {
           return;
         }
-        setCompare((prev) => ({ ...prev, spectrogram: spec }));
+        setCompare((prev) =>
+          prev.state?.blind != null || prev.blindResult !== null
+            ? prev
+            : { ...prev, spectrogram: spec },
+        );
       })
       .catch(() => {
         // Spectrogram failure keeps the frames empty and never blocks playback.
