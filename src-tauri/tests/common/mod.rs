@@ -30,6 +30,24 @@ pub fn runtime_name() -> &'static str {
     melomae_lib::bridge::runtime_library_name()
 }
 
+/// The long path form of a folder that exists. The scan stores long
+/// forms. A short TEMP folder (8.3 names on the gate runners) would
+/// otherwise turn every stored path this helper compares false.
+fn long_form(path: &Path) -> PathBuf {
+    match std::fs::canonicalize(path) {
+        Ok(canon) => {
+            let text = canon.to_string_lossy();
+            let stripped = text
+                .strip_prefix(r"\\?\UNC\")
+                .map(|rest| format!("\\\\{rest}"))
+                .or_else(|| text.strip_prefix("\\\\?\\").map(str::to_string))
+                .unwrap_or_else(|| text.into_owned());
+            PathBuf::from(stripped)
+        }
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 /// A fresh temp root for one test process. The path prints so a later shell
 /// can remove leftovers. A loaded library stays locked until the process
 /// ends, so cleanup in the test is best effort only.
@@ -42,6 +60,7 @@ pub fn temp_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("melomae-gr-{label}-{}-{stamp}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the temp root");
+    let root = long_form(&root);
     println!("GR-HEAVY-ROOT {label} {}", root.display());
     root
 }
@@ -226,10 +245,24 @@ pub fn restore_one(
     let path = input_dir.join(file_name);
     write_tone(&path);
     scan(service, input_dir);
+    // Batch from the stored row. The scan keeps the long form of each
+    // path, and the batch takes file paths as stored.
+    let rows = service.list_triage_items().expect("the triage rows list");
+    let row = rows
+        .iter()
+        .find(|row| {
+            Path::new(&row.path)
+                .file_name()
+                .is_some_and(|name| name == file_name)
+        })
+        .expect("the scanned row stands");
     let sink = Arc::new(CollectSink::default());
     let item = BatchItemInput {
-        input_root: input_dir.to_string_lossy().into_owned(),
-        input_path: path.to_string_lossy().into_owned(),
+        input_root: row
+            .scan_root
+            .clone()
+            .unwrap_or_else(|| input_dir.to_string_lossy().into_owned()),
+        input_path: row.path.clone(),
         restore_enabled: true,
     };
     service
