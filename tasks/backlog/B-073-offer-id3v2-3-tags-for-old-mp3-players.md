@@ -1,4 +1,4 @@
-# B-072 — Offer ID3v2.3 tags for old MP3 players
+# B-073 — Offer ID3v2.3 tags for old MP3 players
 
 **Status:** TODO
 **Severity:** Future-deferred non-MVP

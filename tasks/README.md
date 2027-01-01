@@ -288,7 +288,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-069 | [Run the GPU path on Linux](backlog/B-069-run-the-gpu-path-on-linux.md) | TODO | 08 |
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | DONE | 46, 63 |
 | B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
-| B-072 | [Offer ID3v2.3 tags for old MP3 players](backlog/B-072-offer-id3v2-3-tags-for-old-mp3-players.md) | TODO | 76 |
+| B-073 | [Offer ID3v2.3 tags for old MP3 players](backlog/B-073-offer-id3v2-3-tags-for-old-mp3-players.md) | TODO | 76 |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 
