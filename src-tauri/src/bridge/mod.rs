@@ -1045,23 +1045,26 @@ impl BridgeService {
     /// The runtime build this process holds, when a load succeeded.
     /// The core tells the bridge. Tests install the seam instead.
     pub(crate) fn loaded_runtime_path(&self) -> Option<PathBuf> {
+        // Unit tests never load a real runtime through fakes. An unset
+        // seam reads as no load, so picks stay hermetic when one test
+        // process runs many cases.
+        #[cfg(test)]
+        if let Some(seam) = self
+            .loaded_runtime_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return seam;
+        }
         #[cfg(test)]
         {
-            if let Some(loaded) = self
-                .loaded_runtime_seam
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone()
-            {
-                return loaded;
-            }
-            // Unit tests never load a real runtime through fakes. An
-            // unset seam reads as no load, so picks stay hermetic when
-            // one test process runs many cases.
-            return None;
+            None
         }
         #[cfg(not(test))]
-        melomae_core::inference::loaded_runtime_path()
+        {
+            melomae_core::inference::loaded_runtime_path()
+        }
     }
 
     /// Install the loaded runtime seam for tests. Production reads the
