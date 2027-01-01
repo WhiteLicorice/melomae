@@ -632,10 +632,12 @@ impl BridgeService {
         items: Vec<BatchItemInput>,
         sink: Arc<dyn EventSink>,
     ) -> Result<BatchAck, CommandError> {
-        if items.iter().any(|item| item.restore_enabled) {
+        let opener = if items.iter().any(|item| item.restore_enabled) {
             self.check_batch_files()?;
-        }
-        let opener = self.production_opener();
+            self.restore_opener()?
+        } else {
+            self.production_opener()
+        };
         let attempt_id = self.start_batch_inner(items, opener, sink, false, None)?;
         Ok(BatchAck { attempt_id })
     }
@@ -656,10 +658,12 @@ impl BridgeService {
         self: &Arc<Self>,
         sink: Arc<dyn EventSink>,
     ) -> Result<BatchAck, CommandError> {
-        if self.pending_needs_restore()? {
+        let opener = if self.pending_needs_restore()? {
             self.check_batch_files()?;
-        }
-        let opener = self.production_opener();
+            self.restore_opener()?
+        } else {
+            self.production_opener()
+        };
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, true, None)?;
         Ok(BatchAck { attempt_id })
     }
@@ -680,10 +684,12 @@ impl BridgeService {
         job_id: i64,
         sink: Arc<dyn EventSink>,
     ) -> Result<RetryAck, CommandError> {
-        if self.check_retryable(job_id)? {
+        let opener = if self.check_retryable(job_id)? {
             self.check_batch_files()?;
-        }
-        let opener = self.production_opener();
+            self.restore_opener()?
+        } else {
+            self.production_opener()
+        };
         let attempt_id = self.start_batch_inner(Vec::new(), opener, sink, false, Some(job_id))?;
         Ok(RetryAck {
             attempt_id,

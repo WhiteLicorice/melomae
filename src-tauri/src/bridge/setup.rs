@@ -482,10 +482,7 @@ impl super::BridgeService {
             }
             let opener: Arc<dyn BackendOpener + Send + Sync> = match opener {
                 Some(opener) => opener,
-                None => Arc::new(OnnxOpener::new(
-                    self.batch_runtime_path(),
-                    self.resolve_model_path(),
-                )),
+                None => self.restore_opener()?,
             };
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
