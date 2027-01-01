@@ -284,7 +284,11 @@ export function QueueScreen() {
           latestReportAt === null ? reportAt : Math.max(latestReportAt, reportAt);
         queueTracking.lastEventAt.set(jobId, reportAt);
         const event = payload.event;
-        if (event.stage === "done") {
+        if (
+          event.stage === "done" ||
+          event.stage === "failed" ||
+          event.stage === "skipped"
+        ) {
           void refreshJobs().catch(() => {});
         }
 

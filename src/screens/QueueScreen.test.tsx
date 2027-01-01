@@ -1261,6 +1261,105 @@ describe("QueueScreen", () => {
     expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
   });
 
+  it("shows the failed reason as soon as the song ends while the batch runs", async () => {
+    const raw = "decode error: invalid frame header";
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 20, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\broken.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "broken.mp3" });
+
+    jobsRef.current = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\broken.mp3",
+        state: "failed",
+        error: raw,
+      }),
+    ];
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 20, 1, "failed", { message: raw }),
+      );
+    });
+    expect(
+      await screen.findByText("Could not read this file. Check that it plays and try again."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("This file failed. Retry to run it again."),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText(raw)).toBeInTheDocument();
+  });
+
+  it("shows the skipped reason as soon as the song ends while the batch runs", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 21, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\dup.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "dup.mp3" });
+
+    jobsRef.current = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\dup.mp3",
+        state: "done",
+        skipReason: "exists already",
+      }),
+    ];
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 21, 1, "skipped"));
+    });
+    expect(await screen.findByText("exists already")).toBeInTheDocument();
+    expect(screen.getByText("Skipped", { selector: ".status-chip" })).toBeInTheDocument();
+  });
+
+  it("shows the stored skipped and failed reasons after a restart", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          inputPath: "D:\\Music\\kept-skip.mp3",
+          outputPath: "D:\\Out\\kept-skip.mp3",
+          state: "done",
+          skipReason: "exists already",
+        }),
+        makeJob({
+          id: 2,
+          inputPath: "D:\\Music\\kept-fail.mp3",
+          outputPath: "D:\\Out\\kept-fail.mp3",
+          state: "failed",
+          error: "decode error: invalid frame header",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    expect(await screen.findByText("exists already")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Could not read this file. Check that it plays and try again."),
+    ).toBeInTheDocument();
+  });
+
   it("keeps focus off body when cancelling the only job", async () => {
     const jobsRef = setupInvoke({
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\solo.mp3", state: "queued" })],

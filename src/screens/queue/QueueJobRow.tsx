@@ -50,8 +50,10 @@ export function QueueJobRow({
   const isFailed = item.bucket === "failed";
   const isWaiting = item.bucket === "waiting";
   const isCancelled = item.bucket === "cancelled";
+  const skipReason = item.stageKey === "skipped" ? item.skipReason : null;
   const hasSecondary =
     (isFailed && Boolean(item.errorMessage)) ||
+    Boolean(skipReason) ||
     item.clamped > 0 ||
     item.unsupportedFields.length > 0 ||
     Boolean(locationError);
@@ -115,6 +117,7 @@ export function QueueJobRow({
               {item.errorMessage}
             </p>
           ) : null}
+          {skipReason ? <p className="body-text">{skipReason}</p> : null}
           {item.clamped > 0 || item.unsupportedFields.length > 0 ? (
             <div className="queue-row-notes">
               {item.clamped > 0 ? (
