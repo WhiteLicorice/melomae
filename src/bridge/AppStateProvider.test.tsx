@@ -63,6 +63,7 @@ const readyState = {
 function Probe({ onRender }: { onRender?: () => void }) {
   onRender?.();
   const app = useApp();
+  const [setupOutcome, setSetupOutcome] = useState("idle");
   const latestSeq = app.bridge.streams["batch:1"]?.lastSeq ?? "";
   return (
     <div>
@@ -83,6 +84,7 @@ function Probe({ onRender }: { onRender?: () => void }) {
         {app.setup ? (app.setup.completedSteps ?? []).join(",") : "none"}
       </span>
       <span data-testid="setup-error">{app.setupError?.message ?? ""}</span>
+      <span data-testid="setup-outcome">{setupOutcome}</span>
       <span data-testid="jobs">{app.jobs.length}</span>
       <span data-testid="jobs-loaded">{String(app.jobsLoaded)}</span>
       <span data-testid="jobs-error">{app.jobsError?.message ?? ""}</span>
@@ -142,13 +144,23 @@ function Probe({ onRender }: { onRender?: () => void }) {
       </button>
       <button
         type="button"
-        onClick={() => void app.completeSetupStep("caveat").catch(() => {})}
+        onClick={() =>
+          void app.completeSetupStep("caveat").then(
+            () => setSetupOutcome("resolved"),
+            () => setSetupOutcome("rejected"),
+          )
+        }
       >
         Complete Caveat
       </button>
       <button
         type="button"
-        onClick={() => void app.completeSetupStep("outputFolder").catch(() => {})}
+        onClick={() =>
+          void app.completeSetupStep("outputFolder").then(
+            () => setSetupOutcome("resolved"),
+            () => setSetupOutcome("rejected"),
+          )
+        }
       >
         Complete Output
       </button>
@@ -244,6 +256,7 @@ describe("AppStateProvider", () => {
           {app.appState?.running.map((run) => run.kind).join(",") ?? "none"}
         </span>
         <span data-testid="bench-outcome">{outcome}</span>
+        <span data-testid="state-error-msg">{app.appStateError?.message ?? ""}</span>
         <button
           type="button"
           onClick={() => {
@@ -394,6 +407,108 @@ describe("AppStateProvider", () => {
     });
   });
 
+  it("keeps a failed speed test reload quiet", async () => {
+    let stateCalls = 0;
+    let resolveBench: (value: unknown) => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            running: [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }],
+          });
+        }
+        return Promise.reject(new Error("state read failed"));
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "run_benchmark") {
+        return new Promise((resolve) => {
+          resolveBench = resolve;
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    await act(async () => {
+      resolveBench({ attemptId: 7 });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("resolved"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId("state-error-msg")).toHaveTextContent("");
+    expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+  });
+
+  it("starts the speed test only after a pending cancel settles", async () => {
+    const order: string[] = [];
+    let resolveCancel: () => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "cancel_benchmark") {
+        order.push("cancel");
+        return new Promise<void>((resolve) => {
+          resolveCancel = () => resolve(undefined);
+        });
+      }
+      if (command === "run_benchmark") {
+        order.push("run");
+        return Promise.resolve({ attemptId: 7 });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("idle"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel speed test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(order).toEqual(["cancel"]);
+
+    await act(async () => {
+      resolveCancel();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(order).toEqual(["cancel", "run"]));
+    await waitFor(() =>
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("resolved"),
+    );
+  });
+
   it("counts scan, batch, and cuda runs as restart blocking and not a speed test", () => {
     const run = (kind: RunKind) => ({ kind, attemptId: 1, lastSeq: 0 });
     expect(hasRestartBlockingRun([])).toBe(false);
@@ -414,6 +529,7 @@ describe("AppStateProvider", () => {
         </span>
         <span data-testid="cuda-consent">{app.appState?.cuda.consent ?? ""}</span>
         <span data-testid="consent-outcome">{outcome}</span>
+        <span data-testid="state-error-msg">{app.appStateError?.message ?? ""}</span>
         <button
           type="button"
           onClick={() => {
@@ -435,6 +551,18 @@ describe("AppStateProvider", () => {
           }}
         >
           Accept CUDA
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.cancelCudaDownload().catch(() => {})}
+        >
+          Cancel Download
+        </button>
+        <button
+          type="button"
+          onClick={() => void app.startCudaDownload().catch(() => {})}
+        >
+          Start CUDA Download
         </button>
         <button
           type="button"
@@ -571,6 +699,170 @@ describe("AppStateProvider", () => {
     });
   });
 
+  it("keeps a failed consent reload quiet", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            cuda: { ...readyState.cuda, consent: "accepted", installed: true },
+          });
+        }
+        return Promise.reject(new Error("state read failed"));
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "set_cuda_consent") {
+        return Promise.resolve({
+          ...readyState.cuda,
+          consent: "declined",
+          installed: true,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId("state-error-msg")).toHaveTextContent("");
+  });
+
+  it("keeps an error that stood before a quiet consent reload fails", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            cuda: { ...readyState.cuda, consent: "accepted", installed: true },
+          });
+        }
+        return Promise.reject(new Error("state read failed"));
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "set_cuda_consent") {
+        return Promise.resolve({
+          ...readyState.cuda,
+          consent: "declined",
+          installed: true,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("state-error-msg")).toHaveTextContent(
+        "Melomae could not load. Try again.",
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId("state-error-msg")).toHaveTextContent(
+      "Melomae could not load. Try again.",
+    );
+  });
+
+  it("reloads again after a quiet consent reload failure", async () => {
+    let stateCalls = 0;
+    let gpuAvailable = true;
+    let consent = "accepted";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 2) {
+          return Promise.reject(new Error("state read failed"));
+        }
+        return Promise.resolve({
+          ...readyState,
+          device: { ...readyState.device, gpuAvailable },
+          cuda: { ...readyState.cuda, consent, installed: true },
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_cuda_consent") {
+        consent = "declined";
+        gpuAvailable = false;
+        return Promise.resolve({
+          ...readyState.cuda,
+          consent,
+          installed: true,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+    });
+    expect(screen.getByTestId("gpu-available")).toHaveTextContent("true");
+
+    await waitFor(
+      () => expect(screen.getByTestId("gpu-available")).toHaveTextContent("false"),
+      { timeout: 5000 },
+    );
+  });
+
   it("reloads the snapshot after a device settings change so gpuAvailable clears", async () => {
     let gpuAvailable = true;
     invokeMock.mockImplementation((command: string) => {
@@ -603,6 +895,47 @@ describe("AppStateProvider", () => {
       expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved");
       expect(screen.getByTestId("gpu-available")).toHaveTextContent("false");
     });
+  });
+
+  it("keeps a failed device reload quiet", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            device: { ...readyState.device, gpuAvailable: true },
+          });
+        }
+        return Promise.reject(new Error("state read failed"));
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_settings") {
+        return Promise.resolve({ ...readyState.settings, device: "cpu" });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Use CPU device" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved"),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByTestId("state-error-msg")).toHaveTextContent("");
   });
 
   it("starts a scan once, drops a duplicate attach channel, and refreshes triage on finish", async () => {
@@ -1756,10 +2089,13 @@ describe("AppStateProvider", () => {
     },
   );
 
-  it("keeps the newest CUDA consent answer when two consent calls overlap", async () => {
-    const cudaCalls: Array<{ resolve: (value: unknown) => void }> = [];
+  it("runs two consent calls in order so the last choice stands after a refresh", async () => {
+    const cudaCalls: Array<{
+      accepted: boolean;
+      resolve: (value: unknown) => void;
+    }> = [];
     let currentConsent: string = readyState.cuda.consent;
-    invokeMock.mockImplementation((command: string) => {
+    invokeMock.mockImplementation((command: string, args: unknown) => {
       if (command === "get_app_state") {
         return Promise.resolve({
           ...readyState,
@@ -1778,6 +2114,7 @@ describe("AppStateProvider", () => {
       if (command === "set_cuda_consent") {
         return new Promise<unknown>((resolve) => {
           cudaCalls.push({
+            accepted: (args as { accepted: boolean }).accepted,
             resolve: (value) => {
               currentConsent = (value as { consent: string }).consent;
               resolve(value);
@@ -1793,13 +2130,23 @@ describe("AppStateProvider", () => {
       </AppStateProvider>,
     );
     await waitFor(() =>
-      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
-        "caveat,outputFolder,benchmark",
-      ),
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("not_asked"),
     );
     fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
     fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(cudaCalls).toHaveLength(1);
+    expect(cudaCalls[0].accepted).toBe(true);
+
+    await act(async () => {
+      cudaCalls[0].resolve({ ...readyState.cuda, consent: "accepted" });
+      await Promise.resolve();
+    });
     await waitFor(() => expect(cudaCalls).toHaveLength(2));
+    expect(cudaCalls[1].accepted).toBe(false);
+
     await act(async () => {
       cudaCalls[1].resolve({ ...readyState.cuda, consent: "declined" });
       await Promise.resolve();
@@ -1807,11 +2154,201 @@ describe("AppStateProvider", () => {
     await waitFor(() =>
       expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
     );
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh App" }));
     await act(async () => {
-      cudaCalls[0].resolve({ ...readyState.cuda, consent: "accepted" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(currentConsent).toBe("declined");
+    expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+  });
+
+  it("runs the next consent call after the first one fails", async () => {
+    const cudaCalls: Array<{
+      accepted: boolean;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    let currentConsent = "accepted";
+    invokeMock.mockImplementation((command: string, args: unknown) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          cuda: { ...readyState.cuda, consent: currentConsent, installed: true },
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_cuda_consent") {
+        return new Promise<unknown>((resolve, reject) => {
+          cudaCalls.push({
+            accepted: (args as { accepted: boolean }).accepted,
+            resolve: (value) => {
+              currentConsent = (value as { consent: string }).consent;
+              resolve(value);
+            },
+            reject,
+          });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(cudaCalls).toHaveLength(1);
+
+    await act(async () => {
+      cudaCalls[0].reject(new Error("consent write failed"));
       await Promise.resolve();
     });
+    await waitFor(() => expect(cudaCalls).toHaveLength(2));
+    expect(cudaCalls[1].accepted).toBe(false);
+
+    await act(async () => {
+      cudaCalls[1].resolve({
+        ...readyState.cuda,
+        consent: "declined",
+        installed: true,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+    });
+  });
+
+  it("shows the stored consent when the current consent call fails after an older one landed", async () => {
+    const cudaCalls: Array<{
+      accepted: boolean;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    let currentConsent = "declined";
+    invokeMock.mockImplementation((command: string, args: unknown) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          cuda: { ...readyState.cuda, consent: currentConsent, installed: true },
+        });
+      }
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "set_cuda_consent") {
+        return new Promise<unknown>((resolve, reject) => {
+          cudaCalls.push({
+            accepted: (args as { accepted: boolean }).accepted,
+            resolve: (value) => {
+              currentConsent = (value as { consent: string }).consent;
+              resolve(value);
+            },
+            reject,
+          });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(cudaCalls).toHaveLength(1);
+
+    // The older Accept lands on the server. Its answer is no longer
+    // current, so the page keeps showing declined for now.
+    await act(async () => {
+      cudaCalls[0].resolve({
+        ...readyState.cuda,
+        consent: "accepted",
+        installed: true,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(cudaCalls).toHaveLength(2));
     expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+
+    // The current Decline fails. The error still reaches its caller,
+    // and the page then shows the stored accepted consent.
+    await act(async () => {
+      cudaCalls[1].reject(new Error("consent write failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted");
+    });
+    expect(currentConsent).toBe("accepted");
+  });
+
+  it("starts a download only after a pending cancel settles", async () => {
+    const order: string[] = [];
+    let resolveCancel: () => void = () => {};
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: ["caveat", "outputFolder", "benchmark"],
+          benchmark: null,
+        });
+      }
+      if (command === "cancel_cuda_download") {
+        order.push("cancel");
+        return new Promise<void>((resolve) => {
+          resolveCancel = () => resolve(undefined);
+        });
+      }
+      if (command === "start_cuda_download") {
+        order.push("start");
+        return Promise.resolve({ attemptId: 11 });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await screen.findByRole("button", { name: "Start CUDA Download" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Download" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start CUDA Download" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(order).toEqual(["cancel"]);
+
+    await act(async () => {
+      resolveCancel();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(order).toEqual(["cancel", "start"]));
   });
 
   it("keeps a newer CUDA consent when an older state reload resolves later", async () => {
@@ -1973,9 +2510,12 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("setup-steps")).toHaveTextContent("caveat");
   });
 
-  it("keeps the newest complete step answer when two step calls overlap", async () => {
-    const stepCalls: Array<{ resolve: (value: unknown) => void }> = [];
-    invokeMock.mockImplementation((command: string) => {
+  it("runs two complete step calls in order so both steps stand", async () => {
+    const stepCalls: Array<{
+      step: string;
+      resolve: (value: unknown) => void;
+    }> = [];
+    invokeMock.mockImplementation((command: string, args: unknown) => {
       if (command === "get_app_state") return Promise.resolve(readyState);
       if (command === "list_jobs" || command === "list_triage_items") {
         return Promise.resolve([]);
@@ -1985,7 +2525,10 @@ describe("AppStateProvider", () => {
       }
       if (command === "complete_setup_step") {
         return new Promise((resolve) => {
-          stepCalls.push({ resolve });
+          stepCalls.push({
+            step: (args as { step: string }).step,
+            resolve,
+          });
         });
       }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
@@ -1998,22 +2541,102 @@ describe("AppStateProvider", () => {
     await waitFor(() => expect(screen.getByTestId("setup-steps")).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Complete Caveat" }));
     fireEvent.click(screen.getByRole("button", { name: "Complete Output" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(stepCalls).toHaveLength(1);
+    expect(stepCalls[0].step).toBe("caveat");
+
+    await act(async () => {
+      stepCalls[0].resolve({ completedSteps: ["caveat"], benchmark: null });
+      await Promise.resolve();
+    });
     await waitFor(() => expect(stepCalls).toHaveLength(2));
+    expect(stepCalls[1].step).toBe("outputFolder");
+
     await act(async () => {
       stepCalls[1].resolve({
-        completedSteps: ["outputFolder"],
+        completedSteps: ["caveat", "outputFolder"],
         benchmark: null,
       });
       await Promise.resolve();
     });
     await waitFor(() =>
-      expect(screen.getByTestId("setup-steps")).toHaveTextContent("outputFolder"),
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent(
+        "caveat,outputFolder",
+      ),
     );
+  });
+
+  it("shows the stored steps when the current step call fails after an older one landed", async () => {
+    const stepCalls: Array<{
+      step: string;
+      resolve: (value: unknown) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+    const serverSteps: string[] = [];
+    invokeMock.mockImplementation((command: string, args: unknown) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs" || command === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (command === "get_setup") {
+        return Promise.resolve({
+          completedSteps: [...serverSteps],
+          benchmark: null,
+        });
+      }
+      if (command === "complete_setup_step") {
+        return new Promise<unknown>((resolve, reject) => {
+          const step = (args as { step: string }).step;
+          stepCalls.push({
+            step,
+            resolve: (value) => {
+              if (!serverSteps.includes(step)) {
+                serverSteps.push(step);
+              }
+              resolve(value);
+            },
+            reject,
+          });
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("setup-steps")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Complete Caveat" }));
+    fireEvent.click(screen.getByRole("button", { name: "Complete Output" }));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(stepCalls).toHaveLength(1);
+
+    // The older caveat step lands on the server. Its answer is no
+    // longer current, so the page keeps showing no steps for now.
     await act(async () => {
       stepCalls[0].resolve({ completedSteps: ["caveat"], benchmark: null });
       await Promise.resolve();
     });
-    expect(screen.getByTestId("setup-steps")).toHaveTextContent("outputFolder");
+    await waitFor(() => expect(stepCalls).toHaveLength(2));
+    expect(screen.getByTestId("setup-steps")).toHaveTextContent("");
+
+    // The current outputFolder step fails. The error still reaches
+    // its caller, and the page then shows the stored caveat step.
+    await act(async () => {
+      stepCalls[1].reject(new Error("step write failed"));
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("setup-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("setup-steps")).toHaveTextContent("caveat");
+    });
+    expect(serverSteps).toEqual(["caveat"]);
   });
 
   it("ignores a late start ack after a newer start owns the active channel", async () => {
