@@ -1571,6 +1571,24 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    /// The long path form of a folder that exists. The scan stores long
+    /// forms. A short TEMP folder (8.3 names on the gate runners) would
+    /// otherwise turn every path comparison in these tests false.
+    fn long_form(path: &Path) -> PathBuf {
+        match fs::canonicalize(path) {
+            Ok(canon) => {
+                let text = canon.to_string_lossy();
+                let stripped = text
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!("\\\\{rest}"))
+                    .or_else(|| text.strip_prefix("\\\\?\\").map(str::to_string))
+                    .unwrap_or_else(|| text.into_owned());
+                PathBuf::from(stripped)
+            }
+            Err(_) => path.to_path_buf(),
+        }
+    }
+
     struct TempWorkspace {
         root: PathBuf,
     }
@@ -1585,7 +1603,9 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).expect("create temp workspace");
-            Self { root }
+            Self {
+                root: long_form(&root),
+            }
         }
 
         fn dir(&self, name: &str) -> PathBuf {
