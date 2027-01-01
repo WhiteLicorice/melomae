@@ -2033,10 +2033,15 @@ export function AppStateProvider({
           appStateRef.current = next;
           return next;
         });
+        // The server clears its probe cache on a consent change. The
+        // returned view carries no device reading. Reload the snapshot
+        // for gpuAvailable before this call returns. A failed reload
+        // keeps the stored consent and raises no error here.
+        await reloadAppStateSnapshot().catch(() => {});
       }
       return updated;
     },
-    [cudaConsentRequest],
+    [cudaConsentRequest, reloadAppStateSnapshot],
   );
 
   const restartApp = useCallback(async (): Promise<void> => {
@@ -2180,6 +2185,12 @@ export function AppStateProvider({
             return next;
           });
         }
+        if (aliveRef.current && "device" in patch) {
+          // A device change alters the server gpuAvailable reading.
+          // The saved view carries no device reading. Reload the
+          // snapshot for it. A failed reload keeps the saved settings.
+          await reloadAppStateSnapshot().catch(() => {});
+        }
         return updated;
       };
       const patchFields = Object.keys(patch);
@@ -2192,7 +2203,7 @@ export function AppStateProvider({
       }
       return result;
     },
-    [clearOutputFolderTimer],
+    [clearOutputFolderTimer, reloadAppStateSnapshot],
   );
 
   const saveOutputFormat = useCallback(
