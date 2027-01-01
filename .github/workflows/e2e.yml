@@ -122,6 +122,24 @@ jobs:
       - name: Build the E2E app binary
         run: pnpm tauri build --debug --no-bundle --config src-tauri/tauri.e2e.conf.json
 
+      - name: WebView2 loader policy for the elevated runner
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          # WebView2 150 and later ignores WEBVIEW2_* env vars from
+          # elevated processes. The runner is elevated, so the
+          # driver port from the env var never opens. The HKLM
+          # loader policy survives elevation (MicrosoftEdge
+          # WebView2Feedback 5645).
+          $udf = 'C:\wv2-e2e-udf'
+          New-Item -ItemType Directory -Path $udf -Force | Out-Null
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2'
+          New-Item -Path "$pol\AdditionalBrowserArguments" -Force | Out-Null
+          New-ItemProperty -Path "$pol\AdditionalBrowserArguments" -Name 'melomae.exe' -Value '--remote-debugging-port=0 --disable-gpu' -PropertyType String -Force | Out-Null
+          New-Item -Path "$pol\UserDataFolder" -Force | Out-Null
+          New-ItemProperty -Path "$pol\UserDataFolder" -Name 'melomae.exe' -Value $udf -PropertyType String -Force | Out-Null
+          Write-Host "loader policy set for melomae.exe, user data folder $udf"
+
       - name: Run the E2E harness on Windows
         if: matrix.os == 'windows-latest'
         env:

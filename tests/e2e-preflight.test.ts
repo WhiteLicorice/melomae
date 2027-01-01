@@ -112,6 +112,16 @@ describe("E2E preflight checks", () => {
         { text: "Skip to content" },
       ]),
     ).toThrow(/Focus order mismatch/);
+    expect(() =>
+      assertFocusOrder([
+        { text: "Skip to content" },
+        { text: "Website" },
+        { text: "Restore" },
+        { text: "Queue" },
+        { text: "History" },
+        { text: "Settings" },
+      ]),
+    ).not.toThrow();
 
     expect(() =>
       assertContrastSample("light", {

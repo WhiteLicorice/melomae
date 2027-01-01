@@ -321,7 +321,7 @@ async function readFocusRing(browser) {
     return {
       tag: el.tagName.toLowerCase(),
       id: el.id || null,
-      text: (el.textContent ?? "").trim().slice(0, 40),
+      text: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 40),
       outlineStyle: style.outlineStyle,
       outlineWidth: style.outlineWidth,
       outlineColor: style.outlineColor,

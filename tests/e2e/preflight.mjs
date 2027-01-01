@@ -136,9 +136,9 @@ export function assertWebView2MatchesDriver(webview2Version, driverVersion) {
   }
 }
 
-/** Verify the keyboard Tab focus order starts with Skip to content then the four nav items. */
+/** Verify the keyboard Tab focus order starts with Skip to content, the lute link, then the four nav items. */
 export function assertFocusOrder(order) {
-  const expected = ["Skip to content", "Restore", "Queue", "History", "Settings"];
+  const expected = ["Skip to content", "Website", "Restore", "Queue", "History", "Settings"];
   const actual = order.slice(0, expected.length).map((item) => item?.text ?? "");
   for (let i = 0; i < expected.length; i++) {
     if (actual[i] !== expected[i]) {
