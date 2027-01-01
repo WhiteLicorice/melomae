@@ -92,6 +92,8 @@ export const commands = {
 	openCudaAgreement: (index: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_agreement", { index }, options),
 	/** Open the licenses folder of the installed CUDA library set. */
 	openCudaLicenses: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_cuda_licenses", undefined, options),
+	/** Restart Melomae so a different runtime build can load. */
+	restartApp: (options?: InvokeOptions) => __TAURI_INVOKE<null>("restart_app", undefined, options),
 	/**
 	 * Open a compare by job ID or history ID. The page sends an ID
 	 * only. The load runs on a bridge thread and reports its stages
@@ -584,6 +586,8 @@ export type CudaView = {
 	downloadBytes?: number | null,
 	/**  Free bytes on the drive that holds the CUDA cache folder. */
 	freeDiskBytes?: number | null,
+	/**  True when the installed GPU build needs a restart to load. */
+	restartNeeded: boolean,
 };
 
 /**  The configured device word. Auto picks the GPU when one can start. */

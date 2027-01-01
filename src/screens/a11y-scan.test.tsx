@@ -93,6 +93,7 @@ const readyCuda: CudaView = {
   libDir: null,
   downloadBytes: 512 * 1024 * 1024,
   freeDiskBytes: 20 * 1024 * 1024 * 1024,
+  restartNeeded: false,
 };
 
 function makeAppState(overrides?: Partial<AppStateView>): AppStateView {

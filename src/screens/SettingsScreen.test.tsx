@@ -546,6 +546,7 @@ describe("SettingsForm", () => {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     };
 
     // Card present, setup still open -> Device row has no chip, GPU setup shows Not set up + button.
@@ -730,7 +731,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "not_asked", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "not_asked", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -749,7 +750,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "declined", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "declined", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -762,7 +763,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "accepted", agreements: cudaAgreements, otherComponents: [], installed: true, libDir: "C:\\cuda" }}
+        cuda={{ consent: "accepted", agreements: cudaAgreements, otherComponents: [], installed: true, libDir: "C:\\cuda", restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -776,7 +777,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}

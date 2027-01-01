@@ -33,6 +33,7 @@ const baseCuda: CudaView = {
   otherComponents: [],
   installed: false,
   libDir: null,
+  restartNeeded: false,
 };
 
 function makeProps(overrides: Partial<Parameters<typeof NvidiaSetupView>[0]> = {}) {
@@ -85,6 +86,7 @@ describe("NvidiaSetupView", () => {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     };
     const props = makeProps({ cuda: groupedCuda });
     render(<NvidiaSetupView {...props} />);
