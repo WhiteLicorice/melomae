@@ -22,10 +22,7 @@ import type {
 } from "../bindings";
 import type { SetupClient } from "../bridge/setupClient";
 import { CompareScreenView } from "./CompareScreen";
-import {
-  installSpectrogramStub,
-  makeSyntheticSpectrogram,
-} from "./compare/spectrogramTestStub";
+import { makeSyntheticSpectrogram } from "./compare/spectrogramTestData";
 import {
   canRetryCompareError,
   compareMetaFromJob,
@@ -50,10 +47,6 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
   },
 }));
-
-beforeEach(() => {
-  installSpectrogramStub(invokeMock);
-});
 
 const completedSetup: SetupClient = {
   getSetup: async () => ({
@@ -3003,7 +2996,6 @@ describe("Compare spectrograms (B-003)", () => {
     createdChannels.length = 0;
     window.location.hash = "";
     window.sessionStorage.clear();
-    installSpectrogramStub(invokeMock);
   });
 
   afterEach(() => {

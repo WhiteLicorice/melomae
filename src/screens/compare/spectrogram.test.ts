@@ -4,12 +4,14 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildColorRamp,
+  buildDisplayLut,
   buildFrequencyTicks,
   decodeBase64Bytes,
+  pairMaxByte,
   parseCssRgb,
   type Rgb,
 } from "./spectrogram";
-import { makeSyntheticSpectrogram } from "./spectrogramTestStub";
+import { makeSyntheticSpectrogram } from "./spectrogramTestData";
 
 function srgbToLinear(c: number): number {
   const v = c / 255;
@@ -73,6 +75,22 @@ describe("spectrogram model", () => {
 
     const lowRateTicks = buildFrequencyTicks(8000);
     expect(lowRateTicks.map((t) => t.label)).toEqual(["5k", "0"]);
+  });
+
+  it("uses one pair ceiling and lifts quiet detail in both pictures", () => {
+    const base = buildColorRamp([251, 249, 246], [154, 71, 8], [28, 26, 23]);
+    const lut = buildDisplayLut(base, 240);
+    expect([lut[0], lut[1], lut[2]]).toEqual([251, 249, 246]);
+    expect([lut[255 * 3], lut[255 * 3 + 1], lut[255 * 3 + 2]]).toEqual([
+      28, 26, 23,
+    ]);
+    expect(lut[52 * 3]).not.toEqual(base[52 * 3]);
+    for (let i = 1; i < 256; i += 1) {
+      expect(lut[i * 3]).toBeLessThanOrEqual(lut[(i - 1) * 3]);
+    }
+    expect(
+      pairMaxByte(Uint8Array.from([0, 200, 12]), Uint8Array.from([120, 40, 30])),
+    ).toBe(200);
   });
 
   it("parses CSS rgb() and hex colors", () => {

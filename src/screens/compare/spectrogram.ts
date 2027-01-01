@@ -31,6 +31,43 @@ const FALLBACK_BG: Rgb = [251, 249, 246];
 const FALLBACK_MID: Rgb = [154, 71, 8];
 const FALLBACK_HI: Rgb = [28, 26, 23];
 
+/** Lifts quiet detail so real music above 15 kHz stays visible under the pair ceiling. */
+export const SPECTROGRAM_GAMMA = 0.6;
+
+/** The loudest byte in the pair. Both pictures use this one ceiling. */
+export function pairMaxByte(source: Uint8Array, restored: Uint8Array): number {
+  let max = 0;
+  const length = Math.min(source.length, restored.length);
+  for (let i = 0; i < length; i += 1) {
+    if (source[i] > max) {
+      max = source[i];
+    }
+    if (restored[i] > max) {
+      max = restored[i];
+    }
+  }
+  return max;
+}
+
+/**
+ * Expands the pair's 0..maxByte range across the full color ramp with a
+ * gamma curve. Byte 0 stays at the background and the pair ceiling reaches
+ * the strongest ink. Both pictures share the one LUT built from the pair.
+ */
+export function buildDisplayLut(baseLut: Uint8Array, maxByte: number): Uint8Array {
+  const ceiling = Math.max(1, Math.min(255, Math.round(maxByte)));
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i += 1) {
+    const normalized = Math.min(1, i / ceiling);
+    const index = Math.round(normalized ** SPECTROGRAM_GAMMA * 255) * 3;
+    const base = i * 3;
+    lut[base] = baseLut[index];
+    lut[base + 1] = baseLut[index + 1];
+    lut[base + 2] = baseLut[index + 2];
+  }
+  return lut;
+}
+
 function srgbToLinear(channel: number): number {
   const v = channel / 255;
   return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;

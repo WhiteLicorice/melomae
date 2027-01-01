@@ -29,6 +29,7 @@
 ## Compare
 
 - Play the original and the restored song at the same volume, and switch between them.
+- See the source and restored spectrograms side by side, and see what came back.
 - Take a blind test to check whether you hear the difference.
 
 ## Keep

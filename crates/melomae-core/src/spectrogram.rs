@@ -543,6 +543,80 @@ mod tests {
         );
     }
 
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn band_average_16_to_20_khz(grid: &SpectrogramGrid) -> f64 {
+        let low = (16_000.0 * ROWS as f64 / MAX_HZ as f64).ceil() as usize;
+        let high = (20_000.0 * ROWS as f64 / MAX_HZ as f64).floor() as usize;
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for column in 0..grid.columns {
+            for row in low..high {
+                sum += u64::from(byte_at(grid, column, row));
+                count += 1;
+            }
+        }
+        sum as f64 / count as f64
+    }
+
+    #[test]
+    #[ignore = "writes the local real demo grid to .claygo/spectrum/real-grid.json"]
+    fn write_real_demo_grid() {
+        use std::path::Path;
+
+        let clip = std::env::var("MELOMAE_DEMO_CLIP").unwrap_or_else(|_| "tellmyma".to_string());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let audio_dir = root.join("../../../../../web/audio");
+        let source_path = audio_dir.join(format!("{clip}-mp3.m4a"));
+        let restored_path = audio_dir.join(format!("{clip}-melomae.m4a"));
+        let source_audio =
+            crate::decode::decode_file(&source_path).expect("decode the source clip");
+        let restored_audio =
+            crate::decode::decode_file(&restored_path).expect("decode the restored clip");
+        let source = spectrogram_grid(&source_audio);
+        let restored = spectrogram_grid(&restored_audio);
+        let source_avg = band_average_16_to_20_khz(&source);
+        let restored_avg = band_average_16_to_20_khz(&restored);
+        eprintln!(
+            "{clip}: source 16-20 kHz avg {source_avg:.3}, restored 16-20 kHz avg {restored_avg:.3}"
+        );
+        let json = format!(
+            "{{\"columns\":{},\"rows\":{},\"maxHz\":{},\"source\":\"{}\",\"restored\":\"{}\"}}\n",
+            source.columns,
+            source.rows,
+            source.max_hz,
+            encode_base64(&source.bytes),
+            encode_base64(&restored.bytes),
+        );
+        let out = std::env::var("MELOMAE_REAL_GRID_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| root.join("../../../real-grid.json"));
+        std::fs::write(&out, json).expect("write the local real grid");
+        eprintln!("wrote {}", out.display());
+    }
+
     #[test]
     #[ignore = "release timing run: both pictures of a 4-minute stereo song"]
     fn both_pictures_of_a_four_minute_stereo_song_finish_within_two_seconds() {
