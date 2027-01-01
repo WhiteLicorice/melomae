@@ -9,10 +9,8 @@
 
 pub mod bridge;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 use tauri::ipc::Channel;
 use tauri::window::Color;
@@ -31,81 +29,28 @@ use bridge::{
 const LIGHT_CANVAS: Color = Color(0xF4, 0xF1, 0xEC, 0xFF);
 const DARK_CANVAS: Color = Color(0x17, 0x16, 0x14, 0xFF);
 
-/// The longest wait for the system theme query before the window shows.
-const SYSTEM_QUERY_LIMIT: Duration = Duration::from_millis(300);
+/// The theme last applied to the window. A save applies the theme only when
+/// the choice changes.
+static SHOWN_THEME: AtomicU8 = AtomicU8::new(0);
 
-/// The generation of the latest theme choice. A late System answer writes
-/// the canvas only while its token is still current.
-static THEME_GENERATION: LazyLock<Arc<AtomicU64>> = LazyLock::new(|| Arc::new(AtomicU64::new(0)));
-
-fn wait_for_system_dark(
-    limit: Duration,
-    query: impl FnOnce() -> bool + Send + 'static,
-) -> (Option<bool>, mpsc::Receiver<bool>) {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(query());
-    });
-    match receiver.recv_timeout(limit) {
-        Ok(dark) => (Some(dark), receiver),
-        Err(_) => (None, receiver),
+fn theme_code(theme: ThemeSetting) -> u8 {
+    match theme {
+        ThemeSetting::System => 0,
+        ThemeSetting::Light => 1,
+        ThemeSetting::Dark => 2,
     }
 }
 
-fn next_theme_token(generation: &AtomicU64) -> u64 {
-    generation.fetch_add(1, Ordering::SeqCst) + 1
-}
-
-fn apply_canvas_if_current(
-    generation: &AtomicU64,
-    token: u64,
-    dark: bool,
-    apply: impl FnOnce(bool),
-) {
-    if generation.load(Ordering::SeqCst) == token {
-        apply(dark);
+fn shown_theme() -> ThemeSetting {
+    match SHOWN_THEME.load(Ordering::SeqCst) {
+        1 => ThemeSetting::Light,
+        2 => ThemeSetting::Dark,
+        _ => ThemeSetting::System,
     }
 }
 
-fn spawn_system_canvas_update(
-    generation: Arc<AtomicU64>,
-    token: u64,
-    query: impl FnOnce() -> bool + Send + 'static,
-    apply: impl FnOnce(bool) + Send + 'static,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let dark = query();
-        apply_canvas_if_current(&generation, token, dark, apply);
-    })
-}
-
-/// Show the window by `limit` at the latest. When the query answers in time,
-/// the canvas takes that answer before `show`. Otherwise the light canvas
-/// applies and `show` runs at the limit, and a late answer corrects the canvas
-/// only while the theme generation token is current.
-fn show_system_window_with_limit(
-    limit: Duration,
-    generation: Arc<AtomicU64>,
-    token: u64,
-    query: impl FnOnce() -> bool + Send + 'static,
-    apply: Arc<dyn Fn(bool) + Send + Sync>,
-    show: impl FnOnce() + Send + 'static,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
-        let (early, receiver) = wait_for_system_dark(limit, query);
-        let initial = early.unwrap_or(false);
-        apply_canvas_if_current(&generation, token, initial, |dark| apply(dark));
-        show();
-        if early.is_none() {
-            let generation = generation.clone();
-            let apply = apply.clone();
-            std::thread::spawn(move || {
-                if let Ok(dark) = receiver.recv() {
-                    apply_canvas_if_current(&generation, token, dark, |dark| apply(dark));
-                }
-            });
-        }
-    })
+fn set_shown_theme(theme: ThemeSetting) {
+    SHOWN_THEME.store(theme_code(theme), Ordering::SeqCst);
 }
 
 fn start_main_window(
@@ -133,94 +78,58 @@ fn canvas_color(dark: bool) -> Color {
     }
 }
 
-/// Apply one saved theme choice to the window. The page reads
+/// Apply one theme choice to the app and its window. The page reads
 /// `prefers-color-scheme` from the native theme, so the CSS tokens follow
-/// without a second definition of the dark colors. The window background
-/// follows the same choice so a change shows no other canvas first. The
-/// System query runs on another thread, so the save answers without waiting
-/// for the desktop portal, and an older answer cannot overwrite a newer choice.
-fn apply_window_theme<R: Runtime>(
-    window: tauri::WebviewWindow<R>,
-    theme: ThemeSetting,
-    token: u64,
-) {
-    match theme {
-        ThemeSetting::Dark => {
-            let _ = window.set_background_color(Some(DARK_CANVAS));
-        }
-        ThemeSetting::Light => {
-            let _ = window.set_background_color(Some(LIGHT_CANVAS));
-        }
-        ThemeSetting::System => {
-            let query_window = window.clone();
-            let _ = spawn_system_canvas_update(
-                THEME_GENERATION.clone(),
-                token,
-                move || {
-                    query_window
-                        .theme()
-                        .map(|theme| theme == tauri::Theme::Dark)
-                        .unwrap_or(false)
-                },
-                move |dark| {
-                    let _ = window.set_background_color(Some(canvas_color(dark)));
-                },
-            );
-        }
-    }
-}
-
+/// without a second definition of the dark colors. A System choice leaves the
+/// canvas to the window ThemeChanged event, which gives the resolved system
+/// color with no extra query.
 fn apply_theme<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
     app.set_theme(theme_to_tauri(theme));
-    let token = next_theme_token(&THEME_GENERATION);
     if let Some(window) = app.get_webview_window("main") {
-        apply_window_theme(window, theme, token);
+        match theme {
+            ThemeSetting::Dark => {
+                let _ = window.set_background_color(Some(DARK_CANVAS));
+            }
+            ThemeSetting::Light => {
+                let _ = window.set_background_color(Some(LIGHT_CANVAS));
+            }
+            ThemeSetting::System => {}
+        }
     }
 }
 
-/// Apply the saved theme at startup, then show the main window. The window
-/// starts hidden in `tauri.conf.json`, so the first frame uses the chosen
-/// theme and its canvas color. A System query that does not answer within
-/// `SYSTEM_QUERY_LIMIT` still shows the window with the light canvas, and a
-/// late answer corrects the canvas.
+fn apply_theme_change(current: ThemeSetting, next: ThemeSetting, apply: impl FnOnce(ThemeSetting)) {
+    if current != next {
+        apply(next);
+    }
+}
+
+/// Apply the saved theme at startup, then show the main window. The Linux
+/// platform config keeps the window visible from creation. The Windows
+/// platform config keeps it hidden until the theme and canvas apply. A saved
+/// System calls no `set_theme`, because the window already follows the
+/// computer, and reads the system color in place.
 fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
-    app.set_theme(theme_to_tauri(theme));
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let token = next_theme_token(&THEME_GENERATION);
-    match theme {
-        ThemeSetting::Dark => {
-            let _ = window.set_background_color(Some(DARK_CANVAS));
-            let _ = window.show();
-        }
+    let dark = match theme {
+        ThemeSetting::System => window
+            .theme()
+            .map(|theme| theme == tauri::Theme::Dark)
+            .unwrap_or(false),
         ThemeSetting::Light => {
-            let _ = window.set_background_color(Some(LIGHT_CANVAS));
-            let _ = window.show();
+            app.set_theme(theme_to_tauri(theme));
+            false
         }
-        ThemeSetting::System => {
-            let query_window = window.clone();
-            let apply_window = window.clone();
-            let show_window = window;
-            let _ = show_system_window_with_limit(
-                SYSTEM_QUERY_LIMIT,
-                THEME_GENERATION.clone(),
-                token,
-                move || {
-                    query_window
-                        .theme()
-                        .map(|theme| theme == tauri::Theme::Dark)
-                        .unwrap_or(false)
-                },
-                Arc::new(move |dark| {
-                    let _ = apply_window.set_background_color(Some(canvas_color(dark)));
-                }),
-                move || {
-                    let _ = show_window.show();
-                },
-            );
+        ThemeSetting::Dark => {
+            app.set_theme(theme_to_tauri(theme));
+            true
         }
-    }
+    };
+    set_shown_theme(theme);
+    let _ = window.set_background_color(Some(canvas_color(dark)));
+    let _ = window.show();
 }
 
 /// The managed bridge service. One instance serves every window.
@@ -343,7 +252,11 @@ async fn set_settings<R: Runtime>(
 ) -> Result<SettingsView, CommandError> {
     let service = state.0.clone();
     let view = blocking(move || service.set_settings_patch(&patch)).await?;
-    apply_theme(&app, view.theme);
+    let current = shown_theme();
+    apply_theme_change(current, view.theme, |theme| {
+        set_shown_theme(theme);
+        apply_theme(&app, theme);
+    });
     Ok(view)
 }
 
@@ -1009,160 +922,47 @@ mod tests {
     }
 
     #[test]
-    fn theme_system_query_never_answers_shows_light_at_limit() {
-        let (hold_tx, hold_rx) = mpsc::channel::<()>();
-        let applied = Arc::new(std::sync::Mutex::new(
-            Vec::<(bool, std::time::Instant)>::new(),
-        ));
-        let shown = Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
-        let generation = Arc::new(AtomicU64::new(0));
-        let token = next_theme_token(&generation);
-        let started = std::time::Instant::now();
-        let applied_handle = applied.clone();
-        let shown_handle = shown.clone();
-        let handle = show_system_window_with_limit(
-            Duration::from_millis(40),
-            generation,
-            token,
-            move || {
-                let _ = hold_rx.recv();
-                true
-            },
-            Arc::new(move |dark| {
-                applied_handle
-                    .lock()
-                    .expect("applied lock")
-                    .push((dark, std::time::Instant::now()));
-            }),
-            move || {
-                *shown_handle.lock().expect("shown lock") = Some(std::time::Instant::now());
-            },
-        );
-        handle.join().expect("show thread finishes");
-        let applied = applied.lock().expect("applied lock").clone();
-        let shown_at = shown.lock().expect("shown lock").expect("window shown");
-        assert_eq!(
-            applied.len(),
-            1,
-            "only the light fallback applies before the limit"
-        );
-        assert!(!applied[0].0, "the fallback canvas is light");
-        assert!(
-            shown_at.duration_since(started) >= Duration::from_millis(30),
-            "show waits near the limit: {:?}",
-            shown_at.duration_since(started)
-        );
-        assert!(
-            shown_at.duration_since(started) < Duration::from_millis(400),
-            "show is bounded by the limit: {:?}",
-            shown_at.duration_since(started)
-        );
-        assert!(applied[0].1 <= shown_at, "canvas applies before show");
-        drop(hold_tx);
+    fn theme_linux_config_matches_windows_except_visible() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tauri.conf.json")).unwrap())
+                .unwrap();
+        let linux: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("tauri.linux.conf.json")).unwrap(),
+        )
+        .unwrap();
+        let base_windows = base["app"]["windows"].as_array().expect("base windows");
+        let linux_windows = linux["app"]["windows"].as_array().expect("linux windows");
+        assert_eq!(base_windows.len(), 1);
+        assert_eq!(linux_windows.len(), 1);
+        let mut expected = base_windows[0].clone();
+        assert_eq!(expected["visible"], serde_json::Value::Bool(false));
+        expected["visible"] = serde_json::Value::Bool(true);
+        assert_eq!(linux_windows[0], expected);
     }
 
     #[test]
-    fn theme_system_query_late_answer_corrects_canvas() {
-        let applied = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
-        let shown = Arc::new(std::sync::Mutex::new(false));
-        let generation = Arc::new(AtomicU64::new(0));
-        let token = next_theme_token(&generation);
-        let applied_handle = applied.clone();
-        let shown_handle = shown.clone();
-        let handle = show_system_window_with_limit(
-            Duration::from_millis(20),
-            generation,
-            token,
-            move || {
-                std::thread::sleep(Duration::from_millis(80));
-                true
-            },
-            Arc::new(move |dark| {
-                applied_handle.lock().expect("applied lock").push(dark);
-            }),
-            move || {
-                *shown_handle.lock().expect("shown lock") = true;
-            },
-        );
-        handle.join().expect("show thread finishes");
-        assert!(
-            *shown.lock().expect("shown lock"),
-            "window shows at the limit"
-        );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while applied.lock().expect("applied lock").len() < 2
-            && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            *applied.lock().expect("applied lock"),
-            vec![false, true],
-            "light at the limit, then the late dark answer"
-        );
+    fn theme_system_startup_does_not_set_the_native_theme() {
+        let (app, root) = mock_app_with_service("theme-startup-system");
+        let _webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        show_main_window(app.handle(), ThemeSetting::System);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn theme_system_query_at_once_shows_with_answer() {
-        let applied = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
-        let shown = Arc::new(std::sync::Mutex::new(false));
-        let generation = Arc::new(AtomicU64::new(0));
-        let token = next_theme_token(&generation);
-        let applied_handle = applied.clone();
-        let shown_handle = shown.clone();
-        let started = std::time::Instant::now();
-        let handle = show_system_window_with_limit(
-            Duration::from_millis(500),
-            generation,
-            token,
-            || true,
-            Arc::new(move |dark| {
-                applied_handle.lock().expect("applied lock").push(dark);
-            }),
-            move || {
-                *shown_handle.lock().expect("shown lock") = true;
-            },
-        );
-        handle.join().expect("show thread finishes");
-        assert!(
-            started.elapsed() < Duration::from_millis(300),
-            "an immediate answer does not wait for the limit"
-        );
-        assert_eq!(*applied.lock().expect("applied lock"), vec![true]);
-        assert!(*shown.lock().expect("shown lock"));
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(*applied.lock().expect("applied lock"), vec![true]);
-    }
-
-    #[test]
-    fn theme_old_system_canvas_answer_does_not_win_after_dark() {
-        let generation = Arc::new(AtomicU64::new(0));
-        let system_token = next_theme_token(&generation);
-        let dark_token = next_theme_token(&generation);
-        let applied = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let applied_handle = applied.clone();
-        let handle = spawn_system_canvas_update(
-            generation.clone(),
-            system_token,
-            move || {
-                let _ = release_rx.recv();
-                false
-            },
-            move |dark| {
-                applied_handle.lock().expect("applied lock").push(dark);
-            },
-        );
-        apply_canvas_if_current(&generation, dark_token, true, |dark| {
-            applied.lock().expect("applied lock").push(dark);
+    fn theme_save_applies_only_when_the_choice_changes() {
+        let mut applied = Vec::new();
+        apply_theme_change(ThemeSetting::Dark, ThemeSetting::Dark, |theme| {
+            applied.push(theme);
         });
-        let _ = release_tx.send(());
-        handle.join().expect("system update thread finishes");
-        assert_eq!(
-            *applied.lock().expect("applied lock"),
-            vec![true],
-            "the late System light canvas must not replace Dark"
-        );
+        assert!(applied.is_empty(), "the same theme must not apply again");
+        apply_theme_change(ThemeSetting::Dark, ThemeSetting::Light, |theme| {
+            applied.push(theme);
+        });
+        assert_eq!(applied, vec![ThemeSetting::Light]);
     }
 
     #[test]

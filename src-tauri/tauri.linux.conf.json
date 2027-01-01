@@ -1,4 +1,17 @@
 {
+  "app": {
+    "windows": [
+      {
+        "title": "Melomae",
+        "width": 1100,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 600,
+        "backgroundColor": "#F4F1EC",
+        "visible": true
+      }
+    ]
+  },
   "bundle": {
     "targets": [
       "appimage",
