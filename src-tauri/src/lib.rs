@@ -1151,6 +1151,56 @@ mod tests {
     }
 
     #[test]
+    fn theme_startup_with_50000_jobs_time_to_show() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("theme-startup-50k");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        {
+            let store =
+                melomae_core::store::Store::open(root.join("melomae.db")).expect("store opens");
+            let items: Vec<(
+                String,
+                bool,
+                Option<String>,
+                Option<melomae_core::store::Verdict>,
+            )> = (0..50_000)
+                .map(|index| (format!("in-{index}.wav"), false, None, None))
+                .collect();
+            store.insert_jobs(&items).expect("50,000 jobs insert");
+        }
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let _webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        start_main_window(
+            || service.get_settings().map(|settings| settings.theme),
+            |theme| show_main_window(app.handle(), theme),
+        );
+        let elapsed = started.elapsed();
+        println!(
+            "theme startup to show with 50000 jobs: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "startup to show took {elapsed:?}"
+        );
+        drop(service);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn theme_changed_event_updates_canvas_only_for_system() {
         assert_eq!(
             canvas_for_theme_event(ThemeSetting::System, true),
