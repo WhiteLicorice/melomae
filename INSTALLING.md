@@ -70,7 +70,7 @@ An uninstall removes the program files. It does not remove your data.
 
 Melomae keeps its database in `~/.local/share/io.github.whitelicorice.melomae/`. The folder holds `melomae.db` and the web view data of the app. The folder stays after an uninstall. Delete the folder if you want no trace of the app data.
 
-Melomae can keep download files in `~/.cache/io.github.whitelicorice.melomae/`. The app creates this folder at the first start. It stays empty until the optional CUDA download writes files there. The folder stays after an uninstall. Delete the folder if you want no trace of it.
+Melomae can keep download files in `~/.cache/io.github.whitelicorice.melomae/`. The app creates this folder at the first start. It stays empty, because the GPU setup is for Windows. The folder stays after an uninstall. Delete the folder if you want no trace of it.
 
 Melomae writes no files to `~/.config/`.
 

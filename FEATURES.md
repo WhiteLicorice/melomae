@@ -22,6 +22,7 @@
 - Cancel at any time. No half-finished file stays behind.
 - Stop today and continue later. Melomae resumes from the last finished part of the song.
 - If the GPU fails, Melomae continues on the CPU and tells you.
+- The GPU setup is for Windows. It may need a restart of Melomae to take effect.
 - One failed song does not stop the others.
 - The first run measures your computer and shows how long a four-minute song takes.
 

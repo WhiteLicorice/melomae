@@ -55,12 +55,13 @@ pnpm install
 2. `python tasks/validate_board.py`
 3. `python -m unittest discover -s tasks -p "test_*.py"`
 4. Frontend typecheck, lint, Vitest, and build
-5. `cargo fmt --check`
-6. `cargo clippy --workspace -- -D warnings`
-7. `cargo test --workspace --no-fail-fast`
-8. `python tools/generate_notices.py --check`
-9. `python tools/cargo_deny.py check licenses`
-10. `uv run --project tools pytest`
+5. `pnpm bindings:check`
+6. `cargo fmt --check`
+7. `cargo clippy --workspace -- -D warnings`
+8. `cargo test --workspace --no-fail-fast`
+9. `python tools/generate_notices.py --check`
+10. `python tools/cargo_deny.py check licenses`
+11. `uv run --project tools pytest`
 
 The gate builds no installer. Build the Windows installer and run its checks with `pnpm release:windows`. The command builds, extracts the payload, runs both checkers, refuses a Microsoft runtime file, and writes the SHA-256 file beside the installer. It starts no installer.
 
