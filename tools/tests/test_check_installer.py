@@ -614,6 +614,7 @@ def test_checksum_file_holds_hash_and_name(tmp_path: Path):
     text = written.read_text(encoding="utf-8")
     digest = hashlib.sha256(b"installer bodies").hexdigest()
     assert text == f"{digest}  Melomae_0.1.0_x64-setup.exe\n"
+    assert b"\r" not in written.read_bytes(), "sha256sum -c on Linux reads a CR as part of the name"
 
 
 def hook_code_lines() -> list[str]:

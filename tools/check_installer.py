@@ -454,7 +454,7 @@ def write_checksum(installer: Path) -> Path:
     """Write the SHA-256 checksum file beside the installer."""
     digest = sha256_of(installer)
     written = installer.with_name(installer.name + ".sha256")
-    written.write_text(f"{digest}  {installer.name}\n", encoding="utf-8")
+    written.write_text(f"{digest}  {installer.name}\n", encoding="utf-8", newline="\n")
     return written
 
 
