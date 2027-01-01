@@ -248,10 +248,9 @@ fn write_wav_with_unreadable_tags(path: &Path) {
     fs::write(path, &corrupt).expect("write the WAV with unreadable tags");
 }
 
-/// Ticket 43 item 4: a source with unreadable tags fails with a typed message.
-/// It writes no output, tagged or untagged.
+/// A source with unreadable tags restores with no source tags and one note that names All tags.
 #[test]
-fn e2e_restore_with_unreadable_tags_fails_without_output() {
+fn e2e_restore_with_unreadable_tags_runs_and_names_all_tags() {
     require_lfs(&model_path());
     let _engine = engine_lock();
     let dir = TempDir::new("melomae-cli-tags-unreadable");
@@ -261,16 +260,21 @@ fn e2e_restore_with_unreadable_tags_fails_without_output() {
 
     let result = run_restore(&input, &output, "flac");
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(
-        result.status.code(),
-        Some(1),
-        "unreadable tags must fail the run: {stderr}"
-    );
+    assert_success(&result);
     assert!(
-        stderr.contains("tags") && stderr.contains("corrupt.wav"),
-        "the message must name the tags and the file: {stderr}"
+        stderr.contains("All tags") && stderr.contains("corrupt.wav"),
+        "the run must name All tags and the file: {stderr}"
     );
-    assert!(!output.exists(), "a failed tag read must write no output");
+    let decoded = decode_file(&output).expect("decode the restored output");
+    assert!(decoded.frames() > 0, "the output must hold audio");
+    let tags = read_tags(&output).expect("read the output tags");
+    assert!(
+        tags.standard().is_empty() && tags.custom().is_empty() && tags.pictures().is_empty(),
+        "the output must hold no source tag: standard {:?} custom {:?} pictures {}",
+        tags.standard(),
+        tags.custom(),
+        tags.pictures().len()
+    );
 }
 
 /// Ticket 43 fix: a WebM source has no tag reader in this stack. The restore
@@ -342,42 +346,23 @@ fn e2e_restore_ogg_flac_runs_and_reports_the_tags_it_did_not_copy() {
     assert!(decoded.frames() > 0, "the output must hold audio");
 }
 
-/// Ticket 43 fix: a damaged tag in a known container fails before the model
-/// loads, even under an unlisted extension. The model path holds a dummy
-/// file, so this test never loads Apollo. A pass proves the stop came first.
+/// A damaged tag under an unlisted extension still restores, and the one note names All tags.
 #[test]
-fn e2e_restore_with_damaged_tags_under_an_unlisted_extension_fails_before_the_model() {
+fn e2e_restore_with_damaged_tags_under_an_unlisted_extension_names_all_tags() {
+    require_lfs(&model_path());
+    let _engine = engine_lock();
     let dir = TempDir::new("melomae-cli-tags-damaged-bin");
     let input = dir.join("corrupt.bin");
     write_wav_with_unreadable_tags(&input);
     let output = dir.join("restored.flac");
-    let dummy = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
 
-    let result = Command::new(cli())
-        .arg("restore")
-        .arg(&input)
-        .arg(&output)
-        .args(["--format", "flac", "--device", "cpu"])
-        .args(["--chunk-seconds", TEST_CHUNK_SECONDS])
-        .arg("--model")
-        .arg(&dummy)
-        .arg("--onnxruntime")
-        .arg(&dummy)
-        .output()
-        .expect("run the CLI");
+    let result = run_restore(&input, &output, "flac");
     let stderr = String::from_utf8_lossy(&result.stderr);
-    assert_eq!(
-        result.status.code(),
-        Some(1),
-        "damaged tags must fail the run: {stderr}"
-    );
+    assert_success(&result);
     assert!(
-        stderr.contains("read the tags") && stderr.contains("corrupt.bin"),
-        "the message must name the tags and the file: {stderr}"
+        stderr.contains("All tags") && stderr.contains("corrupt.bin"),
+        "the run must name All tags and the file: {stderr}"
     );
-    assert!(
-        !stderr.contains("chunk budget"),
-        "the run must stop before the model stage: {stderr}"
-    );
-    assert!(!output.exists(), "a failed tag read must write no output");
+    let decoded = decode_file(&output).expect("decode the restored output");
+    assert!(decoded.frames() > 0, "the output must hold audio");
 }

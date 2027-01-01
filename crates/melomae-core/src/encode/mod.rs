@@ -319,6 +319,73 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Test-only fault injection for the last-net paths.
+#[cfg(test)]
+pub(crate) mod test_fault {
+    use std::cell::Cell;
+    use std::path::Path;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        WriteTag,
+        WriteTagDisk,
+        ReadBack,
+        ReadBackDisk,
+        Strip,
+        SecondWrite,
+    }
+
+    thread_local! {
+        static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn set(fault: Option<Fault>) {
+        FAULT.with(|slot| slot.set(fault));
+    }
+
+    fn current() -> Option<Fault> {
+        FAULT.with(Cell::get)
+    }
+
+    fn simulated(path: &Path, reason: &str, disk: bool) -> crate::tag_copy::TagError {
+        crate::tag_copy::simulated_error(path, reason, disk)
+    }
+
+    pub(super) fn tag_write_error(path: &Path) -> Option<crate::tag_copy::TagError> {
+        match current()? {
+            Fault::WriteTag => Some(simulated(path, "simulated tag write failure", false)),
+            Fault::WriteTagDisk => Some(simulated(path, "simulated disk write failure", true)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn read_back_error(path: &Path) -> Option<crate::tag_copy::TagError> {
+        match current()? {
+            Fault::ReadBack | Fault::Strip | Fault::SecondWrite => {
+                Some(simulated(path, "simulated tag read back failure", false))
+            }
+            Fault::ReadBackDisk => Some(simulated(path, "simulated disk read failure", true)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn strip_error(path: &Path) -> Option<crate::tag_copy::TagError> {
+        match current()? {
+            Fault::Strip | Fault::SecondWrite => {
+                Some(simulated(path, "simulated empty tag write failure", false))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn second_write_error() -> Option<String> {
+        match current()? {
+            Fault::SecondWrite => Some("simulated second audio write failure".to_string()),
+            _ => None,
+        }
+    }
+}
+
 /// Test seam: make the next writer call for `format` panic inside the writer.
 #[cfg(test)]
 pub(crate) fn panic_next_writer_for_test(format: OutputFormat) {
@@ -518,11 +585,35 @@ fn encode_transaction(
     let mut unsupported = Vec::new();
     if let Some(tags) = tags {
         let mut tag_failed = false;
-        match crate::tag_copy::write_into(&temporary, format, tags) {
+        let write_result = {
+            #[cfg(test)]
+            if let Some(error) = test_fault::tag_write_error(&temporary) {
+                Err(error)
+            } else {
+                crate::tag_copy::write_into(&temporary, format, tags)
+            }
+            #[cfg(not(test))]
+            {
+                crate::tag_copy::write_into(&temporary, format, tags)
+            }
+        };
+        match write_result {
             Ok(()) => {
                 // Read the tags back from the temporary file, so a value the writer dropped is
                 // named in the returned list instead of lost in silence.
-                match crate::tag_copy::read_written_tags(&temporary, format) {
+                let read_result = {
+                    #[cfg(test)]
+                    if let Some(error) = test_fault::read_back_error(&temporary) {
+                        Err(error)
+                    } else {
+                        crate::tag_copy::read_written_tags(&temporary, format)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        crate::tag_copy::read_written_tags(&temporary, format)
+                    }
+                };
+                match read_result {
                     Ok(written) => {
                         unsupported = tags.unsupported_for(format);
                         for name in crate::tag_copy::write_losses(tags, &written) {
@@ -606,13 +697,31 @@ fn strip_written_tags(
     bitrate: Option<Bitrate>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    match crate::tag_copy::write_into(temporary, format, &TagSet::default()) {
+    let strip_result = {
+        #[cfg(test)]
+        if let Some(error) = test_fault::strip_error(temporary) {
+            Err(error)
+        } else {
+            crate::tag_copy::write_into(temporary, format, &TagSet::default())
+        }
+        #[cfg(not(test))]
+        {
+            crate::tag_copy::write_into(temporary, format, &TagSet::default())
+        }
+    };
+    match strip_result {
         Ok(()) => Ok(()),
         Err(error) if error.is_disk_error() => Err(error.to_string()),
-        Err(_) => match write_stream(temporary, source, format, bitrate, cancel) {
-            Ok(_) | Err(EncodeFailure::Cancelled) => Ok(()),
-            Err(reason) => Err(reason.to_string()),
-        },
+        Err(_) => {
+            #[cfg(test)]
+            if let Some(reason) = test_fault::second_write_error() {
+                return Err(reason);
+            }
+            match write_stream(temporary, source, format, bitrate, cancel) {
+                Ok(_) | Err(EncodeFailure::Cancelled) => Ok(()),
+                Err(reason) => Err(reason.to_string()),
+            }
+        }
     }
 }
 

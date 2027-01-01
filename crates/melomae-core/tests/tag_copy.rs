@@ -4602,3 +4602,631 @@ fn a_vorbis_empty_value_is_named_as_a_loss() {
         );
     }
 }
+
+// --- Very large tags -------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LargeSource {
+    Mp3,
+    Wav,
+    Flac,
+    Ogg,
+    Opus,
+    M4a,
+}
+
+impl LargeSource {
+    const ALL: [LargeSource; 6] = [
+        LargeSource::Mp3,
+        LargeSource::Wav,
+        LargeSource::Flac,
+        LargeSource::Ogg,
+        LargeSource::Opus,
+        LargeSource::M4a,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            LargeSource::Mp3 => "mp3",
+            LargeSource::Wav => "wav",
+            LargeSource::Flac => "flac",
+            LargeSource::Ogg => "ogg",
+            LargeSource::Opus => "opus",
+            LargeSource::M4a => "m4a",
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            LargeSource::Mp3 => "mp3",
+            LargeSource::Wav => "wav",
+            LargeSource::Flac => "flac",
+            LargeSource::Ogg => "ogg",
+            LargeSource::Opus => "opus",
+            LargeSource::M4a => "m4a",
+        }
+    }
+}
+
+fn large_audio() -> melomae_core::decode::AudioBuffer {
+    let rate = 44_100usize;
+    let samples: Vec<f32> = (0..4410)
+        .map(|index| (2.0 * std::f32::consts::PI * 440.0 * index as f32 / rate as f32).sin() * 0.2)
+        .collect();
+    melomae_core::decode::AudioBuffer::new(rate as u32, vec![samples.clone(), samples])
+}
+
+fn large_picture(size: usize, pic_type: PictureType, fill: u8, description: &str) -> Picture {
+    Picture::unchecked(vec![fill; size])
+        .pic_type(pic_type)
+        .mime_type(MimeType::Jpeg)
+        .description(description.to_string())
+        .build()
+}
+
+fn large_m4a_base(dir: &Path) -> std::path::PathBuf {
+    let base = dir.join("large-base.m4a");
+    let output = std::process::Command::new(setup::ffmpeg())
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=44100:duration=0.1",
+            "-metadata",
+            "title=Big Title",
+            "-metadata",
+            "artist=Big Artist",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+        ])
+        .arg(&base)
+        .output()
+        .expect("run the pinned ffmpeg");
+    assert!(
+        output.status.success(),
+        "ffmpeg failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    base
+}
+
+fn large_text(fill: u8, size: usize) -> String {
+    String::from_utf8(vec![fill; size]).expect("ASCII fill")
+}
+
+fn write_large_source(
+    dir: &Path,
+    source: LargeSource,
+    label: &str,
+    pictures: &[Picture],
+    texts: &[(&str, u8, usize)],
+    m4a_base: &Path,
+) -> std::path::PathBuf {
+    let path = dir.join(format!("src-{label}-{}.{}", source.name(), source.ext()));
+    let audio = large_audio();
+    match source {
+        LargeSource::Mp3 | LargeSource::Wav => {
+            let format = if source == LargeSource::Mp3 {
+                OutputFormat::Mp3
+            } else {
+                OutputFormat::Wav
+            };
+            let (result, _) =
+                encode(&audio, &path, format, None, None).expect("encode the bare source");
+            assert!(matches!(
+                result,
+                melomae_core::encode::EncodeResult::Complete(_)
+            ));
+            let mut tag = Id3v2Tag::new();
+            tag.insert(text_frame("TIT2", "Big Title"));
+            tag.insert(text_frame("TPE1", "Big Artist"));
+            for (key, fill, size) in texts {
+                tag.insert(Frame::UserText(lofty::id3::v2::ExtendedTextFrame::new(
+                    TextEncoding::UTF8,
+                    (*key).to_string(),
+                    large_text(*fill, *size),
+                )));
+            }
+            for picture in pictures {
+                tag.insert(Frame::Picture(lofty::id3::v2::AttachedPictureFrame::new(
+                    TextEncoding::UTF8,
+                    picture.clone(),
+                )));
+            }
+            tag.save_to_path(&path, WriteOptions::default())
+                .expect("save the ID3 source");
+        }
+        LargeSource::Flac | LargeSource::Ogg | LargeSource::Opus => {
+            let format = match source {
+                LargeSource::Flac => OutputFormat::Flac,
+                LargeSource::Ogg => OutputFormat::Vorbis,
+                LargeSource::Opus => OutputFormat::Opus,
+                _ => unreachable!(),
+            };
+            let (result, _) =
+                encode(&audio, &path, format, None, None).expect("encode the bare source");
+            assert!(matches!(
+                result,
+                melomae_core::encode::EncodeResult::Complete(_)
+            ));
+            let mut comments = {
+                let mut file = std::fs::File::open(&path).expect("open the source");
+                match source {
+                    LargeSource::Flac => {
+                        lofty::flac::FlacFile::read_from(&mut file, ParseOptions::new())
+                            .expect("read the FLAC source")
+                            .vorbis_comments()
+                            .cloned()
+                            .unwrap_or_default()
+                    }
+                    LargeSource::Ogg => {
+                        lofty::ogg::VorbisFile::read_from(&mut file, ParseOptions::new())
+                            .expect("read the Ogg source")
+                            .vorbis_comments()
+                            .clone()
+                    }
+                    LargeSource::Opus => {
+                        lofty::ogg::OpusFile::read_from(&mut file, ParseOptions::new())
+                            .expect("read the Opus source")
+                            .vorbis_comments()
+                            .clone()
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            comments.set_vendor(format!("melomae {}", env!("CARGO_PKG_VERSION")));
+            comments.push("TITLE".to_string(), "Big Title".to_string());
+            comments.push("ARTIST".to_string(), "Big Artist".to_string());
+            for (key, fill, size) in texts {
+                comments.push((*key).to_string(), large_text(*fill, *size));
+            }
+            for picture in pictures {
+                comments
+                    .insert_picture(
+                        picture.clone(),
+                        Some(lofty::picture::PictureInformation::default()),
+                    )
+                    .expect("insert the source picture");
+            }
+            comments
+                .save_to_path(&path, WriteOptions::default())
+                .expect("save the Vorbis source");
+        }
+        LargeSource::M4a => {
+            std::fs::copy(m4a_base, &path).expect("copy the M4A base");
+            let mut file = std::fs::File::open(&path).expect("open the M4A source");
+            let mp4 = lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new())
+                .expect("read the M4A source");
+            drop(file);
+            let mut ilst = mp4.ilst().cloned().unwrap_or_default();
+            for (key, fill, size) in texts {
+                let atom = lofty::mp4::Atom::new(
+                    lofty::mp4::AtomIdent::Freeform {
+                        mean: "com.apple.iTunes".into(),
+                        name: (*key).to_string().into(),
+                    },
+                    lofty::mp4::AtomData::UTF8(large_text(*fill, *size)),
+                );
+                ilst.insert(atom);
+            }
+            for picture in pictures {
+                ilst.insert_picture(picture.clone());
+            }
+            ilst.save_to_path(&path, WriteOptions::default())
+                .expect("save the M4A source");
+        }
+    }
+    path
+}
+
+fn has_standard_text(tags: &TagSet, wanted: &str) -> bool {
+    tags.standard()
+        .iter()
+        .any(|item| item.value().text() == Some(wanted))
+}
+
+fn assert_same_audio(
+    actual: &melomae_core::decode::AudioBuffer,
+    expected: &melomae_core::decode::AudioBuffer,
+    context: &str,
+) {
+    assert_eq!(actual.sample_rate(), expected.sample_rate(), "{context}");
+    assert_eq!(
+        actual.channel_count(),
+        expected.channel_count(),
+        "{context}"
+    );
+    assert_eq!(actual.frames(), expected.frames(), "{context}");
+    assert_eq!(actual.channels(), expected.channels(), "{context}");
+}
+
+fn encode_references(
+    dir: &Path,
+    label: &str,
+    source: LargeSource,
+    audio: &melomae_core::decode::AudioBuffer,
+) -> Vec<(
+    OutputFormat,
+    &'static str,
+    melomae_core::decode::AudioBuffer,
+)> {
+    OUTPUTS
+        .iter()
+        .map(|(format, _, extension)| {
+            let reference = dir.join(format!("ref-{label}-{}.{extension}", source.name()));
+            let (result, _) = encode(audio, &reference, *format, None, None)
+                .unwrap_or_else(|error| panic!("{label} {source:?}->{extension}: {error}"));
+            assert!(
+                matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+                "{label} {source:?}->{extension}: the bare reference must finish"
+            );
+            let decoded = decode_file(&reference).unwrap_or_else(|error| {
+                panic!("{label} {source:?}->{extension}: decode reference: {error}")
+            });
+            (*format, *extension, decoded)
+        })
+        .collect()
+}
+
+type PictureSpec = (usize, PictureType, u8, &'static str);
+
+#[test]
+fn large_covers_fit_or_are_named_in_every_output() {
+    let dir = setup::TempDir::new("melomae-large-covers");
+    let base = large_m4a_base(dir.path());
+    let mb = 1024 * 1024;
+    let cases: [(&str, Vec<PictureSpec>, Vec<LargeSource>); 6] = [
+        (
+            "1mb",
+            vec![(mb, PictureType::CoverFront, 0x51, "Cover 1 MB")],
+            LargeSource::ALL.to_vec(),
+        ),
+        (
+            "11mb",
+            vec![(11 * mb, PictureType::CoverFront, 0x51, "Cover 11 MB")],
+            LargeSource::ALL.to_vec(),
+        ),
+        (
+            "13mb",
+            vec![(13 * mb, PictureType::CoverFront, 0x51, "Cover 13 MB")],
+            vec![
+                LargeSource::Mp3,
+                LargeSource::Wav,
+                LargeSource::Flac,
+                LargeSource::M4a,
+            ],
+        ),
+        (
+            "15mb",
+            vec![(15 * mb, PictureType::CoverFront, 0x51, "Cover 15 MB")],
+            vec![
+                LargeSource::Mp3,
+                LargeSource::Wav,
+                LargeSource::Flac,
+                LargeSource::M4a,
+            ],
+        ),
+        (
+            "20mb",
+            vec![(20 * mb, PictureType::CoverFront, 0x51, "Cover 20 MB")],
+            vec![LargeSource::Mp3, LargeSource::Wav, LargeSource::M4a],
+        ),
+        (
+            "two-8mb",
+            vec![
+                (8 * mb, PictureType::CoverBack, 0x52, "Back 8 MB"),
+                (8 * mb, PictureType::CoverFront, 0x51, "Front 8 MB"),
+            ],
+            vec![
+                LargeSource::Mp3,
+                LargeSource::Wav,
+                LargeSource::Flac,
+                LargeSource::M4a,
+            ],
+        ),
+    ];
+
+    for (label, picture_specs, sources) in cases {
+        for source in sources {
+            let pictures: Vec<Picture> = picture_specs
+                .iter()
+                .map(|(size, kind, fill, description)| {
+                    large_picture(*size, *kind, *fill, description)
+                })
+                .collect();
+            let path = write_large_source(dir.path(), source, label, &pictures, &[], &base);
+            let tags = read_tags(&path)
+                .unwrap_or_else(|error| panic!("{label} {}: read source: {error}", source.name()));
+            assert_eq!(
+                tags.pictures().len(),
+                pictures.len(),
+                "{label} {}: source picture count",
+                source.name()
+            );
+            assert!(
+                has_standard_text(&tags, "Big Title") && has_standard_text(&tags, "Big Artist"),
+                "{label} {}: the source must hold title and artist",
+                source.name()
+            );
+            let audio = decode_file(&path).unwrap_or_else(|error| {
+                panic!("{label} {}: decode source: {error}", source.name())
+            });
+            let references = encode_references(dir.path(), label, source, &audio);
+            for (format, extension, reference) in references {
+                let target = dir
+                    .path()
+                    .join(format!("out-{label}-{}.{extension}", source.name()));
+                let context = format!("{label} {}->{extension}", source.name());
+                let (result, report) = encode(&audio, &target, format, Some(&tags), None)
+                    .unwrap_or_else(|error| panic!("{context}: {error}"));
+                assert!(
+                    matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+                    "{context}: the song must finish"
+                );
+                let decoded = decode_file(&target)
+                    .unwrap_or_else(|error| panic!("{context}: decode output: {error}"));
+                assert_same_audio(&decoded, &reference, &context);
+                let written = read_tags(&target)
+                    .unwrap_or_else(|error| panic!("{context}: read output: {error}"));
+                assert!(
+                    has_standard_text(&written, "Big Title")
+                        && has_standard_text(&written, "Big Artist"),
+                    "{context}: title and artist must survive, report {report:?}"
+                );
+                let mut output_pictures: Vec<Vec<u8>> = written
+                    .pictures()
+                    .iter()
+                    .map(|picture| picture.data().to_vec())
+                    .collect();
+                let mut lost_picture = false;
+                for picture in tags.pictures() {
+                    let data = picture.data().to_vec();
+                    if let Some(position) = output_pictures
+                        .iter()
+                        .position(|candidate| candidate == &data)
+                    {
+                        output_pictures.remove(position);
+                    } else {
+                        lost_picture = true;
+                        assert!(
+                            report.contains(&"PICTURE".to_string()),
+                            "{context}: a lost picture must be named PICTURE, report {report:?}"
+                        );
+                    }
+                }
+                if !lost_picture {
+                    assert!(
+                        !report.contains(&"PICTURE".to_string()),
+                        "{context}: no note may name a kept picture, report {report:?}"
+                    );
+                }
+                assert!(
+                    report.iter().all(|note| note == "PICTURE"),
+                    "{context}: only lost pictures may be named, report {report:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_9mb_text_values_fit_or_are_named_in_every_output() {
+    let dir = setup::TempDir::new("melomae-large-text");
+    let base = large_m4a_base(dir.path());
+    let size = 9 * 1024 * 1024;
+    let sources = [LargeSource::Mp3, LargeSource::Wav, LargeSource::M4a];
+    for source in sources {
+        let path = write_large_source(
+            dir.path(),
+            source,
+            "two-9mb",
+            &[],
+            &[("BIG0", b'a', size), ("BIG1", b'b', size)],
+            &base,
+        );
+        let tags = read_tags(&path)
+            .unwrap_or_else(|error| panic!("{}: read source: {error}", source.name()));
+        assert!(
+            has_standard_text(&tags, "Big Title") && has_standard_text(&tags, "Big Artist"),
+            "{}: the source must hold title and artist",
+            source.name()
+        );
+        let audio = decode_file(&path)
+            .unwrap_or_else(|error| panic!("{}: decode source: {error}", source.name()));
+        let references = encode_references(dir.path(), "two-9mb", source, &audio);
+        for (format, extension, reference) in references {
+            let target = dir
+                .path()
+                .join(format!("out-two-9mb-{}.{extension}", source.name()));
+            let context = format!("two-9mb {}->{extension}", source.name());
+            let (result, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert!(
+                matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+                "{context}: the song must finish"
+            );
+            let decoded = decode_file(&target)
+                .unwrap_or_else(|error| panic!("{context}: decode output: {error}"));
+            assert_same_audio(&decoded, &reference, &context);
+            let written = read_tags(&target)
+                .unwrap_or_else(|error| panic!("{context}: read output: {error}"));
+            assert!(
+                has_standard_text(&written, "Big Title")
+                    && has_standard_text(&written, "Big Artist"),
+                "{context}: title and artist must survive, report {report:?}"
+            );
+            let values: Vec<&str> = written
+                .custom()
+                .iter()
+                .flat_map(|field| field.values().iter().map(String::as_str))
+                .collect();
+            for (key, fill) in [("BIG0", b'a'), ("BIG1", b'b')] {
+                let survived = values
+                    .iter()
+                    .any(|value| value.len() == size && value.bytes().all(|byte| byte == fill));
+                if survived {
+                    assert!(
+                        !report.contains(&key.to_string()),
+                        "{context}: no note may name the kept field {key}, report {report:?}"
+                    );
+                } else {
+                    assert!(
+                        report.contains(&key.to_string()),
+                        "{context}: the lost field {key} must be named, report {report:?}"
+                    );
+                }
+            }
+            assert!(
+                !report.contains(&"PICTURE".to_string()),
+                "{context}: no picture was lost, report {report:?}"
+            );
+            let big0_kept = values
+                .iter()
+                .any(|value| value.len() == size && value.bytes().all(|byte| byte == b'a'));
+            assert!(big0_kept, "{context}: BIG0 must survive");
+            if matches!(
+                format,
+                OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus
+            ) {
+                assert!(
+                    report.contains(&"BIG1".to_string()),
+                    "{context}: BIG1 does not fit, report {report:?}"
+                );
+            } else {
+                assert!(
+                    report.is_empty(),
+                    "{context}: both values fit, report {report:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_20mb_cover_is_read_from_each_source_that_can_hold_it_and_mp3_keeps_it() {
+    let dir = setup::TempDir::new("melomae-read-20mb");
+    let base = large_m4a_base(dir.path());
+    let mb = 1024 * 1024;
+    let cases = [
+        (LargeSource::Mp3, 20 * mb),
+        (LargeSource::Wav, 20 * mb),
+        (LargeSource::M4a, 20 * mb),
+        (LargeSource::Flac, 15 * mb),
+    ];
+    let mut mp3_source = None;
+    for (source, size) in cases {
+        let picture = large_picture(size, PictureType::CoverFront, 0x5A, "Large cover");
+        let path = write_large_source(dir.path(), source, "read", &[picture], &[], &base);
+        let tags = read_tags(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: a {size} byte cover must be read: {error}",
+                source.name()
+            )
+        });
+        assert_eq!(
+            tags.pictures().len(),
+            1,
+            "{}: the source must hold one picture",
+            source.name()
+        );
+        assert_eq!(
+            tags.pictures()[0].data().len(),
+            size,
+            "{}: the picture data must be complete",
+            source.name()
+        );
+        assert!(
+            tags.pictures()[0].data().iter().all(|byte| *byte == 0x5A),
+            "{}: the picture bytes must match",
+            source.name()
+        );
+        if source == LargeSource::Mp3 {
+            mp3_source = Some((path, tags));
+        }
+    }
+    let (mp3_path, tags) = mp3_source.expect("the MP3 source exists");
+    let audio = decode_file(&mp3_path).expect("decode the 20 MB cover MP3");
+    let target = dir.join("out-20mb.mp3");
+    let (result, report) = encode(&audio, &target, OutputFormat::Mp3, Some(&tags), None)
+        .expect("encode the MP3 with the 20 MB cover");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    assert!(
+        report.is_empty(),
+        "the MP3 output keeps the 20 MB cover, report {report:?}"
+    );
+    let written = read_tags(&target).expect("read the MP3 output");
+    assert_eq!(
+        written.pictures().len(),
+        1,
+        "the MP3 output keeps the picture"
+    );
+    assert_eq!(written.pictures()[0].data().len(), 20 * mb);
+    assert!(written.pictures()[0]
+        .data()
+        .iter()
+        .all(|byte| *byte == 0x5A));
+}
+
+#[test]
+fn an_unnamed_field_gets_its_native_key_or_unnamed() {
+    let dir = setup::TempDir::new("melomae-unnamed-field");
+    let base = large_m4a_base(dir.path());
+    let m4a = dir.join("unnamed.m4a");
+    std::fs::copy(&base, &m4a).expect("copy the M4A base");
+    let mut file = std::fs::File::open(&m4a).expect("open the M4A");
+    let mp4 = lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new()).expect("read the M4A");
+    drop(file);
+    let mut ilst = mp4.ilst().cloned().unwrap_or_default();
+    ilst.insert(lofty::mp4::Atom::new(
+        lofty::mp4::AtomIdent::Freeform {
+            mean: "com.apple.iTunes".into(),
+            name: "".into(),
+        },
+        lofty::mp4::AtomData::UTF8("orphan value".into()),
+    ));
+    ilst.save_to_path(&m4a, WriteOptions::default())
+        .expect("save the M4A with an unnamed atom");
+    let tags = read_tags(&m4a).expect("read the M4A source");
+    let field = tags
+        .custom()
+        .iter()
+        .find(|field| field.values() == ["orphan value".to_string()])
+        .expect("the unnamed atom is a custom field");
+    assert!(
+        field.name() == "----:com.apple.iTunes:" || field.name() == "(unnamed)",
+        "an unnamed M4A field must get its native key or (unnamed), got {:?}",
+        field.name()
+    );
+
+    let id3 = dir.join("unnamed.wav");
+    let audio = large_audio();
+    let (result, _) = encode(&audio, &id3, OutputFormat::Wav, None, None).expect("encode WAV");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut tag = Id3v2Tag::new();
+    tag.insert_user_text("".to_string(), "orphan value".to_string());
+    tag.save_to_path(&id3, WriteOptions::default())
+        .expect("save the WAV with an unnamed TXXX");
+    let tags = read_tags(&id3).expect("read the WAV source");
+    let field = tags
+        .custom()
+        .iter()
+        .find(|field| field.values() == ["orphan value".to_string()])
+        .expect("the unnamed TXXX is a custom field");
+    assert!(
+        field.name() == "TXXX:" || field.name() == "(unnamed)",
+        "an unnamed TXXX field must get its native key or (unnamed), got {:?}",
+        field.name()
+    );
+}

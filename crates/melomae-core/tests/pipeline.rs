@@ -4533,3 +4533,85 @@ fn pipeline_recovery_repair_and_terminal_rows_lose_their_resume_files() {
         "the sweep deletes the resume file of a terminal row"
     );
 }
+
+/// Write a WAV that decodes but whose ID3 chunk no tag reader can parse.
+fn write_wav_with_unreadable_tags(path: &Path) {
+    let plain = path.with_extension("plain.wav");
+    write_wav_f32(&plain, 44_100, &[sine(44_100, 220.0, 0.4, 44_100)]);
+    let wav = fs::read(&plain).expect("read the plain WAV");
+    assert!(wav.starts_with(b"RIFF"));
+    let mut id3 = Vec::new();
+    id3.extend_from_slice(b"ID3");
+    id3.extend_from_slice(&[0xff, 0xff, 0x00]);
+    id3.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    let mut corrupt = Vec::new();
+    corrupt.extend_from_slice(&wav[..12]);
+    corrupt.extend_from_slice(b"ID3 ");
+    corrupt.extend_from_slice(&(id3.len() as u32).to_le_bytes());
+    corrupt.extend_from_slice(&id3);
+    if id3.len() % 2 == 1 {
+        corrupt.push(0);
+    }
+    corrupt.extend_from_slice(&wav[12..]);
+    let riff_size = (corrupt.len() - 8) as u32;
+    corrupt[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    fs::write(path, &corrupt).expect("write the WAV with unreadable tags");
+}
+
+#[test]
+fn pipeline_runs_a_song_whose_source_tags_cannot_be_read_and_names_all_tags() {
+    let dir = TempDir::new("melomae-pipeline-unreadable-tags");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    let input = input_root.join("corrupt.wav");
+    write_wav_with_unreadable_tags(&input);
+
+    let db = TempDb::new("unreadable-tags");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let handle = BatchHandle::new();
+    let mut off = item(&input_root, input);
+    off.restore_enabled = false;
+    let (report, _) = run(
+        &store,
+        &config(output_root.clone()),
+        &[off],
+        &opener,
+        &handle,
+    );
+
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let outcome = &report.outcomes[0];
+    assert_eq!(
+        outcome.unsupported_fields,
+        vec!["All tags".to_string()],
+        "the one note names every tag as lost"
+    );
+    assert_eq!(outcome.tag_warning, None, "one note only");
+    let output = output_root.join("corrupt.flac");
+    assert!(output.is_file(), "the song must write its output");
+    let decoded = melomae_core::decode::decode_file(&output).expect("decode the output");
+    assert!(decoded.frames() > 0, "the output must hold audio");
+    let tags = read_tags(&output).expect("read the output tags");
+    assert!(
+        tags.standard()
+            .iter()
+            .all(|item| item.key() == lofty::tag::ItemKey::EncoderSoftware),
+        "no source standard tag survives, got {:?}",
+        tags.standard()
+    );
+    assert!(tags.pictures().is_empty(), "no source picture survives");
+    assert!(
+        tags.custom()
+            .iter()
+            .all(|field| field.name() == "MELOMAE_PROVENANCE"),
+        "only the provenance field may remain, got {:?}",
+        tags.custom()
+    );
+    let job = store.job(outcome.job_id).expect("read the job row");
+    assert_eq!(
+        job.unsupported_fields,
+        vec!["All tags".to_string()],
+        "the stored note names all tags"
+    );
+}
