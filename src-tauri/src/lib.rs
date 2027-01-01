@@ -145,31 +145,53 @@ fn apply_theme_change(current: ThemeSetting, next: ThemeSetting, apply: impl FnO
     }
 }
 
+fn startup_system_canvas_for(
+    on_windows: bool,
+    read_system_dark: impl FnOnce() -> bool,
+) -> Option<bool> {
+    if on_windows {
+        Some(read_system_dark())
+    } else {
+        None
+    }
+}
+
+fn startup_system_canvas(read_system_dark: impl FnOnce() -> bool) -> Option<bool> {
+    startup_system_canvas_for(cfg!(windows), read_system_dark)
+}
+
 /// Apply the saved theme at startup, then show the main window. The Linux
 /// platform config keeps the window visible from creation. The Windows
 /// platform config keeps it hidden until the theme and canvas apply. A saved
 /// System calls no `set_theme`, because the window already follows the
-/// computer, and reads the system color in place.
+/// computer. On Windows it reads the system color in place. On Linux it
+/// keeps the configured canvas and lets the ThemeChanged handler update a
+/// later change.
 fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
+    set_shown_theme(theme);
     let Some(window) = app.get_webview_window("main") else {
+        eprintln!("Melomae: the main window is missing");
         return;
     };
-    let dark = match theme {
-        ThemeSetting::System => window
-            .theme()
-            .map(|theme| theme == tauri::Theme::Dark)
-            .unwrap_or(false),
+    let canvas = match theme {
+        ThemeSetting::System => startup_system_canvas(|| {
+            window
+                .theme()
+                .map(|theme| theme == tauri::Theme::Dark)
+                .unwrap_or(false)
+        }),
         ThemeSetting::Light => {
             app.set_theme(theme_to_tauri(theme));
-            false
+            Some(false)
         }
         ThemeSetting::Dark => {
             app.set_theme(theme_to_tauri(theme));
-            true
+            Some(true)
         }
     };
-    set_shown_theme(theme);
-    let _ = window.set_background_color(Some(canvas_color(dark)));
+    if let Some(dark) = canvas {
+        let _ = window.set_background_color(Some(canvas_color(dark)));
+    }
     let _ = window.show();
 }
 
@@ -1010,13 +1032,42 @@ mod tests {
         let _guard = THEME_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        set_shown_theme(ThemeSetting::Dark);
         let (app, root) = mock_app_with_service("theme-startup-system");
         let _webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
         show_main_window(app.handle(), ThemeSetting::System);
+        assert_eq!(shown_theme(), ThemeSetting::System);
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_startup_missing_window_records_saved_theme() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        set_shown_theme(ThemeSetting::System);
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        show_main_window(app.handle(), ThemeSetting::Dark);
+        assert_eq!(shown_theme(), ThemeSetting::Dark);
+        drop(app);
+    }
+
+    #[test]
+    fn theme_system_startup_canvas_query_is_windows_only() {
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let canvas = startup_system_canvas_for(false, || {
+            called.store(true, Ordering::SeqCst);
+            true
+        });
+        assert_eq!(canvas, None);
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(startup_system_canvas_for(true, || true), Some(true));
+        assert_eq!(startup_system_canvas_for(true, || false), Some(false));
     }
 
     #[test]
