@@ -1,13 +1,13 @@
 # 66 — Settle the GPLv3 section 7 permission for the CUDA download
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** 67
 **SRS:** §11
 **Stack:** §C, §J
 **Assigned to:** Owner
 **Started:** 2026-12-31, base `93935b7b78a7a9e2370599f3815e48dd82979cea` (`integration/batch-2`), branch `lane/gpl-exception`, worktree `.claygo/wV`.
-**Outcome:** The owner decided on 2026-12-31 that Melomae grants the permission. The earlier hold is over. `LICENSE-EXCEPTIONS` at the repository root states the permission. The notice at the top of `LICENSE` names that file. `README.md`, `CONTRIBUTING.md`, and the `Cargo.toml` license note name it too. The SPDX identifier stays `GPL-3.0-only`. Each source file of the app carries the two-line license header (115 files, 2027-01-01). `python tools/add_license_headers.py` lists each file that lacks it, and `--apply` adds it. The permission covers only Melomae code that the project holds or has the right to license under `CLA.md`. It does not cover `tools/export/real_dsp.py`. The permission is a grant from the Melomae side only. The NVIDIA agreements stay as they are. Nobody here had them reviewed by a lawyer. This record states no legal conclusion of its own.
+**Outcome:** The owner decided on 2026-12-31 that Melomae grants the permission. The earlier hold is over. `LICENSE-EXCEPTIONS` at the repository root states the permission. The notice at the top of `LICENSE` names that file. `README.md`, `CONTRIBUTING.md`, and the `Cargo.toml` license note name it too. The SPDX identifier stays `GPL-3.0-only`. Each source file of the app carries the two-line license header (115 files, 2027-01-01). `python tools/add_license_headers.py` lists each file that lacks it, and `--apply` adds it. The permission covers only Melomae code that the project holds or has the right to license under `CLA.md`. It does not cover `tools/export/real_dsp.py`. The permission is a grant from the Melomae side only. The NVIDIA agreements stay as they are. Nobody here had them reviewed by a lawyer. This record states no legal conclusion of its own. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 Audit (2026-12-31, lane V). No third-party GPL-only component stands in any binary. The full evidence is in `rep/V-report.md`. Short form: `cargo tree --edges normal` for `x86_64-pc-windows-msvc` and for `x86_64-unknown-linux-gnu` shows MPL-2.0 crates only (symphonia and its subcrates, cssparser and cssparser-macros, selectors, option-ext, dtoa-short) next to the workspace crates. Their source files carry the Exhibit A notice with no Exhibit B notice attached. `r-efi` (MIT OR Apache-2.0 OR LGPL-2.1-or-later) stands in neither target tree. The vendored C code is SQLite (public domain, `libsqlite3-sys` bundled amalgamation) and Opus (BSD-3-Clause, `opusic-sys`). `libdbus-sys` runs with `vendored` off. `ort` runs with `load-dynamic`, so ONNX Runtime loads at run time. The import tables of the built `melomae-cli.exe` and `melomae.exe` list Windows system libraries and the VC runtime only. The desktop shell does not link `melomae-core` yet (`src-tauri/src/lib.rs` holds the template `greet` command only). Production npm packages are MIT or Apache-2.0 OR MIT. The ONNX Runtime notices file contains no GPL-only component. Mbed TLS stands there under Apache-2.0. `tools/export/real_dsp.py` stands in no binary. Task 67 left no translated upstream code in the crates. The old function names stand in no Rust source file.
 
@@ -62,7 +62,7 @@ Decide, and record in the repository, whether Melomae grants a GPLv3 section 7 a
 - [x] The owner decision stands recorded with its reason and its sources in SRS §11.
 - [x] Each contributor agreement stands recorded, or the permission is limited to material whose holder agrees.
 - [x] `LICENSE-EXCEPTION` holds the permission that the owner decided, and `README.md` names that file. A recorded decision against a permission closes this criterion with no file. Lane V note: the file name is `LICENSE-EXCEPTIONS` (plural) per the lane V brief. The scope text above uses the singular form.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Most likely wrong
 

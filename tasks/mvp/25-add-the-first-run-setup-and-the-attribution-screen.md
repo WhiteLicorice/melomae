@@ -1,13 +1,13 @@
 # 25 — Add the first-run setup and the attribution screen
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 4 — Desktop UI
 **Depends on:** 08, 19
 **SRS:** §1, §3, §11
 **Stack:** §A
 **Assigned to:** Agent
 **Started:** 2026-12-31 07:25
-**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR. Fix round 4 closed review R56 faults B in part, D, E, and G. A CPU panic in the speed test now keeps the GPU figure. The GPU estimate times full windows. The heavy-slot proof reads a speed test wall of 22.1 s. The GPU estimate reads 1.1 minutes against a real 4 minute GPU restore wall of 65.6 s. Records addendum: the accept download box and the tests failed first box stay open. Lane RC3 makes that proof now in `rep/RC3-report.md`. The RC walk staged hardlinked library files. It ran no real consent screen download. The consent screen test stands at `lists agreements with links, equal-weight Accept and Use CPU buttons, and no invented sizes` in `src/screens/NvidiaSetupScreen.test.tsx`. The decline test stands at `stores decline without starting download and still allows accepting later` in the same file. The stored choice test stands at `consent_values_round_trip` in `crates/melomae-core/src/cuda_download.rs`. Proof of 2027-01-01, `rep/RC3-report.md` steps 2 to 5, built app at `0f59c1d`: the page names three NVIDIA agreements with links. `Use CPU` downloaded nothing and a CPU restore ended well. `Accept and download` fetched the pinned set of 2994373206 bytes from the servers of Microsoft and NVIDIA. A cancel at 33 percent kept its bytes and the next start went on from them. After `Restart Melomae`, a GPU restore ended with `device=gpu`.
+**Outcome:** PARTIAL, lane BM. Setup commands, setup state, benchmark, fixed links, and CudaView downloadBytes and freeDiskBytes are in the bridge. Setup tests pass 10 of 10 and the CUDA size test passes. Clippy with -D warnings is clean. Bindings are regenerated. Open: the real CPU and GPU release benchmark run (the temp setup command was blocked by the command guard), the GNU GPL URL timed out once, and `pnpm verify`. The screen work is lane FR. Fix round 4 closed review R56 faults B in part, D, E, and G. A CPU panic in the speed test now keeps the GPU figure. The GPU estimate times full windows. The heavy-slot proof reads a speed test wall of 22.1 s. The GPU estimate reads 1.1 minutes against a real 4 minute GPU restore wall of 65.6 s. Records addendum: the accept download box and the tests failed first box stay open. Lane RC3 makes that proof now in `rep/RC3-report.md`. The RC walk staged hardlinked library files. It ran no real consent screen download. The consent screen test stands at `lists agreements with links, equal-weight Accept and Use CPU buttons, and no invented sizes` in `src/screens/NvidiaSetupScreen.test.tsx`. The decline test stands at `stores decline without starting download and still allows accepting later` in the same file. The stored choice test stands at `consent_values_round_trip` in `crates/melomae-core/src/cuda_download.rs`. Proof of 2027-01-01, `rep/RC3-report.md` steps 2 to 5, built app at `0f59c1d`: the page names three NVIDIA agreements with links. `Use CPU` downloaded nothing and a CPU restore ended well. `Accept and download` fetched the pinned set of 2994373206 bytes from the servers of Microsoft and NVIDIA. A cancel at 33 percent kept its bytes and the next start went on from them. After `Restart Melomae`, a GPU restore ended with `device=gpu`. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 ## Goal
 
@@ -63,7 +63,7 @@ Run the tests. They fail because the flow does not exist.
 - [x] A fresh profile completes the flow in the built app with the network turned off.
 - [x] A forced benchmark failure still completes the first run.
 - [x] The new tests failed first for the expected reason.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

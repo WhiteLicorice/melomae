@@ -1,13 +1,13 @@
 # 74 — Add the live before-and-after demo
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** 72
 **SRS:** §1.3, §1.4, §10
 **Stack:** §I, §J
 **Assigned to:** Agent
 **Started:** 2026-12-31 on `lane/web` at base `41e9e434a50b3243318d35f5254eb21ed227fe41`.
-**Outcome:** DONE in the lane. The lane commit adds the hear section to `web/`, eight AAC clips and eight sound pictures in `web/audio/` with `LICENSES.md`, the README sound picture and licence rows, and the wider Share picture gap in `web/og-image.png`. The orchestrator runs the full gate and closes the ticket. Records addendum: `rep/WEB-report.md` records the demo runs in full. The audio folder read 6304932 bytes under 8 MB. The first drift reading read 0.11 s over 2.89 s. Fix round 3 in the same report corrected the audio clock drift to 0.0203 s over ten switches. The red log stands at `rep/WEB-demo-red.txt`. The web test read 35 passed with the licence test in review R97.
+**Outcome:** DONE in the lane. The lane commit adds the hear section to `web/`, eight AAC clips and eight sound pictures in `web/audio/` with `LICENSES.md`, the README sound picture and licence rows, and the wider Share picture gap in `web/og-image.png`. The orchestrator runs the full gate and closes the ticket. Records addendum: `rep/WEB-report.md` records the demo runs in full. The audio folder read 6304932 bytes under 8 MB. The first drift reading read 0.11 s over 2.89 s. Fix round 3 in the same report corrected the audio clock drift to 0.0203 s over ten switches. The red log stands at `rep/WEB-demo-red.txt`. The web test read 35 passed with the licence test in review R97. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 ## Goal
 
@@ -52,7 +52,7 @@ Let a visitor hear a 64 kb/s MP3 and the Melomae version of the same 25 seconds,
 - [x] A failed load says "The song did not load. Press Play to try again." The second press loads the song.
 - [x] The section reads at 1280 px and 390 px in both switch positions.
 - [x] Each clip has a licence entry. Nothing labels a clip GPL.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

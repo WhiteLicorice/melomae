@@ -1,13 +1,13 @@
 # 18 — Generate typed Tauri commands and progress events
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 4 — Desktop UI
 **Depends on:** 17
 **SRS:** §6
 **Stack:** §A, §B
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** Done on lane/commands. Tauri-specta 2.0.0-rc.30 generates `src/bindings.ts` with 22 commands and Channel progress. The fix round made every command async, gated recovery before the next batch after a panic, typed every view word as an enum, put the run kind on each envelope, listed every running kind, and set `default-run` so `tauri build` finds the main binary. Gates ran in parts in slots. Full `pnpm verify` did not run. Fix round 4 closed review R56 faults A, B, C, E, and F in Rust. It also closed fault H. A waiting job now ends cancelled at once in the store, the event, and the batch count. The deferred page items and the CSP run proof stay open for the merged page. This ticket stays open for that reason. Records addendum: the bindings gate stands in the verify script in `package.json` and `tools/check-bindings.mjs` checks `src/bindings.ts`. The late event tests stand in `src/bridge/reducer.test.ts` and `src/bridge/AppStateProvider.test.tsx`. The error type stands in `src-tauri/src/bridge/types.rs`. The red log stands at `rep/18-red.txt`. The CSP run proof and the verify box stay open for the orchestrator.
+**Outcome:** Done on lane/commands. Tauri-specta 2.0.0-rc.30 generates `src/bindings.ts` with 22 commands and Channel progress. The fix round made every command async, gated recovery before the next batch after a panic, typed every view word as an enum, put the run kind on each envelope, listed every running kind, and set `default-run` so `tauri build` finds the main binary. Gates ran in parts in slots. Full `pnpm verify` did not run. Fix round 4 closed review R56 faults A, B, C, E, and F in Rust. It also closed fault H. A waiting job now ends cancelled at once in the store, the event, and the batch count. The deferred page items and the CSP run proof stay open for the merged page. This ticket stays open for that reason. Records addendum: the bindings gate stands in the verify script in `package.json` and `tools/check-bindings.mjs` checks `src/bindings.ts`. The late event tests stand in `src/bridge/reducer.test.ts` and `src/bridge/AppStateProvider.test.tsx`. The error type stands in `src-tauri/src/bridge/types.rs`. The red log stands at `rep/18-red.txt`. The CSP run proof and the verify box stay open for the orchestrator. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 ## Goal
 
@@ -43,7 +43,7 @@ Run the tests. They fail because the bridge does not exist.
 - [x] A late event from an old attempt does not change the state.
 - [x] Every command error carries a code, a user message, and a detail.
 - [x] The new tests failed first for the expected reason.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Notes from review R33
 

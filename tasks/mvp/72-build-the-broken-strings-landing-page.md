@@ -1,13 +1,13 @@
 # 72 — Build the Broken Strings landing page
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** —
 **SRS:** §1.3, §1.4, §1.5
 **Stack:** §I, §J
 **Assigned to:** Agent
 **Started:** 2026-12-31 on `lane/web` at base `08bf888ec763b9c36aa63ac43f9c6cf4708896d4`.
-**Outcome:** DONE in the lane. The lane commit adds `web/` (one HTML file, one CSS file, one script, the Texturina font with its OFL licence, a favicon, and a 1200 x 630 share picture), the dispatch-only deploy workflow, and `tools/tests/test_web.py`. The orchestrator runs the full gate and closes the ticket. Records addendum: `rep/WEB-report.md` records the lane viewed all four renders at 1280 px and 390 px in both switch positions. The web test read 9 passed in that report. The red log stands at `rep/72-red.txt`. The font licence file stands at `web/fonts/OFL.txt`. The workflow triggers on workflow_dispatch only.
+**Outcome:** DONE in the lane. The lane commit adds `web/` (one HTML file, one CSS file, one script, the Texturina font with its OFL licence, a favicon, and a 1200 x 630 share picture), the dispatch-only deploy workflow, and `tools/tests/test_web.py`. The orchestrator runs the full gate and closes the ticket. Records addendum: `rep/WEB-report.md` records the lane viewed all four renders at 1280 px and 390 px in both switch positions. The web test read 9 passed in that report. The red log stands at `rep/72-red.txt`. The font licence file stands at `web/fonts/OFL.txt`. The workflow triggers on workflow_dispatch only. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 ## Goal
 
@@ -43,7 +43,7 @@ Ship the owner-approved "Broken Strings" design as a static landing page that wo
 - [x] The new tests failed first for the missing page, then passed (9 passed).
 - [x] Loads stay on the host. The font and its OFL licence ship in `web/fonts/`.
 - [x] The workflow runs only by `workflow_dispatch`.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

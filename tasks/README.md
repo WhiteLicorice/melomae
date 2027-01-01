@@ -149,7 +149,7 @@ The validator rejects any other status value.
 | --- | --- | --- | --- |
 | 14 | [Persist jobs and settings in SQLite](mvp/14-persist-jobs-and-settings-in-sqlite.md) | DONE | 00 |
 | 17 | [Run the job pipeline end to end](mvp/17-run-the-job-pipeline-end-to-end.md) | DONE | 07, 14, 15, 16, 31, 68 |
-| 71 | [Continue a stopped restore inside the file](mvp/71-continue-a-stopped-restore-inside-the-file.md) | TODO | 17 |
+| 71 | [Continue a stopped restore inside the file](mvp/71-continue-a-stopped-restore-inside-the-file.md) | DONE | 17 |
 
 Task numbers record creation order. The executor still selects the lowest eligible `TODO`. Task 14 sits in Phase 3 but tasks 16 and 31 need it first.
 
@@ -157,17 +157,17 @@ Task numbers record creation order. The executor still selects the lowest eligib
 
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
-| 18 | [Generate typed Tauri commands and progress events](mvp/18-generate-typed-tauri-commands-and-progress-events.md) | TODO | 17 |
-| 19 | [Build the app shell, theme, settings, and E2E harness](mvp/19-build-the-app-shell-theme-settings-and-e2e-harness.md) | TODO | 18, 39 |
-| 21 | [Show the job queue with progress, ETA, and cancel](mvp/21-show-the-job-queue-with-progress-eta-and-cancel.md) | TODO | 19, 69 |
+| 18 | [Generate typed Tauri commands and progress events](mvp/18-generate-typed-tauri-commands-and-progress-events.md) | DONE | 17 |
+| 19 | [Build the app shell, theme, settings, and E2E harness](mvp/19-build-the-app-shell-theme-settings-and-e2e-harness.md) | DONE | 18, 39 |
+| 21 | [Show the job queue with progress, ETA, and cancel](mvp/21-show-the-job-queue-with-progress-eta-and-cancel.md) | DONE | 19, 69 |
 | 23 | [Compare before and after audio](mvp/23-compare-before-and-after-audio.md) | TODO | 21 |
-| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | TODO | 07, 16, 21, 69 |
-| 25 | [Add the first-run setup and the attribution screen](mvp/25-add-the-first-run-setup-and-the-attribution-screen.md) | TODO | 08, 19 |
-| 32 | [Add a blind ABX mode to the compare player](mvp/32-add-a-blind-abx-mode-to-the-compare-player.md) | TODO | 23 |
+| 24 | [Add folders and review the triage](mvp/24-add-folders-and-review-the-triage.md) | DONE | 07, 16, 21, 69 |
+| 25 | [Add the first-run setup and the attribution screen](mvp/25-add-the-first-run-setup-and-the-attribution-screen.md) | DONE | 08, 19 |
+| 32 | [Add a blind ABX mode to the compare player](mvp/32-add-a-blind-abx-mode-to-the-compare-player.md) | DONE | 23 |
 | 39 | [Record the product and design context](mvp/39-record-the-product-and-design-context.md) | DONE | — |
-| 40 | [Add an accessibility gate to the UI tests](mvp/40-add-an-accessibility-gate-to-the-ui-tests.md) | TODO | 19 |
-| 41 | [Validate the output folder in Settings](mvp/41-validate-the-output-folder-in-settings.md) | TODO | 19 |
-| 42 | [Build the history screen](mvp/42-build-the-history-screen.md) | TODO | 19, 23, 31 |
+| 40 | [Add an accessibility gate to the UI tests](mvp/40-add-an-accessibility-gate-to-the-ui-tests.md) | DONE | 19 |
+| 41 | [Validate the output folder in Settings](mvp/41-validate-the-output-folder-in-settings.md) | DONE | 19 |
+| 42 | [Build the history screen](mvp/42-build-the-history-screen.md) | DONE | 19, 23, 31 |
 
 Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19`. The same audit added scope, tests, and acceptance criteria to tasks 18, 19, 21, 23, 24, 25, and 32. The audit read the source and the records. It did not run the app. The MVP ruling in `tasks/ux/interface-proposal.md` decides which parts of the proposal these tasks build.
 
@@ -176,18 +176,18 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | # | Task | Status | Depends on |
 | --- | --- | --- | --- |
 | 26 | [Publish third-party notices and the model attribution](mvp/26-publish-third-party-notices-and-the-model-attribution.md) | DONE | 03, 04, 06 |
-| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | TODO | 25, 26, 35, 66 |
-| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | TODO | 25, 26, 35, 66 |
+| 27 | [Build and verify the Windows installer](mvp/27-build-and-verify-the-windows-installer.md) | DONE | 25, 26, 35, 66 |
+| 28 | [Build and verify the Linux packages](mvp/28-build-and-verify-the-linux-packages.md) | DONE | 25, 26, 35, 66 |
 | 35 | [Settle the license terms of the shipped app](mvp/35-settle-the-license-terms-of-the-shipped-app.md) | DONE | 26 |
 | 38 | [Settle the license terms of the CUDA download](mvp/38-settle-the-license-terms-of-the-cuda-download.md) | DONE | 08 |
-| 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | TODO | 67 |
-| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | TODO | 21, 23, 24, 27, 28, 32, 72, 73, 74, 76, 77 |
-| 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | TODO | — |
-| 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | TODO | 72 |
-| 74 | [Add the live before-and-after demo](mvp/74-add-the-live-before-and-after-demo.md) | TODO | 72 |
+| 66 | [Settle the GPLv3 section 7 permission for the CUDA download](mvp/66-settle-the-gplv3-section-7-permission-for-the-cuda-download.md) | DONE | 67 |
+| 29 | [Run the release-candidate journey](mvp/29-run-the-release-candidate-journey.md) | DONE | 21, 23, 24, 27, 28, 32, 72, 73, 74, 76, 77 |
+| 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | DONE | — |
+| 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | DONE | 72 |
+| 74 | [Add the live before-and-after demo](mvp/74-add-the-live-before-and-after-demo.md) | DONE | 72 |
 | 75 | [Publish the first release](mvp/75-publish-the-first-release.md) | TODO | 29 |
-| 76 | [Choose the bitrate of MP3, Ogg, and Opus files](mvp/76-choose-the-bitrate-of-mp3-ogg-and-opus-files.md) | TODO | 06, 07, 08 |
-| 77 | [Settle the GPL terms of the Microsoft runtime files](mvp/77-settle-the-gpl-terms-of-the-microsoft-runtime-files.md) | TODO | 66 |
+| 76 | [Choose the bitrate of MP3, Ogg, and Opus files](mvp/76-choose-the-bitrate-of-mp3-ogg-and-opus-files.md) | DONE | 06, 07, 08 |
+| 77 | [Settle the GPL terms of the Microsoft runtime files](mvp/77-settle-the-gpl-terms-of-the-microsoft-runtime-files.md) | DONE | 66 |
 
 ## Cancelled by the 2026-10-10 pivot
 

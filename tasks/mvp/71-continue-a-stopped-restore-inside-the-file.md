@@ -1,13 +1,13 @@
 # 71 — Continue a stopped restore inside the file
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 3 — Jobs and pipeline
 **Depends on:** 17
 **SRS:** §6, §9
 **Stack:** §B, §G
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** Done on lane `lane/resume-file`. Each finished chunk writes its kept samples to one append-only file and syncs before the next chunk starts. A chunk takes seconds, so one sync per record costs little next to the model call. The header key holds the input hash, the model hash, the ORT version, the EP options word, chunk, overlap, and pad, the device, the sample rate, the thread count, the format version, and a decode fingerprint. Any mismatch starts the file again. The pipeline keeps one file per job beside the database. The CLI keeps one file per command in the temp folder and sweeps locked-aware stale files older than seven days at each start. The env override works in debug builds only.
+**Outcome:** Done on lane `lane/resume-file`. Each finished chunk writes its kept samples to one append-only file and syncs before the next chunk starts. A chunk takes seconds, so one sync per record costs little next to the model call. The header key holds the input hash, the model hash, the ORT version, the EP options word, chunk, overlap, and pad, the device, the sample rate, the thread count, the format version, and a decode fingerprint. Any mismatch starts the file again. The pipeline keeps one file per job beside the database. The CLI keeps one file per command in the temp folder and sweeps locked-aware stale files older than seven days at each start. The env override works in debug builds only. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 CPU kill proof (release CLI, generated 60 s stereo file, fixed 20 s chunk, four chunks per channel, log `rep/71-proof2.txt`). The killed run stopped at last channel chunk line 3 of 4 with six records stored (channel 0 chunks 0 to 3, channel 1 chunks 0 and 1). The resume file held 18 169 568 bytes. The resumed run started at chunk line 3, finished the restore in 27.7 s against 216.5 s for the uninterrupted store-off run, and its output matches the uninterrupted output byte for byte by SHA-256. The store-on uninterrupted output also matches. A first proof form with the free memory choice moved between five and four chunks under machine load, so its byte compare crossed two chunkings and proves only the within-pair resume (`rep/71-proof1.txt`).
 
@@ -66,7 +66,7 @@ Run the tests. They fail because no chunk is stored.
 - [x] `Outcome` records the chunk numbers, the times, and the size of the stored file.
 - [x] The stored chunks add less than 2 percent to the time of a restore.
 - [x] The new tests failed first for the expected reason.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

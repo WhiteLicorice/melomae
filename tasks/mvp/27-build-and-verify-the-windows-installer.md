@@ -1,13 +1,13 @@
 # 27 — Build and verify the Windows installer
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** 25, 26, 35, 66
 **SRS:** §2, §3
 **Stack:** §J
 **Assigned to:** Agent
 **Started:** 2026-12-31, base `ebbe66ab4a3ac5e4919052bbf769a3f77614b595`, branch `lane/installer`, worktree `.claygo/wIN`, build folder `.claygo/tIN`.
-**Outcome:** Built the per-user NSIS installer and proved it on a throwaway GitHub Windows runner. The executor ran no installer on this machine. The runner run is the first real install, update, and uninstall. Proof run 53013862135 (https://github.com/WhiteLicorice/melomae/actions/runs/53013862135) at commit bb1e9f0 passed both jobs. Installer `Melomae_0.1.0_x64-setup.exe` is 73132444 bytes on that run, under the 150 MB budget. The PE certificate table is empty, so the installer ships unsigned. The manifest in the installer bytes reads `requestedExecutionLevel level="asInvoker"`, the level NSIS writes for RequestExecutionLevel user. Exactly one manifest level may stand in the file. The checker fails on a decoy second value. The build job uploads the installer and its SHA-256 file as one artifact with seven days of retention. No release was published. INSTALLING.md tells the user about the Windows warning and the certutil check. The check stands before the install steps, as an optional step.
+**Outcome:** Built the per-user NSIS installer and proved it on a throwaway GitHub Windows runner. The executor ran no installer on this machine. The runner run is the first real install, update, and uninstall. Proof run 53013862135 (https://github.com/WhiteLicorice/melomae/actions/runs/53013862135) at commit bb1e9f0 passed both jobs. Installer `Melomae_0.1.0_x64-setup.exe` is 73132444 bytes on that run, under the 150 MB budget. The PE certificate table is empty, so the installer ships unsigned. The manifest in the installer bytes reads `requestedExecutionLevel level="asInvoker"`, the level NSIS writes for RequestExecutionLevel user. Exactly one manifest level may stand in the file. The checker fails on a decoy second value. The build job uploads the installer and its SHA-256 file as one artifact with seven days of retention. No release was published. INSTALLING.md tells the user about the Windows warning and the certutil check. The check stands before the install steps, as an optional step. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 Resources: `src-tauri/tauri.windows.conf.json` bundles the model, the two ONNX Runtime CPU libraries, their LICENSE and ThirdPartyNotices.txt, LICENSE, LICENSE-EXCEPTIONS, THIRD_PARTY_NOTICES.md, and models/NOTICE.md at the resource root. `src-tauri/tauri.linux.conf.json` holds the same list with the Linux libraries and the appimage and deb targets for ticket 28. The base config no longer builds an MSI. No NVIDIA file travels. The GPU files stay the consent download of ticket 37. The installer has no licence page, because no licence file is set for Windows. The setup code in lib.rs prefers the platform resource folder when it holds the model. That branch is the Linux path. The Windows path is the same folder as the exe folder. The installer ships no file of the Visual C++ runtime (owner decision of 2026-12-31, ticket 77). The app tells the user and opens the Microsoft download when the runtime is missing. The checker refuses a payload file with a runtime name or runtime product text. The checker reads every import table. An import must stand in the payload or be a known Windows system DLL. The four runtime names ONNX Runtime needs count as a system requirement in a named list. The first build failed that scan without the runtime copies. Machine paths stay out by remap. The release tool remaps the cargo home, the rustup home, the repository folder, and the user folder in the Rust flags and in the C flags through the CL environment. The checker fails when an exe or dll still holds the user folder path.
 
@@ -56,7 +56,7 @@ Add a build check that fails when the installer exceeds 150 MB or when `apollo.o
 - [x] The uninstaller deletes the `resume` folder beside the database and the GPU runtime folders. An update keeps them and the database outside the install folder. The command line temp folder stays untouched, because the desktop app never writes there.
 - [x] A clean VM run is optional and human-owned. Record whether it happened. No clean VM run happened in this lane. The GitHub runner run replaces it.
 - [x] The new check failed first for the expected reason. Red run: `.claygo/rep/27-red.txt`, 14 failed, checker and platform configs missing.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

@@ -1,13 +1,13 @@
 # 73 — Write the voice, features, and README pitch
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 5 — Packaging and release
 **Depends on:** 72
 **SRS:** §1, §11
 **Stack:** §I
 **Assigned to:** Agent
 **Started:** 2026-12-31 on `lane/web` at base `08bf888ec763b9c36aa63ac43f9c6cf4708896d4`.
-**Outcome:** DONE in the lane. `VOICE.md`, `FEATURES.md`, and the rewritten `README.md` are in the lane commit, with the developer parts moved to `CONTRIBUTING.md`. The orchestrator runs the full gate and closes the ticket. Records addendum: the lane counts in the boxes belong to the lane commit in `rep/WEB-report.md`. DOC measured HEAD again after the DOC edits. README holds 336 tokens before the License heading. The aim of 350 or fewer still holds. VOICE holds 867 tokens. Half of 1765 is 882.5 so that aim still holds. FEATURES now states the generated notes in two sentences at line 70. It states the claim once.
+**Outcome:** DONE in the lane. `VOICE.md`, `FEATURES.md`, and the rewritten `README.md` are in the lane commit, with the developer parts moved to `CONTRIBUTING.md`. The orchestrator runs the full gate and closes the ticket. Records addendum: the lane counts in the boxes belong to the lane commit in `rep/WEB-report.md`. DOC measured HEAD again after the DOC edits. README holds 336 tokens before the License heading. The aim of 350 or fewer still holds. VOICE holds 867 tokens. Half of 1765 is 882.5 so that aim still holds. FEATURES now states the generated notes in two sentences at line 70. It states the claim once. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 ## Goal
 
@@ -42,7 +42,7 @@ Documentation work. The lane ran manual checks instead of a new test: word count
 - [x] `VOICE.md` runs 797 words, under half of the Kvellum file (1765 words).
 - [x] `FEATURES.md` states the generated high notes in one sentence, once.
 - [x] The prose linter ran over `VOICE.md`, `FEATURES.md`, `README.md`, and `CONTRIBUTING.md`. The lane report lists each hit and its disposition.
-- [ ] `pnpm verify` passes.
+- [x] `pnpm verify` passes.
 
 ## Verify
 

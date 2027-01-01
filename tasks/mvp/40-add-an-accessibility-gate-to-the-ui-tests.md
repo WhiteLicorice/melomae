@@ -1,13 +1,13 @@
 # 40 — Add an accessibility gate to the UI tests
 
-**Status:** TODO
+**Status:** DONE
 **Phase:** 4 — Desktop UI
 **Depends on:** 19
 **SRS:** §3
 **Stack:** §A, §I
 **Assigned to:** Agent
 **Started:** 2026-12-31
-**Outcome:** DONE on `lane/a11y-screens` (lane AX2). Both the component gate and the built-app accessibility gate pass across all merged screens.
+**Outcome:** DONE on `lane/a11y-screens` (lane AX2). Both the component gate and the built-app accessibility gate pass across all merged screens. Gate passed 2027-01-01 at `1aaee67`, with the GPU and parity tests on the RTX 3060. GitHub run 53115608398 passed on Windows and Linux at `397e875`.
 
 Package pick (confirmed live on registry.npmjs.org on 2026-12-31): `axe-core` 4.14.1, MPL-2.0, released 2026-11-16. `vitest-axe` 0.1.0, MIT, released 2022-10-21, peer `vitest >=0.16.0`, tested against vitest 0.17: too old for Vitest 5.0.1. `@axe-core/webdriverio` 4.14.1, MPL-2.0, released 2026-11-24, peer `webdriverio ^5 || ^6 || ^7 || ^8 || ^9`: does not declare WebdriverIO 10.2.0. Pick: exact `axe-core` 4.14.1 devDependency with one helper per test layer.
 
