@@ -397,4 +397,17 @@ describe("stylesheet contract", () => {
       /\.queue-list-viewport\[data-few-rows="2"\]\s*\{[^}]*min-height\s*:\s*104px\s*;/,
     );
   });
+
+  it("keeps the Settings Save folder button on one line and able to fit its label", () => {
+    const settingsCss = stripComments(
+      readFileSync(join(srcDir, "screens", "SettingsScreen.css"), "utf8") as string,
+    );
+    const rule = /\.setting-folder-save\s*\{([^}]*)\}/.exec(settingsCss);
+    expect(rule).not.toBeNull();
+    const body = rule![1];
+    expect(body).toMatch(/flex\s*:\s*0\s+0\s+auto\s*;/);
+    expect(body).toMatch(/min-width\s*:\s*93px\s*;/);
+    expect(body).toMatch(/white-space\s*:\s*nowrap\s*;/);
+    expect(body).not.toMatch(/(?<!-)width\s*:\s*93px\s*;/);
+  });
 });
