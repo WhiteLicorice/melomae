@@ -1146,6 +1146,85 @@ fn pipeline_gpu_start_failure_latches_to_cpu_for_the_batch() {
 }
 
 #[test]
+fn pipeline_events_stamp_the_opened_device() {
+    let dir = TempDir::new("melomae-pipeline-event-device");
+    let input_root = dir.join("in");
+    let output_root = dir.join("out");
+    write_tone_wav(&input_root.join("a.wav"));
+    write_tone_wav(&input_root.join("b.wav"));
+
+    let db = TempDb::new("event-device");
+    let store = db.open();
+    let opener = FakeOpener::new();
+    let mut cfg = config(output_root.clone());
+    cfg.device = Device::Gpu;
+    let (report, events) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input_root.join("a.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let decoding = events
+        .iter()
+        .find(|event| event.stage == Stage::Decoding)
+        .expect("a decoding event");
+    assert_eq!(decoding.device, None, "no backend is open at decode");
+    let restoring = events
+        .iter()
+        .filter(|event| event.stage == Stage::Restoring && event.progress.is_some())
+        .collect::<Vec<_>>();
+    assert!(!restoring.is_empty(), "the GPU run reports progress");
+    assert!(
+        restoring
+            .iter()
+            .all(|event| event.device == Some(Device::Gpu)),
+        "progress stamps the opened GPU device: {restoring:?}"
+    );
+    let encoding = events
+        .iter()
+        .find(|event| event.stage == Stage::Encoding)
+        .expect("an encoding event");
+    assert_eq!(encoding.device, Some(Device::Gpu));
+
+    // A failed GPU start falls back. Its event stamps no device. The
+    // CPU progress after it stamps the CPU device that opened.
+    let opener = FakeOpener::new();
+    opener.state.lock().expect("the fake state").gpu_open_error = Some(
+        InferenceError::ProviderStart("no CUDA provider".to_string()),
+    );
+    let (report, events) = run(
+        &store,
+        &cfg,
+        &[item(&input_root, input_root.join("b.wav"))],
+        &opener,
+        &BatchHandle::new(),
+    );
+    assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
+    let fallback = events
+        .iter()
+        .find(|event| {
+            event
+                .message
+                .as_deref()
+                .is_some_and(|text| text.contains("Falling back to the CPU"))
+        })
+        .expect("a fallback event");
+    assert_eq!(fallback.device, None);
+    let restoring = events
+        .iter()
+        .filter(|event| event.stage == Stage::Restoring && event.progress.is_some())
+        .collect::<Vec<_>>();
+    assert!(
+        restoring
+            .iter()
+            .all(|event| event.device == Some(Device::Cpu)),
+        "progress after the fallback stamps the opened CPU device: {restoring:?}"
+    );
+}
+
+#[test]
 fn pipeline_gpu_run_failure_falls_back_and_next_file_retries_gpu() {
     let dir = TempDir::new("melomae-pipeline-gpu-retry");
     let input_root = dir.join("in");

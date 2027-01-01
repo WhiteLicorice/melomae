@@ -111,6 +111,10 @@ pub struct PipelineEvent {
     pub eta: Option<Duration>,
     /// A message for the user, on stage changes and endings.
     pub message: Option<String>,
+    /// The device this job opened for its restore. `None` until a
+    /// backend opened. A fallback stamps `None` on its own event. The
+    /// next progress event stamps the CPU device that opened instead.
+    pub device: Option<Device>,
 }
 
 /// The result of one ended job.
@@ -1023,6 +1027,7 @@ fn emit(
     progress: Option<RestoreProgress>,
     eta: Option<Duration>,
     message: Option<String>,
+    device: Option<Device>,
 ) {
     events(PipelineEvent {
         job_id,
@@ -1031,6 +1036,7 @@ fn emit(
         channels: None,
         eta,
         message,
+        device,
     });
 }
 
@@ -1156,6 +1162,7 @@ fn finish_failed(
                 None,
                 None,
                 Some(reason.clone()),
+                base.device,
             );
             Ok(JobOutcome {
                 error: Some(reason),
@@ -1192,7 +1199,15 @@ fn finish_cancelled(
         store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
     }) {
         Ok(()) => {
-            emit(events, spec.job_id, Stage::Cancelled, None, None, None);
+            emit(
+                events,
+                spec.job_id,
+                Stage::Cancelled,
+                None,
+                None,
+                None,
+                base.device,
+            );
             Ok(JobOutcome {
                 result: JobResult::Cancelled,
                 ..base.clone()
@@ -1245,6 +1260,7 @@ fn finish_skipped(
                 None,
                 None,
                 Some(reason.clone()),
+                base.device,
             );
             Ok(JobOutcome {
                 result: JobResult::Skipped,
@@ -1319,7 +1335,7 @@ fn run_one_job_inner(
         Ok(_) => {}
         Err(error) => return Err(stop(spec, error)),
     }
-    emit(events, spec.job_id, Stage::Decoding, None, None, None);
+    emit(events, spec.job_id, Stage::Decoding, None, None, None, None);
 
     let Some(output) = spec.output_path.clone() else {
         return finish_failed(
@@ -1515,7 +1531,15 @@ fn run_restored(
                 other => Err(stop(spec, other)),
             };
         }
-        emit(events, spec.job_id, Stage::Restoring, None, None, None);
+        emit(
+            events,
+            spec.job_id,
+            Stage::Restoring,
+            None,
+            None,
+            None,
+            None,
+        );
         if handle.cancelled(spec.job_id) {
             return finish_cancelled(store, spec, events, base);
         }
@@ -1545,7 +1569,13 @@ fn run_restored(
         // The settings text lands in the job row when the choice is made. A
         // refusal is stashed and stops the batch after the restore call.
         let settings_write_error = std::cell::RefCell::new(None::<StoreError>);
+        // The device of the attempt whose backend opened. The opener
+        // opens before settings are chosen, so this cell holds the
+        // opened device while its progress reports run.
+        let opened_device = std::rc::Rc::new(std::cell::RefCell::new(None::<Device>));
+        let opened_for_settings = std::rc::Rc::clone(&opened_device);
         let settings_for = |device: Device| -> Result<RestoreSettings, InferenceError> {
+            *opened_for_settings.borrow_mut() = Some(device);
             let choice = chunk_choice(config.chunk_seconds, || match device {
                 Device::Gpu => {
                     choose_gpu_chunk(opener.gpu_vram_bytes(), host_available_bytes(), shape)
@@ -1597,6 +1627,7 @@ fn run_restored(
         let job_id = spec.job_id;
         let progress_sink = &sink;
         let progress_tracker = std::rc::Rc::clone(&tracker);
+        let progress_device = std::rc::Rc::clone(&opened_device);
         let mut progress = move |report: RestoreProgress| {
             let eta = progress_tracker
                 .borrow_mut()
@@ -1610,6 +1641,7 @@ fn run_restored(
                 channels: Some(channel_count),
                 eta,
                 message: None,
+                device: *progress_device.borrow(),
             });
         };
         let fallback_tracker = std::rc::Rc::clone(&tracker);
@@ -1631,6 +1663,7 @@ fn run_restored(
                     "the GPU restore failed: {}. Falling back to the CPU.",
                     fallback.reason
                 )),
+                device: None,
             });
         };
         let report = restore_on_device_with_resume(
@@ -1706,7 +1739,15 @@ fn run_restored(
             other => Err(stop(spec, other)),
         };
     }
-    emit(events, spec.job_id, Stage::Encoding, None, None, None);
+    emit(
+        events,
+        spec.job_id,
+        Stage::Encoding,
+        None,
+        None,
+        None,
+        device_used,
+    );
     if handle.cancelled(spec.job_id) {
         return finish_cancelled(store, spec, events, &encode_base);
     }
@@ -1772,7 +1813,15 @@ fn run_restored(
         EncodeResult::Complete(encode_outcome) => {
             // The publish inside the encode is the completion boundary. A
             // cancel set after it does not undo the file. The job finishes.
-            emit(events, spec.job_id, Stage::Tagging, None, None, None);
+            emit(
+                events,
+                spec.job_id,
+                Stage::Tagging,
+                None,
+                None,
+                None,
+                device_used,
+            );
             winners.insert(key_components(&output), spec.input_path.clone());
             let row = history_row(
                 spec,
@@ -1787,7 +1836,15 @@ fn run_restored(
                 store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
             }) {
                 Ok(()) => {
-                    emit(events, spec.job_id, Stage::Done, None, None, None);
+                    emit(
+                        events,
+                        spec.job_id,
+                        Stage::Done,
+                        None,
+                        None,
+                        None,
+                        device_used,
+                    );
                     Ok(JobOutcome {
                         result: JobResult::Restored,
                         unsupported_fields: unsupported,

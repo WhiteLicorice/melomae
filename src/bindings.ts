@@ -1141,6 +1141,12 @@ export type PipelineEventView = {
 	etaSeconds?: number | null,
 	/**  A short message for the user, on stage changes and endings. */
 	message?: string | null,
+	/**
+	 *  The device this job opened for its restore. Null until a
+	 *  backend opened. A fallback event reads null. The next CPU
+	 *  progress event reads cpu.
+	 */
+	device?: DeviceSetting | null,
 };
 
 /**  One planned output of a batch preview. */

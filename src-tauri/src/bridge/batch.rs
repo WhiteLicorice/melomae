@@ -130,6 +130,7 @@ fn pipeline_event_view(event: PipelineEvent) -> PipelineEventView {
         channels: event.channels,
         eta_seconds: event.eta.map(|d| d.as_secs_f64()),
         message: event.message,
+        device: event.device.map(device_setting_view),
     }
 }
 
@@ -787,6 +788,7 @@ impl BridgeService {
                         channels: None,
                         eta_seconds: None,
                         message: None,
+                        device: None,
                     },
                 },
             );
