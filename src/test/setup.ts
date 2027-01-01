@@ -3,7 +3,7 @@
 import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
 
-// The default wait of 1 s is too short on a busy machine. Stay below the 5 s test limit of Vitest.
+// The default wait of 1 s is too short on a busy machine. Stay below the test limit in vitest.config.ts.
 configure({ asyncUtilTimeout: 4000 });
 
 // Match index.html so document-level axe rules see the real page language and title.
