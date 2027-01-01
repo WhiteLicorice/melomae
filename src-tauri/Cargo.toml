@@ -29,6 +29,9 @@ melomae-core = { path = "../crates/melomae-core" }
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "=2.9.0"
+# Already pulled in by tauri-plugin-dialog; used directly for the startup
+# error box before the event loop runs.
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 fastrand = "2"
 base64 = "0.22.1"
 serde = { version = "1", features = ["derive"] }
@@ -40,3 +43,9 @@ tauri-specta = { version = "=2.0.0-rc.30", default-features = false, features = 
 specta = { version = "=2.0.0-rc.29", features = ["derive", "serde_json1"] }
 specta-typescript = "=0.0.16"
 tauri-specta-macros = "=2.0.0-rc.30"
+
+# GTK is already running on the main thread in a Linux Tauri app. The startup
+# error dialog calls GTK directly there instead of starting rfd's GTK thread.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk-sys = { version = "0.19", features = ["v3_24"] }
+glib-sys = "0.22"

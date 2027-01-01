@@ -586,6 +586,50 @@ pub enum StoreError {
     },
     /// The database schema is newer than this build supports.
     UnsupportedSchema { found: i64, supported: i64 },
+    /// A schema migration failed.
+    Migration,
+}
+
+/// The startup class of a database open error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOpenFailure {
+    /// The database schema is newer than this build supports.
+    NewerSchema,
+    /// The database file is damaged or is not a SQLite database.
+    DamagedFile,
+    /// The database file is in use or the process has no permission.
+    InUseOrPermission,
+    /// The database file is read-only.
+    ReadOnly,
+    /// The disk is full.
+    DiskFull,
+    /// A schema migration failed.
+    Migration,
+    /// Any other database open error.
+    Other,
+}
+
+impl StoreError {
+    /// Classify a database open error for the startup message.
+    pub fn open_failure(&self) -> StoreOpenFailure {
+        match self {
+            StoreError::UnsupportedSchema { .. } => StoreOpenFailure::NewerSchema,
+            StoreError::Migration => StoreOpenFailure::Migration,
+            StoreError::Database(rusqlite::Error::SqliteFailure(error, _)) => match error.code {
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                    StoreOpenFailure::DamagedFile
+                }
+                rusqlite::ErrorCode::ReadOnly => StoreOpenFailure::ReadOnly,
+                rusqlite::ErrorCode::DiskFull => StoreOpenFailure::DiskFull,
+                rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::CannotOpen => StoreOpenFailure::InUseOrPermission,
+                _ => StoreOpenFailure::Other,
+            },
+            _ => StoreOpenFailure::Other,
+        }
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -619,6 +663,7 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the database schema is version {found}, but this build supports version {supported}"
             ),
+            StoreError::Migration => write!(formatter, "database migration failed"),
         }
     }
 }
@@ -636,6 +681,25 @@ impl From<rusqlite::Error> for StoreError {
     fn from(error: rusqlite::Error) -> Self {
         StoreError::Database(error)
     }
+}
+
+fn keep_database_error_after_migration(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::DiskFull
+                    | rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::PermissionDenied
+                    | rusqlite::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ErrorCode::NotADatabase
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    )
 }
 
 /// A handle to the SQLite database.
@@ -662,7 +726,16 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        migrate(&mut connection, found)?;
+        match migrate(&mut connection, found) {
+            Ok(()) => {}
+            Err(StoreError::Database(error)) => {
+                if keep_database_error_after_migration(&error) {
+                    return Err(StoreError::Database(error));
+                }
+                return Err(StoreError::Migration);
+            }
+            Err(_) => return Err(StoreError::Migration),
+        }
         Ok(Self {
             connection,
             path: owned,
@@ -1533,6 +1606,33 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "Migration {number} changed. Add a new migration with a higher number. Do not edit an old migration. A database that already ran the old text does not run the changed text again. Restore the old text of migration {number} and put the change in the new migration. Expected SHA-256 {expected}, got {actual}."
+            );
+        }
+    }
+
+    #[test]
+    fn failed_migration_keeps_database_error_codes_for_damage_io_and_permission() {
+        let cases = [
+            (11, true),
+            (26, true),
+            (14, true),
+            (10, true),
+            (8, true),
+            (13, true),
+            (5, true),
+            (6, true),
+            (3, true),
+            (1, false),
+        ];
+        for (code, keep) in cases {
+            let error = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("sqlite".to_string()),
+            );
+            assert_eq!(
+                keep_database_error_after_migration(&error),
+                keep,
+                "SQLite result code {code}"
             );
         }
     }
