@@ -1705,21 +1705,14 @@ fn push_user_text_group(
     value: &str,
     fallback: Option<String>,
 ) {
-    match groups
-        .iter_mut()
-        .find(|(name, _, _)| name == description)
-    {
+    match groups.iter_mut().find(|(name, _, _)| name == description) {
         Some((_, values, existing_fallback)) => {
             values.push(value.to_string());
             if existing_fallback.is_none() {
                 *existing_fallback = fallback;
             }
         }
-        None => groups.push((
-            description.to_string(),
-            vec![value.to_string()],
-            fallback,
-        )),
+        None => groups.push((description.to_string(), vec![value.to_string()], fallback)),
     }
 }
 
@@ -1885,7 +1878,7 @@ fn frame_roundtrips<'a>(original: &Frame<'a>, read: &Frame<'a>) -> bool {
 /// Write one frame alone in memory through the ID3v2 writer, then read the buffer back with the
 /// same parse options that `read_written_tags` uses. Returns the frame when the value comes back,
 /// and gives the frame back when it does not.
-fn id3_frame_roundtrips(frame: Frame<'static>) -> Result<Frame<'static>, Frame<'static>> {
+fn id3_frame_roundtrips(frame: Frame<'static>) -> Result<Frame<'static>, Box<Frame<'static>>> {
     let mut tag = Id3v2Tag::new();
     tag.insert(frame);
     // A minimal WAV around the ID3 chunk. The buffer is built in one allocation, so a 5 MB
@@ -1909,42 +1902,37 @@ fn id3_frame_roundtrips(frame: Frame<'static>) -> Result<Frame<'static>, Frame<'
     let size_offset = buffer.len();
     buffer.extend_from_slice(&0u32.to_le_bytes());
     let tag_start = buffer.len();
-    let dump_ok = tag
-        .dump_to(&mut buffer, WriteOptions::default())
-        .is_ok();
+    let dump_ok = tag.dump_to(&mut buffer, WriteOptions::default()).is_ok();
     let original = tag
         .into_iter()
         .next()
         .expect("the single frame stays in the tag");
     if !dump_ok {
-        return Err(original);
+        return Err(Box::new(original));
     }
     let tag_len = buffer.len() - tag_start;
     let Ok(tag_len_u32) = u32::try_from(tag_len) else {
-        return Err(original);
+        return Err(Box::new(original));
     };
     buffer[size_offset..size_offset + 4].copy_from_slice(&tag_len_u32.to_le_bytes());
     if tag_len % 2 == 1 {
         buffer.push(0);
     }
     let Ok(riff_size) = u32::try_from(buffer.len() - 8) else {
-        return Err(original);
+        return Err(Box::new(original));
     };
     buffer[4..8].copy_from_slice(&riff_size.to_le_bytes());
     let mut cursor = Cursor::new(buffer.as_slice());
     let Ok(wav) = WavFile::read_from(&mut cursor, ParseOptions::new()) else {
-        return Err(original);
+        return Err(Box::new(original));
     };
     let Some(read) = wav.id3v2() else {
-        return Err(original);
+        return Err(Box::new(original));
     };
-    if read
-        .iter()
-        .any(|frame| frame_roundtrips(&original, frame))
-    {
+    if read.iter().any(|frame| frame_roundtrips(&original, frame)) {
         Ok(original)
     } else {
-        Err(original)
+        Err(Box::new(original))
     }
 }
 
@@ -2315,9 +2303,11 @@ fn id3_text_or_url_frame(id: &str, value: String) -> Option<Frame<'static>> {
         _ if id.len() == 4 && id.starts_with('W') => {
             Some(Frame::Url(UrlLinkFrame::new(frame_id, value)))
         }
-        _ if id.len() == 4 && id.starts_with('T') => Some(Frame::Text(
-            TextInformationFrame::new(frame_id, TextEncoding::UTF8, value),
-        )),
+        _ if id.len() == 4 && id.starts_with('T') => Some(Frame::Text(TextInformationFrame::new(
+            frame_id,
+            TextEncoding::UTF8,
+            value,
+        ))),
         _ => None,
     }
 }
@@ -2372,10 +2362,12 @@ fn write_vorbis(path: &Path, tags: &TagSet) -> Result<(), TagError> {
         insert_vorbis_picture(&mut comments, picture);
     }
 
-    comments.save_to_path(path, WriteOptions::default()).map_err(|error| {
-        let reason = format!("write the Vorbis comments: {error}");
-        TagError::from_error(path, reason, &error)
-    })
+    comments
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|error| {
+            let reason = format!("write the Vorbis comments: {error}");
+            TagError::from_error(path, reason, &error)
+        })
 }
 
 /// Add a comment when the Vorbis comment writer keeps its key and value. A value that the writer
@@ -2404,7 +2396,10 @@ fn vorbis_comment_survives(key: &str, value: &str) -> bool {
         return false;
     }
     let mut packet = Vec::new();
-    if comments.dump_to(&mut packet, WriteOptions::default()).is_err() {
+    if comments
+        .dump_to(&mut packet, WriteOptions::default())
+        .is_err()
+    {
         return false;
     }
     let mut position = 0usize;
@@ -2439,11 +2434,13 @@ fn vorbis_comment_survives(key: &str, value: &str) -> bool {
 /// each icon type, so a second icon is written as a `METADATA_BLOCK_PICTURE` comment instead.
 fn insert_vorbis_picture(comments: &mut VorbisComments, picture: &Picture) {
     let information = PictureInformation::from_picture(picture).unwrap_or_default();
-    let duplicate_icon = matches!(picture.pic_type(), PictureType::Icon | PictureType::OtherIcon)
-        && comments
-            .pictures()
-            .iter()
-            .any(|(existing, _)| existing.pic_type() == picture.pic_type());
+    let duplicate_icon = matches!(
+        picture.pic_type(),
+        PictureType::Icon | PictureType::OtherIcon
+    ) && comments
+        .pictures()
+        .iter()
+        .any(|(existing, _)| existing.pic_type() == picture.pic_type());
     if duplicate_icon {
         let encoded = picture.as_flac_bytes(information, true);
         if let Ok(value) = String::from_utf8(encoded) {
@@ -3063,18 +3060,17 @@ mod tests {
             TextEncoding::UTF8,
             "Encrypted title".to_string(),
         ));
-        let mut flags = lofty::id3::v2::FrameFlags::default();
-        flags.encryption = Some(0x01);
+        let flags = lofty::id3::v2::FrameFlags {
+            encryption: Some(0x01),
+            ..Default::default()
+        };
         encrypted.set_flags(flags);
         let mut tags = set(Vec::new(), Vec::new());
         tags.carried.push(CarriedFrame {
             name: "ENCRYPTED".to_string(),
             frame: encrypted,
         });
-        let audio = crate::decode::AudioBuffer::new(
-            44_100,
-            vec![vec![0.0; 1024], vec![0.0; 1024]],
-        );
+        let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
         for (format, extension) in [(OutputFormat::Wav, "wav"), (OutputFormat::Mp3, "mp3")] {
             let target = dir.join(format!("encrypted.{extension}"));
             let (result, report) =
@@ -3110,13 +3106,11 @@ mod tests {
             vec![item(ItemKey::TrackTitle, "Kept Audio Title")],
             vec![custom("HUGE", &[huge.as_str()])],
         );
-        let audio = crate::decode::AudioBuffer::new(
-            44_100,
-            vec![vec![0.0; 1024], vec![0.0; 1024]],
-        );
+        let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
         let target = dir.join("whole-save-fails.flac");
-        let (result, report) = crate::encode::encode(&audio, &target, OutputFormat::Flac, Some(&tags), None)
-            .unwrap_or_else(|error| panic!("the song must finish: {error}"));
+        let (result, report) =
+            crate::encode::encode(&audio, &target, OutputFormat::Flac, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("the song must finish: {error}"));
         assert!(
             matches!(result, crate::encode::EncodeResult::Complete(_)),
             "the song must finish with its audio"
@@ -3139,10 +3133,8 @@ mod tests {
 
     #[test]
     fn a_disk_error_writing_tags_is_not_a_tag_error() {
-        let dir = std::env::temp_dir().join(format!(
-            "melomae-tag-disk-error-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("melomae-tag-disk-error-{}", std::process::id()));
         let missing = dir.join("gone.wav");
         let error = write_into(&missing, OutputFormat::Wav, &set(Vec::new(), Vec::new()))
             .expect_err("a missing file must fail");
@@ -3154,10 +3146,7 @@ mod tests {
 
     #[test]
     fn tag_write_cost_stays_under_the_budget() {
-        let dir = std::env::temp_dir().join(format!(
-            "melomae-tag-cost-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("melomae-tag-cost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let base = scratch_base_wav(&dir);
         let normal = set(

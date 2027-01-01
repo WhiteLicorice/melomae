@@ -121,7 +121,8 @@ fn fixed_audio() -> AudioBuffer {
 }
 
 fn random_ascii(rng: &mut Rng, len: usize) -> String {
-    let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.:/()[]{}!?@#%&*+";
+    let alphabet: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-.:/()[]{}!?@#%&*+";
     (0..len)
         .map(|_| alphabet[rng.range(alphabet.len())] as char)
         .collect()
@@ -239,11 +240,19 @@ fn random_value_for(key: ItemKey, rng: &mut Rng) -> String {
             ];
             rng.pick(&choices).to_string()
         }
-        ItemKey::TrackNumber
-        | ItemKey::TrackTotal
-        | ItemKey::DiscNumber
-        | ItemKey::DiscTotal => {
-            let choices = ["1", "01", "1/12", "12", "0", "abc", "-1", "999999999999", " 3 ", ""];
+        ItemKey::TrackNumber | ItemKey::TrackTotal | ItemKey::DiscNumber | ItemKey::DiscTotal => {
+            let choices = [
+                "1",
+                "01",
+                "1/12",
+                "12",
+                "0",
+                "abc",
+                "-1",
+                "999999999999",
+                " 3 ",
+                "",
+            ];
             rng.pick(&choices).to_string()
         }
         ItemKey::Genre => {
@@ -322,27 +331,132 @@ struct PicardDef {
 }
 
 const PICARD_DEFS: &[PicardDef] = &[
-    PicardDef { portable: "LABEL", id3: Some("TPUB"), id3_user_text: false, mp4: Some("LABEL") },
-    PicardDef { portable: "WEBSITE", id3: Some("WOAR"), id3_user_text: false, mp4: None },
-    PicardDef { portable: "LICENSE", id3: Some("WCOP"), id3_user_text: false, mp4: None },
-    PicardDef { portable: "ARTISTS", id3: Some("Artists"), id3_user_text: true, mp4: Some("ARTISTS") },
-    PicardDef { portable: "SCRIPT", id3: Some("SCRIPT"), id3_user_text: true, mp4: Some("SCRIPT") },
-    PicardDef { portable: "RELEASESTATUS", id3: Some("MusicBrainz Album Status"), id3_user_text: true, mp4: Some("MusicBrainz Album Status") },
-    PicardDef { portable: "ORIGINALYEAR", id3: None, id3_user_text: false, mp4: None },
-    PicardDef { portable: "ENCODERSETTINGS", id3: Some("TSSE"), id3_user_text: false, mp4: None },
-    PicardDef { portable: "LYRICS", id3: Some("USLT"), id3_user_text: false, mp4: Some("©lyr") },
-    PicardDef { portable: "KEY", id3: Some("TKEY"), id3_user_text: false, mp4: Some("initialkey") },
-    PicardDef { portable: "BPM", id3: Some("TBPM"), id3_user_text: false, mp4: Some("tmpo") },
-    PicardDef { portable: "COMPOSERSORT", id3: Some("TSOC"), id3_user_text: false, mp4: Some("soco") },
-    PicardDef { portable: "WRITER", id3: Some("Writer"), id3_user_text: true, mp4: None },
-    PicardDef { portable: "WORK", id3: Some("WORK"), id3_user_text: true, mp4: Some("©wrk") },
-    PicardDef { portable: "ORIGINALFILENAME", id3: Some("TOFN"), id3_user_text: false, mp4: None },
-    PicardDef { portable: "MUSICBRAINZ_COMPOSERID", id3: Some("MusicBrainz Composer Id"), id3_user_text: true, mp4: Some("MusicBrainz Composer Id") },
-    PicardDef { portable: "MUSICBRAINZ_DISCID", id3: Some("MusicBrainz Disc Id"), id3_user_text: true, mp4: Some("MusicBrainz Disc Id") },
-    PicardDef { portable: "MUSICBRAINZ_ORIGINALARTISTID", id3: Some("MusicBrainz Original Artist Id"), id3_user_text: true, mp4: Some("MusicBrainz Original Artist Id") },
-    PicardDef { portable: "MUSICBRAINZ_ORIGINALALBUMID", id3: Some("MusicBrainz Original Album Id"), id3_user_text: true, mp4: Some("MusicBrainz Original Album Id") },
-    PicardDef { portable: "MUSICBRAINZ_TRMID", id3: Some("MusicBrainz TRM Id"), id3_user_text: true, mp4: Some("MusicBrainz TRM Id") },
-    PicardDef { portable: "MUSICIP_PUID", id3: Some("MusicIP PUID"), id3_user_text: true, mp4: Some("MusicIP PUID") },
+    PicardDef {
+        portable: "LABEL",
+        id3: Some("TPUB"),
+        id3_user_text: false,
+        mp4: Some("LABEL"),
+    },
+    PicardDef {
+        portable: "WEBSITE",
+        id3: Some("WOAR"),
+        id3_user_text: false,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "LICENSE",
+        id3: Some("WCOP"),
+        id3_user_text: false,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "ARTISTS",
+        id3: Some("Artists"),
+        id3_user_text: true,
+        mp4: Some("ARTISTS"),
+    },
+    PicardDef {
+        portable: "SCRIPT",
+        id3: Some("SCRIPT"),
+        id3_user_text: true,
+        mp4: Some("SCRIPT"),
+    },
+    PicardDef {
+        portable: "RELEASESTATUS",
+        id3: Some("MusicBrainz Album Status"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz Album Status"),
+    },
+    PicardDef {
+        portable: "ORIGINALYEAR",
+        id3: None,
+        id3_user_text: false,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "ENCODERSETTINGS",
+        id3: Some("TSSE"),
+        id3_user_text: false,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "LYRICS",
+        id3: Some("USLT"),
+        id3_user_text: false,
+        mp4: Some("©lyr"),
+    },
+    PicardDef {
+        portable: "KEY",
+        id3: Some("TKEY"),
+        id3_user_text: false,
+        mp4: Some("initialkey"),
+    },
+    PicardDef {
+        portable: "BPM",
+        id3: Some("TBPM"),
+        id3_user_text: false,
+        mp4: Some("tmpo"),
+    },
+    PicardDef {
+        portable: "COMPOSERSORT",
+        id3: Some("TSOC"),
+        id3_user_text: false,
+        mp4: Some("soco"),
+    },
+    PicardDef {
+        portable: "WRITER",
+        id3: Some("Writer"),
+        id3_user_text: true,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "WORK",
+        id3: Some("WORK"),
+        id3_user_text: true,
+        mp4: Some("©wrk"),
+    },
+    PicardDef {
+        portable: "ORIGINALFILENAME",
+        id3: Some("TOFN"),
+        id3_user_text: false,
+        mp4: None,
+    },
+    PicardDef {
+        portable: "MUSICBRAINZ_COMPOSERID",
+        id3: Some("MusicBrainz Composer Id"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz Composer Id"),
+    },
+    PicardDef {
+        portable: "MUSICBRAINZ_DISCID",
+        id3: Some("MusicBrainz Disc Id"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz Disc Id"),
+    },
+    PicardDef {
+        portable: "MUSICBRAINZ_ORIGINALARTISTID",
+        id3: Some("MusicBrainz Original Artist Id"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz Original Artist Id"),
+    },
+    PicardDef {
+        portable: "MUSICBRAINZ_ORIGINALALBUMID",
+        id3: Some("MusicBrainz Original Album Id"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz Original Album Id"),
+    },
+    PicardDef {
+        portable: "MUSICBRAINZ_TRMID",
+        id3: Some("MusicBrainz TRM Id"),
+        id3_user_text: true,
+        mp4: Some("MusicBrainz TRM Id"),
+    },
+    PicardDef {
+        portable: "MUSICIP_PUID",
+        id3: Some("MusicIP PUID"),
+        id3_user_text: true,
+        mp4: Some("MusicIP PUID"),
+    },
 ];
 
 const CUSTOM_NAMES: &[&str] = &[
@@ -707,13 +821,12 @@ fn random_picture(rng: &mut Rng) -> Picture {
         let len = 1 + rng.range(48);
         (0..len).map(|_| (rng.next() & 0xff) as u8).collect()
     };
-    let mut builder = Picture::unchecked(data)
-        .pic_type(*rng.pick(&[
-            PictureType::Other,
-            PictureType::CoverFront,
-            PictureType::CoverBack,
-            PictureType::Icon,
-        ]));
+    let mut builder = Picture::unchecked(data).pic_type(*rng.pick(&[
+        PictureType::Other,
+        PictureType::CoverFront,
+        PictureType::CoverBack,
+        PictureType::Icon,
+    ]));
     match rng.range(5) {
         0 => builder = builder.mime_type(MimeType::Jpeg),
         1 => builder = builder.mime_type(MimeType::Png),
@@ -761,8 +874,10 @@ fn choose_fields(rng: &mut Rng, source: SourceFormat, count: usize) -> Vec<Chose
             }
         } else {
             let name = rng.pick(CUSTOM_NAMES).to_string();
-            if matches!(source, SourceFormat::Flac | SourceFormat::Vorbis | SourceFormat::Opus)
-                && !valid_vorbis_key(&name)
+            if matches!(
+                source,
+                SourceFormat::Flac | SourceFormat::Vorbis | SourceFormat::Opus
+            ) && !valid_vorbis_key(&name)
             {
                 continue;
             }
@@ -882,17 +997,18 @@ fn write_source(
                                         field.value.clone(),
                                     ),
                                 )),
-                                id if id.starts_with('W') => extra_frames.push(Frame::Url(
-                                    UrlLinkFrame::new(
+                                id if id.starts_with('W') => {
+                                    extra_frames.push(Frame::Url(UrlLinkFrame::new(
                                         FrameId::Valid(id.to_string().into()),
                                         field.value.clone(),
-                                    ),
-                                )),
+                                    )))
+                                }
                                 id => extra_frames.push(text_frame(id, field.value.clone())),
                             }
                         } else {
                             let mut user_text = lofty::id3::v2::Id3v2Tag::new();
-                            user_text.insert_user_text(def.portable.to_string(), field.value.clone());
+                            user_text
+                                .insert_user_text(def.portable.to_string(), field.value.clone());
                             for frame in user_text.iter() {
                                 extra_frames.push(frame.clone());
                             }
@@ -1067,7 +1183,9 @@ fn escape_summary(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1113,6 +1231,7 @@ fn summarize_tags(tags: &TagSet) -> String {
     format!("fields={:?} pictures={:?}", parts, pictures)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_oracle(
     source: &SourceBuild,
     written: &TagSet,
@@ -1200,7 +1319,10 @@ fn check_oracle(
         .collect();
     for picture in source.tags.pictures() {
         let data = picture.data().to_vec();
-        if let Some(position) = output_pictures.iter().position(|candidate| candidate == &data) {
+        if let Some(position) = output_pictures
+            .iter()
+            .position(|candidate| candidate == &data)
+        {
             output_pictures.remove(position);
         } else {
             let source_pictures: Vec<String> = source
@@ -1278,7 +1400,8 @@ fn random_tag_copy_never_breaks_a_rule() {
         if source == SourceFormat::M4a {
             let wav = dir.join("m4a-source.wav");
             let _ = fs::remove_file(&wav);
-            let (result, _) = encode(&audio, &wav, OutputFormat::Wav, None, None).expect("base wav");
+            let (result, _) =
+                encode(&audio, &wav, OutputFormat::Wav, None, None).expect("base wav");
             assert!(matches!(result, EncodeResult::Complete(_)));
             build_m4a_base(&dir, &wav).expect("m4a base");
         } else {
@@ -1316,7 +1439,9 @@ fn random_tag_copy_never_breaks_a_rule() {
         let count = 5 + rng.range(16);
         let fields = choose_fields(&mut rng, source_format, count);
         let picture_count = if rng.chance(30) { 1 + rng.range(2) } else { 0 };
-        let pictures: Vec<Picture> = (0..picture_count).map(|_| random_picture(&mut rng)).collect();
+        let pictures: Vec<Picture> = (0..picture_count)
+            .map(|_| random_picture(&mut rng))
+            .collect();
         let mut allowed_notes: BTreeSet<String> = BTreeSet::new();
         let write_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             write_source(source_format, &path, &fields, &pictures, &mut rng)
@@ -1327,7 +1452,10 @@ fn random_tag_copy_never_breaks_a_rule() {
             Err(error) => {
                 source_retries += 1;
                 if source_retries <= 5 {
-                    println!("SOURCE_WRITE_SKIP attempt={attempts} source={} error={error}", source_format.name());
+                    println!(
+                        "SOURCE_WRITE_SKIP attempt={attempts} source={} error={error}",
+                        source_format.name()
+                    );
                 }
                 let _ = fs::remove_file(&path);
                 continue;
@@ -1335,18 +1463,17 @@ fn random_tag_copy_never_breaks_a_rule() {
         };
         if broken_language {
             broken_language_sources += 1;
-            println!(
-                "BROKEN_LANGUAGE source={}#{}",
-                source_format.name(),
-                index
-            );
+            println!("BROKEN_LANGUAGE source={}#{}", source_format.name(), index);
         }
         let tags = match read_tags(&path) {
             Ok(tags) => tags,
             Err(error) => {
                 source_retries += 1;
                 if source_retries <= 5 {
-                    println!("SOURCE_READ_SKIP attempt={attempts} source={} error={error}", source_format.name());
+                    println!(
+                        "SOURCE_READ_SKIP attempt={attempts} source={} error={error}",
+                        source_format.name()
+                    );
                 }
                 let _ = fs::remove_file(&path);
                 continue;
@@ -1378,7 +1505,10 @@ fn random_tag_copy_never_breaks_a_rule() {
                 allowed_notes.insert("MVIN".to_string());
             }
         }
-        let source_build = SourceBuild { tags, allowed_notes };
+        let source_build = SourceBuild {
+            tags,
+            allowed_notes,
+        };
         let source_name = format!("{}#{}", source_format.name(), index);
         per_source_counts
             .entry(source_format.name())
@@ -1522,9 +1652,9 @@ fn find_carried_comm_descriptions(bytes: &[u8]) -> Vec<String> {
         return names;
     }
     let syncsafe = |window: &[u8]| -> usize {
-        window
-            .iter()
-            .fold(0usize, |total, byte| (total << 7) | (usize::from(*byte) & 0x7f))
+        window.iter().fold(0usize, |total, byte| {
+            (total << 7) | (usize::from(*byte) & 0x7f)
+        })
     };
     let major = bytes[3];
     let end = 10 + syncsafe(&bytes[6..10]);

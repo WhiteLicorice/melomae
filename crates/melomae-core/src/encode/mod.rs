@@ -560,8 +560,7 @@ fn encode_transaction(
             Err(_) => {
                 // The whole tag failed in the library before it touched the audio file. Remove
                 // any tag in case the format changed the file first.
-                if let Err(error) =
-                    strip_written_tags(&temporary, format, source, bitrate, cancel)
+                if let Err(error) = strip_written_tags(&temporary, format, source, bitrate, cancel)
                 {
                     let _ = fs::remove_file(&temporary);
                     return Err(EncodeError::new(

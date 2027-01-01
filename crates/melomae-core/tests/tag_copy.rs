@@ -11,7 +11,7 @@
 mod common;
 mod setup;
 
-#[path = "random_tag.rs"]
+#[path = "support/random_tag.rs"]
 mod random_tag;
 
 #[path = "setup/tag_fixtures.rs"]
@@ -4068,7 +4068,10 @@ fn mp3_with_broken_comment_language(path: &Path, description: &str, content: &st
         .windows(description.len())
         .position(|window| window == description.as_bytes())
         .expect("find the comment description in the raw tag");
-    assert!(position >= 4, "the description must follow the frame header");
+    assert!(
+        position >= 4,
+        "the description must follow the frame header"
+    );
     bytes[position - 4..position - 1].copy_from_slice(&[0, 0, 0]);
     std::fs::write(path, &bytes).expect("write the patched MP3");
 }
@@ -4252,10 +4255,8 @@ fn picture_with_data(data: Vec<u8>) -> Picture {
 }
 
 fn write_wav_with_picture(path: &Path, picture: Picture) {
-    let audio = melomae_core::decode::AudioBuffer::new(
-        44_100,
-        vec![vec![0.0; 1024], vec![0.0; 1024]],
-    );
+    let audio =
+        melomae_core::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
     let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
     assert!(matches!(
         result,
@@ -4269,8 +4270,7 @@ fn write_wav_with_picture(path: &Path, picture: Picture) {
 
 fn write_m4a_with_picture(path: &Path, picture: Picture) {
     let mut file = std::fs::File::open(path).expect("open the M4A");
-    let mp4 =
-        lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new()).expect("read the M4A");
+    let mp4 = lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new()).expect("read the M4A");
     drop(file);
     let mut ilst = mp4.ilst().cloned().unwrap_or_default();
     ilst.remove_pictures();
@@ -4306,8 +4306,7 @@ fn a_short_or_broken_picture_is_kept_in_flac_ogg_and_opus_or_named() {
         let m4a = ffmpeg_tagged(&dir, &m4a_name, &["-c:a", "aac", "-b:a", "128k"]);
         write_m4a_with_picture(&m4a, picture.clone());
 
-        let mut sources: Vec<(&str, std::path::PathBuf)> =
-            vec![("mp3", mp3), ("wav", wav)];
+        let mut sources: Vec<(&str, std::path::PathBuf)> = vec![("mp3", mp3), ("wav", wav)];
         // The MP4 picture writer drops a zero-byte picture, so an empty picture is not a
         // representable M4A source. The short and malformed cases are.
         if !data.is_empty() {
@@ -4448,10 +4447,8 @@ fn two_icon_pictures_both_survive_in_vorbis_outputs() {
 fn a_picture_description_with_nul_keeps_the_picture_in_mp3_and_wav() {
     let dir = setup::TempDir::new("melomae-picture-nul-description");
     let source = dir.join("source.flac");
-    let audio = melomae_core::decode::AudioBuffer::new(
-        44_100,
-        vec![vec![0.0; 1024], vec![0.0; 1024]],
-    );
+    let audio =
+        melomae_core::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
     let (result, _) = encode(&audio, &source, OutputFormat::Flac, None, None).expect("encode FLAC");
     assert!(matches!(
         result,
@@ -4496,7 +4493,11 @@ fn a_picture_description_with_nul_keeps_the_picture_in_mp3_and_wav() {
         );
         let written = read_tags(&target).expect("read the output tags");
         assert_eq!(written.pictures().len(), 1, "-> {extension}");
-        assert_eq!(written.pictures()[0].data(), data.as_slice(), "-> {extension}");
+        assert_eq!(
+            written.pictures()[0].data(),
+            data.as_slice(),
+            "-> {extension}"
+        );
         assert_eq!(
             written.pictures()[0].pic_type(),
             PictureType::CoverFront,
@@ -4511,10 +4512,8 @@ fn a_picture_description_with_nul_keeps_the_picture_in_mp3_and_wav() {
 }
 
 fn write_wav_with_id3(path: &Path, build: impl FnOnce(&mut Id3v2Tag)) {
-    let audio = melomae_core::decode::AudioBuffer::new(
-        44_100,
-        vec![vec![0.0; 1024], vec![0.0; 1024]],
-    );
+    let audio =
+        melomae_core::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
     let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
     assert!(matches!(
         result,
