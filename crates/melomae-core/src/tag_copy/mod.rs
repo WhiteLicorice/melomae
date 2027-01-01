@@ -1379,13 +1379,9 @@ fn canonical_field_value(name: &str, value: &str, family: TagFamily) -> String {
                 return number.to_string();
             }
         }
-        "GENRE" => {
-            // An ID3 source genre index names the genre. A literal number from another source
-            // stays literal, because an ID3 target reads it as a genre name.
-            if family == TagFamily::Id3 {
-                return canonical_genre(value);
-            }
-        }
+        // An ID3 source genre index names the genre. A literal number from another source
+        // stays literal, because an ID3 target reads it as a genre name.
+        "GENRE" if family == TagFamily::Id3 => return canonical_genre(value),
         "COMPILATION" => match value {
             "true" => return "1".to_string(),
             "false" => return "0".to_string(),
