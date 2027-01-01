@@ -30,6 +30,8 @@ const APP_BINARY = process.env.E2E_APP_BINARY
     );
 
 const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
+const EDGE_DRIVER_VERSION =
+  process.env.E2E_EDGE_DRIVER_VERSION ?? PINNED_EDGE_DRIVER_VERSION;
 const TAURI_DRIVER =
   process.env.E2E_TAURI_DRIVER ??
   join(
@@ -44,7 +46,7 @@ const TAURI_DRIVER =
 const NATIVE_DRIVER =
   process.env.E2E_NATIVE_DRIVER ??
   (process.platform === "win32"
-    ? join(repoRoot, ".cache", "msedgedriver", PINNED_EDGE_DRIVER_VERSION, "msedgedriver.exe")
+    ? join(repoRoot, ".cache", "msedgedriver", EDGE_DRIVER_VERSION, "msedgedriver.exe")
     : "WebKitWebDriver");
 
 const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
@@ -319,7 +321,7 @@ async function readFocusRing(browser) {
     return {
       tag: el.tagName.toLowerCase(),
       id: el.id || null,
-      text: (el.textContent ?? "").trim().slice(0, 40),
+      text: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 40),
       outlineStyle: style.outlineStyle,
       outlineWidth: style.outlineWidth,
       outlineColor: style.outlineColor,
@@ -621,7 +623,11 @@ async function captureSuite(browser, themeLabel, measurements) {
           mainClientHeight: main ? main.clientHeight : null,
           hasVerticalScroll: main ? main.scrollHeight > main.clientHeight : false,
           navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
-          brandLeft: textLeft(document.querySelector(".rail-title")),
+          brandLeft: (() => {
+            const icon = document.querySelector(".rail-brand .rail-icon-link");
+            if (!icon) return null;
+            return Number(icon.getBoundingClientRect().left.toFixed(2));
+          })(),
           headingLeft: textLeft(document.querySelector("h1")),
         };
       });
@@ -686,6 +692,38 @@ async function readContrastSample(browser) {
     activeRatio: activeRgb && bgRgb ? Number(contrastRatio(activeRgb, bgRgb).toFixed(2)) : null,
     railBodyRatio: fgRgb && railRgb ? Number(contrastRatio(fgRgb, railRgb).toFixed(2)) : null,
   };
+}
+
+async function readThemeState(browser) {
+  return browser.execute(() => {
+    const body = window.getComputedStyle(document.body);
+    const html = window.getComputedStyle(document.documentElement);
+    return {
+      prefersDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+      bodyBg: body.backgroundColor,
+      htmlBg: html.backgroundColor,
+    };
+  });
+}
+
+function assertThemeState(label, state, { prefersDark, background }) {
+  if (state.prefersDark !== prefersDark) {
+    throw new Error(
+      `${label}: prefers-color-scheme dark expected ${prefersDark}, got ${state.prefersDark} (${JSON.stringify(state)})`,
+    );
+  }
+  const expected = parseRgb(background);
+  for (const [name, value] of [
+    ["body", state.bodyBg],
+    ["html", state.htmlBg],
+  ]) {
+    const rgb = parseRgb(value);
+    if (!rgb || !expected || rgb.some((channel, index) => channel !== expected[index])) {
+      throw new Error(
+        `${label}: ${name} background expected ${background}, got ${value} (${JSON.stringify(state)})`,
+      );
+    }
+  }
 }
 
 async function tabUntil(browser, predicateFn, maxTabs = 30) {
@@ -762,7 +800,7 @@ async function run() {
       throw new Error(`msedgedriver not found: ${NATIVE_DRIVER}`);
     }
     const webview2 = readInstalledWebView2Version();
-    assertWebView2MatchesDriver(webview2, PINNED_EDGE_DRIVER_VERSION);
+    assertWebView2MatchesDriver(webview2, EDGE_DRIVER_VERSION);
   }
 
   mkdirSync(SHOT_DIR, { recursive: true });
@@ -787,6 +825,7 @@ async function run() {
     screenshots: [],
     darkThemeProbe: null,
     settingsPersistence: null,
+    themeCheck: null,
   };
 
   let driver = spawnDriver();
@@ -804,7 +843,163 @@ async function run() {
     await waitForFile(e2eDbPath);
     await markSetupComplete(browser);
 
-    // 1. Measure text alignment of "Melomae" vs each rail item.
+    const themeOnly = process.env.E2E_ONLY === "theme";
+    const runThemeCheck = async () => {
+      // Theme choice in Settings: Dark, Light, System, then a restart that keeps Dark.
+      await browser.setWindowSize(1100, 720);
+      await sleep(150);
+      await (await navButton(browser, "Settings")).click();
+      await browser.waitUntil(
+        async () => (await browser.$$("#setting-theme")).length > 0,
+        { timeout: 15000, timeoutMsg: "Theme control did not render in Settings" },
+      );
+      const themeRadio = (label) =>
+        browser.$(
+          `//div[@id='setting-theme']//button[@role='radio' and normalize-space(.)='${label}']`,
+        );
+      const themeRow =
+        "//div[@id='setting-theme']/ancestor::div[contains(@class,'setting-row')][1]";
+      const waitForThemeSaved = async (label) => {
+        try {
+          await browser.waitUntil(
+            async () => {
+              const radio = await themeRadio(label);
+              const checked = (await radio.getAttribute("aria-checked")) === "true";
+              const saved =
+                (
+                  await browser.$$(
+                    `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
+                  )
+                ).length > 0;
+              return checked && saved;
+            },
+            { timeout: 20000, timeoutMsg: `Theme ${label} did not save` },
+          );
+        } catch {
+          const diagnostic = await browser.execute(() => ({
+            body: document.body.innerText.slice(0, 600),
+            alerts: [...document.querySelectorAll("[role='alert']")].map((node) =>
+              (node.textContent ?? "").trim(),
+            ),
+            checked: [...document.querySelectorAll("#setting-theme [role='radio']")]
+              .filter((node) => node.getAttribute("aria-checked") === "true")
+              .map((node) => (node.textContent ?? "").trim()),
+            chips: [...document.querySelectorAll("#setting-theme .status-chip")].map((node) =>
+              (node.textContent ?? "").trim(),
+            ),
+          }));
+          throw new Error(`Theme ${label} did not save: ${JSON.stringify(diagnostic)}`);
+        }
+      };
+      const waitForThemeState = async (label, expected) => {
+        await browser.waitUntil(
+          async () => {
+            const state = await readThemeState(browser);
+            const expectedRgb = parseRgb(expected.background);
+            return (
+              state.prefersDark === expected.prefersDark &&
+              [state.bodyBg, state.htmlBg].every((value) => {
+                const rgb = parseRgb(value);
+                return (
+                  rgb &&
+                  expectedRgb &&
+                  rgb.every((channel, index) => channel === expectedRgb[index])
+                );
+              })
+            );
+          },
+          { timeout: 20000, timeoutMsg: `Theme ${label} did not apply` },
+        );
+      };
+      const initialTheme = await readThemeState(browser);
+      const systemRadio = await themeRadio("System");
+      if ((await systemRadio.getAttribute("aria-checked")) !== "true") {
+        throw new Error("Theme must default to System");
+      }
+
+      await (await themeRadio("Dark")).click();
+      await waitForThemeSaved("Dark");
+      await waitForThemeState("Dark", {
+        prefersDark: true,
+        background: "rgb(23, 22, 20)",
+      });
+      const darkTheme = await readThemeState(browser);
+      assertThemeState("Dark", darkTheme, {
+        prefersDark: true,
+        background: "rgb(23, 22, 20)",
+      });
+
+      await (await themeRadio("Light")).click();
+      await waitForThemeSaved("Light");
+      await waitForThemeState("Light", {
+        prefersDark: false,
+        background: "rgb(244, 241, 236)",
+      });
+      const lightTheme = await readThemeState(browser);
+      assertThemeState("Light", lightTheme, {
+        prefersDark: false,
+        background: "rgb(244, 241, 236)",
+      });
+
+      await (await themeRadio("System")).click();
+      await waitForThemeSaved("System");
+      await waitForThemeState("System", {
+        prefersDark: initialTheme.prefersDark,
+        background: initialTheme.bodyBg,
+      });
+      const systemTheme = await readThemeState(browser);
+      assertThemeState("System", systemTheme, {
+        prefersDark: initialTheme.prefersDark,
+        background: initialTheme.bodyBg,
+      });
+
+      await (await themeRadio("Dark")).click();
+      await waitForThemeSaved("Dark");
+      await waitForThemeState("Dark", {
+        prefersDark: true,
+        background: "rgb(23, 22, 20)",
+      });
+
+      await browser.deleteSession();
+      browser = null;
+      await stopProcessTree(driver);
+      driver = null;
+      driver = spawnDriver();
+      driver.stderr.on("data", (chunk) => {
+        driverStderr += chunk.toString();
+      });
+      await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+      browser = await startSession();
+      await browser.waitUntil(
+        async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+        { timeout: 15000, timeoutMsg: "Primary nav did not render after theme restart" },
+      );
+      await (await navButton(browser, "Settings")).click();
+      await browser.waitUntil(
+        async () => (await browser.$$("#setting-theme")).length > 0,
+        { timeout: 15000, timeoutMsg: "Theme control did not render after theme restart" },
+      );
+      const firstThemeAfterRestart = await readThemeState(browser);
+      assertThemeState("Dark restart first read", firstThemeAfterRestart, {
+        prefersDark: true,
+        background: "rgb(23, 22, 20)",
+      });
+      const darkAfterRestart = await themeRadio("Dark");
+      if ((await darkAfterRestart.getAttribute("aria-checked")) !== "true") {
+        throw new Error("Theme Dark radio was not checked after restart");
+      }
+      measurements.themeCheck = {
+        initial: initialTheme,
+        dark: darkTheme,
+        light: lightTheme,
+        system: systemTheme,
+        restartFirstRead: firstThemeAfterRestart,
+        keptAfterRestart: "dark",
+      };
+    };
+
+    if (!themeOnly) {
+    // 1. Measure the left edge of the lute beside the name against each rail item.
     await browser.setWindowSize(1100, 720);
     await sleep(150);
     const alignment = await browser.execute(() => {
@@ -816,17 +1011,23 @@ async function run() {
         range.selectNodeContents(node);
         return Number(range.getBoundingClientRect().left.toFixed(2));
       };
-      const titleLeft = textLeft(document.querySelector(".rail-title"));
+      const icon = document.querySelector(".rail-brand .rail-icon-link");
+      const brandLeft = icon
+        ? Number(icon.getBoundingClientRect().left.toFixed(2))
+        : null;
       const items = [...document.querySelectorAll("nav[aria-label='Primary'] button")].map(
         (btn) => ({ label: (btn.textContent ?? "").trim(), left: textLeft(btn) }),
       );
-      return { titleLeft, items };
+      return { brandLeft, items };
     });
     measurements.railTextAlignment = alignment;
+    if (alignment.brandLeft === null) {
+      throw new Error("Rail brand icon not found");
+    }
     for (const item of alignment.items) {
-      if (Math.abs(item.left - alignment.titleLeft) > 0.5) {
+      if (Math.abs(item.left - alignment.brandLeft) > 0.5) {
         throw new Error(
-          `Rail text misaligned: Melomae=${alignment.titleLeft}, ${item.label}=${item.left}`,
+          `Rail brand misaligned: brand=${alignment.brandLeft}, ${item.label}=${item.left}`,
         );
       }
     }
@@ -1134,6 +1335,9 @@ async function run() {
       }
     }
     measurements.settingsFormatScroll = settingsFormatScroll;
+    }
+
+    await runThemeCheck();
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {

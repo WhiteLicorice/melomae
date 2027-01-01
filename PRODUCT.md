@@ -127,4 +127,5 @@ Text reaches 4.5:1. A control edge, a focus ring, and a progress bar reach
 3:1. Every ratio holds in the light theme and in the dark theme.
 
 Every action has a keyboard path, the layout works at 800 x 600 and at 200%
-zoom, and the app follows the OS theme and the OS reduced-motion setting.
+zoom, and the app offers a Theme setting (System follows the OS, Light, or Dark)
+and follows the OS reduced-motion setting.

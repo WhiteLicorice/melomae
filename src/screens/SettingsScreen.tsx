@@ -22,6 +22,7 @@ import type {
   OutputFormatView,
   SettingsPatch,
   SettingsView,
+  ThemeSetting,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { hasRestartBlockingRun } from "../bridge/reducer";
@@ -67,6 +68,7 @@ interface SettingsFormProps {
 }
 
 type SettingsFieldKey =
+  | "theme"
   | "outputFolder"
   | "outputFormat"
   | "bitrate"
@@ -88,6 +90,7 @@ interface ApplyPatchOptions {
 type PickerErrorState = CommandError | null;
 
 const INVALID_KEY_LABELS: Record<string, string> = {
+  theme: "Theme",
   output_folder: "Default output folder",
   output_format: "Output format",
   mp3_bitrate: "MP3 bitrate",
@@ -99,6 +102,7 @@ const INVALID_KEY_LABELS: Record<string, string> = {
 };
 
 const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
+  theme: "error-theme",
   outputFolder: "error-output-folder",
   outputFormat: "error-output-format",
   bitrate: "error-bitrate",
@@ -106,6 +110,12 @@ const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
   device: "error-device",
   volumeMatching: "error-volume-matching",
 };
+
+const THEME_OPTIONS: ReadonlyArray<SegmentedOption<ThemeSetting>> = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
 
 const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = (
   ["flac", "mp3", "ogg", "opus", "wav"] as const
@@ -295,6 +305,7 @@ export function SettingsForm({
     folderEdit !== null ? folderEdit.draft : (current.outputFolder ?? "");
   const savedFolder = (current.outputFolder ?? "").trim();
   const savedFolderRef = useRef(savedFolder);
+  const folderAutoTitleRef = useRef<string | null>(null);
   const folderDirty = folderDraft.trim() !== savedFolder;
   const isFieldSaving = (key: SettingsFieldKey): boolean =>
     fieldStatuses[key]?.kind === "saving";
@@ -315,6 +326,17 @@ export function SettingsForm({
             }
           : null;
   const visibleFolderError = visibleFolderErrorState?.error ?? null;
+  const folderSaveLabel = (() => {
+    const status = fieldStatuses.outputFolder;
+    if (status?.kind === "saving") return "Saving";
+    if (status?.kind === "failed") return "Save folder";
+    if (!folderDirty && outputFolderStatusError !== null) return "Save folder";
+    if (status?.kind === "saved") return "Saved";
+    if (outputFolderCheckVisible && visibleFolderError === null) {
+      return "Checking";
+    }
+    return "Save folder";
+  })();
 
   const setFieldStatus = (key: SettingsFieldKey, next: FieldSaveStatus) => {
     fieldStatusesRef.current = { ...fieldStatusesRef.current, [key]: next };
@@ -324,6 +346,36 @@ export function SettingsForm({
   useEffect(() => {
     savedFolderRef.current = savedFolder;
   }, [savedFolder]);
+
+  useEffect(() => {
+    const input = folderInputRef.current;
+    if (input === null) return;
+    const updateTitle = () => {
+      const currentTitle = input.getAttribute("title");
+      const ownsTitle =
+        currentTitle === null || currentTitle === folderAutoTitleRef.current;
+      if (input.scrollWidth > input.clientWidth) {
+        if (ownsTitle && folderDraft.length > 0) {
+          input.title = folderDraft;
+          folderAutoTitleRef.current = folderDraft;
+        }
+      } else if (ownsTitle && folderAutoTitleRef.current !== null) {
+        input.removeAttribute("title");
+        folderAutoTitleRef.current = null;
+      }
+    };
+    updateTitle();
+    window.addEventListener("resize", updateTitle);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(updateTitle);
+      observer.observe(input);
+    }
+    return () => {
+      window.removeEventListener("resize", updateTitle);
+      observer?.disconnect();
+    };
+  }, [folderDraft]);
 
   useEffect(() => {
     fieldStatusesRef.current = fieldStatuses;
@@ -338,6 +390,10 @@ export function SettingsForm({
 
   const getRowControl = (key: SettingsFieldKey): HTMLElement | null => {
     switch (key) {
+      case "theme":
+        return document.querySelector<HTMLElement>(
+          "#setting-theme [tabindex='0']",
+        );
       case "outputFolder":
         return folderInputRef.current;
       case "outputFormat":
@@ -444,18 +500,8 @@ export function SettingsForm({
     if (status?.kind === "failed") {
       return <StatusChip tone="danger" label="Failed" />;
     }
-    if (key === "outputFolder" && !folderDirty && outputFolderStatusError !== null) {
-      return <StatusChip tone="danger" label="Failed" />;
-    }
     if (status?.kind === "saved") {
       return <StatusChip tone="ok" label="Saved" />;
-    }
-    if (
-      key === "outputFolder" &&
-      outputFolderCheckVisible &&
-      visibleFolderError === null
-    ) {
-      return <StatusChip tone="muted" shape="open-dot" label="Checking" />;
     }
     return null;
   };
@@ -488,6 +534,7 @@ export function SettingsForm({
     "opusBitrate" in patch;
 
   const patchFieldKey = (patch: SettingsPatch): SettingsFieldKey => {
+    if ("theme" in patch) return "theme";
     if ("outputFolder" in patch) return "outputFolder";
     if ("outputFormat" in patch) return "outputFormat";
     if (isBitratePatch(patch)) return "bitrate";
@@ -514,6 +561,7 @@ export function SettingsForm({
       const baseVal =
         prev !== null && prev.base === settings ? prev.value : settings;
       const nextVal: SettingsView = { ...baseVal };
+      if ("theme" in patch) nextVal.theme = updated.theme;
       if ("outputFolder" in patch) nextVal.outputFolder = updated.outputFolder;
       if ("outputFormat" in patch) nextVal.outputFormat = updated.outputFormat;
       if (isBitratePatch(patch)) {
@@ -757,13 +805,42 @@ export function SettingsForm({
         <ErrorAlert error={restartError} />
       ) : null}
 
+      <section className="panel settings-panel" aria-labelledby="sec-appearance">
+        <h2 id="sec-appearance" className="section-title settings-panel-title">
+          Appearance
+        </h2>
+        <div className="settings-rows">
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <span id="label-theme" className="setting-label field-label">
+                Theme
+              </span>
+              <div className="setting-control setting-control-theme">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("theme")}
+                </span>
+                <SegmentedControl
+                  id="setting-theme"
+                  ariaLabelledBy="label-theme"
+                  options={THEME_OPTIONS}
+                  value={current.theme}
+                  busy={isFieldSaving("theme")}
+                  onChange={(next) => void applyPatch({ theme: next })}
+                />
+              </div>
+            </div>
+            {renderFieldError("theme")}
+          </div>
+        </div>
+      </section>
+
       <section className="panel settings-panel" aria-labelledby="sec-output">
         <h2 id="sec-output" className="section-title settings-panel-title">
           Output
         </h2>
         <div className="settings-rows">
           <div className="setting-row-block">
-            <form className="setting-row" onSubmit={handleFolderSubmit}>
+            <form className="setting-row setting-folder-row" onSubmit={handleFolderSubmit}>
               <div className="setting-label label-with-tip">
                 <label htmlFor="setting-output-folder" className="field-label">
                   Default output folder
@@ -813,16 +890,16 @@ export function SettingsForm({
                 </button>
                 <button
                   type="submit"
-                  className="btn"
+                  className="btn setting-folder-save"
+                  aria-live="polite"
                   aria-disabled={
                     !folderDirty || isFieldSaving("outputFolder")
                       ? "true"
                       : undefined
                   }
                 >
-                  Save folder
+                  {folderSaveLabel}
                 </button>
-                <span aria-live="polite">{renderFieldChip("outputFolder")}</span>
               </div>
             </form>
             {visibleFolderErrorState !== null ? (
@@ -849,6 +926,9 @@ export function SettingsForm({
                 Output format
               </span>
               <div className="setting-control setting-control-format">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("outputFormat")}
+                </span>
                 <span id="meta-output-format" className="muted-text mono setting-meta setting-format-meta">
                   {FORMAT_DETAILS[current.outputFormat]}
                 </span>
@@ -861,7 +941,6 @@ export function SettingsForm({
                   busy={isFieldSaving("outputFormat")}
                   onChange={(next) => void applyPatch({ outputFormat: next })}
                 />
-                <span aria-live="polite">{renderFieldChip("outputFormat")}</span>
               </div>
             </div>
             {renderFieldError("outputFormat")}
@@ -874,6 +953,9 @@ export function SettingsForm({
                   Bitrate
                 </span>
                 <div className="setting-control setting-control-bitrate">
+                  <span className="setting-chip-slot" aria-live="polite">
+                    {renderFieldChip("bitrate")}
+                  </span>
                   <SegmentedControl
                     id="setting-bitrate"
                     ariaLabelledBy="label-bitrate setting-bitrate-unit"
@@ -894,7 +976,6 @@ export function SettingsForm({
                   >
                     kb/s
                   </span>
-                  <span aria-live="polite">{renderFieldChip("bitrate")}</span>
                 </div>
               </div>
               {renderFieldError("bitrate")}
@@ -921,7 +1002,9 @@ export function SettingsForm({
                 />
               </div>
               <div className="setting-control">
-                <span aria-live="polite">{renderFieldChip("restoreDefault")}</span>
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("restoreDefault")}
+                </span>
                 <input
                   id="setting-restore-default"
                   type="checkbox"
@@ -946,7 +1029,10 @@ export function SettingsForm({
               <span id="label-device" className="setting-label field-label">
                 Device
               </span>
-              <div className="setting-control">
+              <div className="setting-control setting-control-device">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("device")}
+                </span>
                 {device.gpuAvailable ? (
                   <StatusChip tone="ok" label="GPU ready" />
                 ) : !device.nvidiaGpu ? (
@@ -960,7 +1046,6 @@ export function SettingsForm({
                   busy={isFieldSaving("device")}
                   onChange={(next) => void applyPatch({ device: next })}
                 />
-                <span aria-live="polite">{renderFieldChip("device")}</span>
               </div>
             </div>
             {renderFieldError("device")}
@@ -1053,7 +1138,9 @@ export function SettingsForm({
                 Equal loudness when comparing
               </label>
               <div className="setting-control">
-                <span aria-live="polite">{renderFieldChip("volumeMatching")}</span>
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("volumeMatching")}
+                </span>
                 <input
                   id="setting-volume-matching"
                   type="checkbox"

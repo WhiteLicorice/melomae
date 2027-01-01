@@ -109,8 +109,11 @@ The palette is warm and low in chroma, so the cutoff meter and the status
 colors stay the only strong signals on the screen.
 
 Each color token carries a light value and a dark value. The `-light` and
-`-dark` suffixes name the two themes. The theme follows the OS setting and has
-no manual override (B-051 holds the override).
+`-dark` suffixes name the two themes. The Settings Theme row offers System,
+Light, and Dark. System is the default and follows the OS setting. The Rust
+side calls Tauri `set_theme` for the choice, so the `prefers-color-scheme`
+media query stays the single source of the dark tokens and the window title
+bar follows it. High contrast of the OS wins over every choice.
 
 ### Primary
 

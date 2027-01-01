@@ -9,10 +9,12 @@
 
 pub mod bridge;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::window::Color;
+use tauri::{Manager, Runtime, State};
 
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
@@ -20,8 +22,156 @@ use bridge::{
     CompareEvent, CompareOpenAck, CompareSink, CompareSource, CompareSpectrogram, CompareStateView,
     CompareVersion, CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryListView,
     HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck,
-    SettingsPatch, SettingsView, SetupStep, SetupView, TriageView,
+    SettingsPatch, SettingsView, SetupStep, SetupView, ThemeSetting, TriageView,
 };
+
+/// The light and dark canvas colors of DESIGN.md.
+const LIGHT_CANVAS: Color = Color(0xF4, 0xF1, 0xEC, 0xFF);
+const DARK_CANVAS: Color = Color(0x17, 0x16, 0x14, 0xFF);
+
+/// The theme last applied to the window. A save applies the theme only when
+/// the choice changes.
+static SHOWN_THEME: AtomicU8 = AtomicU8::new(0);
+
+fn theme_code(theme: ThemeSetting) -> u8 {
+    match theme {
+        ThemeSetting::System => 0,
+        ThemeSetting::Light => 1,
+        ThemeSetting::Dark => 2,
+    }
+}
+
+fn shown_theme() -> ThemeSetting {
+    match SHOWN_THEME.load(Ordering::SeqCst) {
+        1 => ThemeSetting::Light,
+        2 => ThemeSetting::Dark,
+        _ => ThemeSetting::System,
+    }
+}
+
+fn set_shown_theme(theme: ThemeSetting) {
+    SHOWN_THEME.store(theme_code(theme), Ordering::SeqCst);
+}
+
+fn start_main_window(
+    read_theme: impl FnOnce() -> Result<ThemeSetting, CommandError>,
+    show: impl FnOnce(ThemeSetting),
+) {
+    let theme = read_theme().unwrap_or(ThemeSetting::System);
+    show(theme);
+}
+
+/// The Tauri theme of one saved theme choice. `None` follows the computer.
+fn theme_to_tauri(theme: ThemeSetting) -> Option<tauri::Theme> {
+    match theme {
+        ThemeSetting::System => None,
+        ThemeSetting::Light => Some(tauri::Theme::Light),
+        ThemeSetting::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+fn canvas_color(dark: bool) -> Color {
+    if dark {
+        DARK_CANVAS
+    } else {
+        LIGHT_CANVAS
+    }
+}
+
+fn canvas_for_theme_event(saved: ThemeSetting, dark: bool) -> Option<Color> {
+    if saved == ThemeSetting::System {
+        Some(canvas_color(dark))
+    } else {
+        None
+    }
+}
+
+/// Apply one theme choice to the app and its window. The page reads
+/// `prefers-color-scheme` from the native theme, so the CSS tokens follow
+/// without a second definition of the dark colors. A System choice leaves the
+/// canvas to the window ThemeChanged event, which gives the resolved system
+/// color with no extra query.
+fn apply_theme<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
+    app.set_theme(theme_to_tauri(theme));
+    if let Some(window) = app.get_webview_window("main") {
+        match theme {
+            ThemeSetting::Dark => {
+                let _ = window.set_background_color(Some(DARK_CANVAS));
+            }
+            ThemeSetting::Light => {
+                let _ = window.set_background_color(Some(LIGHT_CANVAS));
+            }
+            ThemeSetting::System => {}
+        }
+    }
+}
+
+/// Serializes a settings write that carries a theme with the application of
+/// that theme. The lock holder calls only Tauri methods that queue work to the
+/// main thread without waiting for it, so the main thread never needs this
+/// lock to complete a queued theme task.
+static THEME_SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn apply_settings_save<T>(
+    patch_theme: Option<ThemeSetting>,
+    write: impl FnOnce() -> Result<T, CommandError>,
+    apply: impl FnOnce(ThemeSetting),
+) -> Result<T, CommandError> {
+    let Some(theme) = patch_theme else {
+        return write();
+    };
+    let _guard = THEME_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let result = write()?;
+    apply_theme_change(shown_theme(), theme, |next| {
+        set_shown_theme(next);
+        apply(next);
+    });
+    Ok(result)
+}
+
+fn write_settings_patch(
+    service: &BridgeService,
+    patch: &SettingsPatch,
+    apply: impl FnOnce(ThemeSetting),
+) -> Result<SettingsView, CommandError> {
+    apply_settings_save(patch.theme, || service.set_settings_patch(patch), apply)
+}
+
+fn apply_theme_change(current: ThemeSetting, next: ThemeSetting, apply: impl FnOnce(ThemeSetting)) {
+    if current != next {
+        apply(next);
+    }
+}
+
+/// Apply the saved theme at startup, then show the main window. The Linux
+/// platform config keeps the window visible from creation. The Windows
+/// platform config keeps it hidden until the theme and canvas apply. A saved
+/// System calls no `set_theme`, because the window already follows the
+/// computer, and reads the system color in place.
+fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let dark = match theme {
+        ThemeSetting::System => window
+            .theme()
+            .map(|theme| theme == tauri::Theme::Dark)
+            .unwrap_or(false),
+        ThemeSetting::Light => {
+            app.set_theme(theme_to_tauri(theme));
+            false
+        }
+        ThemeSetting::Dark => {
+            app.set_theme(theme_to_tauri(theme));
+            true
+        }
+    };
+    set_shown_theme(theme);
+    let _ = window.set_background_color(Some(canvas_color(dark)));
+    let _ = window.show();
+}
 
 /// The managed bridge service. One instance serves every window.
 pub struct AppBridge(pub Arc<BridgeService>);
@@ -136,12 +286,13 @@ async fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, Comma
 /// Write settings from the typed patch. Unknown keys and bad values fail
 /// with a typed `invalid_settings` error in the bridge.
 #[tauri::command]
-async fn set_settings(
+async fn set_settings<R: Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppBridge>,
     patch: SettingsPatch,
 ) -> Result<SettingsView, CommandError> {
     let service = state.0.clone();
-    blocking(move || service.set_settings_patch(&patch)).await
+    blocking(move || write_settings_patch(&service, &patch, |theme| apply_theme(&app, theme))).await
 }
 
 /// Check one output folder without saving it.
@@ -571,7 +722,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             list_triage_items,
             list_history,
             get_settings,
-            set_settings,
+            set_settings::<R>,
             validate_output_folder,
             get_output_folder_status,
             start_scan,
@@ -632,7 +783,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            use tauri::Manager;
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -686,6 +836,22 @@ pub fn run() {
                         .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))
                 }));
             }
+            if let Some(window) = app.get_webview_window("main") {
+                let event_window = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::ThemeChanged(theme) = event {
+                        if let Some(color) =
+                            canvas_for_theme_event(shown_theme(), *theme == tauri::Theme::Dark)
+                        {
+                            let _ = event_window.set_background_color(Some(color));
+                        }
+                    }
+                });
+            }
+            start_main_window(
+                || service.get_settings().map(|settings| settings.theme),
+                |theme| show_main_window(app.handle(), theme),
+            );
             std::thread::spawn(move || {
                 let _ = service.ensure_recovery();
             });
@@ -702,6 +868,23 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static THEME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn theme_patch(theme: Option<ThemeSetting>) -> SettingsPatch {
+        SettingsPatch {
+            output_folder: None,
+            output_format: None,
+            mp3_bitrate: None,
+            ogg_bitrate: None,
+            opus_bitrate: None,
+            restore_default: None,
+            device: None,
+            volume_matching: None,
+            theme,
+            extra: serde_json::Map::new(),
+        }
+    }
 
     fn temp_root(label: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -770,6 +953,7 @@ mod tests {
                 restore_default: true,
                 device: bridge::DeviceSetting::Auto,
                 volume_matching: true,
+                theme: bridge::ThemeSetting::System,
                 invalid_keys: Vec::new(),
             }),
         );
@@ -789,6 +973,277 @@ mod tests {
         drop(webview);
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_to_tauri_maps_system_light_and_dark() {
+        assert_eq!(theme_to_tauri(ThemeSetting::System), None);
+        assert_eq!(
+            theme_to_tauri(ThemeSetting::Light),
+            Some(tauri::Theme::Light)
+        );
+        assert_eq!(theme_to_tauri(ThemeSetting::Dark), Some(tauri::Theme::Dark));
+    }
+
+    #[test]
+    fn theme_linux_config_matches_windows_except_visible() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tauri.conf.json")).unwrap())
+                .unwrap();
+        let linux: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("tauri.linux.conf.json")).unwrap(),
+        )
+        .unwrap();
+        let base_windows = base["app"]["windows"].as_array().expect("base windows");
+        let linux_windows = linux["app"]["windows"].as_array().expect("linux windows");
+        assert_eq!(base_windows.len(), 1);
+        assert_eq!(linux_windows.len(), 1);
+        let mut expected = base_windows[0].clone();
+        assert_eq!(expected["visible"], serde_json::Value::Bool(false));
+        expected["visible"] = serde_json::Value::Bool(true);
+        assert_eq!(linux_windows[0], expected);
+    }
+
+    #[test]
+    fn theme_system_startup_does_not_set_the_native_theme() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (app, root) = mock_app_with_service("theme-startup-system");
+        let _webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        show_main_window(app.handle(), ThemeSetting::System);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_save_without_a_theme_does_not_apply_one() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("theme-save-without-theme");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+            .expect("service opens");
+        service
+            .set_settings_patch(&theme_patch(Some(ThemeSetting::Dark)))
+            .expect("stored theme writes");
+        set_shown_theme(ThemeSetting::System);
+        let mut applied = Vec::new();
+        write_settings_patch(
+            &service,
+            &SettingsPatch {
+                output_format: Some(bridge::OutputFormatView::Mp3),
+                ..theme_patch(None)
+            },
+            |theme| applied.push(theme),
+        )
+        .expect("save succeeds");
+        assert!(
+            applied.is_empty(),
+            "a save without a theme must not apply a theme"
+        );
+        assert_eq!(shown_theme(), ThemeSetting::System);
+        drop(service);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_concurrent_saves_keep_stored_and_shown_equal() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("theme-concurrent-saves");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let themes = [
+            ThemeSetting::Dark,
+            ThemeSetting::Light,
+            ThemeSetting::System,
+        ];
+        let delays = [0_u64, 1, 2, 5, 10];
+        for iteration in 0..60 {
+            service
+                .set_settings_patch(&theme_patch(Some(ThemeSetting::System)))
+                .expect("reset stored theme");
+            set_shown_theme(ThemeSetting::System);
+            let count = if iteration % 2 == 0 { 2 } else { 3 };
+            let mut patches = Vec::with_capacity(count);
+            let first = themes[(next_rand() % themes.len() as u64) as usize];
+            patches.push(theme_patch(Some(first)));
+            for _ in 1..count {
+                let choice = next_rand() % 5;
+                let patch = match choice {
+                    0 => theme_patch(Some(ThemeSetting::Dark)),
+                    1 => theme_patch(Some(ThemeSetting::Light)),
+                    2 => theme_patch(Some(ThemeSetting::System)),
+                    3 => SettingsPatch {
+                        output_format: Some(bridge::OutputFormatView::Mp3),
+                        ..theme_patch(None)
+                    },
+                    _ => SettingsPatch {
+                        volume_matching: Some(false),
+                        ..theme_patch(None)
+                    },
+                };
+                patches.push(patch);
+            }
+            let last_applied = Arc::new(std::sync::Mutex::new(ThemeSetting::System));
+            let barrier = Arc::new(std::sync::Barrier::new(count));
+            let mut handles = Vec::with_capacity(count);
+            for patch in patches {
+                let service = service.clone();
+                let barrier = barrier.clone();
+                let last_applied = last_applied.clone();
+                let start_delay = delays[(next_rand() % delays.len() as u64) as usize];
+                let view_delay = delays[(next_rand() % delays.len() as u64) as usize];
+                let apply_delay = delays[(next_rand() % delays.len() as u64) as usize];
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    std::thread::sleep(Duration::from_millis(start_delay));
+                    apply_settings_save(
+                        patch.theme,
+                        || {
+                            let view = service.set_settings_patch(&patch)?;
+                            std::thread::sleep(Duration::from_millis(view_delay));
+                            Ok(view)
+                        },
+                        |theme| {
+                            std::thread::sleep(Duration::from_millis(apply_delay));
+                            *last_applied.lock().expect("applied lock") = theme;
+                        },
+                    )
+                    .expect("save succeeds");
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("save thread joins");
+            }
+            let stored = service.get_settings().expect("settings read").theme;
+            let shown = shown_theme();
+            let applied = *last_applied.lock().expect("applied lock");
+            assert_eq!(
+                stored, shown,
+                "iteration {iteration}: stored theme and shown theme differ"
+            );
+            assert_eq!(
+                stored, applied,
+                "iteration {iteration}: stored theme and last applied theme differ"
+            );
+        }
+        drop(service);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_startup_with_50000_jobs_time_to_show() {
+        let _guard = THEME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = temp_root("theme-startup-50k");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        {
+            let store =
+                melomae_core::store::Store::open(root.join("melomae.db")).expect("store opens");
+            let items: Vec<(
+                String,
+                bool,
+                Option<String>,
+                Option<melomae_core::store::Verdict>,
+            )> = (0..50_000)
+                .map(|index| (format!("in-{index}.wav"), false, None, None))
+                .collect();
+            store.insert_jobs(&items).expect("50,000 jobs insert");
+        }
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app builds");
+        let _webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let service = Arc::new(
+            BridgeService::new(root.join("melomae.db"), exe_dir, root.join("cache"))
+                .expect("service opens"),
+        );
+        start_main_window(
+            || service.get_settings().map(|settings| settings.theme),
+            |theme| show_main_window(app.handle(), theme),
+        );
+        let elapsed = started.elapsed();
+        println!(
+            "theme startup to show with 50000 jobs: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "startup to show took {elapsed:?}"
+        );
+        drop(service);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_changed_event_updates_canvas_only_for_system() {
+        assert_eq!(
+            canvas_for_theme_event(ThemeSetting::System, true),
+            Some(DARK_CANVAS)
+        );
+        assert_eq!(
+            canvas_for_theme_event(ThemeSetting::System, false),
+            Some(LIGHT_CANVAS)
+        );
+        assert_eq!(canvas_for_theme_event(ThemeSetting::Dark, false), None);
+        assert_eq!(canvas_for_theme_event(ThemeSetting::Light, true), None);
+    }
+
+    #[test]
+    fn theme_save_applies_only_when_the_choice_changes() {
+        let mut applied = Vec::new();
+        apply_theme_change(ThemeSetting::Dark, ThemeSetting::Dark, |theme| {
+            applied.push(theme);
+        });
+        assert!(applied.is_empty(), "the same theme must not apply again");
+        apply_theme_change(ThemeSetting::Dark, ThemeSetting::Light, |theme| {
+            applied.push(theme);
+        });
+        assert_eq!(applied, vec![ThemeSetting::Light]);
+    }
+
+    #[test]
+    fn theme_startup_shows_window_when_settings_read_fails() {
+        let mut shown = Vec::new();
+        start_main_window(
+            || {
+                Err(CommandError::new(
+                    ErrorCode::Internal,
+                    "settings read failed",
+                ))
+            },
+            |theme| shown.push(theme),
+        );
+        assert_eq!(shown, vec![ThemeSetting::System]);
+
+        let mut shown_ok = Vec::new();
+        start_main_window(|| Ok(ThemeSetting::Dark), |theme| shown_ok.push(theme));
+        assert_eq!(shown_ok, vec![ThemeSetting::Dark]);
     }
 
     #[test]

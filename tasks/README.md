@@ -168,6 +168,7 @@ Task numbers record creation order. The executor still selects the lowest eligib
 | 40 | [Add an accessibility gate to the UI tests](mvp/40-add-an-accessibility-gate-to-the-ui-tests.md) | DONE | 19 |
 | 41 | [Validate the output folder in Settings](mvp/41-validate-the-output-folder-in-settings.md) | DONE | 19 |
 | 42 | [Build the history screen](mvp/42-build-the-history-screen.md) | DONE | 19, 23, 31 |
+| 78 | [Add a theme setting in Settings](mvp/78-add-a-theme-setting-in-settings.md) | DONE | 19 |
 
 Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19`. The same audit added scope, tests, and acceptance criteria to tasks 18, 19, 21, 23, 24, 25, and 32. The audit read the source and the records. It did not run the app. The MVP ruling in `tasks/ux/interface-proposal.md` decides which parts of the proposal these tasks build.
 
@@ -267,7 +268,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-048 | [Carry the payloads of mapped frames](backlog/B-048-carry-the-payloads-of-mapped-frames.md) | TODO | 15 |
 | B-049 | [Split ID3v2.3 slash values when confirmed](backlog/B-049-split-id3v2-3-slash-values-when-confirmed.md) | TODO | 15 |
 | B-050 | [Write repeated WOAR frames in WAV](backlog/B-050-write-repeated-woar-frames-in-wav.md) | TODO | 15 |
-| B-051 | [Add a theme override and a density option](backlog/B-051-add-a-theme-override-and-a-density-option.md) | TODO | 19 |
+| B-051 | [Add a density option](backlog/B-051-add-a-density-option.md) | TODO | 19 |
 | B-052 | [Add a sources pane and a file inspector to the Restore screen](backlog/B-052-add-a-sources-pane-and-a-file-inspector-to-the-restore-screen.md) | TODO | 24 |
 | B-053 | [Decide the scope of live system-audio restore](backlog/B-053-decide-the-scope-of-live-system-audio-restore.md) | TODO | — |
 | B-054 | [Blind-test the restore on a streamed source with matched loudness](backlog/B-054-blind-test-the-restore-on-a-streamed-source-with-matched-loudness.md) | TODO | 07 |

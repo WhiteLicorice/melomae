@@ -53,6 +53,7 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
       restoreDefault: true,
       device: "auto",
       volumeMatching: true,
+      theme: "system",
       invalidKeys: [],
     },
     device: { configured: "auto", gpuAvailable: true, nvidiaGpu: true },

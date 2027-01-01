@@ -18,7 +18,8 @@
         "height": 720,
         "minWidth": 800,
         "minHeight": 600,
-        "backgroundColor": "#F4F1EC"
+        "backgroundColor": "#F4F1EC",
+        "visible": false
       }
     ],
     "security": {

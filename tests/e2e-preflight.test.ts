@@ -3,7 +3,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 // @ts-expect-error type error without @types/node package
 import { tmpdir } from "node:os";
 // @ts-expect-error type error without @types/node package
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+// @ts-expect-error type error without @types/node package
+import { fileURLToPath } from "node:url";
 // @ts-expect-error type error without @types/node package
 import { deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
@@ -112,6 +114,16 @@ describe("E2E preflight checks", () => {
         { text: "Skip to content" },
       ]),
     ).toThrow(/Focus order mismatch/);
+    expect(() =>
+      assertFocusOrder([
+        { text: "Skip to content" },
+        { text: "Website" },
+        { text: "Restore" },
+        { text: "Queue" },
+        { text: "History" },
+        { text: "Settings" },
+      ]),
+    ).not.toThrow();
 
     expect(() =>
       assertContrastSample("light", {
@@ -157,5 +169,27 @@ describe("E2E preflight checks", () => {
     const png = decodePng(buffer);
     expect(png.width).toBeGreaterThan(0);
     expect(png.height).toBeGreaterThan(0);
+  });
+});
+
+describe("E2E workflow mode input", () => {
+  it("offers theme and full modes with theme as the default", () => {
+    const workflow = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "..",
+        ".github",
+        "workflows",
+        "e2e.yml",
+      ),
+      "utf8",
+    ) as string;
+    expect(workflow).toContain("workflow_dispatch:");
+    expect(workflow).toMatch(/inputs:\s*\n\s*mode:/);
+    expect(workflow).toMatch(/options:\s*\n\s*-\s*theme\s*\n\s*-\s*full/);
+    expect(workflow).toMatch(/default:\s*theme/);
+    expect(workflow).not.toMatch(/E2E_ONLY:\s*theme\s*$/m);
+    expect(workflow).toContain("inputs.mode");
+    expect(workflow).toContain("53159157713");
   });
 });

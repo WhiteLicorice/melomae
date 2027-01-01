@@ -149,6 +149,7 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
           restoreDefault: true,
           device: "auto",
           volumeMatching: true,
+          theme: "system",
           invalidKeys: [],
         }}
         device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}

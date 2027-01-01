@@ -1,16 +1,22 @@
 /* Settings screen styles */
 
 .screen:has(> .settings-panel) {
-  gap: var(--space-sm);
+  gap: var(--space-2xs);
 }
 
 .settings-panel {
-  padding: var(--space-xs) var(--space-md) 0;
+  --setting-chip-slot: 76px;
+  padding: var(--space-2xs) var(--space-md) 0;
   gap: 0;
 }
 
 .settings-panel-title {
-  padding-bottom: var(--space-2xs);
+  padding-bottom: 0;
+}
+
+.settings-panel .setting-row {
+  padding-top: 7px;
+  padding-bottom: 7px;
 }
 
 .settings-rows {
@@ -53,6 +59,15 @@ form.setting-row {
   min-width: 0;
 }
 
+.setting-folder-control .setting-input-wrap {
+  max-width: none;
+}
+
+.setting-folder-save {
+  flex: 0 0 93px;
+  width: 93px;
+}
+
 .setting-input-wrap {
   display: inline-flex;
   align-items: center;
@@ -80,55 +95,54 @@ form.setting-row {
   gap: var(--space-xs);
 }
 
-.setting-control > [aria-live="polite"]:empty {
-  display: contents;
+.setting-chip-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 var(--setting-chip-slot);
+  width: var(--setting-chip-slot);
+  min-width: var(--setting-chip-slot);
+  white-space: nowrap;
 }
 
 .settings-panel .setting-label {
   flex: 0 0 auto;
 }
 
+.settings-panel .setting-control {
+  flex-wrap: nowrap;
+}
+
 .setting-control-format,
-.setting-control-bitrate {
+.setting-control-bitrate,
+.setting-control-theme {
   flex: 1 1 0;
 }
 
-@media (max-width: 639px) {
-  /* Both controls end at the same right edge, the row right edge. */
-  .setting-control-format,
-  .setting-control-bitrate {
-    justify-content: flex-end;
-  }
-}
-
-/* Reserve the Saved chip and format detail slots so changing format does not move the controls. */
-.setting-control-format > [aria-live="polite"],
-.setting-control-bitrate > [aria-live="polite"] {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex: 0 0 auto;
-  min-width: 64px;
-}
-
-.setting-control-format > [aria-live="polite"]:empty,
-.setting-control-bitrate > [aria-live="polite"]:empty {
-  display: inline-flex;
-}
-
-/* Below 960 px the Saved chip moves to its own line in both rows, and the
-   segmented options use compact padding so all five formats fit at 640 px
-   beside the rail without overflowing. */
+/* Below 960 px the panel padding and control gaps tighten, and the segmented
+   options use compact padding so all five formats fit beside the rail. */
 @media (max-width: 960px) {
+  .settings-panel {
+    padding-left: var(--space-sm);
+    padding-right: var(--space-sm);
+  }
+
+  .settings-panel .setting-row {
+    gap: var(--space-xs);
+  }
+
+  .settings-panel .setting-control {
+    gap: var(--space-2xs);
+  }
+
   .setting-control-format .segmented-option,
   .setting-control-bitrate .segmented-option {
     padding-left: var(--space-2xs);
     padding-right: var(--space-2xs);
   }
 
-  .setting-control-format > [aria-live="polite"],
-  .setting-control-bitrate > [aria-live="polite"] {
-    flex-basis: 100%;
+  .setting-input-wrap {
+    flex: 1 1 40px;
   }
 }
 
@@ -174,13 +188,61 @@ form.setting-row {
 }
 
 @media (max-width: 639px) {
-  .setting-folder-control {
+  .settings-panel {
+    padding-left: var(--space-xs);
+    padding-right: var(--space-xs);
+  }
+
+  .settings-panel .setting-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2xs);
+  }
+
+  .settings-panel .setting-control {
+    display: contents;
+  }
+
+  .settings-panel .setting-control > :first-child {
+    margin-left: auto;
+  }
+
+  .setting-control-format .setting-format-meta {
+    order: 3;
+    margin-left: auto;
+  }
+
+  .setting-control-device > .status-chip {
+    order: 3;
+    margin-left: auto;
+  }
+
+  .setting-folder-control > .btn:first-of-type {
+    margin-left: auto;
+  }
+
+  .settings-panel .setting-folder-row .setting-label {
+    flex: 0 0 84px;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+  }
+
+  .settings-panel .setting-folder-row .setting-label .field-label {
     flex: 1 1 100%;
-    justify-content: flex-start;
+  }
+
+  .setting-folder-row .setting-input-wrap {
+    flex: 1 1 240px;
+  }
+
+  .setting-control-format .segmented-option,
+  .setting-control-bitrate .segmented-option {
+    padding-left: 0;
+    padding-right: 0;
   }
 
   .setting-input-wrap {
-    flex: 1 1 160px;
+    flex: 1 1 40px;
     max-width: none;
   }
 

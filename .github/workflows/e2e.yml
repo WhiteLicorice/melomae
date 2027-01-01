@@ -1,0 +1,180 @@
+name: e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: E2E mode
+        type: choice
+        options:
+          - theme
+          - full
+        default: theme
+
+# Full mode still hits the old harness mismatches (run 53159157713).
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Write the Git LFS object list
+        run: git lfs ls-files --long > .git/lfs-objects.txt
+
+      - name: Cache the Git LFS objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .git/lfs
+          key: lfs-${{ runner.os }}-${{ hashFiles('.git/lfs-objects.txt') }}
+
+      - name: Fetch the Git LFS objects
+        run: git lfs pull
+
+      - name: Cache the pinned ffmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .cache/ffmpeg
+          key: ffmpeg-${{ runner.os }}-autobuild-2026-08-31-13-27
+
+      - name: Cache the pinned ONNX Runtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-v1.31.1
+
+      - name: Install Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            xvfb \
+            webkit2gtk-driver \
+            libwebkit2gtk-4.1-0 \
+            libgtk-3-0 \
+            libayatana-appindicator3-1 \
+            libasound2 \
+            librsvg2-2 \
+            libcairo2 \
+            libgdk-pixbuf-2.0-0 \
+            libsoup-3.0-0
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95.0
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Fetch the pinned ONNX Runtime
+        run: python tools/fetch_onnxruntime.py
+
+      - name: Cache tauri-driver 2.2.0
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .cache/tauri-driver-install
+          key: tauri-driver-2.2.0-${{ runner.os }}
+
+      - name: Install tauri-driver 2.2.0
+        shell: bash
+        run: |
+          if [ ! -x .cache/tauri-driver-install/bin/tauri-driver ] && [ ! -x .cache/tauri-driver-install/bin/tauri-driver.exe ]; then
+            cargo install tauri-driver --version 2.2.0 --locked --root .cache/tauri-driver-install
+          fi
+          ls -l .cache/tauri-driver-install/bin
+
+      - name: Install the Edge WebDriver that matches the runner WebView2
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $pv = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -Name pv -ErrorAction SilentlyContinue).pv
+          if (-not $pv) { throw 'WebView2 version not found in the registry' }
+          $dir = Join-Path $PWD ".cache/msedgedriver/$pv"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'edgedriver_win64.zip'
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$pv/edgedriver_win64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $driver = Join-Path $dir 'msedgedriver.exe'
+          if (-not (Test-Path $driver)) { throw "msedgedriver.exe missing for WebView2 $pv" }
+          "E2E_EDGE_DRIVER_VERSION=$pv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "E2E_NATIVE_DRIVER=$driver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "msedgedriver $pv ready at $driver"
+
+      - name: Build the E2E app binary
+        run: pnpm tauri build --debug --no-bundle --config src-tauri/tauri.e2e.conf.json
+
+      - name: WebView2 loader policy for the elevated runner
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          # WebView2 150 and later ignores WEBVIEW2_* env vars from
+          # elevated processes. The runner is elevated, so the
+          # driver port from the env var never opens. The HKLM
+          # loader policy survives elevation (MicrosoftEdge
+          # WebView2Feedback 5645).
+          $udf = 'C:\wv2-e2e-udf'
+          New-Item -ItemType Directory -Path $udf -Force | Out-Null
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2'
+          New-Item -Path "$pol\AdditionalBrowserArguments" -Force | Out-Null
+          New-ItemProperty -Path "$pol\AdditionalBrowserArguments" -Name 'melomae.exe' -Value '--remote-debugging-port=0 --disable-gpu' -PropertyType String -Force | Out-Null
+          New-Item -Path "$pol\UserDataFolder" -Force | Out-Null
+          New-ItemProperty -Path "$pol\UserDataFolder" -Name 'melomae.exe' -Value $udf -PropertyType String -Force | Out-Null
+          Write-Host "loader policy set for melomae.exe, user data folder $udf"
+
+      - name: Run the E2E check on Windows
+        if: matrix.os == 'windows-latest'
+        env:
+          E2E_ONLY: ${{ inputs.mode == 'theme' && 'theme' || '' }}
+          E2E_APP_BINARY: ${{ github.workspace }}/target/debug/melomae.exe
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver.exe
+        run: node tests/e2e/run.mjs
+
+      - name: Run the E2E check on Linux
+        if: matrix.os == 'ubuntu-22.04'
+        shell: bash
+        env:
+          E2E_ONLY: ${{ inputs.mode == 'theme' && 'theme' || '' }}
+          E2E_APP_BINARY: ${{ github.workspace }}/target/debug/melomae
+          E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
+        run: |
+          native=$(command -v WebKitWebDriver || true)
+          if [ -z "$native" ]; then
+            native=$(find /usr -name WebKitWebDriver -type f 2>/dev/null | head -n 1)
+          fi
+          test -n "$native"
+          E2E_NATIVE_DRIVER="$native" xvfb-run -a node tests/e2e/run.mjs
+
+      - name: Upload the E2E measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: test-results/e2e/
+          retention-days: 7
+          if-no-files-found: warn

@@ -438,6 +438,29 @@ impl DeviceSetting {
     }
 }
 
+/// The configured theme word. System follows the computer theme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSetting {
+    /// Follow the computer theme.
+    System,
+    /// Always use the light theme.
+    Light,
+    /// Always use the dark theme.
+    Dark,
+}
+
+impl ThemeSetting {
+    /// The stored word of this theme setting.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ThemeSetting::System => "system",
+            ThemeSetting::Light => "light",
+            ThemeSetting::Dark => "dark",
+        }
+    }
+}
+
 /// The triage verdict word. Task 24 maps each word to a plain label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "kebab-case")]
@@ -580,6 +603,8 @@ pub struct SettingsPatch {
     pub device: Option<DeviceSetting>,
     /// Whether the compare player matches volume by default.
     pub volume_matching: Option<bool>,
+    /// One of system, light, or dark.
+    pub theme: Option<ThemeSetting>,
     /// Any other key the page sent. The bridge refuses these keys.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -605,6 +630,8 @@ pub struct SettingsView {
     pub device: DeviceSetting,
     /// Whether the compare player matches volume by default. The default is true.
     pub volume_matching: bool,
+    /// One of system, light, or dark. The default is system.
+    pub theme: ThemeSetting,
     /// Stored keys whose saved word was not valid. The view falls back to
     /// the default for each. The settings screen shows a repair hint.
     pub invalid_keys: Vec<String>,
