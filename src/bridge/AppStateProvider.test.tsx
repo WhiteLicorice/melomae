@@ -10,8 +10,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Envelope } from "../bindings";
+import { useState } from "react";
+
+import type { Envelope, RunKind } from "../bindings";
 import { AppStateProvider, useApp } from "./AppStateProvider";
+import { hasRestartBlockingRun } from "./reducer";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const createdChannels = vi.hoisted(() => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>);
@@ -226,6 +229,379 @@ describe("AppStateProvider", () => {
       expect(screen.getByTestId("choice-selected")).toHaveTextContent("D:\\Music\\a.mp3");
       expect(screen.getByTestId("choice-touched")).toHaveTextContent("D:\\Music\\a.mp3");
       expect(screen.getByTestId("choice-restore")).toHaveTextContent("false");
+    });
+  });
+
+  let benchResolve: (value: unknown) => void = () => {};
+  let benchReject: (error: unknown) => void = () => {};
+
+  function BenchmarkProbe() {
+    const app = useApp();
+    const [outcome, setOutcome] = useState("idle");
+    return (
+      <div>
+        <span data-testid="running-kinds">
+          {app.appState?.running.map((run) => run.kind).join(",") ?? "none"}
+        </span>
+        <span data-testid="bench-outcome">{outcome}</span>
+        <button
+          type="button"
+          onClick={() => {
+            app.runBenchmark(() => {}).then(
+              () => setOutcome("resolved"),
+              () => setOutcome("rejected"),
+            );
+          }}
+        >
+          Run speed test
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            void app.cancelBenchmark();
+          }}
+        >
+          Cancel speed test
+        </button>
+      </div>
+    );
+  }
+
+  function mockBenchmarkInvoke(getRunning: () => unknown[]) {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({ ...readyState, running: getRunning() });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "attach_scan") return Promise.resolve(null);
+      if (command === "attach_batch") return Promise.resolve(null);
+      if (command === "attach_cuda_download") return Promise.resolve(null);
+      if (command === "run_benchmark") {
+        return new Promise((resolve, reject) => {
+          benchResolve = resolve;
+          benchReject = reject;
+        });
+      }
+      if (command === "cancel_benchmark") return Promise.resolve(undefined);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+  }
+
+  const attachCalls = () =>
+    invokeMock.mock.calls
+      .map((call) => String(call[0]))
+      .filter(
+        (command) =>
+          command === "attach_scan" ||
+          command === "attach_batch" ||
+          command === "attach_cuda_download",
+      );
+
+  it("never attaches to a download for a benchmark entry after a reload", async () => {
+    const running = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+    expect(attachCalls()).toEqual([]);
+  });
+
+  it("refreshes the snapshot when the speed test ends after the snapshot", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    running = [];
+    benchResolve({ attemptId: 7 });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+    expect(
+      invokeMock.mock.calls.filter((call) => call[0] === "get_app_state").length,
+    ).toBeGreaterThan(1);
+  });
+
+  it("refreshes the snapshot when the speed test fails", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    running = [];
+    benchReject(new Error("benchmark failed"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+  });
+
+  it("refreshes the snapshot when the speed test is cancelled", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel speed test" }));
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.some((call) => call[0] === "cancel_benchmark"),
+      ).toBe(true);
+    });
+    expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+
+    running = [];
+    benchReject(new Error("cancelled"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+  });
+
+  it("counts scan, batch, and cuda runs as restart blocking and not a speed test", () => {
+    const run = (kind: RunKind) => ({ kind, attemptId: 1, lastSeq: 0 });
+    expect(hasRestartBlockingRun([])).toBe(false);
+    expect(hasRestartBlockingRun([run("benchmark")])).toBe(false);
+    expect(hasRestartBlockingRun([run("batch")])).toBe(true);
+    expect(hasRestartBlockingRun([run("scan")])).toBe(true);
+    expect(hasRestartBlockingRun([run("cuda")])).toBe(true);
+    expect(hasRestartBlockingRun([run("benchmark"), run("batch")])).toBe(true);
+  });
+
+  function ConsentProbe() {
+    const app = useApp();
+    const [outcome, setOutcome] = useState("idle");
+    return (
+      <div>
+        <span data-testid="gpu-available">
+          {String(app.appState?.device.gpuAvailable ?? "")}
+        </span>
+        <span data-testid="cuda-consent">{app.appState?.cuda.consent ?? ""}</span>
+        <span data-testid="consent-outcome">{outcome}</span>
+        <button
+          type="button"
+          onClick={() => {
+            app.setCudaConsent(false).then(
+              () => setOutcome("resolved"),
+              () => setOutcome("rejected"),
+            );
+          }}
+        >
+          Decline CUDA
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            app.setCudaConsent(true).then(
+              () => setOutcome("resolved"),
+              () => setOutcome("rejected"),
+            );
+          }}
+        >
+          Accept CUDA
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            app.saveSettings({ device: "cpu" }).then(
+              () => setOutcome("resolved"),
+              () => setOutcome("rejected"),
+            );
+          }}
+        >
+          Use CPU device
+        </button>
+      </div>
+    );
+  }
+
+  it("reloads the snapshot after a decline so gpuAvailable clears", async () => {
+    let gpuAvailable = true;
+    let consent = "accepted";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          device: { ...readyState.device, gpuAvailable },
+          cuda: { ...readyState.cuda, consent, installed: true },
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_cuda_consent") {
+        consent = "declined";
+        gpuAvailable = false;
+        return Promise.resolve({ ...readyState.cuda, consent, installed: true });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined"),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("false"),
+    );
+  });
+
+  it("reloads the snapshot after an accept so gpuAvailable sets", async () => {
+    let gpuAvailable = false;
+    let consent = "declined";
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          device: { ...readyState.device, gpuAvailable },
+          cuda: { ...readyState.cuda, consent, installed: true },
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_cuda_consent") {
+        consent = "accepted";
+        gpuAvailable = true;
+        return Promise.resolve({ ...readyState.cuda, consent, installed: true });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("false"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Accept CUDA" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+  });
+
+  it("keeps a stored consent when the snapshot reload after it fails", async () => {
+    let stateCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return Promise.resolve({
+            ...readyState,
+            device: { ...readyState.device, gpuAvailable: true },
+            cuda: { ...readyState.cuda, consent: "accepted", installed: true },
+          });
+        }
+        return Promise.reject(new Error("state read failed"));
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_cuda_consent") {
+        return Promise.resolve({
+          ...readyState.cuda,
+          consent: "declined",
+          installed: true,
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Decline CUDA" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("cuda-consent")).toHaveTextContent("declined");
+    });
+  });
+
+  it("reloads the snapshot after a device settings change so gpuAvailable clears", async () => {
+    let gpuAvailable = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          device: { ...readyState.device, gpuAvailable },
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "set_settings") {
+        gpuAvailable = false;
+        return Promise.resolve({ ...readyState.settings, device: "cpu" });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <ConsentProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("true"),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Use CPU device" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("consent-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("gpu-available")).toHaveTextContent("false");
     });
   });
 
@@ -997,14 +1373,34 @@ describe("AppStateProvider", () => {
       resolve: (value: unknown) => void;
       reject: (err: unknown) => void;
     }> = [];
+    let currentSettings = { ...readyState.settings };
     invokeMock.mockImplementation((command: string, args?: unknown) => {
-      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          settings: currentSettings,
+          device: {
+            ...readyState.device,
+            configured: currentSettings.device,
+          },
+        });
+      }
       if (command === "list_jobs" || command === "list_triage_items") return Promise.resolve([]);
       if (command === "set_settings") {
         const patch =
           (args as { patch?: Record<string, unknown> } | undefined)?.patch ?? {};
         return new Promise<unknown>((resolve, reject) => {
-          calls.push({ patch, resolve, reject });
+          calls.push({
+            patch,
+            resolve: (value) => {
+              currentSettings = {
+                ...currentSettings,
+                ...(value as typeof currentSettings),
+              };
+              resolve(value);
+            },
+            reject,
+          });
         });
       }
       if (command === "start_batch") return Promise.resolve({ attemptId: 9 });
@@ -1362,8 +1758,14 @@ describe("AppStateProvider", () => {
 
   it("keeps the newest CUDA consent answer when two consent calls overlap", async () => {
     const cudaCalls: Array<{ resolve: (value: unknown) => void }> = [];
+    let currentConsent: string = readyState.cuda.consent;
     invokeMock.mockImplementation((command: string) => {
-      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          ...readyState,
+          cuda: { ...readyState.cuda, consent: currentConsent },
+        });
+      }
       if (command === "get_setup") {
         return Promise.resolve({
           completedSteps: ["caveat", "outputFolder", "benchmark"],
@@ -1374,8 +1776,13 @@ describe("AppStateProvider", () => {
         return Promise.resolve([]);
       }
       if (command === "set_cuda_consent") {
-        return new Promise((resolve) => {
-          cudaCalls.push({ resolve });
+        return new Promise<unknown>((resolve) => {
+          cudaCalls.push({
+            resolve: (value) => {
+              currentConsent = (value as { consent: string }).consent;
+              resolve(value);
+            },
+          });
         });
       }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
@@ -1409,13 +1816,18 @@ describe("AppStateProvider", () => {
 
   it("keeps a newer CUDA consent when an older state reload resolves later", async () => {
     let stateCalls = 0;
-    let resolveReload!: (value: unknown) => void;
+    const reloadResolvers: Array<(value: unknown) => void> = [];
+    const acceptedState = {
+      ...readyState,
+      cuda: { ...readyState.cuda, consent: "accepted" },
+    };
     invokeMock.mockImplementation((command: string) => {
       if (command === "get_app_state") {
         stateCalls++;
         if (stateCalls === 1) return Promise.resolve(readyState);
+        if (stateCalls === 3) return Promise.resolve(acceptedState);
         return new Promise((resolve) => {
-          resolveReload = resolve;
+          reloadResolvers.push(resolve);
         });
       }
       if (command === "get_setup") {
@@ -1449,7 +1861,7 @@ describe("AppStateProvider", () => {
       expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted"),
     );
     await act(async () => {
-      resolveReload(readyState);
+      reloadResolvers[0](readyState);
       await Promise.resolve();
     });
     expect(screen.getByTestId("cuda-consent")).toHaveTextContent("accepted");

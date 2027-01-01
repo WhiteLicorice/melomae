@@ -1676,10 +1676,20 @@ export function AppStateProvider({
       } else if (payloadKind === "cudaFinished") {
         void reloadAppStateSnapshot().catch(() => {});
       } else if (payloadKind === "failed") {
-        if (event.runKind === "batch") {
-          void refreshJobs().catch(() => {});
-        } else if (event.runKind === "scan") {
-          void refreshTriage().catch(() => {});
+        switch (event.runKind) {
+          case "batch":
+            void refreshJobs().catch(() => {});
+            break;
+          case "scan":
+            void refreshTriage().catch(() => {});
+            break;
+          case "cuda":
+          case "benchmark":
+            break;
+          default: {
+            const unreachable: never = event.runKind;
+            throw new Error(`Unknown run kind: ${String(unreachable)}`);
+          }
         }
         void reloadAppStateSnapshot().catch(() => {});
       }
@@ -1769,6 +1779,14 @@ export function AppStateProvider({
         return existing.attemptId;
       }
 
+      // The speed test runs through the setup client. It has no attach
+      // command and no event stream to follow. Never attach to it. Its
+      // snapshot entry stands until the run settles and the refresh in
+      // runBenchmark clears it.
+      if (kind === "benchmark") {
+        return null;
+      }
+
       const token = Symbol(kind);
       let accepted = false;
       const buffered: Envelope[] = [];
@@ -1780,12 +1798,20 @@ export function AppStateProvider({
         }
       });
 
-      const request =
-        kind === "scan"
-          ? commands.attachScan(channel)
-          : kind === "batch"
-            ? commands.attachBatch(channel)
-            : commands.attachCudaDownload(channel);
+      const request = ((): Promise<number | null> => {
+        switch (kind) {
+          case "scan":
+            return commands.attachScan(channel);
+          case "batch":
+            return commands.attachBatch(channel);
+          case "cuda":
+            return commands.attachCudaDownload(channel);
+          default: {
+            const unreachable: never = kind;
+            throw new Error(`Unknown run kind: ${String(unreachable)}`);
+          }
+        }
+      })();
 
       const tracked = request
         .then((attemptId) => {
@@ -2007,10 +2033,15 @@ export function AppStateProvider({
           appStateRef.current = next;
           return next;
         });
+        // The server clears its probe cache on a consent change. The
+        // returned view carries no device reading. Reload the snapshot
+        // for gpuAvailable before this call returns. A failed reload
+        // keeps the stored consent and raises no error here.
+        await reloadAppStateSnapshot().catch(() => {});
       }
       return updated;
     },
-    [cudaConsentRequest],
+    [cudaConsentRequest, reloadAppStateSnapshot],
   );
 
   const restartApp = useCallback(async (): Promise<void> => {
@@ -2033,8 +2064,15 @@ export function AppStateProvider({
 
   const runBenchmark = useCallback(
     (onStage: (stage: BenchmarkStage) => void): Promise<BenchmarkView> =>
-      getSetupClient().runBenchmark(onStage),
-    [getSetupClient],
+      getSetupClient()
+        .runBenchmark(onStage)
+        // The speed test has no event stream. Its end, failure, and
+        // cancellation all settle this promise. Refresh then, so a
+        // snapshot taken during the test drops its entry.
+        .finally(() => {
+          void reloadAppStateSnapshot().catch(() => {});
+        }),
+    [getSetupClient, reloadAppStateSnapshot],
   );
 
   const cancelBenchmark = useCallback(
@@ -2147,6 +2185,12 @@ export function AppStateProvider({
             return next;
           });
         }
+        if (aliveRef.current && "device" in patch) {
+          // A device change alters the server gpuAvailable reading.
+          // The saved view carries no device reading. Reload the
+          // snapshot for it. A failed reload keeps the saved settings.
+          await reloadAppStateSnapshot().catch(() => {});
+        }
         return updated;
       };
       const patchFields = Object.keys(patch);
@@ -2159,7 +2203,7 @@ export function AppStateProvider({
       }
       return result;
     },
-    [clearOutputFolderTimer],
+    [clearOutputFolderTimer, reloadAppStateSnapshot],
   );
 
   const saveOutputFormat = useCallback(

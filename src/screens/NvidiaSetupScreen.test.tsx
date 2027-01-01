@@ -8,11 +8,27 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CudaView, Envelope } from "../bindings";
+import { AppStateProvider } from "../bridge/AppStateProvider";
 import type { SetupCommandError } from "../bridge/setupClient";
-import { NvidiaSetupView } from "./NvidiaSetupScreen";
+import { NvidiaSetupScreen, NvidiaSetupView } from "./NvidiaSetupScreen";
+
+const invokeMock = vi.hoisted(() => vi.fn());
+const createdChannels = vi.hoisted(
+  () => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>,
+);
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  Channel: class {
+    onmessage: ((e: Envelope) => void) | null = null;
+    constructor() {
+      createdChannels.push(this);
+    }
+  },
+}));
 
 const baseAgreements = [
   {
@@ -155,6 +171,103 @@ describe("NvidiaSetupView", () => {
     });
   });
 
+  const readyEvent: Envelope = {
+    jobId: null,
+    runKind: "cuda",
+    attemptId: 2,
+    seq: 9,
+    stage: "finished",
+    payload: {
+      kind: "cudaFinished",
+      outcome: { kind: "ready", libDir: "C:\\cuda\\lib", reason: null },
+    },
+  };
+
+  it("stops saying Ready after a decline while a ready result stands", async () => {
+    const accepted: CudaView = {
+      ...baseCuda,
+      consent: "accepted",
+      installed: true,
+      libDir: "C:\\cuda\\lib",
+    };
+    const props = makeProps({ cuda: accepted, latestEvent: readyEvent });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+    expect(screen.getAllByText("Ready").length).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Use CPU" }));
+    await waitFor(() =>
+      expect(props.onSetConsent).toHaveBeenCalledWith(false),
+    );
+
+    // The holder now carries the declined view. The stream latest
+    // event stays the old ready event, as no new run started.
+    rerender(
+      <NvidiaSetupView {...props} cuda={{ ...accepted, consent: "declined" }} />,
+    );
+
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(screen.getAllByText("Declined").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not say Ready for a ready event after the install stands gone", () => {
+    render(
+      <NvidiaSetupView
+        {...makeProps({
+          cuda: {
+            ...baseCuda,
+            consent: "accepted",
+            installed: false,
+            libDir: null,
+          },
+          latestEvent: readyEvent,
+        })}
+      />,
+    );
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
+
+  it("keeps Restart needed from the snapshot over a ready event", () => {
+    render(
+      <NvidiaSetupView
+        {...makeProps({
+          cuda: {
+            ...baseCuda,
+            consent: "accepted",
+            installed: true,
+            libDir: "C:\\cuda\\lib",
+            restartNeeded: true,
+          },
+          latestEvent: readyEvent,
+        })}
+      />,
+    );
+    expect(screen.getAllByText("Restart needed").length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
+
+  it("drops the ready result when a second download fails", () => {
+    const failedEvent: Envelope = {
+      jobId: null,
+      runKind: "cuda",
+      attemptId: 3,
+      seq: 3,
+      stage: "failed",
+      payload: {
+        kind: "failed",
+        error: { code: "cuda_failed", message: "Download failed.", detail: "network" },
+      },
+    };
+    render(
+      <NvidiaSetupView
+        {...makeProps({
+          cuda: { ...baseCuda, consent: "accepted", installed: false },
+          latestEvent: failedEvent,
+        })}
+      />,
+    );
+    expect(screen.queryByText("Ready")).toBeNull();
+  });
+
   it("shows live bytes, archive index, stage, and cancel during download", () => {
     const props = makeProps({
       cuda: { ...baseCuda, consent: "accepted" },
@@ -209,7 +322,12 @@ describe("NvidiaSetupView", () => {
       },
     });
     const props = makeProps({
-      cuda: { ...baseCuda, consent: "accepted" },
+      cuda: {
+        ...baseCuda,
+        consent: "accepted",
+        installed: true,
+        libDir: "C:\\cuda\\lib",
+      },
       latestEvent: progressEvent(1, 10 * 1024 * 1024),
     });
     const { rerender } = render(<NvidiaSetupView {...props} />);
@@ -776,6 +894,66 @@ describe("NvidiaSetupView", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
       expect(document.activeElement).not.toBe(document.body);
+    });
+  });
+
+  describe("full container restart guard", () => {
+    beforeEach(() => {
+      invokeMock.mockReset();
+      createdChannels.length = 0;
+      window.location.hash = "";
+    });
+
+    it("keeps Restart Melomae inactive while a scan runs in the snapshot", async () => {
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") {
+          return Promise.resolve({
+            processStartId: 1,
+            recovery: null,
+            recoveryPending: false,
+            pendingJobs: [],
+            running: [{ kind: "scan", attemptId: 5, lastSeq: 0 }],
+            settings: {
+              outputFolder: null,
+              outputFormat: "flac",
+              restoreDefault: true,
+              device: "auto",
+              volumeMatching: true,
+              invalidKeys: [],
+            },
+            device: { configured: "auto", gpuAvailable: true, nvidiaGpu: true },
+            model: {
+              state: "ready",
+              path: "apollo.onnx",
+              expectedSha256: "pin",
+              actualSha256: "pin",
+            },
+            cuda: {
+              consent: "accepted",
+              agreements: baseAgreements,
+              otherComponents: [],
+              installed: true,
+              libDir: "C:\\cuda\\lib",
+              restartNeeded: true,
+            },
+          });
+        }
+        if (command === "list_jobs") return Promise.resolve([]);
+        if (command === "list_triage_items") return Promise.resolve([]);
+        if (command === "attach_scan") return Promise.resolve(null);
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+
+      render(
+        <AppStateProvider>
+          <NvidiaSetupScreen />
+        </AppStateProvider>,
+      );
+
+      const btn = await screen.findByRole("button", {
+        name: "Restart Melomae",
+      });
+      expect(btn).toHaveAttribute("aria-disabled", "true");
     });
   });
 

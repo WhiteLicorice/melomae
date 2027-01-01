@@ -1278,16 +1278,29 @@ impl BridgeService {
             // Cache the gated answer under the current pick. A consent
             // change clears the cache, and a new install changes the
             // pick, so no stale answer serves.
-            let model_path = self.resolve_model_path();
             let runtime = self.batch_runtime_path();
-            *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(GpuCacheEntry {
-                model: (model_path.clone(), file_fingerprint(&model_path)),
-                runtime: (runtime.clone(), file_fingerprint(&runtime)),
-                available: false,
-            });
+            self.cache_gpu_answer(&runtime, false);
             return false;
         }
         let runtime = self.batch_runtime_path();
+        if self.loaded_runtime_path().is_none()
+            && self.installed_cuda_lib_dir().is_none()
+            && env_override("MELOMAE_ONNXRUNTIME").is_none()
+            && same_library_path(&runtime, &self.resolve_runtime_path())
+        {
+            // No finished CUDA install waits and no build holds the
+            // process. The pick is the bundled CPU runtime. Probing it
+            // would load and pin that build here. A later download
+            // could then never load the GPU build in this run, and the
+            // state would ask for a restart before any restore ran.
+            // Answer false with no load. The cache key holds the pick,
+            // so a finished install changes the key and the next read
+            // probes the GPU build again. A debug runtime override
+            // keeps the old probe: the override names the build every
+            // batch will load anyway.
+            self.cache_gpu_answer(&runtime, false);
+            return false;
+        }
         let available =
             self.gpu_available_with(&OnnxOpener::new(runtime.clone(), self.resolve_model_path()));
         if !available
@@ -1297,6 +1310,17 @@ impl BridgeService {
             self.record_gpu_runtime_failure(&runtime);
         }
         available
+    }
+
+    /// Cache one GPU probe answer under the model and runtime keys of
+    /// the current pick.
+    fn cache_gpu_answer(&self, runtime: &Path, available: bool) {
+        let model_path = self.resolve_model_path();
+        *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(GpuCacheEntry {
+            model: (model_path.clone(), file_fingerprint(&model_path)),
+            runtime: (runtime.to_path_buf(), file_fingerprint(runtime)),
+            available,
+        });
     }
 
     /// The cached GPU probe answer for the current pick, when one stands.

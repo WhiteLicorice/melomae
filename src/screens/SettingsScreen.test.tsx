@@ -8,7 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
   DeviceView,
@@ -16,7 +16,24 @@ import type {
   SettingsPatch,
   SettingsView,
 } from "../bindings";
-import { SettingsForm } from "./SettingsScreen";
+import type { Envelope } from "../bindings";
+import { AppStateProvider } from "../bridge/AppStateProvider";
+import { SettingsForm, SettingsScreen } from "./SettingsScreen";
+
+const invokeMock = vi.hoisted(() => vi.fn());
+const createdChannels = vi.hoisted(
+  () => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>,
+);
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  Channel: class {
+    onmessage: ((e: Envelope) => void) | null = null;
+    constructor() {
+      createdChannels.push(this);
+    }
+  },
+}));
 
 const mockOpenDialog = vi.hoisted(() => vi.fn());
 
@@ -1592,6 +1609,54 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
       expect(document.activeElement).not.toBe(document.body);
+    });
+  });
+
+  describe("full container restart guard", () => {
+    beforeEach(() => {
+      invokeMock.mockReset();
+      createdChannels.length = 0;
+      window.location.hash = "";
+    });
+
+    it("keeps Restart Melomae inactive while a scan runs in the snapshot", async () => {
+      invokeMock.mockImplementation((command: string) => {
+        if (command === "get_app_state") {
+          return Promise.resolve({
+            processStartId: 1,
+            recovery: null,
+            recoveryPending: false,
+            pendingJobs: [],
+            running: [{ kind: "scan", attemptId: 5, lastSeq: 0 }],
+            settings: baseSettings,
+            device: baseDevice,
+            model: baseModel,
+            cuda: {
+              consent: "accepted",
+              agreements: [],
+              otherComponents: [],
+              installed: true,
+              libDir: "C:\\cuda\\lib",
+              restartNeeded: true,
+            },
+          });
+        }
+        if (command === "list_jobs") return Promise.resolve([]);
+        if (command === "list_triage_items") return Promise.resolve([]);
+        if (command === "attach_scan") return Promise.resolve(null);
+        return Promise.reject(new Error(`Unexpected command: ${command}`));
+      });
+
+      render(
+        <AppStateProvider>
+          <SettingsScreen />
+        </AppStateProvider>,
+      );
+
+      const btn = await screen.findByRole("button", {
+        name: "Restart Melomae",
+      });
+      expect(btn).toHaveAttribute("aria-disabled", "true");
     });
   });
 

@@ -727,6 +727,59 @@ describe("RestoreScreen", () => {
     vi.restoreAllMocks();
   });
 
+  it("does not lock the selection for a benchmark entry in the snapshot", async () => {
+    renderScreen({
+      triageItems: [makeRow({})],
+      appState: makeAppState({
+        running: [{ kind: "benchmark", attemptId: 3, lastSeq: 0 }],
+      }),
+    });
+
+    const checkbox = await screen.findByLabelText("Select 01.mp3 in Album");
+    expect(checkbox).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+  });
+
+  it("keeps cleared and selected choices while the list stands empty for a moment", async () => {
+    const rowA = makeRow({ path: "D:\\Music\\AlbumA\\song.mp3" });
+    const rowB = makeRow({ path: "D:\\Music\\AlbumB\\song.mp3" });
+    const onStartBatch = vi.fn(async () => ({ attemptId: 4 }));
+    const propsFor = (rows: TriageView[]) => ({
+      ...makeRestoreProps(rows),
+      onStartBatch,
+    });
+
+    const { rerender } = render(
+      <RestoreScreenView {...propsFor([rowA, rowB])} />,
+    );
+    const boxA = await screen.findByLabelText("Select song.mp3 in AlbumA");
+    const boxB = await screen.findByLabelText("Select song.mp3 in AlbumB");
+    await waitFor(() => {
+      expect(boxA).toBeChecked();
+      expect(boxB).toBeChecked();
+    });
+    fireEvent.click(boxA);
+    await waitFor(() => expect(boxA).not.toBeChecked());
+
+    rerender(<RestoreScreenView {...propsFor([])} />);
+    expect(screen.queryByLabelText("Select song.mp3 in AlbumA")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Restore|Encode/ })).toBeNull();
+
+    rerender(<RestoreScreenView {...propsFor([rowA, rowB])} />);
+    const boxAAfter = await screen.findByLabelText("Select song.mp3 in AlbumA");
+    const boxBAfter = await screen.findByLabelText("Select song.mp3 in AlbumB");
+    expect(boxAAfter).not.toBeChecked();
+    expect(boxBAfter).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore 1" }));
+    await waitFor(() => expect(onStartBatch).toHaveBeenCalledTimes(1));
+    expect(onStartBatch).toHaveBeenCalledWith([
+      { inputRoot: "D:\\Music", inputPath: rowB.path, restoreEnabled: true },
+    ]);
+  });
+
   it("renders the empty state with drop zone, line mark, two add buttons, and one status line", () => {
     renderScreen({ triageItems: [] });
 

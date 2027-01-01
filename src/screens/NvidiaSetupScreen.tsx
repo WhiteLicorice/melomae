@@ -7,11 +7,13 @@ import type {
   CudaView,
   DeviceView,
   DownloadStageView,
+  EnsureOutcomeView,
   Envelope,
   ErrorCode,
   UseCpuReasonView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasRestartBlockingRun } from "../bridge/reducer";
 import {
   isSetupError,
   toSetupError,
@@ -103,6 +105,7 @@ function formatBytes(bytes: number): string {
 function cudaHeaderChip(
   cuda: CudaView,
   latestEvent: Envelope | null,
+  finished: EnsureOutcomeView | null,
   noNvidiaGpu: boolean,
 ): { label: string; tone: StatusTone } {
   if (noNvidiaGpu) {
@@ -111,13 +114,16 @@ function cudaHeaderChip(
   if (latestEvent?.payload.kind === "cudaProgress") {
     return { label: STAGE_LABELS[latestEvent.payload.progress.stage], tone: "muted" };
   }
-  if (latestEvent?.payload.kind === "cudaFinished") {
-    if (latestEvent.payload.outcome.kind === "ready") {
+  if (finished !== null) {
+    if (finished.kind === "ready") {
       return cuda.restartNeeded
         ? { label: "Restart needed", tone: "warn" }
         : { label: "Ready", tone: "ok" };
     }
     return { label: "Using CPU", tone: "warn" };
+  }
+  if (cuda.consent === "declined") {
+    return { label: "Declined", tone: "muted" };
   }
   if (cuda.installed) {
     return cuda.restartNeeded
@@ -126,9 +132,6 @@ function cudaHeaderChip(
   }
   if (cuda.agreements.length === 0 && cuda.otherComponents.length === 0) {
     return { label: "Not available", tone: "muted" };
-  }
-  if (cuda.consent === "declined") {
-    return { label: "Declined", tone: "muted" };
   }
   if (cuda.consent === "accepted") {
     return { label: "Accepted", tone: "ok" };
@@ -197,9 +200,22 @@ export function NvidiaSetupView({
     latestEvent?.payload.kind === "cudaProgress"
       ? latestEvent.payload.progress
       : null;
-  const finished =
+  const rawFinished =
     latestEvent?.payload.kind === "cudaFinished"
       ? latestEvent.payload.outcome
+      : null;
+  // An old finished event counts only while the stored view still
+  // backs it. A ready result needs accepted consent and a present
+  // install. A declined reason needs declined consent. The stored
+  // view wins each contradiction.
+  const finished =
+    rawFinished !== null &&
+    (rawFinished.kind === "ready"
+      ? cuda.consent === "accepted" && cuda.installed
+      : rawFinished.reason === "declined"
+        ? cuda.consent === "declined"
+        : true)
+      ? rawFinished
       : null;
   const streamError =
     latestEvent?.payload.kind === "failed" ? latestEvent.payload.error : null;
@@ -250,7 +266,7 @@ export function NvidiaSetupView({
           : "Using CPU"
         : "";
 
-  const chip = cudaHeaderChip(cuda, latestEvent, noNvidiaGpu);
+  const chip = cudaHeaderChip(cuda, latestEvent, finished, noNvidiaGpu);
   const progressPercent =
     progress && progress.bytesTotal > 0
       ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
@@ -652,7 +668,7 @@ export function NvidiaSetupScreen() {
       cuda={appState.cuda}
       device={appState.device}
       latestEvent={bridge.streams["cuda"]?.latest ?? null}
-      anyRunRunning={appState.running.length > 0}
+      anyRunRunning={hasRestartBlockingRun(appState.running)}
       onSetConsent={setCudaConsent}
       onStartDownload={startCudaDownload}
       onCancelDownload={cancelCudaDownload}

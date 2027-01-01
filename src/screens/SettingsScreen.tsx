@@ -24,6 +24,7 @@ import type {
   SettingsView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasRestartBlockingRun } from "../bridge/reducer";
 import { commands } from "../bridge/client";
 import { hasExtraErrorDetail } from "../bridge/errors";
 import { NO_NVIDIA_GPU_MESSAGE } from "../bridge/setupClient";
@@ -1129,7 +1130,7 @@ export function SettingsScreen() {
       device={appState.device}
       model={appState.model}
       cuda={appState.cuda}
-      anyRunRunning={appState.running.length > 0}
+      anyRunRunning={hasRestartBlockingRun(appState.running)}
       onSave={saveSettings}
       onOpenNvidiaSetup={() => navigate("nvidia-setup")}
       onRestartApp={restartApp}
