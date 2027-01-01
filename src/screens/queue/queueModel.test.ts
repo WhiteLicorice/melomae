@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { DeviceSetting, Envelope, JobOutcomeView } from "../../bindings";
-import { applyEnvelope, createBridgeState } from "../../bridge/reducer";
+import { applyEnvelope, createBridgeState, type TrackedStream } from "../../bridge/reducer";
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   MIN_ETA_STEP_SECONDS,
@@ -939,5 +939,294 @@ describe("queueModel", () => {
     });
     expect(twoOutputs.items.map((item) => item.id)).toEqual([4, 6]);
     expect(twoOutputs.counts.done).toBe(2);
+  });
+
+  it("hides an older row only when it holds nothing the user needs, for every old and new state pair", () => {
+    type Job = Parameters<typeof deriveQueueItems>[0]["jobs"][number];
+    const states = [
+      "waiting",
+      "working",
+      "noStreamActive",
+      "failed",
+      "cancelled",
+      "skipped",
+      "done",
+    ] as const;
+    type RowState = (typeof states)[number];
+
+    const rowJob = (state: RowState, id: number): Job =>
+      ({
+        id,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.mp3",
+        outputFormat: "mp3",
+        restoreEnabled: true,
+        state:
+          state === "waiting"
+            ? "queued"
+            : state === "working" || state === "noStreamActive"
+              ? "restoring"
+              : state === "skipped"
+                ? "done"
+                : state,
+        error: state === "failed" ? "boom" : null,
+        createdAt: id,
+        verdict: "restore",
+        settings: null,
+        provenance: null,
+        skipReason: state === "skipped" ? "exists already" : null,
+        unsupportedFields: [],
+        clamped: 0,
+      }) as Job;
+
+    const workingStream = (id: number): TrackedStream => {
+      const event = {
+        jobId: id,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId: id,
+            stage: "restoring",
+            chunk: 0,
+            chunks: 1,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+            message: null,
+            device: "cpu",
+          },
+        },
+      } as Envelope;
+      return {
+        key: `batch:${id}`,
+        jobId: id,
+        attemptId: 1,
+        lastSeq: 1,
+        latest: event,
+        latestByStage: { restoring: event },
+        fallbackMessage: null,
+      };
+    };
+
+    const streamsFor = (state: RowState, id: number): Record<string, TrackedStream> =>
+      state === "working" ? { [`batch:${id}`]: workingStream(id) } : {};
+
+    const bucketOf = (state: RowState) =>
+      state === "working" || state === "noStreamActive"
+        ? "active"
+        : state === "waiting"
+          ? "waiting"
+          : state === "failed"
+            ? "failed"
+            : state === "cancelled"
+              ? "cancelled"
+              : "done";
+
+    for (const oldState of states) {
+      for (const newState of states) {
+        const derived = deriveQueueItems({
+          jobs: [rowJob(oldState, 1), rowJob(newState, 2)],
+          triageByPath: new Map(),
+          streams: {
+            ...streamsFor(oldState, 1),
+            ...streamsFor(newState, 2),
+          },
+          etaByJob: new Map(),
+          outcomesByJob: new Map(),
+          appDevice: null,
+          stalledJobIds: new Set<number>(),
+        });
+        const oldVisible =
+          oldState === "waiting" ||
+          oldState === "working" ||
+          oldState === "noStreamActive" ||
+          (oldState === "done" && newState !== "done");
+        const expectedIds = oldVisible ? [1, 2] : [2];
+        expect(
+          derived.items.map((item) => item.id),
+          `${oldState} behind ${newState}`,
+        ).toEqual(expectedIds);
+
+        const expectedCounts = { active: 0, waiting: 0, done: 0, failed: 0, cancelled: 0 };
+        if (oldVisible) {
+          expectedCounts[bucketOf(oldState)] += 1;
+        }
+        expectedCounts[bucketOf(newState)] += 1;
+        expect(derived.counts, `${oldState} behind ${newState} counts`).toEqual(
+          expectedCounts,
+        );
+
+        const oldItem = derived.items.find((item) => item.id === 1);
+        if (oldState === "done" && oldVisible) {
+          expect(oldItem?.hasOutput, `old done behind ${newState}`).toBe(true);
+        }
+        const newItem = derived.items.find((item) => item.id === 2);
+        if (newState === "done") {
+          expect(newItem?.hasOutput, `new done after ${oldState}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("uses one path key for Windows case and slash differences and keeps case on Linux", () => {
+    const base = {
+      inputPath: "D:\\Music\\song.mp3",
+      outputPath: "D:\\Out\\song.mp3",
+      outputFormat: "mp3" as const,
+      restoreEnabled: true,
+      createdAt: 1,
+      verdict: "restore" as const,
+      settings: null,
+      provenance: null,
+      error: null,
+      skipReason: null,
+      unsupportedFields: [],
+      clamped: 0,
+    };
+    const derive = (jobs: Array<Record<string, unknown>>) =>
+      deriveQueueItems({
+        jobs: jobs as unknown as Parameters<typeof deriveQueueItems>[0]["jobs"],
+        triageByPath: new Map(),
+        streams: {},
+        etaByJob: new Map(),
+        outcomesByJob: new Map(),
+        appDevice: null,
+        stalledJobIds: new Set<number>(),
+      });
+
+    const caseDiff = derive([
+      { ...base, id: 1, state: "cancelled" },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "d:\\music\\song.mp3",
+        outputPath: "d:\\out\\song.mp3",
+      },
+    ]);
+    expect(caseDiff.items.map((item) => item.id)).toEqual([2]);
+    expect(caseDiff.counts).toMatchObject({ waiting: 1, cancelled: 0 });
+
+    const slashDiff = derive([
+      { ...base, id: 1, state: "cancelled" },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "D:/Music/song.mp3",
+        outputPath: "D:/Out/song.mp3",
+      },
+    ]);
+    expect(slashDiff.items.map((item) => item.id)).toEqual([2]);
+    expect(slashDiff.counts).toMatchObject({ waiting: 1, cancelled: 0 });
+
+    const linuxCase = derive([
+      {
+        ...base,
+        id: 1,
+        state: "cancelled",
+        inputPath: "/music/song.mp3",
+        outputPath: "/out/song.mp3",
+      },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "/Music/song.mp3",
+        outputPath: "/Out/song.mp3",
+      },
+    ]);
+    expect(linuxCase.items.map((item) => item.id)).toEqual([1, 2]);
+    expect(linuxCase.counts).toMatchObject({ waiting: 1, cancelled: 1 });
+  });
+
+  it("reads a failed or skipped reason from the ending event before any job refresh", () => {
+    const base = {
+      inputPath: "D:\\Music\\a.mp3",
+      outputPath: "D:\\Out\\a.mp3",
+      outputFormat: "mp3" as const,
+      restoreEnabled: true,
+      state: "restoring" as const,
+      createdAt: 1,
+      verdict: "restore" as const,
+      settings: null,
+      provenance: null,
+      error: null,
+      skipReason: null,
+      unsupportedFields: [],
+      clamped: 0,
+    };
+    const makeEvent = (
+      jobId: number,
+      stage: "failed" | "skipped",
+      message: string,
+    ): Envelope =>
+      ({
+        jobId,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 1,
+        stage,
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId,
+            stage,
+            chunk: null,
+            chunks: null,
+            channel: null,
+            channels: null,
+            etaSeconds: null,
+            message,
+            device: null,
+          },
+        },
+      }) as Envelope;
+    const failed = makeEvent(1, "failed", "decode error: invalid frame header");
+    const skipped = makeEvent(2, "skipped", "exists already");
+    const derived = deriveQueueItems({
+      jobs: [
+        { ...base, id: 1 },
+        { ...base, id: 2, inputPath: "D:\\Music\\b.mp3", outputPath: "D:\\Out\\b.mp3" },
+      ],
+      triageByPath: new Map(),
+      streams: {
+        "batch:1": {
+          key: "batch:1",
+          jobId: 1,
+          attemptId: 1,
+          lastSeq: 1,
+          latest: failed,
+          latestByStage: { failed },
+          fallbackMessage: null,
+        },
+        "batch:2": {
+          key: "batch:2",
+          jobId: 2,
+          attemptId: 1,
+          lastSeq: 1,
+          latest: skipped,
+          latestByStage: { skipped },
+          fallbackMessage: null,
+        },
+      },
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    const failedItem = derived.items.find((item) => item.id === 1);
+    expect(failedItem?.stageKey).toBe("failed");
+    expect(failedItem?.errorMessage).toBe(
+      "Could not read this file. Check that it plays and try again.",
+    );
+    expect(failedItem?.errorDetail).toBe("decode error: invalid frame header");
+    const skippedItem = derived.items.find((item) => item.id === 2);
+    expect(skippedItem?.stageKey).toBe("skipped");
+    expect(skippedItem?.skipReason).toBe("exists already");
   });
 });

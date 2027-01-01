@@ -7106,7 +7106,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_of_a_job_that_is_not_running_says_so() {
+    fn cancel_of_a_queued_job_with_no_running_batch_cancels_it() {
         let (work, input_dir, output_dir) = setup_batch_workspace("cancel-not-running");
         let service = service_in(&work);
         let job_id = insert_queued_job(
@@ -7116,10 +7116,23 @@ mod tests {
             &output_dir,
             false,
         );
-        let error = service
+        let resume_file = resume_file_for_db(&work.db_path(), job_id);
+        fs::create_dir_all(resume_file.parent().expect("resume dir")).expect("resume dir creates");
+        fs::write(&resume_file, b"stored chunks").expect("resume file seeds");
+        service
             .cancel_job(job_id)
-            .expect_err("queued job cannot cancel");
-        assert_eq!(error.code, ErrorCode::JobNotRunning);
+            .expect("queued job with no batch cancels");
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .expect("cancelled job row");
+        assert_eq!(stored.state, JobStateView::Cancelled);
+        assert!(
+            !resume_file.exists(),
+            "the resume file goes with the cancel"
+        );
         let error = service
             .cancel_job(9999)
             .expect_err("unknown job cannot cancel");
@@ -7173,7 +7186,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_of_a_job_outside_the_running_batch_says_not_running() {
+    fn cancel_of_a_queued_job_outside_the_running_batch_cancels_it() {
         let (work, input_dir, output_dir) = setup_batch_workspace("cancel-outside-batch");
         let service = service_in(&work);
         set_output_folder(&service, &output_dir);
@@ -7181,6 +7194,9 @@ mod tests {
         let outsider = input_dir.join("outsider.wav");
         fs::copy(&first, &outsider).expect("outsider fixture copies");
         let outsider_id = insert_queued_job(&service, &input_dir, &outsider, &output_dir, false);
+        let resume_file = resume_file_for_db(&work.db_path(), outsider_id);
+        fs::create_dir_all(resume_file.parent().expect("resume dir")).expect("resume dir creates");
+        fs::write(&resume_file, b"stored chunks").expect("resume file seeds");
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let sink = Arc::new(CollectSink::default());
@@ -7197,12 +7213,200 @@ mod tests {
         wait_for("first job held in restore", || {
             entered.load(Ordering::SeqCst)
         });
-        let error = service
+        service
             .cancel_job(outsider_id)
-            .expect_err("a job outside the batch cannot cancel");
-        assert_eq!(error.code, ErrorCode::JobNotRunning);
+            .expect("a queued job outside the batch cancels");
+        let stored = service
+            .list_jobs()
+            .expect("jobs list")
+            .into_iter()
+            .find(|job| job.id == outsider_id)
+            .expect("outsider row");
+        assert_eq!(stored.state, JobStateView::Cancelled);
+        assert!(
+            !resume_file.exists(),
+            "the resume file goes with the cancel"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, outsider_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(arrived, "the outsider cancel reaches the page once");
         release.store(true, Ordering::SeqCst);
         wait_for("batch finished event", || finished_batch(&sink).is_some());
+    }
+
+    #[test]
+    fn cancel_all_with_no_running_batch_cancels_every_queued_row() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-no-batch");
+        let service = service_in(&work);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        let first_id = insert_queued_job(&service, &input_dir, &first, &output_dir, false);
+        let second_id = insert_queued_job(&service, &input_dir, &second, &output_dir, false);
+        let first_file = resume_file_for_db(&work.db_path(), first_id);
+        let second_file = resume_file_for_db(&work.db_path(), second_id);
+        fs::create_dir_all(first_file.parent().expect("resume dir")).expect("resume dir creates");
+        fs::write(&first_file, b"stored chunks").expect("first resume file seeds");
+        fs::write(&second_file, b"stored chunks").expect("second resume file seeds");
+        service
+            .cancel_batch()
+            .expect("cancel all with no batch answers");
+        let jobs = service.list_jobs().expect("jobs list");
+        for id in [first_id, second_id] {
+            let stored = jobs.iter().find(|job| job.id == id).expect("queued row");
+            assert_eq!(stored.state, JobStateView::Cancelled, "job {id}");
+        }
+        assert!(!first_file.exists());
+        assert!(!second_file.exists());
+    }
+
+    #[test]
+    fn cancel_all_cancels_waiting_rows_inside_and_outside_the_running_batch() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-all-outside");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let first = input_dir.join("song.wav");
+        let second = input_dir.join("second.wav");
+        let outsider = input_dir.join("outsider.wav");
+        fs::copy(&first, &second).expect("second fixture copies");
+        fs::copy(&first, &outsider).expect("outsider fixture copies");
+        let outsider_id = insert_queued_job(&service, &input_dir, &outsider, &output_dir, false);
+        let outsider_file = resume_file_for_db(&work.db_path(), outsider_id);
+        fs::create_dir_all(outsider_file.parent().expect("resume dir"))
+            .expect("resume dir creates");
+        fs::write(&outsider_file, b"stored chunks").expect("outsider resume file seeds");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![
+                    batch_item(&service, &input_dir, &first),
+                    batch_item(&service, &input_dir, &second),
+                ],
+                Arc::new(HeldOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("first job held in restore", || {
+            entered.load(Ordering::SeqCst)
+        });
+        let jobs = service.list_jobs().expect("jobs list");
+        let waiting_id = jobs
+            .iter()
+            .find(|job| job.state == JobStateView::Queued && job.id != outsider_id)
+            .expect("second job waits")
+            .id;
+        service.cancel_batch().expect("cancel all answers");
+        let jobs = service.list_jobs().expect("jobs list");
+        for id in [waiting_id, outsider_id] {
+            let stored = jobs.iter().find(|job| job.id == id).expect("waiting row");
+            assert_eq!(
+                stored.state,
+                JobStateView::Cancelled,
+                "waiting row {id} ends cancelled at once"
+            );
+        }
+        assert!(!outsider_file.exists());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut arrived = false;
+        while Instant::now() < deadline {
+            if cancelled_event_count(&sink, outsider_id) == 1 {
+                arrived = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(arrived, "the outsider cancel reaches the page once");
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        for outcome in &report.outcomes {
+            assert_eq!(outcome.result, JobResultView::Cancelled);
+        }
+        assert_eq!(cancelled_event_count(&sink, waiting_id), 1);
+    }
+
+    #[test]
+    fn cancel_and_start_race_never_leaves_a_row_waiting_or_ends_it_twice() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("cancel-start-race");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let fixture = fixture_wav();
+        for round in 0..12 {
+            let path = input_dir.join(format!("race-{round}.wav"));
+            fs::copy(&fixture, &path).expect("race input copies");
+            let job_id = insert_queued_job(&service, &input_dir, &path, &output_dir, true);
+            let sink = Arc::new(CollectSink::default());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let cancel_service = service.clone();
+            let cancel_barrier = barrier.clone();
+            let cancel_thread = std::thread::spawn(move || {
+                cancel_barrier.wait();
+                cancel_service.cancel_job(job_id)
+            });
+            let start_service = service.clone();
+            let start_sink = sink.clone();
+            let start_barrier = barrier.clone();
+            let start_thread = std::thread::spawn(move || {
+                start_barrier.wait();
+                start_service.resume_batch_with_opener(
+                    Arc::new(BlockingOpener {
+                        entered: Arc::new(AtomicBool::new(false)),
+                        release: Arc::new(AtomicBool::new(false)),
+                    }),
+                    start_sink,
+                )
+            });
+            cancel_thread
+                .join()
+                .expect("cancel thread joins")
+                .expect("cancel of a waiting or starting row answers ok");
+            start_thread
+                .join()
+                .expect("start thread joins")
+                .expect("resume starts");
+            wait_for("race batch finished", || finished_batch(&sink).is_some());
+            let stored = service
+                .list_jobs()
+                .expect("jobs list")
+                .into_iter()
+                .find(|job| job.id == job_id)
+                .expect("race job row");
+            assert_eq!(
+                stored.state,
+                JobStateView::Cancelled,
+                "round {round}: a cancelled row never stays waiting"
+            );
+            assert!(
+                cancelled_event_count(&sink, job_id) <= 1,
+                "round {round}: at most one cancelled event"
+            );
+            let report = finished_batch(&sink).expect("finished report");
+            let outcomes: Vec<_> = report
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.job_id == job_id)
+                .collect();
+            assert!(outcomes.len() <= 1, "round {round}: at most one outcome");
+            if let Some(outcome) = outcomes.first() {
+                assert_eq!(
+                    outcome.result,
+                    JobResultView::Cancelled,
+                    "round {round}: the one outcome is cancelled"
+                );
+            }
+        }
     }
 
     #[test]

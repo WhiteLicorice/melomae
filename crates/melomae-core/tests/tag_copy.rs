@@ -1423,8 +1423,8 @@ fn bare_opus(path: &Path) {
 }
 
 /// Equivalent forms of one name and one value are not losses in any output format: a compact
-/// date, the encoder frame text, a numeric genre, a boolean flag, a number pair with a leading
-/// zero, and a year alone.
+/// date, the encoder frame text, a boolean flag, a number pair with a leading zero, and a year
+/// alone. A literal numeric genre from a Vorbis source is a loss in an ID3 target.
 #[test]
 fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
     let dir = setup::TempDir::new("melomae-tag-equivalent");
@@ -1450,10 +1450,17 @@ fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
         let target = dir.join(&format!("out.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
-        assert!(
-            report.is_empty(),
-            "{extension}: equivalent forms must not report a loss, got {report:?}"
-        );
+        if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+            assert!(
+                report.contains(&"GENRE".to_string()),
+                "{extension}: a literal number from a Vorbis source is read as a genre name in ID3, got {report:?}"
+            );
+        } else {
+            assert!(
+                report.is_empty(),
+                "{extension}: equivalent forms must not report a loss, got {report:?}"
+            );
+        }
     }
 
     // A leading zero in a track or disc number is one value with its shortened form.
@@ -3766,4 +3773,272 @@ fn read_tags_reports_the_content_reason_for_a_damaged_vorbis_file_named_mp3() {
         error.to_string().contains("Vorbis"),
         "the reason must come from the content type and must name Vorbis: {error}"
     );
+}
+
+/// Whether an ID3 file holds a `USLT` frame with the given text.
+fn id3_has_unsynchronized_text(path: &Path, kind: NativeKind, text: &str) -> bool {
+    let tag = match kind {
+        NativeKind::Mp3 => mp3_id3(path),
+        NativeKind::Wav => wav_id3(path),
+        _ => unreachable!("only MP3 and WAV carry an ID3 tag here"),
+    };
+    tag.iter()
+        .any(|frame| matches!(frame, Frame::UnsynchronizedText(unsync) if unsync.content == text))
+}
+
+/// A bare WAV file with one ID3 tag built by `build`.
+fn write_wav_source(path: &Path, build: impl FnOnce(&mut Id3v2Tag)) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![
+            common::sine(44_100, 440.0, 0.4, 44_100),
+            common::sine(44_100, 660.0, 0.4, 44_100),
+        ],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut tag = Id3v2Tag::new();
+    build(&mut tag);
+    tag.save_to_path(path, WriteOptions::default())
+        .expect("write the WAV ID3 tag");
+}
+
+/// Blocking 1: a custom `TXXX:LYRICS` field writes a real `USLT` lyric frame in MP3 and WAV, for
+/// a short and a long lyric and from an MP3 or WAV source.
+#[test]
+fn txxx_lyrics_writes_a_lyric_frame_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-txxx-lyrics");
+    let long: String = (0..100_000)
+        .map(|index| match index % 1000 {
+            999 => '\n',
+            _ => char::from(b'a' + (index % 26) as u8),
+        })
+        .collect();
+    let sources = [
+        ("short-mp3", "short lyric", true),
+        ("long-mp3", long.as_str(), true),
+        ("short-wav", "short wav lyric", false),
+    ];
+    for (label, text, from_mp3) in sources {
+        let source = dir.join(&format!("{label}.{}", if from_mp3 { "mp3" } else { "wav" }));
+        if from_mp3 {
+            write_id3(&source, |tag| {
+                tag.insert_user_text("LYRICS".to_string(), text.to_string());
+            });
+        } else {
+            write_wav_source(&source, |tag| {
+                tag.insert_user_text("LYRICS".to_string(), text.to_string());
+            });
+        }
+        let tags = read_tags(&source).expect("read the lyrics source");
+        assert!(
+            tags.custom()
+                .iter()
+                .any(|field| field.name() == "LYRICS" && field.values() == [text.to_string()]),
+            "{label}: the source must hold TXXX:LYRICS"
+        );
+        let audio = decode_file(&source).expect("decode the lyrics source");
+        for (format, kind, extension) in [
+            (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+            (OutputFormat::Wav, NativeKind::Wav, "wav"),
+        ] {
+            let target = dir.join(&format!("{label}-out.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{label} -> {extension}: {error}"));
+            assert!(
+                report.is_empty(),
+                "{label} -> {extension}: no field is lost, got {report:?}"
+            );
+            assert!(
+                id3_has_unsynchronized_text(&target, kind, text),
+                "{label} -> {extension}: TXXX:LYRICS must become a USLT frame with the exact text"
+            );
+        }
+    }
+}
+
+/// Finding 7: two encoder fields with the same text collapse into one ID3 `TSSE` frame. The
+/// collapse must become a note. Vorbis targets keep both fields with no note.
+#[test]
+fn two_encoder_fields_with_same_text_keep_both_or_name_the_lost_one() {
+    let dir = setup::TempDir::new("melomae-encoder-both");
+    let opus = dir.join("both.opus");
+    bare_opus(&opus);
+    write_vorbis(
+        &opus,
+        &[
+            ("ENCODER", "EncoderSame"),
+            ("ENCODERSETTINGS", "EncoderSame"),
+        ],
+    );
+    let tags = read_tags(&opus).expect("read the encoder source");
+    let audio = decode_file(&opus).expect("decode the encoder source");
+    for (format, kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("both.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+            assert!(
+                report.contains(&"ENCODER".to_string()),
+                "{extension}: the collapsed encoder field must be named, got {report:?}"
+            );
+        } else {
+            assert!(
+                report.is_empty(),
+                "{extension}: both encoder fields stay, got {report:?}"
+            );
+            let pairs = native_pairs(&target, kind);
+            assert!(
+                pairs.contains(&("ENCODER".to_string(), "EncoderSame".to_string()))
+                    && pairs.contains(&("ENCODERSETTINGS".to_string(), "EncoderSame".to_string())),
+                "{extension}: both encoder fields must survive, got {pairs:?}"
+            );
+        }
+    }
+}
+
+/// Blocking 3: a literal numeric genre from a non-ID3 source is named `GENRE` in MP3 and WAV
+/// only. An ID3 source with `17` or `(17)` means the genre name and gives no note.
+#[test]
+fn a_literal_genre_number_is_named_only_from_a_non_id3_source() {
+    let dir = setup::TempDir::new("melomae-genre-literal");
+    for value in ["17", "99"] {
+        let opus = dir.join(&format!("genre-{value}.opus"));
+        bare_opus(&opus);
+        write_vorbis(&opus, &[("genre", value)]);
+        let tags = read_tags(&opus).expect("read the genre source");
+        let audio = decode_file(&opus).expect("decode the genre source");
+        for (format, _kind, extension) in OUTPUTS {
+            let target = dir.join(&format!("genre-{value}.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{value} -> {extension}: {error}"));
+            if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+                assert!(
+                    report.contains(&"GENRE".to_string()),
+                    "{value} -> {extension}: a literal number becomes a genre name, got {report:?}"
+                );
+            } else {
+                assert!(
+                    !report.contains(&"GENRE".to_string()),
+                    "{value} -> {extension}: the literal number stays, got {report:?}"
+                );
+            }
+        }
+    }
+
+    for (value, label) in [("17", "plain"), ("(17)", "paren")] {
+        let mp3 = dir.join(&format!("id3-{label}.mp3"));
+        write_id3(&mp3, |tag| {
+            tag.insert(text_frame("TCON", value));
+        });
+        let tags = read_tags(&mp3).expect("read the ID3 genre source");
+        let genre_values: Vec<&str> = tags
+            .standard()
+            .iter()
+            .filter(|item| item.key() == lofty::tag::ItemKey::Genre)
+            .filter_map(|item| item.value().text())
+            .collect();
+        assert_eq!(
+            genre_values,
+            vec!["Rock"],
+            "ID3 TCON={value} must read as the genre name"
+        );
+        let audio = decode_file(&mp3).expect("decode the ID3 genre source");
+        for (format, _kind, extension) in OUTPUTS {
+            let target = dir.join(&format!("id3-{label}.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("ID3 {value} -> {extension}: {error}"));
+            assert!(
+                !report.contains(&"GENRE".to_string()),
+                "ID3 {value} -> {extension}: the genre name gives no note, got {report:?}"
+            );
+        }
+    }
+}
+
+/// Blocking 2: a `TXXX` name in another ASCII letter case from a Vorbis key is stored and
+/// must not produce a loss note in FLAC or Opus. Two values under names that differ only in
+/// case keep both values.
+#[test]
+fn vorbis_names_ignore_ascii_case_in_the_loss_note() {
+    let dir = setup::TempDir::new("melomae-vorbis-case");
+
+    let lower = dir.join("lower.mp3");
+    write_id3(&lower, |tag| {
+        tag.insert_user_text(
+            "description".to_string(),
+            "only lower description".to_string(),
+        );
+        tag.insert_user_text("title".to_string(), "only lower title".to_string());
+    });
+    let tags = read_tags(&lower).expect("read the lower-case source");
+    let audio = decode_file(&lower).expect("decode the lower-case source");
+    for (format, kind, extension) in [
+        (OutputFormat::Flac, NativeKind::Flac, "flac"),
+        (OutputFormat::Opus, NativeKind::Opus, "opus"),
+    ] {
+        let target = dir.join(&format!("lower.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: a name in another letter case is not lost, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output");
+        assert!(
+            written.standard().iter().any(|item| {
+                item.key() == lofty::tag::ItemKey::Description
+                    && item.value().text() == Some("only lower description")
+            }),
+            "{extension}: the lower-case description must be stored"
+        );
+        assert!(
+            written.standard().iter().any(|item| {
+                item.key() == lofty::tag::ItemKey::TrackTitle
+                    && item.value().text() == Some("only lower title")
+            }),
+            "{extension}: the lower-case title must be stored"
+        );
+        let pairs = native_pairs(&target, kind);
+        assert!(
+            pairs.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("DESCRIPTION") && value == "only lower description"
+            }),
+            "{extension}: native DESCRIPTION must hold the value, got {pairs:?}"
+        );
+    }
+
+    let two_case = dir.join("two-case.mp3");
+    write_id3(&two_case, |tag| {
+        tag.insert_user_text("DESCRIPTION".to_string(), "upper value".to_string());
+        tag.insert_user_text("description".to_string(), "lower value".to_string());
+    });
+    let tags = read_tags(&two_case).expect("read the two-case source");
+    let audio = decode_file(&two_case).expect("decode the two-case source");
+    for (format, kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("two-case.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: both values survive, got {report:?}"
+        );
+        let pairs = native_pairs(&target, kind);
+        let values: Vec<&str> = pairs
+            .iter()
+            .filter(|(key, _)| {
+                key.rsplit(':')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("DESCRIPTION"))
+            })
+            .flat_map(|(_, value)| value.split('\0'))
+            .collect();
+        assert!(
+            values.contains(&"upper value") && values.contains(&"lower value"),
+            "{extension}: both values must survive, got {pairs:?}"
+        );
+    }
 }

@@ -28,10 +28,14 @@ use std::path::{Path, PathBuf};
 
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
-use lofty::id3::v2::{ExtendedTextFrame, Frame, FrameId, TextInformationFrame, UrlLinkFrame};
+use lofty::id3::v2::{
+    CommentFrame, ExtendedTextFrame, Frame, FrameId, TextInformationFrame, UnsynchronizedTextFrame,
+    UrlLinkFrame,
+};
 use lofty::mp4::{AtomData, AtomIdent};
 use lofty::ogg::tag::VorbisComments;
 use lofty::picture::Picture;
+use lofty::tag::items::UNKNOWN_LANGUAGE;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use lofty::TextEncoding;
 
@@ -66,6 +70,30 @@ struct CarriedFrame {
     frame: Frame<'static>,
 }
 
+/// The tag family of a file, for the name and value rules of its format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TagFamily {
+    /// ID3v2: names are case sensitive, and a numeric genre is a genre name.
+    Id3,
+    /// Vorbis comments: names ignore the case of ASCII letters.
+    Vorbis,
+    /// MP4 atoms.
+    Mp4,
+    /// A tag set built without a source format.
+    #[default]
+    Other,
+}
+
+/// The tag family of a container type.
+fn tag_family(file_type: FileType) -> TagFamily {
+    match file_type {
+        FileType::Mpeg | FileType::Wav | FileType::Aiff | FileType::Aac => TagFamily::Id3,
+        FileType::Flac | FileType::Opus | FileType::Vorbis | FileType::Speex => TagFamily::Vorbis,
+        FileType::Mp4 => TagFamily::Mp4,
+        _ => TagFamily::Other,
+    }
+}
+
 /// Every tag and picture read from one file.
 #[derive(Debug, Clone, Default)]
 pub struct TagSet {
@@ -77,6 +105,8 @@ pub struct TagSet {
     /// longer holds a value to compare. `lofty` can collapse several valid frames with the same id
     /// into one; the id is recorded here.
     lost: Vec<String>,
+    /// The tag family of the file this set came from.
+    family: TagFamily,
 }
 
 impl TagSet {
@@ -454,7 +484,8 @@ fn picard_mapping_for_key(key: ItemKey) -> Option<&'static PicardMapping> {
 }
 
 /// The mapping for an ID3 `TXXX` description. The comparison ignores case, spaces, and
-/// underscores, so the documented name matches whether it carries its spaces or not.
+/// underscores, so the documented name matches whether it carries its spaces or not. A mapped
+/// name in another case, such as `TXXX:work`, merges with `TXXX:WORK` and keeps all its values.
 fn picard_mapping_for_id3_text(description: &str) -> Option<&'static PicardMapping> {
     PICARD_MAPPINGS
         .iter()
@@ -725,7 +756,10 @@ fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagE
     };
     let file_type = tagged.file_type();
 
-    let mut set = TagSet::default();
+    let mut set = TagSet {
+        family: tag_family(file_type),
+        ..TagSet::default()
+    };
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
         set.standard = tag.items().cloned().collect();
         set.pictures = tag.pictures().to_vec();
@@ -1136,14 +1170,21 @@ fn read_vorbis_customs(path: &Path, file_type: FileType) -> Result<Vec<CustomFie
 
     let mut fields: Vec<CustomField> = Vec::new();
     for (key, value) in items {
-        // `RATING:email` is the generic layer's popularimeter field, not a custom field.
-        if key.starts_with("RATING:") {
+        // `RATING:email` is the generic layer's popularimeter field, not a custom field. Vorbis
+        // keys ignore the case of ASCII letters.
+        if key
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RATING:"))
+        {
             continue;
         }
         if ItemKey::from_key(TagType::VorbisComments, &key).is_some() {
             continue;
         }
-        match fields.iter_mut().find(|field| field.name == key) {
+        match fields
+            .iter_mut()
+            .find(|field| field.name.eq_ignore_ascii_case(&key))
+        {
             Some(field) => field.values.push(value),
             None => fields.push(CustomField {
                 name: key,
@@ -1180,29 +1221,81 @@ pub fn write_into(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<()
 /// transform (the movement pair into one `MVIN`, a license URL into `WCOP`, a date) is compared in
 /// its canonical form, so a deliberate transform counts as preserved.
 pub fn write_losses(source: &TagSet, output: &TagSet) -> Vec<String> {
-    let expected = canonical_values(source);
-    let produced = canonical_values(output);
+    let case_insensitive = output.family == TagFamily::Vorbis;
+    let expected = canonical_values(source, case_insensitive);
+    let produced = canonical_values(output, case_insensitive);
+    let mut remaining: BTreeMap<String, Vec<String>> = produced
+        .iter()
+        .map(|(name, (_, values))| (name.clone(), values.clone()))
+        .collect();
     let mut lost = Vec::new();
-    for (name, values) in &expected {
-        let holds = produced
+    let mut pending: Vec<(&String, &String, &Vec<String>)> = Vec::new();
+    for (name, (display, values)) in &expected {
+        let holds = remaining
             .get(name)
             .is_some_and(|written| multiset_holds(written, values));
+        if holds {
+            consume_values(remaining.get_mut(name).expect("checked above"), values);
+        } else {
+            pending.push((name, display, values));
+        }
+    }
+    for (name, display, values) in pending {
         // A Vorbis `ENCODER` comment and an ID3 `TSSE` frame carry the same encoder text. The
         // copier writes the Vorbis source through `TSSE`, which reads back as `ENCODERSETTINGS`.
-        let holds_under_alias = match name.as_str() {
-            "ENCODER" => produced
-                .get("ENCODERSETTINGS")
-                .is_some_and(|written| multiset_holds(written, values)),
-            "ENCODERSETTINGS" => produced
-                .get("ENCODER")
-                .is_some_and(|written| multiset_holds(written, values)),
+        // One produced frame can satisfy one source field only, so two source fields with the
+        // same text cannot hide the collapse.
+        let holds = match name.as_str() {
+            "ENCODER" | "ENCODERSETTINGS" => {
+                let alias = if name == "ENCODER" {
+                    "ENCODERSETTINGS"
+                } else {
+                    "ENCODER"
+                };
+                let mut combined = remaining.get(name).cloned().unwrap_or_default();
+                combined.extend(remaining.get(alias).cloned().unwrap_or_default());
+                if multiset_holds(&combined, values) {
+                    consume_across(&mut remaining, name, alias, values);
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
-        if !holds && !holds_under_alias && !lost.contains(name) {
-            lost.push(name.clone());
+        if !holds && !lost.contains(display) {
+            lost.push(display.clone());
         }
     }
     lost
+}
+
+/// Remove one copy of every value from `written`.
+fn consume_values(written: &mut Vec<String>, values: &[String]) {
+    for value in values {
+        if let Some(position) = written.iter().position(|candidate| candidate == value) {
+            written.remove(position);
+        }
+    }
+}
+
+/// Remove one copy of every value from the two alias keys together.
+fn consume_across(
+    remaining: &mut BTreeMap<String, Vec<String>>,
+    name: &str,
+    alias: &str,
+    values: &[String],
+) {
+    for value in values {
+        for key in [name, alias] {
+            if let Some(written) = remaining.get_mut(key) {
+                if let Some(position) = written.iter().position(|candidate| candidate == value) {
+                    written.remove(position);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The `(name, value)` pairs of a tag set in the portable key space: a standard field by its Picard
@@ -1232,27 +1325,40 @@ fn portable_values(tags: &TagSet) -> Vec<(String, String)> {
 /// multi-value separator, so one null-separated frame counts as its separate values. Equivalent
 /// forms of one name or one value share a canonical form, so a writer transform that keeps the
 /// value does not count as a loss.
-fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
+fn canonical_values(
+    tags: &TagSet,
+    case_insensitive: bool,
+) -> BTreeMap<String, (String, Vec<String>)> {
     let mut numbers = Vec::new();
     let mut totals = Vec::new();
-    let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fields: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for (name, value) in portable_values(tags) {
+        let key = if case_insensitive {
+            name.to_ascii_uppercase()
+        } else {
+            name.clone()
+        };
         for part in value.split('\0') {
-            let part = canonical_field_value(&name, part);
-            match name.as_str() {
+            let part = canonical_field_value(&key, part, tags.family);
+            match key.as_str() {
                 "MOVEMENT" => numbers.push(part),
                 "MOVEMENTTOTAL" => totals.push(part),
-                _ => fields.entry(name.clone()).or_default().push(part),
+                _ => {
+                    let entry = fields
+                        .entry(key.clone())
+                        .or_insert_with(|| (name.clone(), Vec::new()));
+                    entry.1.push(part);
+                }
             }
         }
     }
     for token in movement_tokens(&numbers, &totals) {
-        fields
+        let entry = fields
             .entry("MOVEMENT".to_string())
-            .or_default()
-            .push(token);
+            .or_insert_with(|| ("MOVEMENT".to_string(), Vec::new()));
+        entry.1.push(token);
     }
-    for values in fields.values_mut() {
+    for (_, values) in fields.values_mut() {
         values.sort();
     }
     fields
@@ -1261,7 +1367,7 @@ fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
 /// One value in the canonical form for its field. Only transforms that keep the same information
 /// are folded: a date keeps its precision, a number keeps its value, and a genre index names the
 /// same genre as its name.
-fn canonical_field_value(name: &str, value: &str) -> String {
+fn canonical_field_value(name: &str, value: &str, family: TagFamily) -> String {
     match name {
         "DATE" | "ORIGINALDATE" | "RELEASEDATE" | "ORIGINALYEAR" | "YEAR" => {
             if let Some(date) = canonical_date(value) {
@@ -1273,7 +1379,9 @@ fn canonical_field_value(name: &str, value: &str) -> String {
                 return number.to_string();
             }
         }
-        "GENRE" => return canonical_genre(value),
+        // An ID3 source genre index names the genre. A literal number from another source
+        // stays literal, because an ID3 target reads it as a genre name.
+        "GENRE" if family == TagFamily::Id3 => return canonical_genre(value),
         "COMPILATION" => match value {
             "true" => return "1".to_string(),
             "false" => return "0".to_string(),
@@ -1288,7 +1396,12 @@ fn canonical_field_value(name: &str, value: &str) -> String {
 /// otherwise. The ID3 reader maps those forms to the name, so the name is the canonical form.
 fn canonical_genre(value: &str) -> String {
     let trimmed = value.trim();
-    if let Ok(id) = trimmed.parse::<usize>() {
+    let numeric = trimmed
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Ok(id) = numeric.parse::<usize>() {
         if let Some(name) = lofty::id3::v1::GENRES.get(id) {
             return (*name).to_string();
         }
@@ -1614,6 +1727,10 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
     }
 
     let mut id3 = lofty::id3::v2::Id3v2Tag::from(tag);
+    // A frame the ID3 writer refuses is a note, never a failed song. The write check names the
+    // missing field from the read-back. The standard conversion can build a frame whose id and
+    // kind do not match, such as the podcast flag in a text frame.
+    id3.retain(id3_frame_is_writable);
     // One `TXXX` frame per description, its values null-separated. The standard and custom
     // representations of a description are already combined, so no value replaces another.
     for (description, values) in user_text {
@@ -1667,11 +1784,44 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
     }
     // Re-insert the frames the generic model cannot represent, so a WAV output keeps them.
     for carried in &tags.carried {
-        id3.insert(carried.frame.clone());
+        if id3_frame_is_writable(&carried.frame) {
+            id3.insert(carried.frame.clone());
+        }
     }
 
     id3.save_to_path(path, WriteOptions::default())
         .map_err(|error| TagError::new(path, format!("write the ID3 tag: {error}")))
+}
+
+/// Whether lofty's ID3v2 writer accepts a frame with this id and content kind.
+///
+/// This mirrors the frame check in `lofty::id3::v2::write::frame::verify_frame`. A frame that
+/// fails it makes the whole tag save fail, so the copier drops that frame and lets the read-back
+/// comparison name the field in the report.
+fn id3_frame_is_writable(frame: &Frame<'_>) -> bool {
+    if !frame.id().is_valid() {
+        return false;
+    }
+    match (frame.id_str(), frame) {
+        ("APIC", Frame::Picture(_))
+        | ("USLT", Frame::UnsynchronizedText(_))
+        | ("COMM", Frame::Comment(_))
+        | ("TXXX", Frame::UserText(_))
+        | ("WXXX", Frame::UserUrl(_))
+        | (_, Frame::Binary(_))
+        | ("UFID", Frame::UniqueFileIdentifier(_))
+        | ("POPM", Frame::Popularimeter(_))
+        | ("TIPL" | "TMCL", Frame::KeyValue(_))
+        | ("WFED" | "GRP1" | "MVNM" | "MVIN", Frame::Text(_))
+        | ("TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG", Frame::Timestamp(_))
+        | ("RVA2", Frame::RelativeVolumeAdjustment(_))
+        | ("PRIV", Frame::Private(_))
+        | ("CHAP", Frame::Chapter(_))
+        | ("CTOC", Frame::TableOfContents(_)) => true,
+        (id, Frame::Text(_)) if id.starts_with('T') => true,
+        (id, Frame::Url(_)) if id.starts_with('W') => true,
+        _ => false,
+    }
 }
 
 /// Whether a license value is a URL, which ID3 stores in the `WCOP` frame rather than a `TXXX`.
@@ -1679,20 +1829,42 @@ fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
 }
 
-/// Insert a text value under an ID3v2 frame id: a URL frame for a `W...` id, a text frame
-/// otherwise.
+/// Insert a text value under an ID3v2 frame id, with the right frame kind for a lyric, comment,
+/// URL, or text frame. A frame kind the writer refuses is skipped, so the read-back comparison
+/// names the field instead of failing the song.
 fn insert_id3_text_or_url(id3: &mut lofty::id3::v2::Id3v2Tag, id: &str, value: String) {
+    let Some(frame) = id3_text_or_url_frame(id, value) else {
+        return;
+    };
+    id3.insert(frame);
+}
+
+/// The frame for a text value under a native ID3v2 frame id, or `None` when the writer refuses
+/// that kind of frame.
+fn id3_text_or_url_frame(id: &str, value: String) -> Option<Frame<'static>> {
     let frame_id = FrameId::Valid(id.to_string().into());
-    let frame = if id.len() == 4 && id.starts_with('W') {
-        Frame::Url(UrlLinkFrame::new(frame_id, value))
-    } else {
-        Frame::Text(TextInformationFrame::new(
+    let frame = match id {
+        "USLT" => Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            TextEncoding::UTF8,
+            UNKNOWN_LANGUAGE,
+            "",
+            value,
+        )),
+        "COMM" => Frame::Comment(CommentFrame::new(
+            TextEncoding::UTF8,
+            UNKNOWN_LANGUAGE,
+            "",
+            value,
+        )),
+        _ if id.len() == 4 && id.starts_with('W') => Frame::Url(UrlLinkFrame::new(frame_id, value)),
+        _ if id.len() == 4 && id.starts_with('T') => Frame::Text(TextInformationFrame::new(
             frame_id,
             TextEncoding::UTF8,
             value,
-        ))
+        )),
+        _ => return None,
     };
-    id3.insert(frame);
+    id3_frame_is_writable(&frame).then_some(frame)
 }
 
 /// Write Vorbis comments to a FLAC or Opus output.
@@ -1775,6 +1947,7 @@ mod tests {
             pictures: Vec::new(),
             carried: Vec::new(),
             lost: Vec::new(),
+            family: TagFamily::Other,
         }
     }
 
@@ -1925,7 +2098,8 @@ mod tests {
     #[test]
     fn equivalent_number_flag_genre_and_year_forms_are_not_losses() {
         // Track 1 and 01 are one value, and a 1/12 pair matches its split number and total.
-        let source = set(
+        // An ID3 source genre index names the genre, so it matches its name.
+        let mut source = set(
             vec![
                 item(ItemKey::TrackNumber, "01"),
                 item(ItemKey::TrackTotal, "12"),
@@ -1936,6 +2110,7 @@ mod tests {
             ],
             Vec::new(),
         );
+        source.family = TagFamily::Id3;
         let output = set(
             vec![
                 item(ItemKey::TrackNumber, "1"),
@@ -1949,6 +2124,16 @@ mod tests {
         );
         assert!(write_losses(&source, &output).is_empty());
 
+        // A literal number from a source that is not ID3 is not the genre name, so an ID3 output
+        // that reads it as Rock is a loss.
+        let mut literal_source = set(vec![item(ItemKey::Genre, "17")], Vec::new());
+        literal_source.family = TagFamily::Vorbis;
+        let rock_output = set(vec![item(ItemKey::Genre, "Rock")], Vec::new());
+        assert_eq!(
+            write_losses(&literal_source, &rock_output),
+            vec!["GENRE".to_string()]
+        );
+
         let changed_track = set(vec![item(ItemKey::TrackNumber, "2")], Vec::new());
         assert!(write_losses(&source, &changed_track).contains(&"TRACKNUMBER".to_string()));
         let mut changed_genre = output.clone();
@@ -1961,5 +2146,370 @@ mod tests {
             write_losses(&source, &changed_genre),
             vec!["GENRE".to_string()]
         );
+    }
+
+    #[test]
+    fn two_encoder_fields_with_the_same_text_report_the_collapsed_name() {
+        let source = set(
+            vec![
+                item(ItemKey::EncoderSoftware, "EncoderSame"),
+                item(ItemKey::EncoderSettings, "EncoderSame"),
+            ],
+            Vec::new(),
+        );
+        let output = set(
+            vec![item(ItemKey::EncoderSettings, "EncoderSame")],
+            Vec::new(),
+        );
+        assert_eq!(write_losses(&source, &output), vec!["ENCODER".to_string()]);
+
+        let different = set(
+            vec![
+                item(ItemKey::EncoderSoftware, "EncoderA"),
+                item(ItemKey::EncoderSettings, "EncoderB"),
+            ],
+            Vec::new(),
+        );
+        let different_output = set(vec![item(ItemKey::EncoderSettings, "EncoderA")], Vec::new());
+        assert_eq!(
+            write_losses(&different, &different_output),
+            vec!["ENCODERSETTINGS".to_string()]
+        );
+
+        let one = set(
+            vec![item(ItemKey::EncoderSoftware, "EncoderSame")],
+            Vec::new(),
+        );
+        assert!(write_losses(&one, &output).is_empty());
+    }
+
+    enum ExpectedFrame {
+        Text(&'static str),
+        UserText(&'static str),
+        Url(&'static str),
+        Lyrics,
+        Comment,
+        Timestamp(&'static str),
+        UniqueFileIdentifier,
+        Picture,
+    }
+
+    fn scratch_base_wav(dir: &Path) -> PathBuf {
+        let path = dir.join("base.wav");
+        let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
+        let (result, _) =
+            crate::encode::encode(&audio, &path, OutputFormat::Wav, None, None).unwrap();
+        assert!(matches!(result, crate::encode::EncodeResult::Complete(_)));
+        path
+    }
+
+    fn wav_frames(path: &Path) -> Vec<Frame<'static>> {
+        let mut file = File::open(path).unwrap();
+        let wav = lofty::iff::wav::WavFile::read_from(&mut file, ParseOptions::new()).unwrap();
+        wav.id3v2()
+            .map(|tag| tag.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn assert_frame_kind(
+        frames: &[Frame<'_>],
+        expected: &ExpectedFrame,
+        value: &str,
+        context: &str,
+    ) {
+        let found = match expected {
+            ExpectedFrame::Text(id) => frames.iter().any(|frame| {
+                matches!(frame, Frame::Text(text)
+                    if text.id().as_str() == *id
+                        && (text.value == value || text.value.contains(value)))
+            }),
+            ExpectedFrame::UserText(description) => frames.iter().any(|frame| {
+                matches!(frame, Frame::UserText(text)
+                    if text.description == *description
+                        && (text.content == value || text.content.contains(value)))
+            }),
+            ExpectedFrame::Url(id) => frames.iter().any(|frame| {
+                matches!(frame, Frame::Url(url)
+                    if url.id().as_str() == *id && url.url() == value)
+            }),
+            ExpectedFrame::Lyrics => frames.iter().any(|frame| {
+                matches!(frame, Frame::UnsynchronizedText(text)
+                    if text.content == value || text.content.contains(value))
+            }),
+            ExpectedFrame::Comment => frames.iter().any(|frame| {
+                matches!(frame, Frame::Comment(comment)
+                    if comment.content == value || comment.content.contains(value))
+            }),
+            ExpectedFrame::Timestamp(id) => frames.iter().any(|frame| {
+                matches!(frame, Frame::Timestamp(timestamp)
+                    if timestamp.id().as_str() == *id)
+            }),
+            ExpectedFrame::UniqueFileIdentifier => frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::UniqueFileIdentifier(_))),
+            ExpectedFrame::Picture => frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Picture(_))),
+        };
+        assert!(
+            found,
+            "{context}: expected {expected_kind} for {value:?}, got {:?}",
+            frames
+                .iter()
+                .map(|frame| (frame.id_str().to_string(), frame_kind(frame)))
+                .collect::<Vec<_>>(),
+            expected_kind = match expected {
+                ExpectedFrame::Text(id) => format!("text {id}"),
+                ExpectedFrame::UserText(description) => format!("TXXX:{description}"),
+                ExpectedFrame::Url(id) => format!("url {id}"),
+                ExpectedFrame::Lyrics => "USLT".to_string(),
+                ExpectedFrame::Comment => "COMM".to_string(),
+                ExpectedFrame::Timestamp(id) => format!("timestamp {id}"),
+                ExpectedFrame::UniqueFileIdentifier => "UFID".to_string(),
+                ExpectedFrame::Picture => "APIC".to_string(),
+            }
+        );
+    }
+
+    fn frame_kind(frame: &Frame<'_>) -> &'static str {
+        match frame {
+            Frame::Text(_) => "text",
+            Frame::UserText(_) => "user text",
+            Frame::Url(_) => "url",
+            Frame::UnsynchronizedText(_) => "lyrics",
+            Frame::Comment(_) => "comment",
+            Frame::Timestamp(_) => "timestamp",
+            Frame::UniqueFileIdentifier(_) => "ufid",
+            Frame::Picture(_) => "picture",
+            _ => "other",
+        }
+    }
+
+    fn expected_picard_frame(mapping: &PicardMapping, value: &str) -> ExpectedFrame {
+        if mapping.id3_user_text {
+            return ExpectedFrame::UserText(mapping.id3.unwrap_or(mapping.portable));
+        }
+        if mapping.portable == "WEBSITE" {
+            return ExpectedFrame::Url("WOAR");
+        }
+        if mapping.portable == "LICENSE" {
+            return if is_http_url(value) {
+                ExpectedFrame::Url("WCOP")
+            } else {
+                ExpectedFrame::UserText("LICENSE")
+            };
+        }
+        match mapping.id3 {
+            Some("USLT") => ExpectedFrame::Lyrics,
+            Some(id) if id.starts_with('W') => ExpectedFrame::Url(id),
+            Some(id) if id.starts_with('T') => ExpectedFrame::Text(id),
+            Some(other) => panic!(
+                "unexpected native ID3 frame {other} for {}",
+                mapping.portable
+            ),
+            None => ExpectedFrame::UserText(mapping.portable),
+        }
+    }
+
+    #[test]
+    fn every_picard_row_and_standard_field_writes_the_right_id3_frame_kind() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-tag-frame-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = scratch_base_wav(&dir);
+
+        for (index, mapping) in PICARD_MAPPINGS.iter().enumerate() {
+            let value = if mapping.portable == "WEBSITE" || mapping.portable == "LICENSE" {
+                "https://example.invalid/value"
+            } else {
+                "Audit Value"
+            };
+            let expected = expected_picard_frame(mapping, value);
+
+            let custom_tags = set(Vec::new(), vec![custom(mapping.portable, &[value])]);
+            let custom_path = dir.join(format!("picard-{index}-custom.wav"));
+            std::fs::copy(&base, &custom_path).unwrap();
+            write_id3(&custom_path, &custom_tags)
+                .unwrap_or_else(|error| panic!("{} custom field: {error}", mapping.portable));
+            assert_frame_kind(
+                &wav_frames(&custom_path),
+                &expected,
+                value,
+                &format!("{} custom field", mapping.portable),
+            );
+            let _ = std::fs::remove_file(&custom_path);
+
+            if let Some(key) = mapping.key {
+                let standard_tags = set(vec![item(key, value)], Vec::new());
+                let standard_path = dir.join(format!("picard-{index}-standard.wav"));
+                std::fs::copy(&base, &standard_path).unwrap();
+                write_id3(&standard_path, &standard_tags)
+                    .unwrap_or_else(|error| panic!("{} standard field: {error}", mapping.portable));
+                assert_frame_kind(
+                    &wav_frames(&standard_path),
+                    &expected,
+                    value,
+                    &format!("{} standard field", mapping.portable),
+                );
+                let _ = std::fs::remove_file(&standard_path);
+            }
+        }
+
+        let standard_rows: Vec<(Vec<TagItem>, ExpectedFrame, &str, &str)> = vec![
+            (
+                vec![item(ItemKey::TrackTitle, "Audit Title")],
+                ExpectedFrame::Text("TIT2"),
+                "Audit Title",
+                "title",
+            ),
+            (
+                vec![item(ItemKey::TrackArtist, "Audit Artist")],
+                ExpectedFrame::Text("TPE1"),
+                "Audit Artist",
+                "artist",
+            ),
+            (
+                vec![item(ItemKey::RecordingDate, "2020-04-27")],
+                ExpectedFrame::Timestamp("TDRC"),
+                "2020-04-27",
+                "date",
+            ),
+            (
+                vec![item(ItemKey::Comment, "Audit comment")],
+                ExpectedFrame::Comment,
+                "Audit comment",
+                "comment",
+            ),
+            (
+                vec![item(ItemKey::UnsyncLyrics, "Audit lyrics")],
+                ExpectedFrame::Lyrics,
+                "Audit lyrics",
+                "lyrics",
+            ),
+            (
+                vec![item(ItemKey::TrackArtistUrl, "https://example.invalid/a")],
+                ExpectedFrame::Url("WOAR"),
+                "https://example.invalid/a",
+                "website",
+            ),
+            (
+                vec![item(ItemKey::CopyrightUrl, "https://example.invalid/l")],
+                ExpectedFrame::Url("WCOP"),
+                "https://example.invalid/l",
+                "license url",
+            ),
+            (
+                vec![item(ItemKey::License, "https://example.invalid/l")],
+                ExpectedFrame::Url("WCOP"),
+                "https://example.invalid/l",
+                "license standard",
+            ),
+            (
+                vec![
+                    item(ItemKey::TrackNumber, "3"),
+                    item(ItemKey::TrackTotal, "12"),
+                ],
+                ExpectedFrame::Text("TRCK"),
+                "3/12",
+                "track number pair",
+            ),
+            (
+                vec![
+                    item(ItemKey::DiscNumber, "1"),
+                    item(ItemKey::DiscTotal, "2"),
+                ],
+                ExpectedFrame::Text("TPOS"),
+                "1/2",
+                "disc number pair",
+            ),
+            (
+                vec![
+                    item(ItemKey::MovementNumber, "2"),
+                    item(ItemKey::MovementTotal, "5"),
+                ],
+                ExpectedFrame::Text("MVIN"),
+                "2/5",
+                "movement number pair",
+            ),
+            (
+                vec![item(ItemKey::Label, "Audit Label")],
+                ExpectedFrame::Text("TPUB"),
+                "Audit Label",
+                "record label",
+            ),
+            (
+                vec![item(ItemKey::Barcode, "0123456789012")],
+                ExpectedFrame::UserText("BARCODE"),
+                "0123456789012",
+                "barcode txxx",
+            ),
+            (
+                vec![item(ItemKey::R128TrackGain, "-3.0 dB")],
+                ExpectedFrame::UserText("R128_TRACK_GAIN"),
+                "-3.0 dB",
+                "fallback txxx",
+            ),
+            (
+                vec![item(ItemKey::MusicBrainzRecordingId, "audit-recording-id")],
+                ExpectedFrame::UniqueFileIdentifier,
+                "audit-recording-id",
+                "musicbrainz ufid",
+            ),
+        ];
+        for (index, (standard, expected, value, label)) in standard_rows.iter().enumerate() {
+            let tags = set(standard.clone(), Vec::new());
+            let path = dir.join(format!("standard-{index}.wav"));
+            std::fs::copy(&base, &path).unwrap();
+            write_id3(&path, &tags).unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_frame_kind(&wav_frames(&path), expected, value, label);
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let picture = Picture::unchecked(vec![0x11, 0x22, 0x33, 0x44])
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Jpeg)
+            .build();
+        let mut picture_tags = set(Vec::new(), Vec::new());
+        picture_tags.pictures = vec![picture];
+        let picture_path = dir.join("picture.wav");
+        std::fs::copy(&base, &picture_path).unwrap();
+        write_id3(&picture_path, &picture_tags).unwrap();
+        assert_frame_kind(
+            &wav_frames(&picture_path),
+            &ExpectedFrame::Picture,
+            "",
+            "picture",
+        );
+        let _ = std::fs::remove_file(&picture_path);
+        let _ = std::fs::remove_file(&base);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_field_the_writer_refuses_becomes_a_note_and_never_fails_the_song() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-tag-refused-field-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // `FlagPodcast` maps to the ID3 `PCST` frame. Lofty's converter builds a text frame for it,
+        // which the ID3 writer refuses because `PCST` is not a text frame id.
+        let tags = set(vec![item(ItemKey::FlagPodcast, "1")], Vec::new());
+        let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
+        for (format, extension) in [(OutputFormat::Wav, "wav"), (OutputFormat::Mp3, "mp3")] {
+            let target = dir.join(format!("refused.{extension}"));
+            let (result, report) =
+                crate::encode::encode(&audio, &target, format, Some(&tags), None)
+                    .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+            assert!(
+                matches!(result, crate::encode::EncodeResult::Complete(_)),
+                "-> {extension}: the song must finish"
+            );
+            assert!(
+                report.contains(&"FlagPodcast".to_string()),
+                "-> {extension}: the refused field must become a note, got {report:?}"
+            );
+            assert!(target.exists(), "-> {extension}: the output must exist");
+            let _ = std::fs::remove_file(&target);
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 }

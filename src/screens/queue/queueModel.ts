@@ -14,7 +14,7 @@ import type {
 } from "../../bindings";
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
-import { VERDICT_META, formatCodecBitrate } from "../restore/triageModel";
+import { VERDICT_META, formatCodecBitrate, normalizePathKey } from "../restore/triageModel";
 import { formatWithBitrate } from "../outputFormat";
 
 /**
@@ -420,6 +420,24 @@ function resolveDeviceChip(params: {
   return null;
 }
 
+interface RowPathKeys {
+  inputKey: string;
+  pairKey: string;
+}
+
+const rowPathKeysCache = new WeakMap<JobView, RowPathKeys>();
+
+function rowPathKeys(job: JobView): RowPathKeys {
+  let keys = rowPathKeysCache.get(job);
+  if (!keys) {
+    const inputKey = normalizePathKey(job.inputPath);
+    const outputKey = job.outputPath ? normalizePathKey(job.outputPath) : "";
+    keys = { inputKey, pairKey: `${inputKey}\u0000${outputKey}` };
+    rowPathKeysCache.set(job, keys);
+  }
+  return keys;
+}
+
 export function deriveQueueItems(params: {
   jobs: JobView[];
   triageByPath: Map<string, TriageView>;
@@ -441,30 +459,19 @@ export function deriveQueueItems(params: {
     cancelled: 0,
   };
 
-  const newestByPair = new Map<string, number>();
-  for (const job of params.jobs) {
-    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
-    const newest = newestByPair.get(key);
-    if (newest === undefined || job.id > newest) {
-      newestByPair.set(key, job.id);
-    }
-  }
-  const visibleJobs = params.jobs.filter((job) => {
-    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
-    return newestByPair.get(key) === job.id;
-  });
+  type RowKind =
+    | "waiting"
+    | "working"
+    | "failed"
+    | "cancelled"
+    | "skipped"
+    | "doneWithOutput"
+    | "doneWithoutOutput";
 
-  const items: QueueJobItem[] = visibleJobs.map((job) => {
+  const derivedRows = params.jobs.map((job) => {
     const stream = params.streams[`batch:${job.id}`];
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
-    const triage = params.triageByPath.get(job.inputPath);
-    // An ended job reads only its outcome fact. A running job reads
-    // the stream fallback notice. Stream text alone never labels an
-    // ended song, because endings carry reason text in that stream.
-    const fallbackDetail = outcome
-      ? (outcome.fallbackReason ?? null)
-      : (stream?.fallbackMessage ?? null);
 
     let effectiveStage: JobStateView | EventStage = job.state;
     if (outcome) {
@@ -489,6 +496,89 @@ export function deriveQueueItems(params: {
     }
 
     const meta = stageMeta(effectiveStage);
+    const hasOutput =
+      meta.bucket === "done" &&
+      effectiveStage !== "skipped" &&
+      Boolean(job.outputPath);
+    let kind: RowKind;
+    switch (meta.bucket) {
+      case "waiting":
+        kind = "waiting";
+        break;
+      case "active":
+        // Startup recovery moves an active row from an earlier run back to
+        // queued. So an active row is always a running song, with or without
+        // a stream yet.
+        kind = "working";
+        break;
+      case "failed":
+        kind = "failed";
+        break;
+      case "cancelled":
+        kind = "cancelled";
+        break;
+      case "done":
+        kind =
+          effectiveStage === "skipped"
+            ? "skipped"
+            : hasOutput
+              ? "doneWithOutput"
+              : "doneWithoutOutput";
+        break;
+    }
+    return {
+      job,
+      stream,
+      progress,
+      outcome,
+      effectiveStage,
+      meta,
+      hasOutput,
+      kind,
+      pathKeys: rowPathKeys(job),
+    };
+  });
+
+  const maxIdByPair = new Map<string, number>();
+  const maxDoneWithOutputIdByPair = new Map<string, number>();
+  for (const row of derivedRows) {
+    const pairKey = row.pathKeys.pairKey;
+    const id = row.job.id;
+    const maxId = maxIdByPair.get(pairKey);
+    if (maxId === undefined || id > maxId) {
+      maxIdByPair.set(pairKey, id);
+    }
+    if (row.kind === "doneWithOutput") {
+      const maxDoneId = maxDoneWithOutputIdByPair.get(pairKey);
+      if (maxDoneId === undefined || id > maxDoneId) {
+        maxDoneWithOutputIdByPair.set(pairKey, id);
+      }
+    }
+  }
+  const visibleRows = derivedRows.filter((row) => {
+    if (row.kind === "waiting" || row.kind === "working") {
+      return true;
+    }
+    const pairKey = row.pathKeys.pairKey;
+    if (row.job.id === maxIdByPair.get(pairKey)) {
+      return true;
+    }
+    return (
+      row.kind === "doneWithOutput" &&
+      row.job.id === maxDoneWithOutputIdByPair.get(pairKey)
+    );
+  });
+
+  const items: QueueJobItem[] = visibleRows.map(
+    ({ job, stream, progress, outcome, effectiveStage, meta, hasOutput, pathKeys }) => {
+    const triage = params.triageByPath.get(pathKeys.inputKey);
+    // An ended job reads only its outcome fact. A running job reads
+    // the stream fallback notice. Stream text alone never labels an
+    // ended song, because endings carry reason text in that stream.
+    const fallbackDetail = outcome
+      ? (outcome.fallbackReason ?? null)
+      : (stream?.fallbackMessage ?? null);
+
     counts[meta.bucket] += 1;
 
     const isRestoringProgress =
@@ -537,12 +627,11 @@ export function deriveQueueItems(params: {
         : null;
 
     const rawError =
-      meta.bucket === "failed" ? (outcome?.error ?? job.error ?? null) : null;
-
-    const hasOutput =
-      meta.bucket === "done" &&
-      effectiveStage !== "skipped" &&
-      Boolean(job.outputPath);
+      meta.bucket === "failed"
+        ? (outcome?.error ??
+          job.error ??
+          (progress?.stage === "failed" ? (progress.message ?? null) : null))
+        : null;
 
     return {
       id: job.id,
@@ -578,7 +667,12 @@ export function deriveQueueItems(params: {
       unsupportedFields: outcome?.unsupportedFields ?? job.unsupportedFields ?? [],
       errorMessage: meta.bucket === "failed" ? friendlyJobError(rawError) : null,
       errorDetail: rawError,
-      skipReason: outcome?.skipReason ?? job.skipReason ?? null,
+      skipReason:
+        outcome?.skipReason ??
+        job.skipReason ??
+        (effectiveStage === "skipped" && progress?.stage === "skipped"
+          ? (progress.message ?? null)
+          : null),
       isStalled: meta.bucket === "active" && params.stalledJobIds.has(job.id),
     };
   });
