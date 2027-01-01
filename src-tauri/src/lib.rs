@@ -183,7 +183,8 @@ fn startup_failure_kind(error: &StoreError) -> StartupFailureKind {
 }
 
 fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> String {
-    let path = path.display();
+    let path_text = path.display().to_string();
+    let path = path_text.strip_prefix(r"\\?\").unwrap_or(&path_text);
     match kind {
         StartupFailureKind::DataFolder => format!(
             "Melomae could not open its data folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
@@ -223,14 +224,45 @@ fn open_startup_service(
         .map_err(|error| (startup_failure_kind(&error), db_path))
 }
 
-fn fail_startup(kind: StartupFailureKind, path: &std::path::Path) -> ! {
-    let message = startup_failure_message(kind, path);
+#[cfg(not(target_os = "linux"))]
+fn show_startup_dialog(message: &str) {
     let _ = rfd::MessageDialog::new()
         .set_title("Melomae")
         .set_description(message)
         .set_level(rfd::MessageLevel::Error)
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
+}
+
+#[cfg(target_os = "linux")]
+fn show_startup_dialog(message: &str) {
+    use std::ffi::CString;
+    use std::os::raw::c_char;
+
+    let title = CString::new("Melomae").expect("title has no NUL");
+    let format = CString::new("%s").expect("format has no NUL");
+    let text = CString::new(message).expect("message has no NUL");
+    unsafe {
+        let dialog = gtk_sys::gtk_message_dialog_new(
+            std::ptr::null_mut(),
+            gtk_sys::GTK_DIALOG_MODAL,
+            gtk_sys::GTK_MESSAGE_ERROR,
+            gtk_sys::GTK_BUTTONS_OK,
+            format.as_ptr(),
+            text.as_ptr() as *const c_char,
+        );
+        if dialog.is_null() {
+            return;
+        }
+        gtk_sys::gtk_window_set_title(dialog as *mut gtk_sys::GtkWindow, title.as_ptr());
+        let _ = gtk_sys::gtk_dialog_run(dialog as *mut gtk_sys::GtkDialog);
+        gtk_sys::gtk_widget_destroy(dialog);
+    }
+}
+
+fn fail_startup(kind: StartupFailureKind, path: &std::path::Path) -> ! {
+    let message = startup_failure_message(kind, path);
+    show_startup_dialog(&message);
     std::process::exit(1);
 }
 
