@@ -161,6 +161,131 @@
   border-bottom-right-radius: calc(var(--radius-md) - 1px);
 }
 
+/* Aligned A/B switch + spectrogram grid (B-003) */
+
+.compare-ab-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: var(--space-xs);
+  row-gap: var(--space-xs);
+  align-items: stretch;
+  min-width: 0;
+}
+
+.compare-spec-unit {
+  grid-column: 1;
+  grid-row: 1;
+  align-self: end;
+  justify-self: end;
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: 1;
+  letter-spacing: var(--text-label-tracking);
+  color: var(--color-ink-muted);
+  padding-bottom: 2px;
+  padding-right: 0;
+  user-select: none;
+}
+
+.compare-ab-grid .segmented {
+  grid-column: 2 / 4;
+  grid-row: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  width: 100%;
+  border-radius: var(--radius-md);
+}
+
+.compare-ab-grid .segmented-option {
+  min-height: 68px;
+  padding: var(--space-sm) var(--space-md);
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 24px;
+  white-space: normal;
+  text-align: center;
+  /* No transition on A/B switch: SRS 10.2 requires an instant switch */
+  transition: none;
+}
+
+.compare-ab-grid .segmented-option:first-child {
+  border-top-left-radius: calc(var(--radius-md) - 1px);
+  border-bottom-left-radius: calc(var(--radius-md) - 1px);
+}
+
+.compare-ab-grid .segmented-option:last-child {
+  border-top-right-radius: calc(var(--radius-md) - 1px);
+  border-bottom-right-radius: calc(var(--radius-md) - 1px);
+}
+
+.compare-spec-row {
+  display: contents;
+}
+
+.compare-spec-axis {
+  grid-column: 1;
+  grid-row: 2;
+  position: relative;
+  min-width: 24px;
+  height: clamp(80px, calc(100vh - 475px), 260px);
+  user-select: none;
+}
+
+.compare-spec-tick {
+  position: absolute;
+  right: 0;
+  margin-top: -0.5em;
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: 1;
+  color: var(--color-ink-muted);
+  white-space: nowrap;
+}
+
+.compare-spec-tick-zero {
+  bottom: -1px;
+  margin-top: 0;
+}
+
+.compare-spec-frame {
+  grid-row: 2;
+  position: relative;
+  height: clamp(80px, calc(100vh - 475px), 260px);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.compare-spec-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.compare-spec-gridline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1px solid color-mix(in srgb, var(--color-ink-muted) 32%, transparent);
+  pointer-events: none;
+}
+
+.compare-spec-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc((100% - 3px) * var(--compare-progress-ratio, 0));
+  width: 3px;
+  background-color: var(--color-ink);
+  border-left: 1px solid var(--color-surface);
+  border-right: 1px solid var(--color-surface);
+  pointer-events: none;
+  transition: none;
+}
+
 .compare-side-labels {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -173,6 +298,11 @@
   align-items: center;
   justify-content: center;
   min-height: 24px;
+}
+
+.compare-side-restored {
+  grid-column: 3;
+  grid-row: 3;
 }
 
 .compare-generated-tag {
@@ -454,10 +584,15 @@
 }
 
 @container compare-player (max-width: 440px) {
-  .compare-switch-group .segmented-option {
+  .compare-switch-group .segmented-option,
+  .compare-ab-grid .segmented-option {
     min-height: 60px;
     padding: var(--space-sm) var(--space-xs);
     font-size: 16px;
+  }
+
+  .compare-ab-grid {
+    column-gap: var(--space-2xs);
   }
 
   .compare-transport {
@@ -477,6 +612,29 @@
 /* Forced colors (Windows High Contrast) */
 
 @media (forced-colors: active) {
+  .compare-spec-frame {
+    forced-color-adjust: none;
+    border-color: CanvasText;
+    background-color: Canvas;
+  }
+
+  .compare-spec-unit,
+  .compare-spec-tick {
+    color: CanvasText;
+  }
+
+  .compare-spec-gridline {
+    forced-color-adjust: none;
+    border-top-color: GrayText;
+  }
+
+  .compare-spec-playhead {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    border-left-color: Canvas;
+    border-right-color: Canvas;
+  }
+
   .compare-slider::-webkit-slider-runnable-track,
   .compare-slider::-moz-range-track {
     forced-color-adjust: none;
