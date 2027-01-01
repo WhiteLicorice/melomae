@@ -5,6 +5,7 @@
 }
 
 .settings-panel {
+  --setting-chip-slot: 76px;
   padding: var(--space-2xs) var(--space-md) 0;
   gap: 0;
 }
@@ -80,12 +81,22 @@ form.setting-row {
   gap: var(--space-xs);
 }
 
-.setting-control > [aria-live="polite"]:empty {
-  display: contents;
+.setting-chip-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 0 var(--setting-chip-slot);
+  width: var(--setting-chip-slot);
+  min-width: var(--setting-chip-slot);
+  white-space: nowrap;
 }
 
 .settings-panel .setting-label {
   flex: 0 0 auto;
+}
+
+.settings-panel .setting-control {
+  flex-wrap: nowrap;
 }
 
 .setting-control-format,
@@ -94,46 +105,30 @@ form.setting-row {
   flex: 1 1 0;
 }
 
-@media (max-width: 639px) {
-  /* Both controls end at the same right edge, the row right edge. */
-  .setting-control-format,
-  .setting-control-bitrate,
-  .setting-control-theme {
-    justify-content: flex-end;
-  }
-}
-
-/* Reserve the Saved chip and format detail slots so changing format does not move the controls. */
-.setting-control-format > [aria-live="polite"],
-.setting-control-bitrate > [aria-live="polite"],
-.setting-control-theme > [aria-live="polite"] {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex: 0 0 auto;
-  min-width: 64px;
-}
-
-.setting-control-format > [aria-live="polite"]:empty,
-.setting-control-bitrate > [aria-live="polite"]:empty,
-.setting-control-theme > [aria-live="polite"]:empty {
-  display: inline-flex;
-}
-
-/* Below 960 px the Saved chip moves to its own line in both rows, and the
-   segmented options use compact padding so all five formats fit at 640 px
-   beside the rail without overflowing. */
+/* Below 960 px the panel padding and control gaps tighten, and the segmented
+   options use compact padding so all five formats fit beside the rail. */
 @media (max-width: 960px) {
+  .settings-panel {
+    padding-left: var(--space-sm);
+    padding-right: var(--space-sm);
+  }
+
+  .settings-panel .setting-row {
+    gap: var(--space-xs);
+  }
+
+  .settings-panel .setting-control {
+    gap: var(--space-2xs);
+  }
+
   .setting-control-format .segmented-option,
   .setting-control-bitrate .segmented-option {
     padding-left: var(--space-2xs);
     padding-right: var(--space-2xs);
   }
 
-  .setting-control-format > [aria-live="polite"],
-  .setting-control-bitrate > [aria-live="polite"],
-  .setting-control-theme > [aria-live="polite"] {
-    flex-basis: 100%;
+  .setting-input-wrap {
+    flex: 1 1 40px;
   }
 }
 
@@ -179,13 +174,35 @@ form.setting-row {
 }
 
 @media (max-width: 639px) {
+  .settings-panel {
+    padding-left: var(--space-xs);
+    padding-right: var(--space-xs);
+  }
+
+  .settings-panel .setting-row {
+    gap: var(--space-xs);
+  }
+
+  .settings-panel .setting-control {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    width: 100%;
+  }
+
+  .setting-control-format,
+  .setting-control-bitrate,
+  .setting-control-theme {
+    flex: 1 1 0;
+    justify-content: flex-end;
+  }
+
   .setting-folder-control {
     flex: 1 1 100%;
-    justify-content: flex-start;
+    justify-content: flex-end;
   }
 
   .setting-input-wrap {
-    flex: 1 1 160px;
+    flex: 1 1 120px;
     max-width: none;
   }
 

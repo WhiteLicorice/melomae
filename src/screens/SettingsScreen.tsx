@@ -784,6 +784,9 @@ export function SettingsForm({
                 Theme
               </span>
               <div className="setting-control setting-control-theme">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("theme")}
+                </span>
                 <SegmentedControl
                   id="setting-theme"
                   ariaLabelledBy="label-theme"
@@ -792,7 +795,6 @@ export function SettingsForm({
                   busy={isFieldSaving("theme")}
                   onChange={(next) => void applyPatch({ theme: next })}
                 />
-                <span aria-live="polite">{renderFieldChip("theme")}</span>
               </div>
             </div>
             {renderFieldError("theme")}
@@ -818,6 +820,9 @@ export function SettingsForm({
                 />
               </div>
               <div className="setting-control setting-folder-control">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("outputFolder")}
+                </span>
                 <span
                   className="setting-input-wrap"
                   onClick={() => folderInputRef.current?.focus()}
@@ -865,7 +870,6 @@ export function SettingsForm({
                 >
                   Save folder
                 </button>
-                <span aria-live="polite">{renderFieldChip("outputFolder")}</span>
               </div>
             </form>
             {visibleFolderErrorState !== null ? (
@@ -892,6 +896,9 @@ export function SettingsForm({
                 Output format
               </span>
               <div className="setting-control setting-control-format">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("outputFormat")}
+                </span>
                 <span id="meta-output-format" className="muted-text mono setting-meta setting-format-meta">
                   {FORMAT_DETAILS[current.outputFormat]}
                 </span>
@@ -904,7 +911,6 @@ export function SettingsForm({
                   busy={isFieldSaving("outputFormat")}
                   onChange={(next) => void applyPatch({ outputFormat: next })}
                 />
-                <span aria-live="polite">{renderFieldChip("outputFormat")}</span>
               </div>
             </div>
             {renderFieldError("outputFormat")}
@@ -917,6 +923,9 @@ export function SettingsForm({
                   Bitrate
                 </span>
                 <div className="setting-control setting-control-bitrate">
+                  <span className="setting-chip-slot" aria-live="polite">
+                    {renderFieldChip("bitrate")}
+                  </span>
                   <SegmentedControl
                     id="setting-bitrate"
                     ariaLabelledBy="label-bitrate setting-bitrate-unit"
@@ -937,7 +946,6 @@ export function SettingsForm({
                   >
                     kb/s
                   </span>
-                  <span aria-live="polite">{renderFieldChip("bitrate")}</span>
                 </div>
               </div>
               {renderFieldError("bitrate")}
@@ -964,7 +972,9 @@ export function SettingsForm({
                 />
               </div>
               <div className="setting-control">
-                <span aria-live="polite">{renderFieldChip("restoreDefault")}</span>
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("restoreDefault")}
+                </span>
                 <input
                   id="setting-restore-default"
                   type="checkbox"
@@ -990,6 +1000,9 @@ export function SettingsForm({
                 Device
               </span>
               <div className="setting-control">
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("device")}
+                </span>
                 {device.gpuAvailable ? (
                   <StatusChip tone="ok" label="GPU ready" />
                 ) : !device.nvidiaGpu ? (
@@ -1003,7 +1016,6 @@ export function SettingsForm({
                   busy={isFieldSaving("device")}
                   onChange={(next) => void applyPatch({ device: next })}
                 />
-                <span aria-live="polite">{renderFieldChip("device")}</span>
               </div>
             </div>
             {renderFieldError("device")}
@@ -1096,7 +1108,9 @@ export function SettingsForm({
                 Equal loudness when comparing
               </label>
               <div className="setting-control">
-                <span aria-live="polite">{renderFieldChip("volumeMatching")}</span>
+                <span className="setting-chip-slot" aria-live="polite">
+                  {renderFieldChip("volumeMatching")}
+                </span>
                 <input
                   id="setting-volume-matching"
                   type="checkbox"
