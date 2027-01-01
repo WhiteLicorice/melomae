@@ -9,6 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
@@ -3514,7 +3515,7 @@ describe("QueueScreen", () => {
     raf.restore();
   });
 
-  it("stops retrying a failed ending read after a small limit with a growing wait", async () => {
+  it("keeps retrying a failed ending read with a wait capped at 30 seconds", async () => {
     const initial = [
       makeJob({
         id: 1,
@@ -3552,10 +3553,18 @@ describe("QueueScreen", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const settle = async () => {
       await act(async () => {
-        for (let i = 0; i < 6; i += 1) {
+        for (let i = 0; i < 8; i += 1) {
           await Promise.resolve();
         }
       });
+    };
+    const advance = async (ms: number) => {
+      await act(async () => {
+        vi.advanceTimersByTime(ms);
+        await Promise.resolve();
+      });
+      await settle();
+      return listJobsCalls() - baseline;
     };
     act(() => {
       createdChannels[0].onmessage?.(progressEvent(1, 63, 1, "done"));
@@ -3565,44 +3574,99 @@ describe("QueueScreen", () => {
     expect(
       screen.getByText("Melomae could not read the queue. Try again."),
     ).toBeInTheDocument();
-    expect(listJobsCalls()).toBe(baseline + 1);
+    expect(listJobsCalls() - baseline).toBe(1);
 
-    // The first retry waits one second.
-    await act(async () => {
-      vi.advanceTimersByTime(999);
-      await Promise.resolve();
-    });
-    await settle();
-    expect(listJobsCalls()).toBe(baseline + 1);
-    await act(async () => {
-      vi.advanceTimersByTime(1);
-      await Promise.resolve();
-    });
-    await settle();
-    expect(listJobsCalls()).toBe(baseline + 2);
-
-    // The second retry waits two seconds.
-    await act(async () => {
-      vi.advanceTimersByTime(1999);
-      await Promise.resolve();
-    });
-    await settle();
-    expect(listJobsCalls()).toBe(baseline + 2);
-    await act(async () => {
-      vi.advanceTimersByTime(1);
-      await Promise.resolve();
-    });
-    await settle();
-    expect(listJobsCalls()).toBe(baseline + 3);
-
-    // The small limit stops further retries even after a long wait.
-    await act(async () => {
-      vi.advanceTimersByTime(60_000);
-      await Promise.resolve();
-    });
-    await settle();
-    expect(listJobsCalls()).toBe(baseline + 3);
+    // Waits of 1, 2, 4, 8, 16, then 30 seconds at the cap.
+    expect(await advance(1000)).toBe(2);
+    expect(await advance(2000)).toBe(3);
+    expect(await advance(4000)).toBe(4);
+    expect(await advance(8000)).toBe(5);
+    expect(await advance(16_000)).toBe(6);
+    expect(await advance(29_999)).toBe(6);
+    expect(await advance(1)).toBe(7);
+    expect(await advance(30_000)).toBe(8);
+    expect(
+      screen.getByText("Melomae could not read the queue. Try again."),
+    ).toBeInTheDocument();
     vi.useRealTimers();
+    raf.restore();
+  });
+
+  it("clears the message when the store answers at 10 seconds after a failed ending read", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+    ];
+    const final = [{ ...initial[0], state: "done" as const, clamped: 9 }];
+    let failAll = false;
+    let serveFinal = false;
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 68, lastSeq: 0 }],
+      }),
+      jobs: initial,
+      listJobs: () => {
+        if (failAll) {
+          return Promise.reject(new Error("disk busy"));
+        }
+        return Promise.resolve(serveFinal ? final : initial);
+      },
+    });
+    const raf = spyAnimationFrames();
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const settle = async () => {
+      await act(async () => {
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+    const advance = async (ms: number) => {
+      await act(async () => {
+        vi.advanceTimersByTime(ms);
+        await Promise.resolve();
+      });
+      await settle();
+      return listJobsCalls() - baseline;
+    };
+    failAll = true;
+    serveFinal = true;
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 68, 1, "done"));
+      raf.flush();
+    });
+    await settle();
+    expect(listJobsCalls() - baseline).toBe(1);
+    expect(
+      screen.getByText("Melomae could not read the queue. Try again."),
+    ).toBeInTheDocument();
+    expect(await advance(1000)).toBe(2);
+    expect(await advance(2000)).toBe(3);
+    expect(await advance(4000)).toBe(4);
+    expect(await advance(3000)).toBe(4);
+    // The store answers at 10 seconds. The next retry reads it at 15 seconds.
+    failAll = false;
+    expect(await advance(5000)).toBe(5);
+    expect(
+      screen.queryByText("Melomae could not read the queue. Try again."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("9 clamped")).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
     raf.restore();
   });
 
@@ -3660,6 +3724,167 @@ describe("QueueScreen", () => {
     await new Promise((resolve) => setTimeout(resolve, 1300));
     expect(listJobsCalls()).toBe(baseline + 2);
     raf.restore();
+  });
+
+  it("schedules no retry timer and no read after unmount when an in-flight ending read fails", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+    ];
+    let listJobsCalls = 0;
+    let rejectRead: ((error: Error) => void) | null = null;
+    let holdRead = false;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(
+          makeAppState({ running: [{ kind: "batch", attemptId: 82, lastSeq: 0 }] }),
+        );
+      }
+      if (command === "list_jobs") {
+        listJobsCalls += 1;
+        if (holdRead) {
+          return new Promise<JobView[]>((_resolve, reject) => {
+            rejectRead = reject;
+          });
+        }
+        return Promise.resolve(initial);
+      }
+      if (command === "list_triage_items") return Promise.resolve([] as TriageView[]);
+      if (command === "attach_batch") return Promise.resolve(82);
+      return Promise.resolve(null);
+    });
+    const raf = spyAnimationFrames();
+    const view = render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const baseline = listJobsCalls;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const settle = async () => {
+      await act(async () => {
+        for (let i = 0; i < 8; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+    holdRead = true;
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 82, 1, "done"));
+      raf.flush();
+    });
+    await settle();
+    expect(listJobsCalls - baseline).toBe(1);
+    view.unmount();
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      rejectRead?.(new Error("disk busy"));
+      await Promise.resolve();
+    });
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      vi.advanceTimersByTime(1000);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls - baseline).toBe(1);
+    raf.restore();
+  });
+
+  it("still reads ending rows after a StrictMode remount", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+    ];
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 84, lastSeq: 0 }],
+      }),
+      jobs: initial,
+    });
+    const raf = spyAnimationFrames();
+    render(
+      <StrictMode>
+        <AppStateProvider>
+          <QueueScreen />
+        </AppStateProvider>
+      </StrictMode>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findAllByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 84, 1, "done"));
+      raf.flush();
+    });
+    await waitFor(() => expect(listJobsCalls()).toBeGreaterThan(baseline));
+    raf.restore();
+  });
+
+  it("reads the list again when Cancel answers that the job is not running", async () => {
+    let jobs = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\old.mp3",
+        outputPath: "D:\\Out\\old.flac",
+        state: "restoring",
+      }),
+    ];
+    let listJobsCalls = 0;
+    let cancelJobCalls = 0;
+    invokeMock.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === "get_app_state") {
+        return Promise.resolve(makeAppState({ recoveryPending: true, running: [] }));
+      }
+      if (command === "list_jobs") {
+        listJobsCalls += 1;
+        return Promise.resolve(jobs);
+      }
+      if (command === "list_triage_items") return Promise.resolve([] as TriageView[]);
+      if (command === "cancel_job") {
+        cancelJobCalls += 1;
+        return Promise.reject({
+          code: "job_not_running",
+          message: "That job is not running now. Refresh the queue to see its state.",
+          detail: `job ${Number(args?.jobId)} is not running in the current batch`,
+        });
+      }
+      return Promise.resolve(null);
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    const row = await screen.findByRole("article", { name: "old.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const callsBefore = listJobsCalls;
+    jobs = jobs.map((job) => ({ ...job, state: "queued" as const }));
+    fireEvent.click(within(row).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(listJobsCalls).toBeGreaterThan(callsBefore));
+    await waitFor(() =>
+      expect(document.querySelector("[data-job-id='1']")?.textContent).toContain("Waiting"),
+    );
+    expect(cancelJobCalls).toBe(1);
+    expect(
+      await screen.findByText("That job is not running now. Refresh the queue to see its state."),
+    ).toBeInTheDocument();
   });
 
   it("reads at most about once a second for 2000 ended songs and keeps the last state", async () => {

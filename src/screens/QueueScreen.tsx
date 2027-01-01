@@ -49,8 +49,8 @@ const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
 
 const QUEUE_TWO_LINE_QUERY = "(max-width: 1249px)";
 const ENDING_REFRESH_INTERVAL_MS = 1000;
-const ENDING_REFRESH_RETRY_LIMIT = 2;
 const ENDING_REFRESH_RETRY_GROWTH = 2;
+const ENDING_REFRESH_RETRY_MAX_MS = 30_000;
 const QUEUE_ROW_HEIGHT_ONE_LINE = 52;
 const QUEUE_FAILED_HEIGHT_ONE_LINE = 96;
 const QUEUE_ROW_HEIGHT_TWO_LINE = 75;
@@ -122,6 +122,7 @@ export function QueueScreen() {
   const endingRefreshSeqRef = useRef(0);
   const endingRefreshCoveredSeqRef = useRef(0);
   const endingRefreshRetryCountRef = useRef(0);
+  const endingRefreshUnmountedRef = useRef(false);
   const runEndingRefreshRef = useRef<() => void>(() => {});
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
@@ -170,13 +171,19 @@ export function QueueScreen() {
   // A song that ends can update its reason and output from the event itself.
   // Coalesce the row read so many endings cause at most one read each second,
   // with one trailing read after the last ending. A failed read retries on its
-  // own with a growing wait and a small limit of tries.
+  // own with a growing wait capped at 30 seconds while the screen is mounted.
   const runEndingRefresh = useCallback(() => {
+    if (endingRefreshUnmountedRef.current) {
+      return;
+    }
     endingRefreshTimerRef.current = null;
     lastEndingRefreshAtRef.current = Date.now();
     const seqAtStart = endingRefreshSeqRef.current;
     void refreshJobs()
       .then(() => {
+        if (endingRefreshUnmountedRef.current) {
+          return;
+        }
         endingRefreshRetryCountRef.current = 0;
         if (seqAtStart > endingRefreshCoveredSeqRef.current) {
           endingRefreshCoveredSeqRef.current = seqAtStart;
@@ -190,20 +197,26 @@ export function QueueScreen() {
         }
       })
       .catch(() => {
-        if (endingRefreshCoveredSeqRef.current >= endingRefreshSeqRef.current) {
+        if (endingRefreshUnmountedRef.current) {
           return;
         }
-        if (endingRefreshRetryCountRef.current >= ENDING_REFRESH_RETRY_LIMIT) {
+        if (endingRefreshCoveredSeqRef.current >= endingRefreshSeqRef.current) {
           return;
         }
         if (endingRefreshTimerRef.current !== null) {
           return;
         }
         endingRefreshRetryCountRef.current += 1;
-        const delay =
+        const delay = Math.min(
           ENDING_REFRESH_INTERVAL_MS *
-          ENDING_REFRESH_RETRY_GROWTH ** (endingRefreshRetryCountRef.current - 1);
+            ENDING_REFRESH_RETRY_GROWTH ** (endingRefreshRetryCountRef.current - 1),
+          ENDING_REFRESH_RETRY_MAX_MS,
+        );
         endingRefreshTimerRef.current = window.setTimeout(() => {
+          endingRefreshTimerRef.current = null;
+          if (endingRefreshUnmountedRef.current) {
+            return;
+          }
           runEndingRefreshRef.current();
         }, delay);
       });
@@ -214,6 +227,9 @@ export function QueueScreen() {
   }, [runEndingRefresh]);
 
   const requestEndingRefresh = useCallback(() => {
+    if (endingRefreshUnmountedRef.current) {
+      return;
+    }
     endingRefreshSeqRef.current += 1;
     if (endingRefreshTimerRef.current !== null) {
       return;
@@ -226,20 +242,25 @@ export function QueueScreen() {
       return;
     }
     endingRefreshTimerRef.current = window.setTimeout(() => {
+      endingRefreshTimerRef.current = null;
+      if (endingRefreshUnmountedRef.current) {
+        return;
+      }
       runEndingRefreshRef.current();
     }, ENDING_REFRESH_INTERVAL_MS - elapsed);
   }, []);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    endingRefreshUnmountedRef.current = false;
+    return () => {
+      endingRefreshUnmountedRef.current = true;
       if (endingRefreshTimerRef.current !== null) {
         window.clearTimeout(endingRefreshTimerRef.current);
         endingRefreshTimerRef.current = null;
         void refreshJobs().catch(() => {});
       }
-    },
-    [refreshJobs],
-  );
+    };
+  }, [refreshJobs]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -861,7 +882,11 @@ export function QueueScreen() {
         pendingFallbackJobRef.current = null;
         setJobCancelling(jobId, false);
         setBannerRetry(null);
-        setBannerError(toCommandError(caught, "Could not cancel this job. Try again."));
+        const error = toCommandError(caught, "Could not cancel this job. Try again.");
+        setBannerError(error);
+        if (error.code === "job_not_running") {
+          await refreshJobs().catch(() => {});
+        }
       } finally {
         setJobBusy(jobId, false);
       }

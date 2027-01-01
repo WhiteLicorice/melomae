@@ -66,3 +66,7 @@ Run the tests. They fail because the screen does not exist.
 pnpm test:e2e
 pnpm verify
 ```
+
+## Known limits
+
+- `Cancel all` can miss a batch whose start is still preparing because `start_batch_inner` publishes the batch slot after `prepare_batch_items`; the Queue screen cannot reach this gap because it shows the Queue only after `start_batch` resolves and `Cancel all` is disabled with no waiting or active row.
