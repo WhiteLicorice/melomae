@@ -15,6 +15,8 @@ Lessons and conventions of this repository that the code does not show. `AGENTS.
 - `pnpm verify` runs Clippy without `--all-targets`, so a warning in a test passes the gate. Also run `cargo clippy --workspace --all-targets -- -D warnings`.
 - Run that Clippy command on Linux in WSL (Ubuntu, rustup) under a build slot. Windows-only code can be dead on Linux and pass every local gate. `src-tauri` needs system libraries such as `libsoup-3.0` that WSL lacks, so run the other packages there.
 - `node_modules` must be complete before the gate starts. If it is not, `tsc`, `eslint`, `vitest`, and `vite` fail in less than one second with `not recognized as an internal or external command`.
+- Run `tsc` after each merge. Git can join two lanes without a conflict and keep the same property twice (2027-01-01).
+- The gate takes longer than one command may run. Split it into groups, and run the model tests alone. Light tests beside model tests ran out of memory on this machine (2027-01-01).
 
 ## Memory and time
 
@@ -51,6 +53,8 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - TF32 results depend on the GPU generation. An RTX 5050 Laptop (compute capability 12.0, driver 617.71) fails SRS §12.1 with TF32 on, with a max abs of 0.263 (task 64). An RTX 3060 Laptop (8.6, driver 621.47) passes at `3827c67` on 2026-12-30: the max abs is 5.49e-4 against the CPU and 6.75e-4 against the golden, and the limit is 1e-3. Name the GPU, its compute capability, and the driver with every GPU number.
 - The GPU path uses CUDA 12. The package of the same name on nuget.org is a CUDA 13 build. `tools/fetch_cuda.py` holds the correct source.
 - On Linux, preload each CUDA library by full path with `RTLD_GLOBAL` in dependency order before ONNX Runtime loads its provider. `LD_LIBRARY_PATH` takes effect only at process start, so a folder the caller gives at run time needs the global preload (B-069). Prove it from a clean shell with that variable unset.
+- One process loads one ONNX Runtime. The first load wins until the app restarts. Code that only asks a question, such as "is there a GPU", must not load a runtime before a GPU setup can finish.
+- A test that needs a broken GPU file deletes its own link first and stops if the delete fails. The link shares its data with `.cache`, so a write through it breaks the original.
 
 ## Tests
 
@@ -58,6 +62,10 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - A guard test proves its worth only when it fails with the defect in place. Record that red run.
 - A change to the database schema can break tests in other files. Run `store_recovery`, `store_regressions`, and `store_e2e` beside the unit tests of the store. A test for a newer schema takes its number from `Store::schema_version`, and never from a fixed number.
 - A test never pins the exact number of events that a clock sends. A slow GitHub runner sent a third scan report on 2026-12-31, and the test expected two. Check the first event, the last event, and the order. Test the time rule itself with a given duration, not with the real clock.
+- Walk through the built app as a user before a release. Change the page, come back, and restart the app between two steps. That walk found lost folder paths and lost selections that every screen test missed (2027-01-01).
+- When `appState.running` gets a new kind, search for each place that reads the list. Two screens took a speed test for a download (2027-01-01).
+- Two commands that store a choice run one after the other. The last click must win in the store, not only on the page (`enqueueChain` in `AppStateProvider.tsx`).
+- A test never changes a setting of the computer, such as the Windows theme, also not with a later restore.
 
 ## Screens
 
