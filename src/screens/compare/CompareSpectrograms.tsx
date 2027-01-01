@@ -2,6 +2,7 @@
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
+import type { CompareSpectrogram } from "../../bindings";
 import {
   buildColorRamp,
   buildDisplayLut,
@@ -9,7 +10,6 @@ import {
   decodeBase64Bytes,
   readSpectrogramPalette,
   renderSpectrogramCanvas,
-  type CompareSpectrogram,
 } from "./spectrogram";
 
 interface CompareSpectrogramsProps {

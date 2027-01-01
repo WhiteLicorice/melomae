@@ -15,6 +15,7 @@ import type {
   CompareBlindResult,
   CompareBlindSlot,
   CompareLoadStage,
+  CompareSpectrogram,
   CompareStateView,
   CompareVersion,
 } from "../bindings";
@@ -49,7 +50,6 @@ import {
   type CompareStatus,
 } from "./compare/compareModel";
 import { CompareSpectrograms } from "./compare/CompareSpectrograms";
-import type { CompareSpectrogram } from "./compare/spectrogram";
 import "./CompareScreen.css";
 
 const VERSION_OPTIONS: ReadonlyArray<SegmentedOption<CompareVersion>> = [

@@ -6,9 +6,9 @@ import {
   commands,
   type AppStateView,
   type CompareEvent,
+  type CompareSpectrogram,
   type Envelope,
 } from "../bindings";
-import type { CompareSpectrogram } from "../screens/compare/spectrogram";
 
 export type { AppStateView, CompareEvent, CompareSpectrogram, Envelope };
 

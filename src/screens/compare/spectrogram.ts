@@ -1,14 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 
-export type CompareSpectrogram = {
-  columns: number;
-  rows: number;
-  maxHz: number;
-  source: string;
-  restored: string;
-};
-
 export type Rgb = readonly [number, number, number];
 
 export interface FrequencyTick {
