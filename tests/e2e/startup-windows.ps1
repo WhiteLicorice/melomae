@@ -11,6 +11,63 @@ Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class StartupWin32 {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+  public static List<string> Buttons(IntPtr parent) {
+    var result = new List<string>();
+    EnumChildWindows(parent, delegate(IntPtr hWnd, IntPtr lParam) {
+      var cls = new StringBuilder(128);
+      GetClassName(hWnd, cls, 128);
+      if (cls.ToString() == "Button") {
+        var text = new StringBuilder(256);
+        GetWindowText(hWnd, text, 256);
+        var value = text.ToString().Trim();
+        if (value.Length > 0) result.Add(value);
+      }
+      return true;
+    }, IntPtr.Zero);
+    return result;
+  }
+
+  public static IntPtr FindButton(IntPtr parent, string name) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, delegate(IntPtr hWnd, IntPtr lParam) {
+      var cls = new StringBuilder(128);
+      GetClassName(hWnd, cls, 128);
+      if (cls.ToString() == "Button") {
+        var text = new StringBuilder(256);
+        GetWindowText(hWnd, text, 256);
+        if (text.ToString().Trim() == name) {
+          found = hWnd;
+          return false;
+        }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+
+  public static void ClickButton(IntPtr button) {
+    SendMessage(button, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  }
+
+  public static void TaskDialogOk(IntPtr dialog) {
+    SendMessage(dialog, 0x0466, (IntPtr)1, IntPtr.Zero);
+  }
+}
+'@
+
 $result = [ordered]@{
   found = $false
   title = $null
@@ -80,7 +137,13 @@ try {
         if ($b.Current.Name) { $buttonNames += $b.Current.Name }
       } catch {}
     }
+    $dialogHandle = [IntPtr]$dialog.Current.NativeWindowHandle
+    $win32Buttons = @([StartupWin32]::Buttons($dialogHandle))
+    if ($buttonNames.Count -eq 0) {
+      $buttonNames = $win32Buttons
+    }
     $result.buttons = @($buttonNames)
+    $result.children = @($win32Buttons)
 
     Start-Sleep -Milliseconds 300
     $r = $dialog.Current.BoundingRectangle
@@ -109,7 +172,11 @@ try {
     }
     if (-not $ok -and $buttonEls.Count -gt 0) { $ok = $buttonEls[0] }
 
-    if ($ok) {
+    $buttonHandle = [StartupWin32]::FindButton($dialogHandle, 'OK')
+    if ($buttonHandle -ne [IntPtr]::Zero) {
+      [StartupWin32]::ClickButton($buttonHandle)
+      $result.clicked = $true
+    } elseif ($ok) {
       $pattern = $null
       if ($ok.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
         $pattern.Invoke()
@@ -119,6 +186,9 @@ try {
         [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
         $result.clicked = $true
       }
+    } else {
+      [StartupWin32]::TaskDialogOk($dialogHandle)
+      $result.clicked = $true
     }
   } elseif (-not $result.error) {
     $result.error = 'dialog not found within timeout'

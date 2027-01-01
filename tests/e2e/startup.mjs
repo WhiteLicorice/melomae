@@ -161,7 +161,23 @@ async function waitLinuxWindow(processInfo, timeoutMs) {
         .trim()
         .split(/\s+/)
         .filter(Boolean);
-      if (ids.length > 0) return ids[ids.length - 1];
+      let smallest = null;
+      for (const id of ids) {
+        const geometry = runCommand("xdotool", ["getwindowgeometry", "--shell", id], {
+          timeout: 5000,
+        });
+        if (geometry.status !== 0) continue;
+        const values = {};
+        for (const line of String(geometry.stdout ?? "").split(/\r?\n/)) {
+          const match = /^([A-Z]+)=(-?[0-9]+)$/.exec(line.trim());
+          if (match) values[match[1]] = Number(match[2]);
+        }
+        const area = (values.WIDTH ?? 0) * (values.HEIGHT ?? 0);
+        if (area > 0 && (smallest === null || area < smallest.area)) {
+          smallest = { id, area };
+        }
+      }
+      if (smallest) return smallest.id;
     }
     await sleep(200);
   }

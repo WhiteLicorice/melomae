@@ -49,12 +49,7 @@ def find_dialog(pid, timeout, need_content):
                     continue
                 if name != "Melomae":
                     continue
-                if role not in (
-                    pyatspi.ROLE_DIALOG,
-                    pyatspi.ROLE_ALERT,
-                    pyatspi.ROLE_FRAME,
-                    pyatspi.ROLE_WINDOW,
-                ):
+                if role not in (pyatspi.ROLE_DIALOG, pyatspi.ROLE_ALERT):
                     continue
                 labels, buttons = collect(node)
                 if not need_content or (labels and buttons):
