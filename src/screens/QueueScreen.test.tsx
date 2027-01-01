@@ -1234,6 +1234,33 @@ describe("QueueScreen", () => {
     expect(screen.getByText("1 tag fields")).toBeInTheDocument();
   });
 
+  it("shows one row and one chip count after a retry of the same song", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          inputPath: "D:\\Music\\retried.mp3",
+          outputPath: "D:\\Out\\retried.mp3",
+          state: "cancelled",
+        }),
+        makeJob({
+          id: 2,
+          inputPath: "D:\\Music\\retried.mp3",
+          outputPath: "D:\\Out\\retried.mp3",
+          state: "cancelled",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    expect(await screen.findByRole("button", { name: /Cancelled\s*1/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("article", { name: "retried.mp3" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+  });
+
   it("keeps focus off body when cancelling the only job", async () => {
     const jobsRef = setupInvoke({
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\solo.mp3", state: "queued" })],

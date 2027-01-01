@@ -813,4 +813,74 @@ describe("queueModel", () => {
     expect(live.unsupportedFields).toEqual(["ENCODER"]);
     expect(live.clamped).toBe(2);
   });
+
+  it("shows only the newest job of one input and output pair and counts only it", () => {
+    const oldCancelled = {
+      id: 1, inputPath: "D:\\Music\\song.mp3", outputPath: "D:\\Out\\song.mp3",
+      outputFormat: "mp3" as const, restoreEnabled: true, state: "cancelled" as const,
+      createdAt: 1, unsupportedFields: [], clamped: 0,
+    };
+    const retried = {
+      ...oldCancelled, id: 2, state: "queued" as const, createdAt: 2,
+    };
+    const derived = deriveQueueItems({
+      jobs: [oldCancelled, retried],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(derived.items.map((item) => item.id)).toEqual([2]);
+    expect(derived.counts.waiting).toBe(1);
+    expect(derived.counts.cancelled).toBe(0);
+
+    const oldFailed = { ...oldCancelled, id: 3, state: "failed" as const };
+    const retriedDone = { ...oldCancelled, id: 4, state: "done" as const };
+    const doneDerived = deriveQueueItems({
+      jobs: [oldFailed, retriedDone],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(doneDerived.items.map((item) => item.id)).toEqual([4]);
+    expect(doneDerived.counts.done).toBe(1);
+    expect(doneDerived.counts.failed).toBe(0);
+
+    // A retry that is cancelled again shows as the one cancelled row.
+    const retryCancelled = { ...oldCancelled, id: 5, state: "cancelled" as const };
+    const cancelledDerived = deriveQueueItems({
+      jobs: [oldCancelled, retryCancelled],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(cancelledDerived.items.map((item) => item.id)).toEqual([5]);
+    expect(cancelledDerived.items[0].bucket).toBe("cancelled");
+    expect(cancelledDerived.counts.cancelled).toBe(1);
+
+    // Two different output files of one input stay two rows.
+    const otherOutput = {
+      ...oldCancelled, id: 6, outputPath: "D:\\Out\\other.flac", outputFormat: "flac" as const,
+      state: "done" as const,
+    };
+    const twoOutputs = deriveQueueItems({
+      jobs: [retriedDone, otherOutput],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(twoOutputs.items.map((item) => item.id)).toEqual([4, 6]);
+    expect(twoOutputs.counts.done).toBe(2);
+  });
 });

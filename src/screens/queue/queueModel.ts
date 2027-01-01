@@ -440,7 +440,20 @@ export function deriveQueueItems(params: {
     cancelled: 0,
   };
 
-  const items: QueueJobItem[] = params.jobs.map((job) => {
+  const newestByPair = new Map<string, number>();
+  for (const job of params.jobs) {
+    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
+    const newest = newestByPair.get(key);
+    if (newest === undefined || job.id > newest) {
+      newestByPair.set(key, job.id);
+    }
+  }
+  const visibleJobs = params.jobs.filter((job) => {
+    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
+    return newestByPair.get(key) === job.id;
+  });
+
+  const items: QueueJobItem[] = visibleJobs.map((job) => {
     const stream = params.streams[`batch:${job.id}`];
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
