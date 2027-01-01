@@ -49,6 +49,9 @@ pub enum VersionId {
     B,
 }
 
+/// The planar channels of one decoded version at the target rate, shared with the player.
+pub type SharedPlanes = Arc<Vec<Vec<f32>>>;
+
 impl VersionId {
     /// The other version.
     pub fn other(self) -> Self {
@@ -689,6 +692,12 @@ impl Session {
     /// The display names of both versions.
     pub fn labels(&self) -> (&str, &str) {
         (&self.label_a, &self.label_b)
+    }
+
+    /// The two planar buffers at the target rate, shared without a copy.
+    /// The handles keep the audio alive after a close.
+    pub fn spectrogram_planes(&self) -> (SharedPlanes, SharedPlanes) {
+        (self.shared.version_a.clone(), self.shared.version_b.clone())
     }
 
     /// The version a blind-mode caller named X, when it named one. Ticket 32 builds the mode.

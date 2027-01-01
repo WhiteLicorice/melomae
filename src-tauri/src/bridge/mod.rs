@@ -20,7 +20,8 @@ pub use self::batch::batch_report_view;
 pub use self::compare::{
     CompareAttachView, CompareBlindResult, CompareBlindSlot, CompareBlindView, CompareClosedReason,
     CompareDeviceState, CompareDeviceView, CompareEvent, CompareLoadStage, CompareOpenAck,
-    CompareShared, CompareSink, CompareSource, CompareStateView, CompareVersion,
+    CompareShared, CompareSink, CompareSource, CompareSpectrogram, CompareStateView,
+    CompareVersion,
 };
 #[cfg(test)]
 use self::cuda::{cuda_final_outcome, decline_sets_cancel};
