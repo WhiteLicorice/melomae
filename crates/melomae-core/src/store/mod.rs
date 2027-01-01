@@ -683,6 +683,25 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
+fn keep_database_error_after_migration(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::ReadOnly
+                    | rusqlite::ErrorCode::DiskFull
+                    | rusqlite::ErrorCode::DatabaseBusy
+                    | rusqlite::ErrorCode::DatabaseLocked
+                    | rusqlite::ErrorCode::PermissionDenied
+                    | rusqlite::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ErrorCode::NotADatabase
+                    | rusqlite::ErrorCode::CannotOpen
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    )
+}
+
 /// A handle to the SQLite database.
 pub struct Store {
     connection: Connection,
@@ -710,19 +729,7 @@ impl Store {
         match migrate(&mut connection, found) {
             Ok(()) => {}
             Err(StoreError::Database(error)) => {
-                let keep = matches!(
-                    &error,
-                    rusqlite::Error::SqliteFailure(ffi, _)
-                        if matches!(
-                            ffi.code,
-                            rusqlite::ErrorCode::ReadOnly
-                                | rusqlite::ErrorCode::DiskFull
-                                | rusqlite::ErrorCode::DatabaseBusy
-                                | rusqlite::ErrorCode::DatabaseLocked
-                                | rusqlite::ErrorCode::PermissionDenied
-                        )
-                );
-                if keep {
+                if keep_database_error_after_migration(&error) {
                     return Err(StoreError::Database(error));
                 }
                 return Err(StoreError::Migration);
@@ -1599,6 +1606,33 @@ mod tests {
             assert_eq!(
                 actual, expected,
                 "Migration {number} changed. Add a new migration with a higher number. Do not edit an old migration. A database that already ran the old text does not run the changed text again. Restore the old text of migration {number} and put the change in the new migration. Expected SHA-256 {expected}, got {actual}."
+            );
+        }
+    }
+
+    #[test]
+    fn failed_migration_keeps_database_error_codes_for_damage_io_and_permission() {
+        let cases = [
+            (11, true),
+            (26, true),
+            (14, true),
+            (10, true),
+            (8, true),
+            (13, true),
+            (5, true),
+            (6, true),
+            (3, true),
+            (1, false),
+        ];
+        for (code, keep) in cases {
+            let error = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("sqlite".to_string()),
+            );
+            assert_eq!(
+                keep_database_error_after_migration(&error),
+                keep,
+                "SQLite result code {code}"
             );
         }
     }

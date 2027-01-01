@@ -943,7 +943,10 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = specta_builder::<tauri::Wry>();
-    std::panic::set_hook(Box::new(|_| fail_run_startup()));
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("{info}");
+        fail_run_startup();
+    }));
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
