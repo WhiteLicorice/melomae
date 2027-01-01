@@ -47,7 +47,9 @@ fn make_broken_gpu_install_visible(cache_dir: &Path) {
         .join(common::CUDA_TAG)
         .join("lib")
         .join(runtime_name());
-    let _ = std::fs::remove_file(&gpu_runtime);
+    // The staged file is a hard link to the shared cache. A write without
+    // this delete would break the original, so a failed delete stops here.
+    std::fs::remove_file(&gpu_runtime).expect("unlink the staged GPU runtime");
     std::fs::write(&gpu_runtime, b"not an onnx runtime library")
         .expect("write the broken GPU runtime");
 }
