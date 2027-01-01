@@ -510,8 +510,8 @@ fn job_view(job: &Job) -> JobView {
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
         skip_reason: job.skip_reason.clone(),
-        unsupported_fields: Vec::new(),
-        clamped: 0,
+        unsupported_fields: job.unsupported_fields.clone(),
+        clamped: job.clamped,
     }
 }
 
@@ -3292,6 +3292,8 @@ mod tests {
             input_sha256: None,
             bitrate_kbps: None,
             skip_reason: Some("exists already".to_string()),
+            unsupported_fields: vec!["DESCRIPTION".to_string(), "DATE".to_string()],
+            clamped: 7,
         };
         let view = job_view(&job);
         assert_eq!(view.state, JobStateView::Done);
@@ -3300,6 +3302,12 @@ mod tests {
             Some("exists already"),
             "the stored reason reaches the view"
         );
+        assert_eq!(
+            view.unsupported_fields,
+            vec!["DESCRIPTION".to_string(), "DATE".to_string()],
+            "the stored dropped fields reach the view"
+        );
+        assert_eq!(view.clamped, 7, "the stored clamp count reaches the view");
     }
 
     #[test]

@@ -40,8 +40,8 @@ use crate::inference::{
 };
 use crate::provenance::{stamp, Provenance, Restore as ProvRestore};
 use crate::store::{
-    HistoryDevice, HistoryResult, HistoryRow, JobId, JobState, NewJobRow, Store, StoreError,
-    Verdict,
+    HistoryDevice, HistoryResult, HistoryRow, JobId, JobNotes, JobState, NewJobRow, Store,
+    StoreError, Verdict,
 };
 use crate::tag_copy::{read_tags, TagErrorKind, TagSet};
 
@@ -1153,6 +1153,7 @@ fn finish_failed(
             Some(&reason),
             keep,
             None,
+            &JobNotes::default(),
         )
     }) {
         Ok(()) => {
@@ -1197,7 +1198,15 @@ fn finish_cancelled(
     base: &JobOutcome,
 ) -> JobEnd {
     match finish_and_sweep_temp(store, spec.job_id, |keep| {
-        store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep, None)
+        store.finish_job(
+            spec.job_id,
+            None,
+            JobState::Cancelled,
+            None,
+            keep,
+            None,
+            &JobNotes::default(),
+        )
     }) {
         Ok(()) => {
             emit(
@@ -1258,6 +1267,7 @@ fn finish_skipped(
             None,
             keep,
             Some(reason.as_str()),
+            &JobNotes::default(),
         )
     }) {
         Ok(()) => {
@@ -1840,8 +1850,20 @@ fn run_restored(
                 Some(spec.restore_enabled),
                 device_used.and_then(history_device_of),
             );
+            let notes = JobNotes {
+                unsupported_fields: unsupported.clone(),
+                clamped: encode_outcome.clamped,
+            };
             match finish_and_sweep_temp(store, spec.job_id, |keep| {
-                store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep, None)
+                store.finish_job(
+                    spec.job_id,
+                    Some(&row),
+                    JobState::Done,
+                    None,
+                    keep,
+                    None,
+                    &notes,
+                )
             }) {
                 Ok(()) => {
                     emit(
@@ -2275,6 +2297,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
                 None,
                 if gone { None } else { job.temp_path.as_deref() },
                 None,
+                &JobNotes::default(),
             )
             .map_err(PipelineError::Store)?;
         // The repair ends the job as done outside the job runner, so it removes

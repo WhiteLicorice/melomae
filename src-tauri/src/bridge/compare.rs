@@ -2352,7 +2352,15 @@ pub(crate) mod test_support {
                     },
                     bitrate_kbps: None,
                 };
-                store.finish_job(id, Some(&row), JobState::Done, None, None, None)?;
+                store.finish_job(
+                    id,
+                    Some(&row),
+                    JobState::Done,
+                    None,
+                    None,
+                    None,
+                    &melomae_core::store::JobNotes::default(),
+                )?;
                 Ok(id)
             })
             .expect("seed the finished job");
