@@ -420,6 +420,24 @@ function resolveDeviceChip(params: {
   return null;
 }
 
+interface RowPathKeys {
+  inputKey: string;
+  pairKey: string;
+}
+
+const rowPathKeysCache = new WeakMap<JobView, RowPathKeys>();
+
+function rowPathKeys(job: JobView): RowPathKeys {
+  let keys = rowPathKeysCache.get(job);
+  if (!keys) {
+    const inputKey = normalizePathKey(job.inputPath);
+    const outputKey = job.outputPath ? normalizePathKey(job.outputPath) : "";
+    keys = { inputKey, pairKey: `${inputKey}\u0000${outputKey}` };
+    rowPathKeysCache.set(job, keys);
+  }
+  return keys;
+}
+
 export function deriveQueueItems(params: {
   jobs: JobView[];
   triageByPath: Map<string, TriageView>;
@@ -508,44 +526,52 @@ export function deriveQueueItems(params: {
               : "doneWithoutOutput";
         break;
     }
-    return { job, stream, progress, outcome, effectiveStage, meta, hasOutput, kind };
+    return {
+      job,
+      stream,
+      progress,
+      outcome,
+      effectiveStage,
+      meta,
+      hasOutput,
+      kind,
+      pathKeys: rowPathKeys(job),
+    };
   });
 
-  const pairKey = (job: JobView): string =>
-    `${normalizePathKey(job.inputPath)}\u0000${job.outputPath ? normalizePathKey(job.outputPath) : ""}`;
-  const rowsByPair = new Map<string, typeof derivedRows>();
+  const maxIdByPair = new Map<string, number>();
+  const maxDoneWithOutputIdByPair = new Map<string, number>();
   for (const row of derivedRows) {
-    const key = pairKey(row.job);
-    const rows = rowsByPair.get(key);
-    if (rows) {
-      rows.push(row);
-    } else {
-      rowsByPair.set(key, [row]);
+    const pairKey = row.pathKeys.pairKey;
+    const id = row.job.id;
+    const maxId = maxIdByPair.get(pairKey);
+    if (maxId === undefined || id > maxId) {
+      maxIdByPair.set(pairKey, id);
+    }
+    if (row.kind === "doneWithOutput") {
+      const maxDoneId = maxDoneWithOutputIdByPair.get(pairKey);
+      if (maxDoneId === undefined || id > maxDoneId) {
+        maxDoneWithOutputIdByPair.set(pairKey, id);
+      }
     }
   }
   const visibleRows = derivedRows.filter((row) => {
-    const rows = rowsByPair.get(pairKey(row.job)) ?? [];
-    const newer = rows.filter((other) => other.job.id > row.job.id);
-    if (newer.length === 0) {
+    if (row.kind === "waiting" || row.kind === "working") {
       return true;
     }
-    switch (row.kind) {
-      case "waiting":
-      case "working":
-        return true;
-      case "doneWithOutput":
-        return !newer.some((other) => other.kind === "doneWithOutput");
-      case "failed":
-      case "cancelled":
-      case "skipped":
-      case "doneWithoutOutput":
-        return false;
+    const pairKey = row.pathKeys.pairKey;
+    if (row.job.id === maxIdByPair.get(pairKey)) {
+      return true;
     }
+    return (
+      row.kind === "doneWithOutput" &&
+      row.job.id === maxDoneWithOutputIdByPair.get(pairKey)
+    );
   });
 
   const items: QueueJobItem[] = visibleRows.map(
-    ({ job, stream, progress, outcome, effectiveStage, meta, hasOutput }) => {
-    const triage = params.triageByPath.get(normalizePathKey(job.inputPath));
+    ({ job, stream, progress, outcome, effectiveStage, meta, hasOutput, pathKeys }) => {
+    const triage = params.triageByPath.get(pathKeys.inputKey);
     // An ended job reads only its outcome fact. A running job reads
     // the stream fallback notice. Stream text alone never labels an
     // ended song, because endings carry reason text in that stream.
