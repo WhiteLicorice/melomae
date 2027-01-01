@@ -36,6 +36,11 @@
   flex-wrap: wrap;
 }
 
+.about-value .link-btn {
+  padding-left: 0;
+  padding-right: 0;
+}
+
 .about-caveat {
   display: flex;
   flex-direction: column;

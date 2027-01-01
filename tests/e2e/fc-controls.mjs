@@ -137,7 +137,7 @@ function makeReplayScript(scene) {
           settings,
           device: { configured: "auto", gpuAvailable: true, nvidiaGpu: true },
           model: { state: "ready", path: "apollo.onnx", expectedSha256: "pin", actualSha256: "pin" },
-          cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda" }
+          cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda", restartNeeded: false }
         };
       }
       if (cmd === "list_jobs") return scene === "queue-active" ? [activeJob, queuedJob] : [];

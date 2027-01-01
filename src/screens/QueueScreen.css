@@ -277,6 +277,7 @@
 
 .queue-row-failed {
   border-left: 2px solid var(--color-danger);
+  padding-left: calc(var(--space-sm) - 2px);
 }
 
 .queue-row-name {
@@ -445,6 +446,10 @@
     gap: var(--space-xs);
     grid-area: meta;
     min-width: 0;
+  }
+
+  .queue-row-meta-group .queue-row-col:empty {
+    display: none;
   }
 
   .queue-row-col {

@@ -546,6 +546,7 @@ describe("SettingsForm", () => {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     };
 
     // Card present, setup still open -> Device row has no chip, GPU setup shows Not set up + button.
@@ -730,7 +731,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "not_asked", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "not_asked", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -749,7 +750,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "declined", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "declined", agreements: cudaAgreements, otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -762,7 +763,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "accepted", agreements: cudaAgreements, otherComponents: [], installed: true, libDir: "C:\\cuda" }}
+        cuda={{ consent: "accepted", agreements: cudaAgreements, otherComponents: [], installed: true, libDir: "C:\\cuda", restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -776,7 +777,7 @@ describe("SettingsForm", () => {
         settings={baseSettings}
         device={baseDevice}
         model={baseModel}
-        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null }}
+        cuda={{ consent: "not_asked", agreements: [], otherComponents: [], installed: false, libDir: null, restartNeeded: false }}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onOpenAbout={onOpenAbout}
@@ -1461,6 +1462,136 @@ describe("SettingsForm", () => {
     await waitFor(() => {
       expect(document.activeElement).not.toBe(document.body);
       expect(formatRow.contains(document.activeElement)).toBe(true);
+    });
+  });
+
+  it("shows Restart needed chip and Restart Melomae beside Set up GPU when restartNeeded is true", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const onRestartApp = vi.fn(async () => null);
+    const cuda = {
+      consent: "accepted" as const,
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+      ],
+      otherComponents: [],
+      installed: true,
+      libDir: "C:\\cuda",
+      restartNeeded: true,
+    };
+
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={cuda}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+
+    const gpuRow = screen.getByText("GPU setup").closest(".setting-row") as HTMLElement;
+    expect(within(gpuRow).getByText("Restart needed")).toBeInTheDocument();
+    expect(within(gpuRow).queryByText("Installed")).not.toBeInTheDocument();
+    const restartBtn = within(gpuRow).getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveClass("btn-primary");
+    expect(within(gpuRow).getByRole("button", { name: "Set up GPU" })).toBeInTheDocument();
+
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).toHaveBeenCalledTimes(1);
+  });
+
+  it("guards Restart Melomae during a batch, shows busy error in ErrorAlert, and keeps focus off body", async () => {
+    const busyError = {
+      code: "batch_already_running",
+      message: "A batch is already running.",
+      detail: "batch 7 active",
+    };
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const onRestartApp = vi.fn().mockRejectedValue(busyError);
+    const cuda = {
+      consent: "accepted" as const,
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+      ],
+      otherComponents: [],
+      installed: true,
+      libDir: "C:\\cuda",
+      restartNeeded: true,
+    };
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={cuda}
+        batchRunning={true}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+
+    const restartBtn = screen.getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveAttribute("aria-disabled", "true");
+    expect(restartBtn).not.toBeDisabled();
+    restartBtn.focus();
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(restartBtn);
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={cuda}
+        batchRunning={false}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+    fireEvent.click(restartBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(busyError.message);
+    expect(screen.getByText(busyError.detail)).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Removing the button when restartNeeded clears must not leave focus on body.
+    restartBtn.focus();
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={{ ...cuda, restartNeeded: false }}
+        batchRunning={false}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
+      expect(document.activeElement).not.toBe(document.body);
     });
   });
 });

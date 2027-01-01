@@ -42,8 +42,13 @@
   min-width: 0;
 }
 
+form.setting-row {
+  flex-wrap: wrap;
+  row-gap: var(--space-xs);
+}
+
 .setting-folder-control {
-  flex: 1 1 280px;
+  flex: 1 1 300px;
   justify-content: flex-end;
   min-width: 0;
 }
@@ -89,12 +94,6 @@
 }
 
 @media (max-width: 639px) {
-  .setting-control-format .segmented-option,
-  .setting-control-bitrate .segmented-option {
-    padding-left: var(--space-2xs);
-    padding-right: var(--space-2xs);
-  }
-
   /* Both controls end at the same right edge, the row right edge. */
   .setting-control-format,
   .setting-control-bitrate {
@@ -117,10 +116,16 @@
   display: inline-flex;
 }
 
-/* Below 960 px the Saved chip moves to its own line in both rows, so the
-   format and bitrate controls keep the same right edge when the chip does
-   not fit beside them. */
+/* Below 960 px the Saved chip moves to its own line in both rows, and the
+   segmented options use compact padding so all five formats fit at 640 px
+   beside the rail without overflowing. */
 @media (max-width: 960px) {
+  .setting-control-format .segmented-option,
+  .setting-control-bitrate .segmented-option {
+    padding-left: var(--space-2xs);
+    padding-right: var(--space-2xs);
+  }
+
   .setting-control-format > [aria-live="polite"],
   .setting-control-bitrate > [aria-live="polite"] {
     flex-basis: 100%;

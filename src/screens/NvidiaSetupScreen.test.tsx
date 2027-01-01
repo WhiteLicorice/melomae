@@ -33,6 +33,7 @@ const baseCuda: CudaView = {
   otherComponents: [],
   installed: false,
   libDir: null,
+  restartNeeded: false,
 };
 
 function makeProps(overrides: Partial<Parameters<typeof NvidiaSetupView>[0]> = {}) {
@@ -85,6 +86,7 @@ describe("NvidiaSetupView", () => {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     };
     const props = makeProps({ cuda: groupedCuda });
     render(<NvidiaSetupView {...props} />);
@@ -671,6 +673,108 @@ describe("NvidiaSetupView", () => {
     expect(document.activeElement).not.toBe(document.body);
     await act(async () => {
       resolveCancel();
+    });
+  });
+
+  it("shows Restart needed in header and result panel with primary Restart Melomae and Open licenses folder", () => {
+    const onRestartApp = vi.fn(async () => null);
+    const restartCuda: CudaView = {
+      ...baseCuda,
+      consent: "accepted",
+      installed: true,
+      libDir: "C:\\cuda\\lib",
+      restartNeeded: true,
+    };
+    const props = makeProps({
+      cuda: restartCuda,
+      onRestartApp,
+      latestEvent: {
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 9,
+        stage: "finished",
+        payload: {
+          kind: "cudaFinished",
+          outcome: { kind: "ready", libDir: "C:\\cuda\\lib", reason: null },
+        },
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    // Both header chip and result panel show Restart needed instead of Ready.
+    expect(
+      screen.getAllByText("Restart needed", { selector: ".status-chip" }),
+    ).toHaveLength(2);
+    expect(screen.queryByText("Ready", { selector: ".status-chip" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Restart needed");
+
+    const restartBtn = screen.getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveClass("btn-primary");
+    const licensesBtn = screen.getByRole("button", { name: "Open licenses folder" });
+    expect(licensesBtn).toHaveClass("btn");
+    expect(licensesBtn).not.toHaveClass("btn-primary");
+
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).toHaveBeenCalledTimes(1);
+
+    // Re-opened screen with no stream event shows Restart needed instead of Installed.
+    rerender(<NvidiaSetupView {...props} latestEvent={null} />);
+    expect(
+      screen.getAllByText("Restart needed", { selector: ".status-chip" }),
+    ).toHaveLength(2);
+    expect(screen.queryByText("Installed", { selector: ".status-chip" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restart Melomae" })).toHaveClass("btn-primary");
+    expect(screen.getByRole("button", { name: "Open licenses folder" })).toBeInTheDocument();
+  });
+
+  it("guards Restart Melomae with aria-disabled during a batch, shows busy error in ErrorAlert, and keeps focus off body", async () => {
+    const busyError = {
+      code: "batch_already_running",
+      message: "A batch is already running.",
+      detail: "batch 3 active",
+    };
+    const onRestartApp = vi.fn().mockRejectedValue(busyError);
+    const restartCuda: CudaView = {
+      ...baseCuda,
+      consent: "accepted",
+      installed: true,
+      libDir: "C:\\cuda\\lib",
+      restartNeeded: true,
+    };
+    const props = makeProps({
+      cuda: restartCuda,
+      batchRunning: true,
+      onRestartApp,
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    const restartBtn = screen.getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveAttribute("aria-disabled", "true");
+    expect(restartBtn).not.toBeDisabled();
+    restartBtn.focus();
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(restartBtn);
+
+    rerender(<NvidiaSetupView {...props} batchRunning={false} />);
+    fireEvent.click(restartBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(busyError.message);
+    expect(screen.getByText(busyError.detail)).toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Removing the button when restartNeeded clears must not leave focus on body.
+    restartBtn.focus();
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        batchRunning={false}
+        cuda={{ ...restartCuda, restartNeeded: false }}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
+      expect(document.activeElement).not.toBe(document.body);
     });
   });
 });

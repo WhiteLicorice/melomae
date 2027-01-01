@@ -24,6 +24,7 @@ const baseCuda: CudaView = {
   otherComponents: [],
   installed: false,
   libDir: null,
+  restartNeeded: false,
 };
 
 function makeProps(overrides: Partial<Parameters<typeof AboutView>[0]> = {}) {
