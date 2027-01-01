@@ -602,7 +602,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.payload is None:
         parser.error("payload folder is required without --write-checksum")
-    findings = installer_findings(installer, Path(args.payload))
+    findings = installer_asset_findings(
+        Path(__file__).resolve().parents[1] / "src-tauri"
+    )
+    findings += installer_findings(installer, Path(args.payload))
     for finding in findings:
         print(finding)
     if findings:

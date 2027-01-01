@@ -338,6 +338,15 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(TOOLS_DIR))
     import check_installer  # noqa: E402
 
+    assets = check_installer.installer_asset_findings(
+        Path(__file__).resolve().parents[1] / "src-tauri"
+    )
+    for finding in assets:
+        print(finding)
+    if assets:
+        print(f"installer asset check failed with {len(assets)} finding(s)")
+        return 1
+
     env = dict(os.environ)
     encoded_error = encoded_rustflags_error(env)
     if encoded_error is not None:
