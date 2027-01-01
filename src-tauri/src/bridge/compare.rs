@@ -4124,16 +4124,29 @@ mod tests {
         assert_eq!(current.device.state, CompareDeviceState::Error);
         assert!(!current.playing);
 
-        let states_after = sink
-            .events()
+        // The recovery send and the pause send race. The pause
+        // wakes on the recovery notify and builds the view with
+        // the higher revision. When the pause sends first, the
+        // gate drops the recovery send. One event and two events
+        // both leave the newest state last.
+        let states: Vec<CompareStateView> = state_events(&sink)
             .into_iter()
-            .filter(|event| matches!(event, CompareEvent::State { .. }))
-            .count();
-        assert_eq!(
-            states_after,
-            states_before + 2,
-            "one state event from the recovery and one from the pause"
+            .skip(states_before)
+            .collect();
+        assert!(
+            states.len() == 1 || states.len() == 2,
+            "one or two state events stand after the panic: {}",
+            states.len()
         );
+        assert!(
+            states
+                .windows(2)
+                .all(|pair| pair[0].revision < pair[1].revision),
+            "revisions rise across the state events"
+        );
+        let last = states.last().expect("one state event at least");
+        assert_eq!(last.device.state, CompareDeviceState::Error);
+        assert!(!last.playing);
 
         let replayed = service
             .compare_play()
