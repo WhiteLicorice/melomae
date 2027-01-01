@@ -1307,6 +1307,12 @@ export type SetupView = {
 export type TriageView = {
 	/**  The stored path text of the file. */
 	path: string,
+	/**
+	 *  The folder or file the user added for the scan that wrote this row.
+	 *  `None` on a row with no stored scan root. The page mirrors outputs
+	 *  from this root.
+	 */
+	scanRoot?: string | null,
 	/**  The file size in bytes. */
 	sizeBytes: number,
 	/**  The file modification time in nanoseconds since the Unix epoch. */

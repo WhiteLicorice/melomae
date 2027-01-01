@@ -699,6 +699,10 @@ pub struct JobView {
 pub struct TriageView {
     /// The stored path text of the file.
     pub path: String,
+    /// The folder or file the user added for the scan that wrote this row.
+    /// `None` on a row with no stored scan root. The page mirrors outputs
+    /// from this root.
+    pub scan_root: Option<String>,
     /// The file size in bytes.
     pub size_bytes: i64,
     /// The file modification time in nanoseconds since the Unix epoch.

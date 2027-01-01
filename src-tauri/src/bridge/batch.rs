@@ -172,13 +172,15 @@ pub fn batch_report_view(report: BatchReport) -> BatchReportView {
 
 impl BridgeService {
     /// Prepare batch items. The page sends paths and the restore choice.
-    /// The verdict comes from the stored triage row for that exact path
-    /// text. An item with no triage row fails the whole call: a batch
-    /// holds only files a scan recorded. A missing file with a row
-    /// still becomes a pipeline item with one per-file error in the
-    /// second return value, so the pipeline fails that job at decode
-    /// and the batch continues. Malformed path text (empty, NUL, or a
-    /// namespace prefix) fails the whole call.
+    /// The verdict and the scan root come from the stored triage row for
+    /// that exact path text. The store holds the one scan root, so a page
+    /// root that disagrees never plans a layout. An item with no triage
+    /// row, or with a row that holds no scan root, fails the whole call: a
+    /// batch holds only files a scan recorded under a known root. A
+    /// missing file with a row still becomes a pipeline item with one
+    /// per-file error in the second return value, so the pipeline fails
+    /// that job at decode and the batch continues. Malformed path text
+    /// (empty, NUL, or a namespace prefix) fails the whole call.
     pub fn prepare_batch_items(
         &self,
         items: &[BatchItemInput],
@@ -187,24 +189,39 @@ impl BridgeService {
         let mut errors = Vec::new();
         // One triage query for the whole batch. A lock per item would
         // hold the other commands up behind the item loop.
-        let verdicts: std::collections::HashMap<String, Verdict> =
+        let verdicts: std::collections::HashMap<String, (Verdict, Option<String>)> =
             self.store_read_retry(|store| {
                 Ok(store
                     .triage_items()?
                     .into_iter()
-                    .map(|row| (row.path, row.verdict))
+                    .map(|row| (row.path, (row.verdict, row.scan_root)))
                     .collect())
             })?;
         for item in items {
-            let input_root = parse_bridge_path(&item.input_root)?;
+            // The page root text must still parse. The stored root wins.
+            let _page_root = parse_bridge_path(&item.input_root)?;
             let input_path = parse_bridge_path(&item.input_path)?;
-            let verdict = verdicts.get(&item.input_path).copied();
-            let Some(verdict) = verdict else {
+            let Some(stored) = verdicts.get(&item.input_path) else {
                 return Err(CommandError::new(
                     ErrorCode::NotScanned,
                     format!("no triage row for path: {}", item.input_path),
                 ));
             };
+            let verdict = stored.0;
+            let stored_root = stored
+                .1
+                .clone()
+                .filter(|text| !text.trim().is_empty());
+            let Some(stored_root) = stored_root else {
+                return Err(CommandError::new(
+                    ErrorCode::NotScanned,
+                    format!(
+                        "no scan folder is stored for path: {}. Scan the folder again.",
+                        item.input_path
+                    ),
+                ));
+            };
+            let input_root = parse_bridge_path(&stored_root)?;
             if !input_path.is_file() {
                 errors.push(CommandError::new(
                     ErrorCode::InvalidPath,
