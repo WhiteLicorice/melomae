@@ -3767,3 +3767,88 @@ fn read_tags_reports_the_content_reason_for_a_damaged_vorbis_file_named_mp3() {
         "the reason must come from the content type and must name Vorbis: {error}"
     );
 }
+
+/// Whether an ID3 file holds a `USLT` frame with the given text.
+fn id3_has_unsynchronized_text(path: &Path, kind: NativeKind, text: &str) -> bool {
+    let tag = match kind {
+        NativeKind::Mp3 => mp3_id3(path),
+        NativeKind::Wav => wav_id3(path),
+        _ => unreachable!("only MP3 and WAV carry an ID3 tag here"),
+    };
+    tag.iter()
+        .any(|frame| matches!(frame, Frame::UnsynchronizedText(unsync) if unsync.content == text))
+}
+
+/// A bare WAV file with one ID3 tag built by `build`.
+fn write_wav_source(path: &Path, build: impl FnOnce(&mut Id3v2Tag)) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![
+            common::sine(44_100, 440.0, 0.4, 44_100),
+            common::sine(44_100, 660.0, 0.4, 44_100),
+        ],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut tag = Id3v2Tag::new();
+    build(&mut tag);
+    tag.save_to_path(path, WriteOptions::default())
+        .expect("write the WAV ID3 tag");
+}
+
+/// Blocking 1: a custom `TXXX:LYRICS` field writes a real `USLT` lyric frame in MP3 and WAV, for
+/// a short and a long lyric and from an MP3 or WAV source.
+#[test]
+fn txxx_lyrics_writes_a_lyric_frame_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-txxx-lyrics");
+    let long: String = (0..100_000)
+        .map(|index| match index % 1000 {
+            999 => '\n',
+            _ => char::from(b'a' + (index % 26) as u8),
+        })
+        .collect();
+    let sources = [
+        ("short-mp3", "short lyric", true),
+        ("long-mp3", long.as_str(), true),
+        ("short-wav", "short wav lyric", false),
+    ];
+    for (label, text, from_mp3) in sources {
+        let source = dir.join(&format!("{label}.{}", if from_mp3 { "mp3" } else { "wav" }));
+        if from_mp3 {
+            write_id3(&source, |tag| {
+                tag.insert_user_text("LYRICS".to_string(), text.to_string());
+            });
+        } else {
+            write_wav_source(&source, |tag| {
+                tag.insert_user_text("LYRICS".to_string(), text.to_string());
+            });
+        }
+        let tags = read_tags(&source).expect("read the lyrics source");
+        assert!(
+            tags.custom()
+                .iter()
+                .any(|field| field.name() == "LYRICS" && field.values() == [text.to_string()]),
+            "{label}: the source must hold TXXX:LYRICS"
+        );
+        let audio = decode_file(&source).expect("decode the lyrics source");
+        for (format, kind, extension) in [
+            (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+            (OutputFormat::Wav, NativeKind::Wav, "wav"),
+        ] {
+            let target = dir.join(&format!("{label}-out.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{label} -> {extension}: {error}"));
+            assert!(
+                report.is_empty(),
+                "{label} -> {extension}: no field is lost, got {report:?}"
+            );
+            assert!(
+                id3_has_unsynchronized_text(&target, kind, text),
+                "{label} -> {extension}: TXXX:LYRICS must become a USLT frame with the exact text"
+            );
+        }
+    }
+}
