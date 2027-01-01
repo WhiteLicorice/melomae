@@ -484,7 +484,8 @@ fn picard_mapping_for_key(key: ItemKey) -> Option<&'static PicardMapping> {
 }
 
 /// The mapping for an ID3 `TXXX` description. The comparison ignores case, spaces, and
-/// underscores, so the documented name matches whether it carries its spaces or not.
+/// underscores, so the documented name matches whether it carries its spaces or not. A mapped
+/// name in another case, such as `TXXX:work`, merges with `TXXX:WORK` and keeps all its values.
 fn picard_mapping_for_id3_text(description: &str) -> Option<&'static PicardMapping> {
     PICARD_MAPPINGS
         .iter()
