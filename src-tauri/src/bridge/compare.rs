@@ -25,7 +25,7 @@ use melomae_core::decode::TARGET_SAMPLE_RATE;
 use melomae_core::playback::{
     DeviceError, DeviceInfo, LoadError, LoadRequest, LoadStage, Session, VersionId,
 };
-use melomae_core::spectrogram::{spectrogram_grid_planes, COLUMNS, MAX_HZ, ROWS};
+use melomae_core::spectrogram::{spectrogram_grid_planes_while, COLUMNS, MAX_HZ, ROWS};
 use melomae_core::store::{HistoryResult, JobState};
 use serde::{Deserialize, Serialize};
 
@@ -669,6 +669,10 @@ pub(crate) type CompareLoadStartSeam = Arc<dyn Fn() + Send + Sync>;
 /// released. Production holds no hook. Tests gate the compute with it.
 pub(crate) type CompareSpectrogramStartSeam = Arc<dyn Fn() + Send + Sync>;
 
+/// Runs before each spectrogram column. Production holds no hook. Tests
+/// gate the compute between columns with it.
+pub(crate) type CompareSpectrogramColumnSeam = Arc<dyn Fn() + Send + Sync>;
+
 /// The compare state one bridge service owns. One session at a time.
 pub struct CompareShared {
     state: Mutex<CompareState>,
@@ -680,6 +684,7 @@ pub struct CompareShared {
     start_seam: Mutex<Option<CompareStartSeam>>,
     blind_seed: Mutex<Option<u64>>,
     spectrogram_start_seam: Mutex<Option<CompareSpectrogramStartSeam>>,
+    spectrogram_column_seam: Mutex<Option<CompareSpectrogramColumnSeam>>,
 }
 
 /// The parts of one state view the event dedup compares. The ticker
@@ -712,6 +717,7 @@ impl CompareShared {
             start_seam: Mutex::new(None),
             blind_seed: Mutex::new(None),
             spectrogram_start_seam: Mutex::new(None),
+            spectrogram_column_seam: Mutex::new(None),
         }
     }
 
@@ -751,6 +757,14 @@ impl CompareShared {
         if let Some(seam) = seam {
             seam();
         }
+    }
+
+    /// The spectrogram column hook, when a test set one.
+    pub(crate) fn spectrogram_column_seam(&self) -> Option<CompareSpectrogramColumnSeam> {
+        self.spectrogram_column_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The memory budget beside a running batch, read now. With
@@ -1714,7 +1728,7 @@ impl BridgeService {
     /// and no data. No state lock stands while the compute runs.
     pub fn get_compare_spectrogram(&self) -> Result<CompareSpectrogram, CommandError> {
         let generation = self.compare.wait_ready()?;
-        let (source_planes, restored_planes, total_frames) = {
+        let (source_planes, restored_planes, total_frames, cancel) = {
             let state = self.compare.lock_state();
             if state.generation != generation
                 || state.phase != ComparePhase::Ready
@@ -1734,11 +1748,42 @@ impl BridgeService {
             let (frames_a, frames_b) = session.lengths();
             let total_frames = usize::try_from(frames_a.max(frames_b)).unwrap_or(usize::MAX);
             let (source_planes, restored_planes) = session.spectrogram_planes();
-            (source_planes, restored_planes, total_frames)
+            (
+                source_planes,
+                restored_planes,
+                total_frames,
+                state.cancel.clone(),
+            )
         };
         self.compare.run_spectrogram_start_hook();
-        let source = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &source_planes, total_frames);
-        let restored = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &restored_planes, total_frames);
+        let column_seam = self.compare.spectrogram_column_seam();
+        let mut keep_going = || {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            if let Some(seam) = &column_seam {
+                seam();
+            }
+            true
+        };
+        let source = match spectrogram_grid_planes_while(
+            TARGET_SAMPLE_RATE,
+            &source_planes,
+            total_frames,
+            &mut keep_going,
+        ) {
+            Some(grid) => grid,
+            None => return Err(no_session()),
+        };
+        let restored = match spectrogram_grid_planes_while(
+            TARGET_SAMPLE_RATE,
+            &restored_planes,
+            total_frames,
+            &mut keep_going,
+        ) {
+            Some(grid) => grid,
+            None => return Err(no_session()),
+        };
         let result = CompareSpectrogram {
             columns: COLUMNS,
             rows: ROWS,
@@ -2208,6 +2253,16 @@ impl BridgeService {
         *self
             .compare
             .spectrogram_start_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
+
+    /// Install a spectrogram column hook seam for tests.
+    #[cfg(test)]
+    pub fn set_compare_spectrogram_column_seam(&self, seam: Option<CompareSpectrogramColumnSeam>) {
+        *self
+            .compare
+            .spectrogram_column_seam
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
     }
@@ -5901,6 +5956,99 @@ mod tests {
             "the closed compute must store no picture"
         );
         service.set_compare_spectrogram_start_seam(None);
+    }
+
+    #[test]
+    fn get_compare_spectrogram_close_drops_planes_between_columns() {
+        use std::sync::atomic::AtomicUsize;
+
+        let work = TestWorkspace::new("spectrogram-close-columns");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+        let (source_planes, restored_planes) = service
+            .compare
+            .lock_state()
+            .session
+            .as_ref()
+            .expect("ready holds a session")
+            .spectrogram_planes();
+        assert_eq!(Arc::strong_count(&source_planes), 2);
+        assert_eq!(Arc::strong_count(&restored_planes), 2);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let columns = Arc::new(AtomicUsize::new(0));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        let columns_hook = columns.clone();
+        service.set_compare_spectrogram_column_seam(Some(Arc::new(move || {
+            let call = columns_hook.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                {
+                    let (lock, ready) = &*entered_hook;
+                    let mut flag = lock.lock().expect("entered lock");
+                    *flag = true;
+                    ready.notify_all();
+                }
+                let (lock, go) = &*release_hook;
+                let mut flag = lock.lock().expect("release lock");
+                while !*flag {
+                    flag = go.wait(flag).expect("release wait");
+                }
+            }
+        })));
+
+        let worker = service.clone();
+        let handle = std::thread::spawn(move || worker.get_compare_spectrogram());
+        {
+            let (lock, ready) = &*entered;
+            let mut flag = lock.lock().expect("entered lock");
+            while !*flag {
+                flag = ready.wait(flag).expect("entered wait");
+            }
+        }
+        assert_eq!(Arc::strong_count(&source_planes), 3);
+        assert_eq!(Arc::strong_count(&restored_planes), 3);
+
+        service
+            .close_compare()
+            .expect("close must not wait for the compute");
+        assert_eq!(Arc::strong_count(&source_planes), 2);
+        assert_eq!(Arc::strong_count(&restored_planes), 2);
+
+        {
+            let (lock, go) = &*release;
+            let mut flag = lock.lock().expect("release lock");
+            *flag = true;
+            go.notify_all();
+        }
+        let result = handle.join().expect("compute thread joins");
+        let error = result.expect_err("a closed session returns no data");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        assert!(
+            columns.load(Ordering::SeqCst) <= 1,
+            "the compute must stop between columns, ran {} columns",
+            columns.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            Arc::strong_count(&source_planes),
+            1,
+            "the compute must drop its source plane handle"
+        );
+        assert_eq!(
+            Arc::strong_count(&restored_planes),
+            1,
+            "the compute must drop its restored plane handle"
+        );
+        service.set_compare_spectrogram_column_seam(None);
     }
 
     fn process_rss_bytes() -> u64 {

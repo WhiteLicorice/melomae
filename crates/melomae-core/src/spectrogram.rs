@@ -67,13 +67,27 @@ pub fn spectrogram_grid_planes(
     channels: &[Vec<f32>],
     total_frames: usize,
 ) -> SpectrogramGrid {
+    spectrogram_grid_planes_while(sample_rate, channels, total_frames, || true)
+        .expect("an always-running grid completes")
+}
+
+/// Build the grid from planar channels, calling `keep_going` before each column.
+///
+/// Returns `None` as soon as `keep_going` returns false, so a caller can let go of the
+/// audio buffers between columns.
+pub fn spectrogram_grid_planes_while(
+    sample_rate: u32,
+    channels: &[Vec<f32>],
+    total_frames: usize,
+    mut keep_going: impl FnMut() -> bool,
+) -> Option<SpectrogramGrid> {
     let mut bytes = vec![0u8; COLUMNS * ROWS];
     if sample_rate == 0 || channels.is_empty() {
-        return empty_grid();
+        return Some(empty_grid());
     }
     let frames = channels[0].len();
     if frames == 0 {
-        return empty_grid();
+        return Some(empty_grid());
     }
     let total_frames = total_frames.max(frames);
 
@@ -117,6 +131,9 @@ pub fn spectrogram_grid_planes(
     let mut starts = Vec::new();
 
     for column in 0..COLUMNS {
+        if !keep_going() {
+            return None;
+        }
         let slice_start = (column as u128 * total_frames as u128 / COLUMNS as u128) as usize;
         let slice_end = ((column + 1) as u128 * total_frames as u128 / COLUMNS as u128) as usize;
         let slice_len = slice_end.saturating_sub(slice_start);
@@ -174,12 +191,12 @@ pub fn spectrogram_grid_planes(
             bytes[column * ROWS + row] = db_to_byte(db);
         }
     }
-    SpectrogramGrid {
+    Some(SpectrogramGrid {
         columns: COLUMNS,
         rows: ROWS,
         max_hz: MAX_HZ,
         bytes,
-    }
+    })
 }
 
 /// A grid of the contract size with every cell at byte 0.
@@ -541,8 +558,8 @@ mod tests {
         let row = row_for(1000.0);
         let expected_column = COLUMNS / 4;
 
-        let short_grid = spectrogram_grid_planes(rate, &[short.clone()], total_frames);
-        let long_grid = spectrogram_grid_planes(rate, &[long.clone()], total_frames);
+        let short_grid = spectrogram_grid_planes(rate, std::slice::from_ref(&short), total_frames);
+        let long_grid = spectrogram_grid_planes(rate, std::slice::from_ref(&long), total_frames);
         let (short_column, short_byte) = peak_column_in_row(&short_grid, row);
         let (long_column, long_byte) = peak_column_in_row(&long_grid, row);
         assert!(
