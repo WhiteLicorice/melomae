@@ -78,6 +78,8 @@ import {
 } from "./setupClient";
 import type { RouteId } from "../components/AppShell";
 
+const APP_STATE_RETRY_DELAY_MS = 1000;
+
 const ROUTE_LABELS: Record<RouteId, string> = {
   restore: "Restore",
   queue: "Queue",
@@ -87,6 +89,25 @@ const ROUTE_LABELS: Record<RouteId, string> = {
   about: "About",
   compare: "Compare",
 };
+
+/// Run one choice command after the last command on the same chain
+/// settles. A failed command does not stop the next one. The first
+/// call on an idle chain starts at once.
+function enqueueChain<T>(
+  chainRef: { current: Promise<unknown> | null },
+  run: () => Promise<T>,
+): Promise<T> {
+  const previous = chainRef.current;
+  const result = previous === null ? run() : previous.then(run);
+  const settled: Promise<unknown> = result.catch(() => undefined);
+  chainRef.current = settled;
+  void settled.then(() => {
+    if (chainRef.current === settled) {
+      chainRef.current = null;
+    }
+  });
+  return result;
+}
 
 function isTerminalPayload(event: Envelope): boolean {
   const kind = event.payload.kind;
@@ -380,6 +401,17 @@ export function AppStateProvider({
   const formatSaveLoopRef = useRef<Promise<CommandError | null> | null>(null);
   const pendingStartRef = useRef<Promise<BatchAck> | null>(null);
   const saveSettingsChainsRef = useRef<Map<string, Promise<unknown>>>(new Map());
+  const cudaConsentChainRef = useRef<Promise<unknown> | null>(null);
+  const setupStepChainRef = useRef<Promise<unknown> | null>(null);
+  const cancelBenchmarkChainRef = useRef<Promise<unknown> | null>(null);
+  const cancelCudaDownloadChainRef = useRef<Promise<unknown> | null>(null);
+  const appStateRetryTimerRef = useRef<number | null>(null);
+  const reloadAppStateSnapshotRef = useRef<
+    (
+      reportLoadError?: boolean,
+      quiet?: boolean,
+    ) => Promise<AppStateView | null>
+  >(null);
   const settingsWriteSeqRef = useRef(0);
   const cudaWriteSeqRef = useRef(0);
   const setupWriteSeqRef = useRef(0);
@@ -603,6 +635,10 @@ export function AppStateProvider({
     const runs = activeRunsRef.current;
     return () => {
       aliveRef.current = false;
+      if (appStateRetryTimerRef.current !== null) {
+        window.clearTimeout(appStateRetryTimerRef.current);
+        appStateRetryTimerRef.current = null;
+      }
       cancelScheduledFlush();
       pendingEnvelopesRef.current = [];
       for (const kind of Object.keys(runs) as RunKind[]) {
@@ -1529,7 +1565,10 @@ export function AppStateProvider({
   }, []);
 
   const reloadAppStateSnapshot = useCallback(
-    async (reportLoadError = false): Promise<AppStateView | null> => {
+    async (
+      reportLoadError = false,
+      quiet = false,
+    ): Promise<AppStateView | null> => {
       const request = appStateRequest.begin();
       const settingsWriteSeq = settingsWriteSeqRef.current;
       const cudaWriteSeq = cudaWriteSeqRef.current;
@@ -1599,6 +1638,10 @@ export function AppStateProvider({
         if (!aliveRef.current || !appStateRequest.isCurrent(request)) {
           return null;
         }
+        if (appStateRetryTimerRef.current !== null) {
+          window.clearTimeout(appStateRetryTimerRef.current);
+          appStateRetryTimerRef.current = null;
+        }
         setError(null);
         setAppStateError(null);
         const next = merge(appStateRef.current, state);
@@ -1620,15 +1663,34 @@ export function AppStateProvider({
             ? "Melomae could not load. Try again."
             : "Melomae could not refresh its state. Try again.",
         );
-        setAppStateError(err);
         if (reportLoadError) {
+          setAppStateError(err);
           setError(err);
+        } else if (!quiet) {
+          setAppStateError(err);
+        } else if (appStateRetryTimerRef.current === null) {
+          // A follow-up reload after a stored choice stays quiet. An
+          // error that stood before stays as it was. One more reload
+          // comes after a short delay, so a stale snapshot does not
+          // stand forever.
+          appStateRetryTimerRef.current = window.setTimeout(() => {
+            appStateRetryTimerRef.current = null;
+            if (aliveRef.current) {
+              void reloadAppStateSnapshotRef.current?.(false, true).catch(
+                () => {},
+              );
+            }
+          }, APP_STATE_RETRY_DELAY_MS);
         }
         throw err;
       }
     },
     [appStateRequest],
   );
+
+  useEffect(() => {
+    reloadAppStateSnapshotRef.current = reloadAppStateSnapshot;
+  }, [reloadAppStateSnapshot]);
 
   const clearRun = useCallback((kind: RunKind, token?: symbol) => {
     const existing = activeRunsRef.current[kind];
@@ -2011,35 +2073,49 @@ export function AppStateProvider({
 
   const startCudaDownload = useCallback(
     (): Promise<CudaAck> =>
-      startRun("cuda", (channel) => commands.startCudaDownload(channel)),
+      startRun("cuda", async (channel) => {
+        const pendingCancel = cancelCudaDownloadChainRef.current;
+        if (pendingCancel !== null) {
+          await pendingCancel;
+        }
+        return commands.startCudaDownload(channel);
+      }),
     [startRun],
   );
 
-  const cancelCudaDownload = useCallback(async (): Promise<void> => {
-    await commands.cancelCudaDownload();
-  }, []);
+  const cancelCudaDownload = useCallback(
+    (): Promise<void> =>
+      enqueueChain(cancelCudaDownloadChainRef, async () => {
+        await commands.cancelCudaDownload();
+      }),
+    [],
+  );
 
   const setCudaConsent = useCallback(
-    async (accepted: boolean): Promise<CudaView> => {
+    (accepted: boolean): Promise<CudaView> => {
       const request = cudaConsentRequest.begin();
-      const updated = await commands.setCudaConsent(accepted);
-      if (aliveRef.current && cudaConsentRequest.isCurrent(request)) {
-        cudaWriteSeqRef.current += 1;
-        setAppState((prev) => {
-          if (prev === null) {
-            return prev;
-          }
-          const next: AppStateView = { ...prev, cuda: updated };
-          appStateRef.current = next;
-          return next;
-        });
-        // The server clears its probe cache on a consent change. The
-        // returned view carries no device reading. Reload the snapshot
-        // for gpuAvailable before this call returns. A failed reload
-        // keeps the stored consent and raises no error here.
-        await reloadAppStateSnapshot().catch(() => {});
-      }
-      return updated;
+      // One chain runs the consent commands in issue order. The
+      // server can then not land an older choice after a newer one.
+      return enqueueChain(cudaConsentChainRef, async (): Promise<CudaView> => {
+        const updated = await commands.setCudaConsent(accepted);
+        if (aliveRef.current && cudaConsentRequest.isCurrent(request)) {
+          cudaWriteSeqRef.current += 1;
+          setAppState((prev) => {
+            if (prev === null) {
+              return prev;
+            }
+            const next: AppStateView = { ...prev, cuda: updated };
+            appStateRef.current = next;
+            return next;
+          });
+          // The server clears its probe cache on a consent change. The
+          // returned view carries no device reading. Reload the snapshot
+          // for gpuAvailable before this call returns. A failed reload
+          // keeps the stored consent and raises no error here.
+          await reloadAppStateSnapshot(false, true).catch(() => {});
+        }
+        return updated;
+      });
     },
     [cudaConsentRequest, reloadAppStateSnapshot],
   );
@@ -2049,34 +2125,48 @@ export function AppStateProvider({
   }, []);
 
   const completeSetupStep = useCallback(
-    async (step: SetupStep): Promise<SetupView> => {
+    (step: SetupStep): Promise<SetupView> => {
       const request = setupStepRequest.begin();
-      const updated = await getSetupClient().completeSetupStep(step);
-      if (aliveRef.current && setupStepRequest.isCurrent(request)) {
-        setupWriteSeqRef.current += 1;
-        setSetup(updated);
-        setSetupLoaded(true);
-      }
-      return updated;
+      // One chain runs the step commands in issue order. An older
+      // answer can then not land on the page after a newer one.
+      return enqueueChain(setupStepChainRef, async (): Promise<SetupView> => {
+        const updated = await getSetupClient().completeSetupStep(step);
+        if (aliveRef.current && setupStepRequest.isCurrent(request)) {
+          setupWriteSeqRef.current += 1;
+          setSetup(updated);
+          setSetupLoaded(true);
+        }
+        return updated;
+      });
     },
     [getSetupClient, setupStepRequest],
   );
 
   const runBenchmark = useCallback(
-    (onStage: (stage: BenchmarkStage) => void): Promise<BenchmarkView> =>
-      getSetupClient()
-        .runBenchmark(onStage)
+    (onStage: (stage: BenchmarkStage) => void): Promise<BenchmarkView> => {
+      const start = async (): Promise<BenchmarkView> => {
+        const pendingCancel = cancelBenchmarkChainRef.current;
+        if (pendingCancel !== null) {
+          await pendingCancel;
+        }
+        return getSetupClient().runBenchmark(onStage);
+      };
+      return start()
         // The speed test has no event stream. Its end, failure, and
         // cancellation all settle this promise. Refresh then, so a
         // snapshot taken during the test drops its entry.
         .finally(() => {
-          void reloadAppStateSnapshot().catch(() => {});
-        }),
+          void reloadAppStateSnapshot(false, true).catch(() => {});
+        });
+    },
     [getSetupClient, reloadAppStateSnapshot],
   );
 
   const cancelBenchmark = useCallback(
-    (): Promise<void> => getSetupClient().cancelBenchmark(),
+    (): Promise<void> =>
+      enqueueChain(cancelBenchmarkChainRef, () =>
+        getSetupClient().cancelBenchmark(),
+      ),
     [getSetupClient],
   );
 
@@ -2189,7 +2279,7 @@ export function AppStateProvider({
           // A device change alters the server gpuAvailable reading.
           // The saved view carries no device reading. Reload the
           // snapshot for it. A failed reload keeps the saved settings.
-          await reloadAppStateSnapshot().catch(() => {});
+          await reloadAppStateSnapshot(false, true).catch(() => {});
         }
         return updated;
       };
