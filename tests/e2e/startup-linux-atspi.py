@@ -80,11 +80,51 @@ def collect(dialog):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["read", "click"])
+    parser.add_argument("command", choices=["read", "click", "dump"])
     parser.add_argument("--pid", type=int, required=True)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--button", default="OK")
     args = parser.parse_args()
+
+    if args.command == "dump":
+        apps = []
+        try:
+            desktop = pyatspi.Registry.getDesktop(0)
+            for index in range(desktop.childCount):
+                app = desktop.getChildAtIndex(index)
+                if app is None:
+                    continue
+                try:
+                    app_pid = app.get_process_id()
+                except Exception:
+                    app_pid = None
+                if app_pid is not None and app_pid != args.pid:
+                    continue
+                nodes = []
+                for node in walk(app):
+                    try:
+                        nodes.append(
+                            {
+                                "role": node.getRoleName(),
+                                "name": (node.name or "")[:160],
+                            }
+                        )
+                    except Exception:
+                        pass
+                    if len(nodes) >= 400:
+                        break
+                apps.append(
+                    {
+                        "pid": app_pid,
+                        "name": getattr(app, "name", None),
+                        "nodes": nodes,
+                    }
+                )
+        except Exception as error:
+            print(json.dumps({"apps": [], "error": str(error)}))
+            return 1
+        print(json.dumps({"apps": apps}))
+        return 0
 
     need_content = args.command == "read"
     dialog, labels, buttons = find_dialog(args.pid, args.timeout, need_content)
