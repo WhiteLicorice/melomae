@@ -999,7 +999,7 @@ export function SettingsForm({
               <span id="label-device" className="setting-label field-label">
                 Device
               </span>
-              <div className="setting-control">
+              <div className="setting-control setting-control-device">
                 <span className="setting-chip-slot" aria-live="polite">
                   {renderFieldChip("device")}
                 </span>

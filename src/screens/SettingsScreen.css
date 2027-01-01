@@ -180,29 +180,41 @@ form.setting-row {
   }
 
   .settings-panel .setting-row {
-    gap: var(--space-xs);
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2xs);
   }
 
   .settings-panel .setting-control {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    width: 100%;
+    display: contents;
   }
 
-  .setting-control-format,
-  .setting-control-bitrate,
-  .setting-control-theme {
-    flex: 1 1 0;
-    justify-content: flex-end;
+  .settings-panel .setting-control > :first-child {
+    margin-left: auto;
   }
 
-  .setting-folder-control {
-    flex: 1 1 100%;
-    justify-content: flex-end;
+  .setting-control-format .setting-format-meta {
+    order: 3;
+    margin-left: auto;
+  }
+
+  .setting-control-device > .status-chip {
+    order: 3;
+    margin-left: auto;
+  }
+
+  .setting-folder-control > .btn:first-of-type {
+    margin-left: auto;
+  }
+
+  .setting-control-format .segmented-option,
+  .setting-control-bitrate .segmented-option {
+    padding-left: 0;
+    padding-right: 0;
   }
 
   .setting-input-wrap {
-    flex: 1 1 120px;
+    flex: 1 1 40px;
     max-width: none;
   }
 
