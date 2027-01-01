@@ -603,6 +603,7 @@ async function captureSuite(browser, themeLabel, measurements) {
     for (const route of ROUTES) {
       await (await navButton(browser, route)).click();
       await sleep(150);
+      const windowSize = await browser.getWindowSize();
       const layout = await browser.execute(() => {
         const textLeft = (el) => {
           if (!el) return null;
@@ -615,6 +616,13 @@ async function captureSuite(browser, themeLabel, measurements) {
         };
         const main = document.querySelector("#main-content");
         return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          devicePixelRatio: window.devicePixelRatio,
+          outerWidth: window.outerWidth,
+          outerHeight: window.outerHeight,
+          narrowMedia: window.matchMedia("(max-width: 639px)").matches,
+          midMedia: window.matchMedia("(min-width: 640px) and (max-width: 960px)").matches,
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
           documentScrollHeight: document.documentElement.scrollHeight,
@@ -631,24 +639,41 @@ async function captureSuite(browser, themeLabel, measurements) {
           headingLeft: textLeft(document.querySelector("h1")),
         };
       });
+      measurements.layoutChecks.push({
+        theme: themeLabel,
+        route,
+        size: size.name,
+        windowSize,
+        layout,
+      });
+      const viewport = {
+        innerWidth: layout.innerWidth,
+        innerHeight: layout.innerHeight,
+        devicePixelRatio: layout.devicePixelRatio,
+        outerWidth: layout.outerWidth,
+        outerHeight: layout.outerHeight,
+        narrowMedia: layout.narrowMedia,
+        midMedia: layout.midMedia,
+        windowSize,
+      };
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
-          `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+          `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (layout.documentScrollHeight > layout.documentClientHeight) {
         throw new Error(
-          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight}`,
+          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (route === "Settings" && size.name === "1100x720" && layout.hasVerticalScroll) {
         throw new Error(
-          `Settings scrolled at 1100x720 (${themeLabel}): scrollHeight=${layout.mainScrollHeight} > clientHeight=${layout.mainClientHeight}`,
+          `Settings scrolled at 1100x720 (${themeLabel}): scrollHeight=${layout.mainScrollHeight} > clientHeight=${layout.mainClientHeight} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (layout.navDirection !== size.expectNavDir) {
         throw new Error(
-          `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection}`,
+          `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (
@@ -658,7 +683,7 @@ async function captureSuite(browser, themeLabel, measurements) {
           Math.abs(layout.brandLeft - layout.headingLeft) > 0.5)
       ) {
         throw new Error(
-          `Narrow brand/title misaligned on ${route} (${themeLabel} ${size.name}): brand=${layout.brandLeft}, title=${layout.headingLeft}`,
+          `Narrow brand/title misaligned on ${route} (${themeLabel} ${size.name}): brand=${layout.brandLeft}, title=${layout.headingLeft} viewport=${JSON.stringify(viewport)}`,
         );
       }
       const suffix = themeLabel === "light" ? size.name : `${themeLabel}-${size.name}`;
@@ -822,6 +847,7 @@ async function run() {
     focusOrder: [],
     focusStyles: {},
     contrastSamples: {},
+    layoutChecks: [],
     screenshots: [],
     darkThemeProbe: null,
     settingsPersistence: null,
@@ -1338,8 +1364,6 @@ async function run() {
     }
 
     await runThemeCheck();
-
-    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {
     if (browser) {
       try {
@@ -1352,6 +1376,7 @@ async function run() {
     if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
+    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
     const changedReports = [];
     for (const { dir, snap } of beforeSnapshots) {
       const after = snapshotDirectory(dir);
