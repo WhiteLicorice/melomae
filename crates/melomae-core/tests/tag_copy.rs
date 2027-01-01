@@ -22,9 +22,9 @@ use lofty::id3::v2::{
     BinaryFrame, CommentFrame, Frame, FrameId, Id3v2Tag, KeyValueFrame, PopularimeterFrame,
     TextInformationFrame, UniqueFileIdentifierFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
+use lofty::ogg::tag::VorbisComments;
 use lofty::picture::PictureType;
 use lofty::picture::{MimeType, Picture};
-use lofty::ogg::tag::VorbisComments;
 use lofty::prelude::TagExt;
 use lofty::tag::TagType;
 use lofty::TextEncoding;

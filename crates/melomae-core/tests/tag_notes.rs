@@ -114,7 +114,10 @@ fn synthetic_description_survives_in_mp3_wav_and_comes_back_once() {
             .expect("the output holds a DESCRIPTION custom field");
         assert_eq!(
             description_field.values(),
-            &[description_text.to_string(), description_address.to_string()],
+            &[
+                description_text.to_string(),
+                description_address.to_string()
+            ],
             "{extension}: both DESCRIPTION values stay in order"
         );
     }

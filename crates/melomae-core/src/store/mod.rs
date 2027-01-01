@@ -2273,15 +2273,7 @@ mod tests {
             clamped: 7,
         };
         store
-            .finish_job(
-                id,
-                Some(&row),
-                JobState::Done,
-                None,
-                None,
-                None,
-                &notes,
-            )
+            .finish_job(id, Some(&row), JobState::Done, None, None, None, &notes)
             .unwrap();
         let job = store.job(id).unwrap();
         assert_eq!(job.unsupported_fields, notes.unsupported_fields);
@@ -2295,15 +2287,7 @@ mod tests {
         // A refused ending writes no note.
         let refused_id = reopened.insert_job("/music/b.mp3", true).unwrap();
         let error = reopened
-            .finish_job(
-                refused_id,
-                None,
-                JobState::Done,
-                None,
-                None,
-                None,
-                &notes,
-            )
+            .finish_job(refused_id, None, JobState::Done, None, None, None, &notes)
             .unwrap_err();
         assert!(matches!(error, StoreError::IncoherentFinish { .. }));
         let refused = reopened.job(refused_id).unwrap();

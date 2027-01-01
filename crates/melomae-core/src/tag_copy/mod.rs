@@ -1363,9 +1363,7 @@ fn canonical_date(value: &str) -> Option<String> {
     let (hour, minute, second) = match time_part {
         None => (None, None, None),
         Some(time) => {
-            if day.is_none() {
-                return None;
-            }
+            day?;
             if separated_date {
                 let pieces: Vec<&str> = time.split(':').collect();
                 if pieces.is_empty() || pieces.len() > 3 {
@@ -1833,10 +1831,7 @@ mod tests {
                 item(ItemKey::PodcastDescription, "First value"),
                 item(ItemKey::PodcastDescription, "Second value"),
             ],
-            vec![
-                custom("BAD=KEY", &["one"]),
-                custom("BAD=KEY", &["two"]),
-            ],
+            vec![custom("BAD=KEY", &["one"]), custom("BAD=KEY", &["two"])],
         );
         let names = tags.unsupported_for(OutputFormat::Flac);
         assert_eq!(
@@ -1891,10 +1886,7 @@ mod tests {
     #[test]
     fn a_date_that_only_changes_its_form_is_not_a_loss() {
         let source = set(vec![item(ItemKey::RecordingDate, "20200427")], Vec::new());
-        let output = set(
-            vec![item(ItemKey::RecordingDate, "2020-04-27")],
-            Vec::new(),
-        );
+        let output = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
         assert!(write_losses(&source, &output).is_empty());
         assert!(write_losses(&output, &source).is_empty());
     }
@@ -1903,18 +1895,12 @@ mod tests {
     fn a_date_that_loses_precision_or_changes_value_stays_a_loss() {
         let source = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
         let shortened = set(vec![item(ItemKey::RecordingDate, "2020-04")], Vec::new());
-        assert_eq!(
-            write_losses(&source, &shortened),
-            vec!["DATE".to_string()]
-        );
+        assert_eq!(write_losses(&source, &shortened), vec!["DATE".to_string()]);
         let changed = set(vec![item(ItemKey::RecordingDate, "2020-04-28")], Vec::new());
         assert_eq!(write_losses(&source, &changed), vec!["DATE".to_string()]);
         let year_only = set(vec![item(ItemKey::RecordingDate, "2020")], Vec::new());
         let full = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
-        assert_eq!(
-            write_losses(&year_only, &full),
-            vec!["DATE".to_string()]
-        );
+        assert_eq!(write_losses(&year_only, &full), vec!["DATE".to_string()]);
         assert!(write_losses(&year_only, &year_only).is_empty());
     }
 
@@ -1964,10 +1950,7 @@ mod tests {
         assert!(write_losses(&source, &output).is_empty());
 
         let changed_track = set(vec![item(ItemKey::TrackNumber, "2")], Vec::new());
-        assert_eq!(
-            write_losses(&source, &changed_track).contains(&"TRACKNUMBER".to_string()),
-            true
-        );
+        assert!(write_losses(&source, &changed_track).contains(&"TRACKNUMBER".to_string()));
         let mut changed_genre = output.clone();
         for item in &mut changed_genre.standard {
             if item.key() == ItemKey::Genre {
