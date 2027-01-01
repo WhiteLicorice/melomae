@@ -14,6 +14,7 @@ pub mod output_folder;
 pub mod pipeline;
 pub mod playback;
 pub mod provenance;
+pub mod spectrogram;
 pub mod store;
 pub mod tag_copy;
 pub mod triage;
