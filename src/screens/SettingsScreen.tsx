@@ -53,8 +53,10 @@ interface SettingsFormProps {
   device: DeviceView;
   model: ModelView;
   cuda?: CudaView;
+  batchRunning?: boolean;
   onSave: (patch: SettingsPatch) => Promise<SettingsView>;
   onOpenNvidiaSetup?: () => void;
+  onRestartApp?: () => Promise<null>;
   onOpenAbout?: () => void;
   outputFolderStatusError?: CommandError | null;
   outputFolderCheckVisible?: boolean;
@@ -141,6 +143,9 @@ function gpuSetupStatusInfo(cuda: CudaView): {
   label: string;
   tone: StatusTone;
 } {
+  if (cuda.restartNeeded) {
+    return { label: "Restart needed", tone: "warn" };
+  }
   if (cuda.installed) {
     return { label: "Installed", tone: "ok" };
   }
@@ -205,8 +210,10 @@ export function SettingsForm({
   device,
   model,
   cuda,
+  batchRunning = false,
   onSave,
   onOpenNvidiaSetup,
+  onRestartApp,
   onOpenAbout,
   outputFolderStatusError = null,
   outputFolderCheckVisible = false,
@@ -219,6 +226,8 @@ export function SettingsForm({
   } | null>(null);
   const [folderEdit, setFolderEdit] = useState<{ draft: string } | null>(null);
   const [pickerError, setPickerError] = useState<PickerErrorState>(null);
+  const [restartError, setRestartError] = useState<CommandError | null>(null);
+  const [restarting, setRestarting] = useState(false);
   const [fieldStatuses, setFieldStatuses] = useState<
     Partial<Record<SettingsFieldKey, FieldSaveStatus>>
   >({});
@@ -226,6 +235,9 @@ export function SettingsForm({
   const [modelDetailsOpen, setModelDetailsOpen] = useState(false);
   const aliveRef = useRef(true);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const restartBtnRef = useRef<HTMLButtonElement | null>(null);
+  const setUpGpuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasRestartNeededRef = useRef(Boolean(cuda?.restartNeeded));
   const folderEditRef = useRef<{ draft: string } | null>(null);
   const pickerOpenRef = useRef(false);
   const fieldStatusesRef = useRef(fieldStatuses);
@@ -328,6 +340,14 @@ export function SettingsForm({
       restoreFocusIfLost(retryBtn, "#heading-settings");
     }
   }, [fieldStatuses]);
+
+  useLayoutEffect(() => {
+    const restartNeeded = Boolean(cuda?.restartNeeded);
+    if (wasRestartNeededRef.current && !restartNeeded) {
+      restoreFocusIfLost(setUpGpuBtnRef.current, "#heading-settings");
+    }
+    wasRestartNeededRef.current = restartNeeded;
+  }, [cuda?.restartNeeded]);
 
   useEffect(() => {
     if (!onValidateOutputFolder) {
@@ -637,6 +657,29 @@ export function SettingsForm({
     }
   };
 
+  const handleRestart = async () => {
+    if (restarting || batchRunning || !onRestartApp) {
+      return;
+    }
+    setRestarting(true);
+    setRestartError(null);
+    try {
+      await onRestartApp();
+    } catch (caught: unknown) {
+      const error: CommandError = isSaveError(caught)
+        ? caught
+        : {
+            code: "internal",
+            message: "Melomae could not restart. Close and open Melomae again.",
+            detail: String(caught),
+          };
+      setRestartError(error);
+    } finally {
+      setRestarting(false);
+      restoreFocusIfLost(restartBtnRef.current, "#heading-settings");
+    }
+  };
+
   const deviceOptions: ReadonlyArray<SegmentedOption<DeviceSetting>> = [
     { value: "auto", label: "Auto" },
     { value: "cpu", label: "CPU" },
@@ -679,6 +722,10 @@ export function SettingsForm({
 
       {pickerError !== null ? (
         <ErrorAlert error={pickerError} />
+      ) : null}
+
+      {restartError !== null ? (
+        <ErrorAlert error={restartError} />
       ) : null}
 
       <section className="panel settings-panel" aria-labelledby="sec-output">
@@ -937,8 +984,20 @@ export function SettingsForm({
                         label={gpuSetupStatusInfo(cuda).label}
                       />
                     ) : null}
+                    {cuda?.restartNeeded ? (
+                      <button
+                        ref={restartBtnRef}
+                        type="button"
+                        className="btn btn-primary"
+                        aria-disabled={batchRunning || restarting ? "true" : undefined}
+                        onClick={() => void handleRestart()}
+                      >
+                        Restart Melomae
+                      </button>
+                    ) : null}
                     {cuda && cuda.agreements.length === 0 && cuda.otherComponents.length === 0 ? null : (
                       <button
+                        ref={setUpGpuBtnRef}
                         type="button"
                         className="btn"
                         onClick={onOpenNvidiaSetup}
@@ -1041,8 +1100,10 @@ export function SettingsScreen() {
       device={appState.device}
       model={appState.model}
       cuda={appState.cuda}
+      batchRunning={appState.running.some((entry) => entry.kind === "batch")}
       onSave={saveSettings}
       onOpenNvidiaSetup={() => navigate("nvidia-setup")}
+      onRestartApp={() => commands.restartApp()}
       onOpenAbout={() => navigate("about")}
       outputFolderStatusError={outputFolderError}
       outputFolderCheckVisible={outputFolderCheckVisible}

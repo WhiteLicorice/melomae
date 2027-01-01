@@ -9,6 +9,7 @@ import { CompareScreenView } from "./CompareScreen";
 import { FirstRunScreen } from "./FirstRunScreen";
 import { HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
+import { SettingsForm } from "./SettingsScreen";
 
 const BANNED_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: "lossless", pattern: /\blossless\b/i },
@@ -120,6 +121,45 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
       />,
     );
     checkText("NvidiaSetup", nvidia.container.textContent ?? "");
+    cleanup();
+
+    const nvidiaRestart = render(
+      <NvidiaSetupView
+        cuda={{ ...sampleCuda, restartNeeded: true }}
+        latestEvent={null}
+        onSetConsent={vi.fn(async () => sampleCuda)}
+        onStartDownload={vi.fn(async () => ({ attemptId: 1 }))}
+        onCancelDownload={vi.fn(async () => {})}
+        onOpenAgreement={vi.fn(async () => {})}
+        onOpenLicenses={vi.fn(async () => {})}
+        onBack={vi.fn()}
+      />,
+    );
+    checkText("NvidiaSetup:restartNeeded", nvidiaRestart.container.textContent ?? "");
+    cleanup();
+
+    const settingsRestart = render(
+      <SettingsForm
+        settings={{
+          outputFolder: "D:\\Music\\Out",
+          outputFormat: "flac",
+          mp3Bitrate: 320,
+          oggBitrate: 320,
+          opusBitrate: 256,
+          restoreDefault: true,
+          device: "auto",
+          volumeMatching: true,
+          invalidKeys: [],
+        }}
+        device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+        model={{ state: "ready", path: "apollo.onnx", expectedSha256: "abc", actualSha256: "abc" }}
+        cuda={{ ...sampleCuda, restartNeeded: true }}
+        onSave={vi.fn()}
+        onOpenNvidiaSetup={vi.fn()}
+        onRestartApp={vi.fn(async () => null)}
+      />,
+    );
+    checkText("Settings:restartNeeded", settingsRestart.container.textContent ?? "");
     cleanup();
 
     const about = render(

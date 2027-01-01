@@ -11,6 +11,7 @@ import type {
   UseCpuReasonView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { commands } from "../bridge/client";
 import {
   toSetupError,
   type SetupCommandError,
@@ -25,11 +26,13 @@ interface NvidiaSetupViewProps {
   cuda: CudaView;
   device?: DeviceView;
   latestEvent: Envelope | null;
+  batchRunning?: boolean;
   onSetConsent: (accepted: boolean) => Promise<CudaView>;
   onStartDownload: () => Promise<CudaAck>;
   onCancelDownload: () => Promise<void>;
   onOpenAgreement: (index: number) => Promise<void>;
   onOpenLicenses: () => Promise<void>;
+  onRestartApp?: () => Promise<null>;
   onBack: () => void;
 }
 
@@ -75,12 +78,16 @@ function cudaHeaderChip(
   }
   if (latestEvent?.payload.kind === "cudaFinished") {
     if (latestEvent.payload.outcome.kind === "ready") {
-      return { label: "Ready", tone: "ok" };
+      return cuda.restartNeeded
+        ? { label: "Restart needed", tone: "warn" }
+        : { label: "Ready", tone: "ok" };
     }
     return { label: "Using CPU", tone: "warn" };
   }
   if (cuda.installed) {
-    return { label: "Installed", tone: "ok" };
+    return cuda.restartNeeded
+      ? { label: "Restart needed", tone: "warn" }
+      : { label: "Installed", tone: "ok" };
   }
   if (cuda.agreements.length === 0 && cuda.otherComponents.length === 0) {
     return { label: "Not available", tone: "muted" };
@@ -127,24 +134,29 @@ export function NvidiaSetupView({
   cuda,
   device,
   latestEvent,
+  batchRunning = false,
   onSetConsent,
   onStartDownload,
   onCancelDownload,
   onOpenAgreement,
   onOpenLicenses,
+  onRestartApp,
   onBack,
 }: NvidiaSetupViewProps) {
   const noNvidiaGpu = device !== undefined && !device.nvidiaGpu;
   const [busy, setBusy] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancellingChipRef = useRef<HTMLSpanElement | null>(null);
   const acceptBtnRef = useRef<HTMLButtonElement | null>(null);
+  const restartBtnRef = useRef<HTMLButtonElement | null>(null);
   const resultHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const wasProgressOpenRef = useRef(false);
   const wasResultOpenRef = useRef(false);
   const wasCancellingRef = useRef(false);
+  const wasRestartNeededRef = useRef(cuda.restartNeeded);
 
   const progress =
     latestEvent?.payload.kind === "cudaProgress"
@@ -185,12 +197,21 @@ export function NvidiaSetupView({
     wasCancellingRef.current = cancelling;
   }, [cancelling]);
 
+  useLayoutEffect(() => {
+    if (wasRestartNeededRef.current && !cuda.restartNeeded) {
+      restoreFocusIfLost(null, "#heading-nvidia-setup");
+    }
+    wasRestartNeededRef.current = cuda.restartNeeded;
+  }, [cuda.restartNeeded]);
+
   const stageAnnouncement =
     progress !== null
       ? STAGE_LABELS[progress.stage]
       : finished !== null
         ? finished.kind === "ready"
-          ? "Ready"
+          ? cuda.restartNeeded
+            ? "Restart needed"
+            : "Ready"
           : "Using CPU"
         : "";
 
@@ -277,6 +298,27 @@ export function NvidiaSetupView({
           "Melomae could not open the licenses folder. Install the GPU libraries again, or reinstall Melomae.",
         ),
       );
+    }
+  };
+
+  const handleRestart = async () => {
+    if (restarting || batchRunning || !onRestartApp) {
+      return;
+    }
+    setRestarting(true);
+    setActionError(null);
+    try {
+      await onRestartApp();
+    } catch (caught: unknown) {
+      setActionError(
+        toSetupError(
+          caught,
+          "Melomae could not restart. Close and open Melomae again.",
+        ),
+      );
+    } finally {
+      setRestarting(false);
+      restoreFocusIfLost(restartBtnRef.current, "#heading-nvidia-setup");
     }
   };
 
@@ -426,14 +468,30 @@ export function NvidiaSetupView({
           <div className="nvidia-end-row">
             {finished.kind === "ready" ? (
               <>
-                <StatusChip tone="ok" label="Ready" />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleOpenLicenses()}
-                >
-                  Open licenses folder
-                </button>
+                <StatusChip
+                  tone={cuda.restartNeeded ? "warn" : "ok"}
+                  label={cuda.restartNeeded ? "Restart needed" : "Ready"}
+                />
+                <div className="nvidia-end-actions">
+                  {cuda.restartNeeded ? (
+                    <button
+                      ref={restartBtnRef}
+                      type="button"
+                      className="btn btn-primary"
+                      aria-disabled={batchRunning || restarting ? "true" : undefined}
+                      onClick={() => void handleRestart()}
+                    >
+                      Restart Melomae
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleOpenLicenses()}
+                  >
+                    Open licenses folder
+                  </button>
+                </div>
               </>
             ) : (
               <>
@@ -450,19 +508,51 @@ export function NvidiaSetupView({
       ) : null}
 
       {progress === null && finished === null && cuda.installed ? (
-        <section className="panel" aria-labelledby="sec-nvidia-installed">
-          <div className="nvidia-end-row">
-            <h2 id="sec-nvidia-installed" className="section-title">
-              Installed licenses
-            </h2>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void handleOpenLicenses()}
-            >
-              Open licenses folder
-            </button>
-          </div>
+        <section
+          className="panel"
+          aria-labelledby={cuda.restartNeeded ? "sec-nvidia-result" : "sec-nvidia-installed"}
+        >
+          {cuda.restartNeeded ? (
+            <>
+              <h2 id="sec-nvidia-result" className="section-title">
+                Result
+              </h2>
+              <div className="nvidia-end-row">
+                <StatusChip tone="warn" label="Restart needed" />
+                <div className="nvidia-end-actions">
+                  <button
+                    ref={restartBtnRef}
+                    type="button"
+                    className="btn btn-primary"
+                    aria-disabled={batchRunning || restarting ? "true" : undefined}
+                    onClick={() => void handleRestart()}
+                  >
+                    Restart Melomae
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleOpenLicenses()}
+                  >
+                    Open licenses folder
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="nvidia-end-row">
+              <h2 id="sec-nvidia-installed" className="section-title">
+                Installed licenses
+              </h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleOpenLicenses()}
+              >
+                Open licenses folder
+              </button>
+            </div>
+          )}
         </section>
       ) : null}
 
@@ -531,11 +621,13 @@ export function NvidiaSetupScreen() {
       cuda={appState.cuda}
       device={appState.device}
       latestEvent={bridge.streams["cuda"]?.latest ?? null}
+      batchRunning={appState.running.some((entry) => entry.kind === "batch")}
       onSetConsent={setCudaConsent}
       onStartDownload={startCudaDownload}
       onCancelDownload={cancelCudaDownload}
       onOpenAgreement={openCudaAgreement}
       onOpenLicenses={openCudaLicenses}
+      onRestartApp={() => commands.restartApp()}
       onBack={() => navigate("settings")}
     />
   );

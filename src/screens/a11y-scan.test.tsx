@@ -38,6 +38,7 @@ import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 import { QueueScreen } from "./QueueScreen";
 import { RestoreScreenView } from "./RestoreScreen";
+import { SettingsForm } from "./SettingsScreen";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const mockOpenDialog = vi.hoisted(() => vi.fn());
@@ -708,6 +709,49 @@ describe("accessibility scans of all screens and states", () => {
     );
     expect(screen.getByRole("alert")).toHaveTextContent("Download failed. Try again.");
     await scanScreen(document.body);
+
+    // Restart needed (finished ready)
+    rerender(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: true }}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={{
+            jobId: null,
+            runKind: "cuda",
+            attemptId: 2,
+            seq: 5,
+            stage: "finished",
+            payload: {
+              kind: "cudaFinished",
+              outcome: { kind: "ready", libDir: "C:\\cuda", reason: null },
+            },
+          }}
+        />
+      </AppShell>,
+    );
+    expect(
+      screen.getAllByText("Restart needed", { selector: ".status-chip" }),
+    ).toHaveLength(2);
+    await scanScreen(document.body);
+
+    // Restart needed (re-opened with no stream event)
+    rerender(
+      <AppShell route="nvidia-setup" onNavigate={() => {}}>
+        <NvidiaSetupView
+          {...baseProps}
+          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: true }}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          latestEvent={null}
+          batchRunning={true}
+        />
+      </AppShell>,
+    );
+    expect(
+      screen.getAllByText("Restart needed", { selector: ".status-chip" }),
+    ).toHaveLength(2);
+    await scanScreen(document.body);
   });
 
   it("scans Settings with a tooltip open, save error shown, and model Details open", async () => {
@@ -764,6 +808,25 @@ describe("accessibility scans of all screens and states", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Melomae could not save your settings. Try again.",
     );
+    await scanScreen(document.body);
+
+    // Restart needed with batch running
+    cleanup();
+    render(
+      <AppShell route="settings" onNavigate={() => {}}>
+        <SettingsForm
+          settings={makeAppState().settings}
+          device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
+          model={makeAppState().model}
+          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: true }}
+          batchRunning={true}
+          onSave={vi.fn()}
+          onOpenNvidiaSetup={vi.fn()}
+          onRestartApp={vi.fn(async () => null)}
+        />
+      </AppShell>,
+    );
+    expect(screen.getByText("Restart needed")).toBeInTheDocument();
     await scanScreen(document.body);
   });
 

@@ -66,12 +66,21 @@
   flex-wrap: wrap;
 }
 
+.nvidia-end-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
 @media (max-width: 639px) {
-  .nvidia-actions {
+  .nvidia-actions,
+  .nvidia-end-actions {
     width: 100%;
   }
 
-  .nvidia-actions .btn {
+  .nvidia-actions .btn,
+  .nvidia-end-actions .btn {
     flex: 1 1 140px;
   }
 }
