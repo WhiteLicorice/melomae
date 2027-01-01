@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
-import type { BridgeEventPayload, Envelope } from "../bindings";
+import type { BridgeEventPayload, Envelope, RunKind } from "../bindings";
 
 /**
  * One tracked event stream. Attempt IDs are numbers that rise within one
@@ -43,6 +43,10 @@ function streamKey(event: Envelope): string {
       return `batch:${event.jobId ?? "null"}`;
     case "benchmark":
       return "benchmark";
+    default: {
+      const unreachable: never = event.runKind;
+      throw new Error(`Unknown run kind: ${String(unreachable)}`);
+    }
   }
 }
 
@@ -111,6 +115,19 @@ export function applySnapshot(
     return { processStartId, streams: state.streams };
   }
   return { processStartId, streams: {} };
+}
+
+/**
+ * Whether a running entry keeps the Restart button inactive. A speed
+ * test entry counts for nothing here. No event stream clears it, so
+ * after a reload its snapshot entry can outlive the test. The backend
+ * refuses a restart while a speed test holds its claim. A missing
+ * entry therefore never restarts over live work.
+ */
+export function hasRestartBlockingRun(
+  running: readonly { kind: RunKind }[],
+): boolean {
+  return running.some((run) => run.kind !== "benchmark");
 }
 
 export type { BridgeEventPayload, Envelope };

@@ -10,8 +10,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Envelope } from "../bindings";
+import { useState } from "react";
+
+import type { Envelope, RunKind } from "../bindings";
 import { AppStateProvider, useApp } from "./AppStateProvider";
+import { hasRestartBlockingRun } from "./reducer";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const createdChannels = vi.hoisted(() => [] as Array<{ onmessage: ((e: Envelope) => void) | null }>);
@@ -227,6 +230,178 @@ describe("AppStateProvider", () => {
       expect(screen.getByTestId("choice-touched")).toHaveTextContent("D:\\Music\\a.mp3");
       expect(screen.getByTestId("choice-restore")).toHaveTextContent("false");
     });
+  });
+
+  let benchResolve: (value: unknown) => void = () => {};
+  let benchReject: (error: unknown) => void = () => {};
+
+  function BenchmarkProbe() {
+    const app = useApp();
+    const [outcome, setOutcome] = useState("idle");
+    return (
+      <div>
+        <span data-testid="running-kinds">
+          {app.appState?.running.map((run) => run.kind).join(",") ?? "none"}
+        </span>
+        <span data-testid="bench-outcome">{outcome}</span>
+        <button
+          type="button"
+          onClick={() => {
+            app.runBenchmark(() => {}).then(
+              () => setOutcome("resolved"),
+              () => setOutcome("rejected"),
+            );
+          }}
+        >
+          Run speed test
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            void app.cancelBenchmark();
+          }}
+        >
+          Cancel speed test
+        </button>
+      </div>
+    );
+  }
+
+  function mockBenchmarkInvoke(getRunning: () => unknown[]) {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({ ...readyState, running: getRunning() });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "attach_scan") return Promise.resolve(null);
+      if (command === "attach_batch") return Promise.resolve(null);
+      if (command === "attach_cuda_download") return Promise.resolve(null);
+      if (command === "run_benchmark") {
+        return new Promise((resolve, reject) => {
+          benchResolve = resolve;
+          benchReject = reject;
+        });
+      }
+      if (command === "cancel_benchmark") return Promise.resolve(undefined);
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+  }
+
+  const attachCalls = () =>
+    invokeMock.mock.calls
+      .map((call) => String(call[0]))
+      .filter(
+        (command) =>
+          command === "attach_scan" ||
+          command === "attach_batch" ||
+          command === "attach_cuda_download",
+      );
+
+  it("never attaches to a download for a benchmark entry after a reload", async () => {
+    const running = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+    expect(attachCalls()).toEqual([]);
+  });
+
+  it("refreshes the snapshot when the speed test ends after the snapshot", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    running = [];
+    benchResolve({ attemptId: 7 });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("resolved");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+    expect(
+      invokeMock.mock.calls.filter((call) => call[0] === "get_app_state").length,
+    ).toBeGreaterThan(1);
+  });
+
+  it("refreshes the snapshot when the speed test fails", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    running = [];
+    benchReject(new Error("benchmark failed"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+  });
+
+  it("refreshes the snapshot when the speed test is cancelled", async () => {
+    let running: unknown[] = [{ kind: "benchmark", attemptId: 7, lastSeq: 0 }];
+    mockBenchmarkInvoke(() => running);
+
+    render(
+      <AppStateProvider>
+        <BenchmarkProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run speed test" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel speed test" }));
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.some((call) => call[0] === "cancel_benchmark"),
+      ).toBe(true);
+    });
+    expect(screen.getByTestId("running-kinds")).toHaveTextContent("benchmark");
+
+    running = [];
+    benchReject(new Error("cancelled"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("bench-outcome")).toHaveTextContent("rejected");
+      expect(screen.getByTestId("running-kinds")).toHaveTextContent("");
+    });
+  });
+
+  it("counts scan, batch, and cuda runs as restart blocking and not a speed test", () => {
+    const run = (kind: RunKind) => ({ kind, attemptId: 1, lastSeq: 0 });
+    expect(hasRestartBlockingRun([])).toBe(false);
+    expect(hasRestartBlockingRun([run("benchmark")])).toBe(false);
+    expect(hasRestartBlockingRun([run("batch")])).toBe(true);
+    expect(hasRestartBlockingRun([run("scan")])).toBe(true);
+    expect(hasRestartBlockingRun([run("cuda")])).toBe(true);
+    expect(hasRestartBlockingRun([run("benchmark"), run("batch")])).toBe(true);
   });
 
   it("starts a scan once, drops a duplicate attach channel, and refreshes triage on finish", async () => {
