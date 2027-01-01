@@ -727,45 +727,78 @@ impl BridgeService {
         })
     }
 
-    /// Cancel one job of the running batch. A job that still waits
-    /// ends cancelled at once: the claim writes the store ending and
-    /// the hub emits the cancelled event while the earlier job still
-    /// runs. The run loop then skips the job and counts it once, with
-    /// no second event. A job that already started stops between
-    /// chunks instead. A queued job outside this batch keeps its
-    /// queued state.
+    /// Cancel one job. A queued job, in or outside the running batch,
+    /// ends cancelled at once through the claim; its resume file goes
+    /// with the claim. A running job of the running batch stops between
+    /// chunks instead. A job in any other state keeps its state.
     pub fn cancel_job(&self, job_id: i64) -> Result<(), CommandError> {
         self.store_read_retry(|store| store.job(job_id).map(|_| ()))?;
-        let running = {
-            let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
-            slot.as_ref()
-                .map(|running| (running.handle.clone(), running.hub.clone()))
-        };
-        match running {
-            Some((handle, hub)) if handle.cancel_job(job_id) => {
-                self.finish_queued_cancelled(&hub, job_id)?;
-                Ok(())
+        for _ in 0..8 {
+            let running = {
+                let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
+                slot.as_ref()
+                    .map(|running| (running.handle.clone(), running.hub.clone()))
+            };
+            let hub = running.as_ref().map(|(_, hub)| hub.as_ref());
+            let mut handled = false;
+            if let Some((handle, _)) = running.as_ref() {
+                if handle.cancel_job(job_id) {
+                    handled = true;
+                }
             }
-            _ => Err(CommandError::new(
-                ErrorCode::JobNotRunning,
-                format!("job {job_id} is not running in the current batch"),
-            )),
+            if self.finish_queued_cancelled(hub, job_id)? {
+                handled = true;
+            }
+            if handled {
+                return Ok(());
+            }
+            // The row may have moved between the slot read and the claim.
+            // Retry while it waits or works in a batch that just started.
+            let job = self.store_read_retry(|store| store.job(job_id))?;
+            match job.state {
+                JobState::Queued
+                | JobState::Restoring
+                | JobState::Encoding
+                | JobState::Tagging => {
+                    std::thread::yield_now();
+                }
+                _ => break,
+            }
         }
+        Err(CommandError::new(
+            ErrorCode::JobNotRunning,
+            format!("job {job_id} is not running in the current batch"),
+        ))
     }
 
-    /// Cancel every waiting and running job of the current batch.
-    /// Waiting jobs end cancelled at once, as in `cancel_job`. The
-    /// running job stops between chunks.
+    /// Cancel every waiting row in the store, in and outside the running
+    /// batch, and every running job of the current batch. Waiting jobs
+    /// end cancelled at once, as in `cancel_job`. The running job stops
+    /// between chunks.
     pub fn cancel_batch(&self) -> Result<(), CommandError> {
         let running = {
             let slot = self.batch_slot.lock().unwrap_or_else(|p| p.into_inner());
             slot.as_ref()
                 .map(|running| (running.handle.clone(), running.hub.clone()))
         };
-        if let Some((handle, hub)) = running {
+        let hub = running.as_ref().map(|(_, hub)| hub.clone());
+        if let Some((handle, _)) = running.as_ref() {
             handle.cancel_all();
+        }
+        let queued_ids: Vec<i64> = self.store_read_retry(|store| {
+            Ok(store
+                .jobs()?
+                .into_iter()
+                .filter(|job| job.state == JobState::Queued)
+                .map(|job| job.id)
+                .collect())
+        })?;
+        for job_id in queued_ids {
+            self.finish_queued_cancelled(hub.as_deref(), job_id)?;
+        }
+        if let Some((handle, _)) = running.as_ref() {
             for job_id in handle.registered_jobs() {
-                self.finish_queued_cancelled(&hub, job_id)?;
+                self.finish_queued_cancelled(hub.as_deref(), job_id)?;
             }
         }
         Ok(())
@@ -773,33 +806,39 @@ impl BridgeService {
 
     /// The claim for a waiting job. One conditional store write ends a
     /// queued job cancelled. Its resume file from an earlier stop goes
-    /// with the claim. The hub then emits its one cancelled event, in
-    /// the same shape the run loop emits for a job it ends itself. A
-    /// job in any other state keeps its loop ending, and this helper
-    /// emits nothing for it.
-    fn finish_queued_cancelled(&self, hub: &EventHub, job_id: i64) -> Result<(), CommandError> {
+    /// with the claim. When a batch hub is given, the hub emits its one
+    /// cancelled event, in the same shape the run loop emits for a job it
+    /// ends itself. A job in any other state keeps its loop ending, and
+    /// this helper emits nothing for it.
+    fn finish_queued_cancelled(
+        &self,
+        hub: Option<&EventHub>,
+        job_id: i64,
+    ) -> Result<bool, CommandError> {
         let claimed = self.store_retry(|store| store.finish_cancelled_if_queued(job_id))?;
         if claimed {
             let _ = std::fs::remove_file(resume_file_for_db(&self.db_path, job_id));
-            hub.emit(
-                Some(job_id),
-                EventStage::Cancelled,
-                BridgeEventPayload::BatchProgress {
-                    event: PipelineEventView {
-                        job_id,
-                        stage: EventStage::Cancelled,
-                        chunk: None,
-                        chunks: None,
-                        channel: None,
-                        channels: None,
-                        eta_seconds: None,
-                        message: None,
-                        device: None,
+            if let Some(hub) = hub {
+                hub.emit(
+                    Some(job_id),
+                    EventStage::Cancelled,
+                    BridgeEventPayload::BatchProgress {
+                        event: PipelineEventView {
+                            job_id,
+                            stage: EventStage::Cancelled,
+                            chunk: None,
+                            chunks: None,
+                            channel: None,
+                            channels: None,
+                            eta_seconds: None,
+                            message: None,
+                            device: None,
+                        },
                     },
-                },
-            );
+                );
+            }
         }
-        Ok(())
+        Ok(claimed)
     }
 
     /// Show the output file of one job in the file manager. The page
