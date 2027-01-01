@@ -86,6 +86,8 @@ No blurbs. The owner set this rule on 2026-12-31: people prefer visual language 
 - Text that the SRS requires stays. The label `Generated detail` is visible on every restored version. Its explanation goes behind the `?`.
 - A reviewer lists every visible sentence and names the line above that allows it. A sentence with no line is a finding.
 
+- Do not give a button a fixed pixel width that fits its label only in Windows fonts. In run `53210376093`, `.setting-folder-save` was 93px wide and `Save folder` wrapped to two lines on Linux, so the button was 46px tall beside 32px controls. Use `min-width`, `white-space: nowrap`, and `flex: 0 0 auto`.
+
 ## Records
 
 - When one person or agent does one task, steps 10 and 15 of the executor protocol in `tasks/README.md` hold. When several lanes run at the same time, a lane leaves `**Status:** TODO` and `tasks/README.md` alone, and the person who integrates changes both after the full gate. Parallel lanes then do not conflict on the board.
