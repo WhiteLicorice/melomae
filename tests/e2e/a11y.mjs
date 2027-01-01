@@ -348,6 +348,22 @@ async function shiftTabToShellLink(browser, keyboard, name, label) {
   return stop;
 }
 
+async function shiftTabToProfileLink(browser, keyboard, name) {
+  await pressShiftTab(browser);
+  const stop = await recordStop(browser, keyboard, name);
+  const label = "Open the GitHub profile by WhiteLicorice";
+  if (
+    stop.tag !== "a" ||
+    stop.ariaLabel !== label ||
+    stop.text !== "by WhiteLicorice" ||
+    stop.inNav ||
+    stop.inMain
+  ) {
+    throw new Error(`Expected shell profile link outside the menu, got ${JSON.stringify(stop)}`);
+  }
+  return stop;
+}
+
 async function pressShellLinkKeyWithoutOpening(browser, keyName, label) {
   await browser.execute((label) => {
     window.__shellLinkClick = null;
@@ -356,7 +372,7 @@ async function pressShellLinkKeyWithoutOpening(browser, keyName, label) {
       window.__shellLinkProbe = null;
     }
     const handler = (event) => {
-      const target = event.target instanceof Element ? event.target.closest("button") : null;
+      const target = event.target instanceof Element ? event.target.closest("button, a") : null;
       if (!target || target.getAttribute("aria-label") !== label) return;
       window.__shellLinkClick = { label };
       event.preventDefault();
@@ -794,7 +810,13 @@ async function runKeyboardShellJourney(browser, measurements) {
   keyboard.stops.push({ name: "skip-target", ...(await readFocus(browser)) });
 
   // 2. Walk sidebar and visit all 4 primary routes.
-  // The GitHub link sits after the four menu items, the lute link before them.
+  // The profile link and GitHub link sit after the four menu items, the lute link before them.
+  await shiftTabToProfileLink(browser, keyboard, "shell-link-profile");
+  await pressShellLinkKeyWithoutOpening(
+    browser,
+    "Enter",
+    "Open the GitHub profile by WhiteLicorice",
+  );
   await shiftTabToShellLink(browser, keyboard, "shell-link-github", "GitHub");
   await pressShellLinkKeyWithoutOpening(browser, "Space", "GitHub");
   await pressShellLinkKeyWithoutOpening(browser, "Enter", "GitHub");
@@ -829,6 +851,7 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on Queue did not focus its heading: ${JSON.stringify(queueHeading)}`);
   }
 
+  await shiftTabToProfileLink(browser, keyboard, "nav-to-history-shell-profile");
   await shiftTabToShellLink(browser, keyboard, "nav-to-history-shell-github", "GitHub");
   for (const expected of ["Settings", "History"]) {
     await pressShiftTab(browser);
@@ -844,6 +867,7 @@ async function runKeyboardShellJourney(browser, measurements) {
     throw new Error(`Enter on History did not focus its heading: ${JSON.stringify(historyHeading)}`);
   }
 
+  await shiftTabToProfileLink(browser, keyboard, "nav-to-settings-shell-profile");
   await shiftTabToShellLink(browser, keyboard, "nav-to-settings-shell-github", "GitHub");
   await pressShiftTab(browser);
   const settingsNav = await recordStop(browser, keyboard, "nav-to-settings");

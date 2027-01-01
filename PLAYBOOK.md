@@ -60,6 +60,7 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 
 - A restore test passes its own `--chunk-seconds`. A test that sizes its chunk from free memory gives a result that depends on the machine load (task 46).
 - A guard test proves its worth only when it fails with the defect in place. Record that red run.
+- Never edit a migration that has run. Add a new migration with a higher number. The store test pins migrations 1 to 9 by SHA-256 (2027-01-01).
 - A change to the database schema can break tests in other files. Run `store_recovery`, `store_regressions`, and `store_e2e` beside the unit tests of the store. A test for a newer schema takes its number from `Store::schema_version`, and never from a fixed number.
 - A test never pins the exact number of events that a clock sends. A slow GitHub runner sent a third scan report on 2026-12-31, and the test expected two. Check the first event, the last event, and the order. Test the time rule itself with a given duration, not with the real clock.
 - Walk through the built app as a user before a release. Change the page, come back, and restart the app between two steps. That walk found lost folder paths and lost selections that every screen test missed (2027-01-01).

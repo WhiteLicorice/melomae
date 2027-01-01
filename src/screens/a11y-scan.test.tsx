@@ -408,6 +408,19 @@ describe("accessibility scans of all screens and states", () => {
     }
   });
 
+  it("scans the shell with the GitHub profile link", async () => {
+    render(<App setupClient={makeSetupClient()} />);
+    const profile = await screen.findByRole("link", {
+      name: /GitHub profile/i,
+    });
+    expect(profile).toHaveTextContent(/^by WhiteLicorice$/);
+    expect(profile).toHaveAttribute(
+      "href",
+      "https://github.com/WhiteLicorice",
+    );
+    await scanScreen(document.body);
+  });
+
   it("scans Restore empty, list, scan in progress, error, and Details open", async () => {
     const baseProps = {
       appState: makeAppState(),

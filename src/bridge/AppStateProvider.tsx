@@ -119,13 +119,32 @@ function isTerminalPayload(event: Envelope): boolean {
   );
 }
 
-const SETTINGS_STORED_KEY_BY_FIELD: Record<string, string> = {
+type SettingsPatchField = keyof {
+  [K in keyof SettingsPatch as string extends K
+    ? never
+    : number extends K
+      ? never
+      : K]: SettingsPatch[K];
+};
+
+const SETTINGS_STORED_KEY_BY_FIELD: Record<SettingsPatchField, string> = {
   outputFolder: "output_folder",
   outputFormat: "output_format",
+  mp3Bitrate: "mp3_bitrate",
+  oggBitrate: "ogg_bitrate",
+  opusBitrate: "opus_bitrate",
   restoreDefault: "restore_default",
   device: "device",
   volumeMatching: "volume_matching",
 };
+
+function copySettingsField<K extends SettingsPatchField>(
+  target: SettingsView,
+  source: SettingsView,
+  field: K,
+): void {
+  target[field] = source[field];
+}
 
 function parseRoute(hash: string): RouteId | null {
   const raw = hash.replace(/^#\/?/, "").toLowerCase();
@@ -2250,7 +2269,13 @@ export function AppStateProvider({
                 : null,
             );
           }
-          const appliedFields = Object.keys(patch);
+          const appliedFields = Object.keys(patch).filter(
+            (field): field is SettingsPatchField =>
+              Object.prototype.hasOwnProperty.call(
+                SETTINGS_STORED_KEY_BY_FIELD,
+                field,
+              ),
+          );
           settingsWriteSeqRef.current += 1;
           setAppState((prev) => {
             if (prev === null) {
@@ -2262,21 +2287,8 @@ export function AppStateProvider({
             const nextSettings: SettingsView = { ...prev.settings };
             const appliedStoredKeys = new Set<string>();
             for (const field of appliedFields) {
-              const storedKey = SETTINGS_STORED_KEY_BY_FIELD[field];
-              if (storedKey !== undefined) {
-                appliedStoredKeys.add(storedKey);
-              }
-              if (field === "outputFolder") {
-                nextSettings.outputFolder = updated.outputFolder;
-              } else if (field === "outputFormat") {
-                nextSettings.outputFormat = updated.outputFormat;
-              } else if (field === "restoreDefault") {
-                nextSettings.restoreDefault = updated.restoreDefault;
-              } else if (field === "device") {
-                nextSettings.device = updated.device;
-              } else if (field === "volumeMatching") {
-                nextSettings.volumeMatching = updated.volumeMatching;
-              }
+              appliedStoredKeys.add(SETTINGS_STORED_KEY_BY_FIELD[field]);
+              copySettingsField(nextSettings, updated, field);
             }
             const nextInvalidKeys = prev.settings.invalidKeys.filter(
               (key) => !appliedStoredKeys.has(key),

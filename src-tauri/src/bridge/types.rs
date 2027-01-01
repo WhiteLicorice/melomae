@@ -1223,6 +1223,8 @@ pub enum LinkId {
     MelomaeSource,
     /// The Melomae website.
     MelomaeWebsite,
+    /// The WhiteLicorice GitHub profile.
+    WhiteLicoriceProfile,
     /// The GNU GPL version 3 license text.
     Gpl3,
     /// The Microsoft Visual C++ Redistributable x64 download.

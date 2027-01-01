@@ -399,4 +399,64 @@ describe("App shell", () => {
       screen.getByRole("heading", { level: 1, name: "History" }),
     );
   });
+
+  it("shows the WhiteLicorice profile link beside the GitHub icon with its visible text", async () => {
+    render(<App setupClient={completedSetup} />);
+
+    const github = await screen.findByRole("button", { name: "GitHub" });
+    const profile = await screen.findByRole("link", {
+      name: /GitHub profile/i,
+    });
+
+    expect(profile).toHaveTextContent(/^by WhiteLicorice$/);
+    const accessibleName =
+      profile.getAttribute("aria-label") ?? profile.textContent ?? "";
+    expect(accessibleName).toContain("by WhiteLicorice");
+    expect(accessibleName.toLowerCase()).toContain("github profile");
+    expect(profile).toHaveAttribute(
+      "href",
+      "https://github.com/WhiteLicorice",
+    );
+    expect(profile.parentElement).toBe(github.parentElement);
+    expect(
+      github.compareDocumentPosition(profile) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
+    expect(profile).toHaveClass("rail-profile-link");
+  });
+
+  it("opens the GitHub profile and keeps the repository icon link separate", async () => {
+    const openLink = vi.fn(async () => {});
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    const github = await screen.findByRole("button", { name: "GitHub" });
+    const profile = await screen.findByRole("link", {
+      name: /GitHub profile/i,
+    });
+
+    fireEvent.click(profile);
+    expect(openLink).toHaveBeenLastCalledWith("whiteLicoriceProfile");
+
+    fireEvent.click(github);
+    expect(openLink).toHaveBeenLastCalledWith("melomaeSource");
+  });
+
+  it("places the profile link after the GitHub icon in keyboard order and focuses it", async () => {
+    render(<App setupClient={completedSetup} />);
+
+    const github = await screen.findByRole("button", { name: "GitHub" });
+    const profile = await screen.findByRole("link", {
+      name: /GitHub profile/i,
+    });
+
+    const focusables = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    expect(focusables.indexOf(profile)).toBe(focusables.indexOf(github) + 1);
+    expect(profile).not.toBeDisabled();
+    profile.focus();
+    expect(profile).toHaveFocus();
+  });
 });
