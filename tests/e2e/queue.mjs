@@ -1282,7 +1282,7 @@ async function run() {
           settings: { outputFolder: "D:\\\\Out", outputFormat: "flac", restoreDefault: true, device: "auto", volumeMatching: true, invalidKeys: [] },
           device: { configured: "auto", gpuAvailable: true },
           model: { state: "ready", path: "apollo.onnx", expectedSha256: "pin", actualSha256: "pin" },
-          cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda" }
+          cuda: { consent: "accepted", agreements: [], otherComponents: [], installed: true, libDir: "C:\\\\cuda", restartNeeded: false }
         };
       }
       if (cmd === "list_jobs") return jobs;
