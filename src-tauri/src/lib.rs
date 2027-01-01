@@ -78,6 +78,14 @@ fn canvas_color(dark: bool) -> Color {
     }
 }
 
+fn canvas_for_theme_event(saved: ThemeSetting, dark: bool) -> Option<Color> {
+    if saved == ThemeSetting::System {
+        Some(canvas_color(dark))
+    } else {
+        None
+    }
+}
+
 /// Apply one theme choice to the app and its window. The page reads
 /// `prefers-color-scheme` from the native theme, so the CSS tokens follow
 /// without a second definition of the dark colors. A System choice leaves the
@@ -828,6 +836,18 @@ pub fn run() {
                         .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))
                 }));
             }
+            if let Some(window) = app.get_webview_window("main") {
+                let event_window = window.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::ThemeChanged(theme) = event {
+                        if let Some(color) =
+                            canvas_for_theme_event(shown_theme(), *theme == tauri::Theme::Dark)
+                        {
+                            let _ = event_window.set_background_color(Some(color));
+                        }
+                    }
+                });
+            }
             start_main_window(
                 || service.get_settings().map(|settings| settings.theme),
                 |theme| show_main_window(app.handle(), theme),
@@ -1128,6 +1148,20 @@ mod tests {
         }
         drop(service);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_changed_event_updates_canvas_only_for_system() {
+        assert_eq!(
+            canvas_for_theme_event(ThemeSetting::System, true),
+            Some(DARK_CANVAS)
+        );
+        assert_eq!(
+            canvas_for_theme_event(ThemeSetting::System, false),
+            Some(LIGHT_CANVAS)
+        );
+        assert_eq!(canvas_for_theme_event(ThemeSetting::Dark, false), None);
+        assert_eq!(canvas_for_theme_event(ThemeSetting::Light, true), None);
     }
 
     #[test]
