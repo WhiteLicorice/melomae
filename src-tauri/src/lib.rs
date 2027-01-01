@@ -197,13 +197,24 @@ fn startup_run_failure_message() -> &'static str {
     "Melomae could not start. Try again."
 }
 
+fn display_startup_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            rest.to_string()
+        } else {
+            text
+        }
+    } else {
+        text
+    }
+}
+
 fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> String {
-    let path_text = path.display().to_string();
-    let path = path_text.strip_prefix(r"\\?\").unwrap_or(&path_text);
-    let file_text = |file: &std::path::Path| {
-        let text = file.display().to_string();
-        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
-    };
+    let path = display_startup_path(path);
+    let file_text = |file: &std::path::Path| display_startup_path(file);
     match kind {
         StartupFailureKind::DataFolder => format!(
             "Melomae could not open its data folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
@@ -1572,6 +1583,52 @@ mod tests {
             Ok(_) => panic!("a file parent of the cache folder must fail startup"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_failure_message_prints_verbatim_paths_correctly() {
+        let unc = std::path::Path::new(r"\\?\UNC\server\share\data");
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DataFolder, unc),
+            r"Melomae could not open its data folder at \\server\share\data. Check that the folder exists and that Melomae can write to it, then start again."
+        );
+        let drive = std::path::Path::new(r"\\?\C:\x");
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DataFolder, drive),
+            r"Melomae could not open its data folder at C:\x. Check that the folder exists and that Melomae can write to it, then start again."
+        );
+        let volume = std::path::Path::new(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\x");
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DataFolder, volume),
+            r"Melomae could not open its data folder at \\?\Volume{11111111-2222-3333-4444-555555555555}\x. Check that the folder exists and that Melomae can write to it, then start again."
+        );
+        for (path, file, shown_path, shown_file) in [
+            (
+                unc,
+                PathBuf::from(r"\\?\UNC\server\share\blocker"),
+                r"\\server\share\data",
+                r"\\server\share\blocker",
+            ),
+            (
+                drive,
+                PathBuf::from(r"\\?\C:\blocker"),
+                r"C:\x",
+                r"C:\blocker",
+            ),
+            (
+                volume,
+                PathBuf::from(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\blocker"),
+                r"\\?\Volume{11111111-2222-3333-4444-555555555555}\x",
+                r"\\?\Volume{11111111-2222-3333-4444-555555555555}\blocker",
+            ),
+        ] {
+            assert_eq!(
+                startup_failure_message(StartupFailureKind::DataFolderBlockedByFile(file), path),
+                format!(
+                    "Melomae could not open its data folder at {shown_path} because a file is at {shown_file}. Move or rename the file, then start again."
+                )
+            );
+        }
     }
 
     #[test]
