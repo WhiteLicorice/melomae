@@ -466,13 +466,13 @@ export function NvidiaSetupView({
         </section>
       ) : null}
 
-      {progress === null && !noNvidiaGpu ? (
+      {progress === null && !noNvidiaGpu && cuda.agreements.length > 0 ? (
         <div className="nvidia-actions">
           <button
             ref={acceptBtnRef}
             type="button"
             className="btn"
-            disabled={cuda.installed || cuda.agreements.length === 0}
+            disabled={cuda.installed}
             aria-disabled={busy ? "true" : undefined}
             onClick={() => void handleAccept()}
           >

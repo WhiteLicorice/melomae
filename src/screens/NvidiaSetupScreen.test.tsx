@@ -499,7 +499,7 @@ describe("NvidiaSetupView", () => {
     expect(document.activeElement).toBe(acceptBtn);
   });
 
-  it("disables Accept and download when no agreements exist for the platform", () => {
+  it("offers no download when the system has none", () => {
     const props = makeProps({
       cuda: { ...baseCuda, agreements: [], otherComponents: [] },
     });
@@ -508,7 +508,8 @@ describe("NvidiaSetupView", () => {
     expect(screen.getByText("Not available on this system.")).toBeInTheDocument();
     expect(screen.getByText("Not available")).toBeInTheDocument();
     expect(screen.queryByText(/Melomae downloads these files/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Accept and download" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Accept and download" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use CPU" })).not.toBeInTheDocument();
   });
 
   it("hides download size, disables Accept and download, shows Installed, and keeps Use CPU when installed", () => {
