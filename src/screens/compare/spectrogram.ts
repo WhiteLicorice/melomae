@@ -31,34 +31,18 @@ const FALLBACK_BG: Rgb = [251, 249, 246];
 const FALLBACK_MID: Rgb = [154, 71, 8];
 const FALLBACK_HI: Rgb = [28, 26, 23];
 
-/** Lifts quiet detail so real music above 15 kHz stays visible under the pair ceiling. */
+/** Lifts quiet detail so real music above 15 kHz stays visible on one fixed scale. */
 export const SPECTROGRAM_GAMMA = 0.6;
 
-/** The loudest byte in the pair. Both pictures use this one ceiling. */
-export function pairMaxByte(source: Uint8Array, restored: Uint8Array): number {
-  let max = 0;
-  const length = Math.min(source.length, restored.length);
-  for (let i = 0; i < length; i += 1) {
-    if (source[i] > max) {
-      max = source[i];
-    }
-    if (restored[i] > max) {
-      max = restored[i];
-    }
-  }
-  return max;
-}
-
 /**
- * Expands the pair's 0..maxByte range across the full color ramp with a
- * gamma curve. Byte 0 stays at the background and the pair ceiling reaches
- * the strongest ink. Both pictures share the one LUT built from the pair.
+ * Expands the fixed 0..255 byte scale across the full color ramp with a
+ * fixed gamma curve. Byte 0 stays at the background and byte 255 reaches
+ * the strongest ink. The mapping does not depend on the song or the pair.
  */
-export function buildDisplayLut(baseLut: Uint8Array, maxByte: number): Uint8Array {
-  const ceiling = Math.max(1, Math.min(255, Math.round(maxByte)));
+export function buildDisplayLut(baseLut: Uint8Array): Uint8Array {
   const lut = new Uint8Array(256 * 3);
   for (let i = 0; i < 256; i += 1) {
-    const normalized = Math.min(1, i / ceiling);
+    const normalized = i / 255;
     const index = Math.round(normalized ** SPECTROGRAM_GAMMA * 255) * 3;
     const base = i * 3;
     lut[base] = baseLut[index];

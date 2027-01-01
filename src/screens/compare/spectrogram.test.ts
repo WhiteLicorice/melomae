@@ -7,7 +7,6 @@ import {
   buildDisplayLut,
   buildFrequencyTicks,
   decodeBase64Bytes,
-  pairMaxByte,
   parseCssRgb,
   type Rgb,
 } from "./spectrogram";
@@ -77,20 +76,28 @@ describe("spectrogram model", () => {
     expect(lowRateTicks.map((t) => t.label)).toEqual(["5k", "0"]);
   });
 
-  it("uses one pair ceiling and lifts quiet detail in both pictures", () => {
+  it("maps byte 0, a middle byte, and byte 255 to fixed colors for a loud pair and a quiet pair", () => {
     const base = buildColorRamp([251, 249, 246], [154, 71, 8], [28, 26, 23]);
-    const lut = buildDisplayLut(base, 240);
-    expect([lut[0], lut[1], lut[2]]).toEqual([251, 249, 246]);
-    expect([lut[255 * 3], lut[255 * 3 + 1], lut[255 * 3 + 2]]).toEqual([
-      28, 26, 23,
-    ]);
-    expect(lut[52 * 3]).not.toEqual(base[52 * 3]);
-    for (let i = 1; i < 256; i += 1) {
-      expect(lut[i * 3]).toBeLessThanOrEqual(lut[(i - 1) * 3]);
+    const colorAt = (lut: Uint8Array, byte: number) => [
+      lut[byte * 3],
+      lut[byte * 3 + 1],
+      lut[byte * 3 + 2],
+    ];
+    const loud = buildDisplayLut(base);
+    const quiet = buildDisplayLut(base);
+    for (const [name, lut] of [
+      ["loud", loud],
+      ["quiet", quiet],
+    ] as const) {
+      expect(colorAt(lut, 0), `${name} byte 0`).toEqual([251, 249, 246]);
+      expect(colorAt(lut, 25), `${name} byte 25`).toEqual([214, 182, 156]);
+      expect(colorAt(lut, 52), `${name} byte 52`).toEqual([194, 144, 106]);
+      expect(colorAt(lut, 255), `${name} byte 255`).toEqual([28, 26, 23]);
     }
-    expect(
-      pairMaxByte(Uint8Array.from([0, 200, 12]), Uint8Array.from([120, 40, 30])),
-    ).toBe(200);
+    expect(Array.from(quiet)).toEqual(Array.from(loud));
+    for (let i = 1; i < 256; i += 1) {
+      expect(loud[i * 3]).toBeLessThanOrEqual(loud[(i - 1) * 3]);
+    }
   });
 
   it("parses CSS rgb() and hex colors", () => {

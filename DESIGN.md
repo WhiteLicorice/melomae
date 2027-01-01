@@ -381,13 +381,20 @@ marker.
   center seam. Both frames keep the same width and height, and `Generated
   detail` stays below the restored frame.
 - **Scale and marks:** both pictures share one linear frequency axis from `0`
-  at the bottom to `22.05 kHz` at the top and one dBFS ramp. Frequency marks
+  at the bottom to `22.05 kHz` at the top and one fixed dBFS scale from byte 0
+  (-100 dBFS or less) to byte 255 (0 dBFS). Frequency marks
   (`20k`, `15k`, `10k`, `5k`, `0`, with `Hz` once) sit once on the outer left
   in muted label text and align across both frames with thin horizontal lines.
 - **Color ramp:** a single ramp moves from `surface` through `accent` to `ink`
   in both themes, with the `accent` stop placed at its proportional CIE L*
   position. Lightness moves in one direction from silence to full scale so a
-  color-blind reader can read level without hue. In forced-colors mode, the
+  color-blind reader can read level without hue. The byte-to-ramp curve is
+  fixed for every song: byte 0 is `surface`, byte 255 is `ink`, and the ramp
+  index is `(byte / 255) ** 0.6 * 255` (gamma 0.6). A straight scale left the
+  restored band above 15 kHz pale in the light theme (byte 52 was 1.62:1
+  against `surface`). Gamma 0.8 stayed below 2:1 (1.97:1). Gamma 0.6 shows
+  the restored top plainly (2.67:1) while a quiet -90 dBFS tone stays faint
+  (byte 25 is 1.86:1). In forced-colors mode, the
   frame uses `CanvasText` and `Canvas`, the ramp moves from `Canvas` to
   `CanvasText`, the marks use `CanvasText`, and the playhead uses `Highlight`
   bordered by `Canvas`.

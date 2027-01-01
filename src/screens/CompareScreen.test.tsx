@@ -3115,6 +3115,93 @@ describe("Compare spectrograms (B-003)", () => {
     }
   });
 
+  it("draws the same fixed colors for a loud pair and a quiet pair", () => {
+    const toBase64 = (bytes: number[]) =>
+      btoa(String.fromCharCode(...bytes));
+    const specWith = (bytes: number[]) => {
+      const encoded = toBase64(bytes);
+      return {
+        columns: bytes.length,
+        rows: 1,
+        maxHz: 22050,
+        source: encoded,
+        restored: encoded,
+      };
+    };
+
+    const images = new WeakMap<HTMLCanvasElement, Uint8ClampedArray>();
+    const contexts = new WeakMap<HTMLCanvasElement, object>();
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(function (
+      this: HTMLCanvasElement,
+    ) {
+      let ctx = contexts.get(this);
+      if (!ctx) {
+        ctx = {
+          createImageData: (w: number, h: number) => ({
+            data: new Uint8ClampedArray(w * h * 4),
+            width: w,
+            height: h,
+          }),
+          putImageData: (image: { data: Uint8ClampedArray }) => {
+            images.set(this, image.data);
+          },
+          drawImage: (source: HTMLCanvasElement) => {
+            const data = images.get(source);
+            if (data) {
+              images.set(this, data);
+            }
+          },
+          clearRect: vi.fn(),
+          imageSmoothingEnabled: true,
+          imageSmoothingQuality: "high",
+        };
+        contexts.set(this, ctx);
+      }
+      return ctx;
+    }) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    const pixel = (canvas: HTMLElement, x: number) => {
+      const data = images.get(canvas as HTMLCanvasElement);
+      expect(data).toBeDefined();
+      return Array.from(data!.slice(x * 4, x * 4 + 3));
+    };
+
+    try {
+      const loud = specWith([0, 25, 255]);
+      const { rerender } = render(
+        <CompareScreenView {...makeBaseViewProps()} spectrogram={loud} />,
+      );
+      const sourceLoud = screen.getByRole("img", { name: "Source spectrogram" });
+      const restoredLoud = screen.getByRole("img", {
+        name: "Restored spectrogram",
+      });
+      for (const canvas of [sourceLoud, restoredLoud]) {
+        expect(pixel(canvas, 0)).toEqual([251, 249, 246]);
+        expect(pixel(canvas, 1)).toEqual([214, 182, 156]);
+        expect(pixel(canvas, 2)).toEqual([28, 26, 23]);
+      }
+
+      const quiet = specWith([0, 25, 0]);
+      rerender(
+        <CompareScreenView {...makeBaseViewProps()} spectrogram={quiet} />,
+      );
+      const sourceQuiet = screen.getByRole("img", {
+        name: "Source spectrogram",
+      });
+      const restoredQuiet = screen.getByRole("img", {
+        name: "Restored spectrogram",
+      });
+      for (const canvas of [sourceQuiet, restoredQuiet]) {
+        expect(pixel(canvas, 0)).toEqual([251, 249, 246]);
+        expect(pixel(canvas, 1)).toEqual([214, 182, 156]);
+        expect(pixel(canvas, 2)).toEqual([251, 249, 246]);
+      }
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
+  });
+
   it("hides spectrograms and skips the command during blind test, then restores them after", async () => {
     const spec = makeSyntheticSpectrogram({ columns: 24, rows: 16 });
     let specCalls = 0;
