@@ -1798,10 +1798,11 @@ impl BridgeService {
         {
             return Err(no_session());
         }
+        let stored = Arc::new(result.clone());
+        state.spectrogram = Some(stored);
         if state.blind.is_some() {
             return Err(blind_active());
         }
-        state.spectrogram = Some(Arc::new(result.clone()));
         Ok(result)
     }
 
@@ -5689,6 +5690,87 @@ mod tests {
             .get_compare_spectrogram()
             .expect("the kept result returns after the blind test");
         assert_eq!(after, normal);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_keeps_an_in_flight_result_across_a_blind_test() {
+        use std::sync::atomic::AtomicUsize;
+
+        let work = TestWorkspace::new("spectrogram-blind-in-flight");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        let computes = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let counter = computes.clone();
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        service.set_compare_spectrogram_start_seam(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            {
+                let (lock, ready) = &*entered_hook;
+                let mut flag = lock.lock().expect("entered lock");
+                *flag = true;
+                ready.notify_all();
+            }
+            let (lock, go) = &*release_hook;
+            let mut flag = lock.lock().expect("release lock");
+            while !*flag {
+                flag = go.wait(flag).expect("release wait");
+            }
+        })));
+
+        let worker = service.clone();
+        let handle = std::thread::spawn(move || worker.get_compare_spectrogram());
+        {
+            let (lock, ready) = &*entered;
+            let mut flag = lock.lock().expect("entered lock");
+            while !*flag {
+                flag = ready.wait(flag).expect("entered wait");
+            }
+        }
+        service.compare_blind_start().expect("blind starts");
+        {
+            let (lock, go) = &*release;
+            let mut flag = lock.lock().expect("release lock");
+            *flag = true;
+            go.notify_all();
+        }
+
+        let in_flight = handle.join().expect("compute thread joins");
+        let error = in_flight.expect_err("an in-flight compute returns no data while blind");
+        assert_eq!(error.code, ErrorCode::CompareBlindActive);
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+
+        let refused = service
+            .get_compare_spectrogram()
+            .expect_err("a blind test refuses the kept result");
+        assert_eq!(refused.code, ErrorCode::CompareBlindActive);
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+
+        service.compare_blind_end().expect("blind ends");
+        let after = service
+            .get_compare_spectrogram()
+            .expect("the kept result returns after the blind test");
+        assert_eq!(after.columns, 600);
+        assert_eq!(after.rows, 160);
+        assert_eq!(after.max_hz, 22_050);
+        assert_eq!(
+            computes.load(Ordering::SeqCst),
+            1,
+            "the post-blind call must return the kept result without a second compute"
+        );
+        service.set_compare_spectrogram_start_seam(None);
         service.close_compare().expect("close");
     }
 
