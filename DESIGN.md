@@ -394,7 +394,7 @@ marker.
   restored band above 15 kHz pale in the light theme (byte 52 was 1.62:1
   against `surface`). Gamma 0.8 stayed below 2:1 (1.97:1). Gamma 0.6 shows
   the restored top plainly (2.67:1) while a quiet -90 dBFS tone stays faint
-  (byte 25 is 1.86:1). In forced-colors mode, the
+  (byte 25 is 1.81:1). In forced-colors mode, the
   frame uses `CanvasText` and `Canvas`, the ramp moves from `Canvas` to
   `CanvasText`, the marks use `CanvasText`, and the playhead uses `Highlight`
   bordered by `Canvas`.
