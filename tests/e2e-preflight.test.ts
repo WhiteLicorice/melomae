@@ -186,10 +186,13 @@ describe("E2E workflow mode input", () => {
     ) as string;
     expect(workflow).toContain("workflow_dispatch:");
     expect(workflow).toMatch(/inputs:\s*\n\s*mode:/);
-    expect(workflow).toMatch(/options:\s*\n\s*-\s*theme\s*\n\s*-\s*full/);
+    expect(workflow).toMatch(
+      /options:\s*\n\s*-\s*theme\s*\n\s*-\s*full\s*\n\s*-\s*startup/,
+    );
     expect(workflow).toMatch(/default:\s*theme/);
     expect(workflow).not.toMatch(/E2E_ONLY:\s*theme\s*$/m);
     expect(workflow).toContain("inputs.mode");
     expect(workflow).toContain("53159157713");
+    expect(workflow).toContain("tests/e2e/startup.mjs");
   });
 });
