@@ -211,3 +211,103 @@ def test_encoded_rustflags_present_is_an_error():
     assert message is not None
     assert "CARGO_ENCODED_RUSTFLAGS" in message
     assert tool.encoded_rustflags_error({}) is None
+
+
+def write_valid_bmp(path: Path, width: int, height: int) -> None:
+    import struct
+
+    row = (width * 3 + 3) // 4 * 4
+    pixels = b"\x00" * (row * height)
+    dib = struct.pack(
+        "<IiiHHIIiiII", 40, width, height, 1, 24, 0, len(pixels), 0, 0, 0, 0
+    )
+    header = struct.pack(
+        "<2sIHHI", b"BM", 14 + len(dib) + len(pixels), 0, 0, 14 + len(dib)
+    )
+    path.write_bytes(header + dib + pixels)
+
+
+def write_release_asset_tree(
+    src_tauri: Path, header_size: tuple[int, int] = (300, 114)
+) -> None:
+    import json
+    import shutil
+
+    (src_tauri / "nsis").mkdir(parents=True)
+    (src_tauri / "icons").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "src-tauri" / "icons" / "icon.ico",
+        src_tauri / "icons" / "icon.ico",
+    )
+    write_valid_bmp(src_tauri / "nsis" / "header.bmp", *header_size)
+    write_valid_bmp(src_tauri / "nsis" / "sidebar.bmp", 328, 628)
+    (src_tauri / "tauri.windows.conf.json").write_text(
+        json.dumps(
+            {
+                "bundle": {
+                    "windows": {
+                        "nsis": {
+                            "installerIcon": "icons/icon.ico",
+                            "uninstallerIcon": "icons/icon.ico",
+                            "headerImage": "nsis/header.bmp",
+                            "uninstallerHeaderImage": "nsis/header.bmp",
+                            "sidebarImage": "nsis/sidebar.bmp",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def run_release_main_with_bad_assets(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+    *,
+    header_size: tuple[int, int] = (300, 114),
+    remove_header: bool = False,
+) -> tuple[int, str]:
+    import os
+
+    import pytest
+
+    if os.name != "nt":
+        pytest.skip("release_windows.py runs on Windows only")
+    tool = load_tool()
+    src_tauri = tmp_path / "src-tauri"
+    write_release_asset_tree(src_tauri, header_size)
+    if remove_header:
+        (src_tauri / "nsis" / "header.bmp").unlink()
+    (tmp_path / "tools").mkdir()
+    monkeypatch.setattr(tool, "__file__", str(tmp_path / "tools" / "release_windows.py"))
+
+    def fail_run_step(*_args, **_kwargs):
+        raise AssertionError("release build step must not run")
+
+    monkeypatch.setattr(tool, "run_step", fail_run_step)
+    code = tool.main(["--target-dir", str(tmp_path / "target")])
+    out = capsys.readouterr().out
+    return code, out
+
+
+def test_release_main_reports_absent_installer_image(tmp_path: Path, monkeypatch, capsys):
+    code, out = run_release_main_with_bad_assets(
+        tmp_path, monkeypatch, capsys, remove_header=True
+    )
+    assert code == 1
+    assert "headerImage: file nsis/header.bmp does not exist" in out
+
+
+def test_release_main_reports_wrong_installer_image_size(
+    tmp_path: Path, monkeypatch, capsys
+):
+    code, out = run_release_main_with_bad_assets(
+        tmp_path, monkeypatch, capsys, header_size=(200, 114)
+    )
+    assert code == 1
+    assert (
+        "headerImage: nsis/header.bmp dimensions 200x114 do not match aspect ratio 150:57"
+        in out
+    )

@@ -23,6 +23,10 @@ import type {
 import type { SetupClient } from "../bridge/setupClient";
 import { CompareScreenView } from "./CompareScreen";
 import {
+  installSpectrogramStub,
+  makeSyntheticSpectrogram,
+} from "./compare/spectrogramTestStub";
+import {
   canRetryCompareError,
   compareMetaFromJob,
   formatBlindPValue,
@@ -46,6 +50,10 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
   },
 }));
+
+beforeEach(() => {
+  installSpectrogramStub(invokeMock);
+});
 
 const completedSetup: SetupClient = {
   getSetup: async () => ({
@@ -270,7 +278,10 @@ describe("CompareScreenView", () => {
     expect(screen.queryByText(/locate source/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/blind mode/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/cutoff/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/spectrogram/i)).not.toBeInTheDocument();
+
+    // Both spectrograms are rendered with their short accessible names.
+    expect(screen.getByRole("img", { name: "Source spectrogram" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Restored spectrogram" })).toBeInTheDocument();
   });
 
   it("shows volume matching offset when on and hides it when off", () => {
@@ -2983,5 +2994,335 @@ describe("Blind listening test (ticket 32)", () => {
       resolveEnd({ correct: 0, trials: 0, pValue: null, outcomes: [], a: "a" });
       await Promise.resolve();
     });
+  });
+});
+
+describe("Compare spectrograms (B-003)", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+    window.sessionStorage.clear();
+    installSpectrogramStub(invokeMock);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders two canvas images with exact names and no extra keyboard stops", () => {
+    const spec = makeSyntheticSpectrogram({ columns: 24, rows: 16 });
+    const { container } = render(
+      <CompareScreenView {...makeBaseViewProps()} spectrogram={spec} />,
+    );
+
+    const sourceImg = screen.getByRole("img", { name: "Source spectrogram" });
+    const restoredImg = screen.getByRole("img", { name: "Restored spectrogram" });
+    expect(sourceImg.tagName).toBe("CANVAS");
+    expect(restoredImg.tagName).toBe("CANVAS");
+    expect(sourceImg).not.toHaveAttribute("tabindex");
+    expect(restoredImg).not.toHaveAttribute("tabindex");
+    expect(container.querySelectorAll(".compare-spec-playhead")).toHaveLength(2);
+    // Axis labels are decorative and hidden from screen readers.
+    for (const el of container.querySelectorAll(".compare-spec-axis")) {
+      expect(el).toHaveAttribute("aria-hidden", "true");
+    }
+  });
+
+  it("moves both playheads with the position value and while dragging the slider", () => {
+    const spec = makeSyntheticSpectrogram({ columns: 24, rows: 16 });
+    const props = makeBaseViewProps();
+    const { container, rerender } = render(
+      <CompareScreenView
+        {...props}
+        state={makeCompareState({ positionMs: 50_000, lengthMs: 200_000 })}
+        spectrogram={spec}
+      />,
+    );
+
+    const readProgress = () =>
+      container
+        .querySelector<HTMLElement>(".compare-spec-row")
+        ?.style.getPropertyValue("--compare-progress-ratio");
+
+    expect(Number(readProgress())).toBeCloseTo(0.25, 4);
+
+    // Playback tick updates playhead ratio to match slider.
+    rerender(
+      <CompareScreenView
+        {...props}
+        state={makeCompareState({ revision: 2, positionMs: 100_000, lengthMs: 200_000 })}
+        spectrogram={spec}
+      />,
+    );
+    expect(Number(readProgress())).toBeCloseTo(0.5, 4);
+
+    // Drag moves playhead immediately and ignores stale incoming ticks.
+    const slider = screen.getByRole("slider", { name: "Position" });
+    fireEvent.pointerDown(slider);
+    fireEvent.change(slider, { target: { value: "150000" } });
+    expect(Number(readProgress())).toBeCloseTo(0.75, 4);
+
+    rerender(
+      <CompareScreenView
+        {...props}
+        state={makeCompareState({ revision: 2, positionMs: 110_000, lengthMs: 200_000 })}
+        spectrogram={spec}
+      />,
+    );
+    expect(Number(readProgress())).toBeCloseTo(0.75, 4);
+  });
+
+  it("does not redraw canvases on playback ticks", () => {
+    const spec = makeSyntheticSpectrogram({ columns: 24, rows: 16 });
+    const putImageData = vi.fn();
+    const drawImage = vi.fn();
+    const fakeCtx = {
+      createImageData: (w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+        width: w,
+        height: h,
+      }),
+      putImageData,
+      drawImage,
+      clearRect: vi.fn(),
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+    };
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(
+      () => fakeCtx as unknown as CanvasRenderingContext2D,
+    ) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      const props = makeBaseViewProps();
+      const { rerender } = render(
+        <CompareScreenView
+          {...props}
+          state={makeCompareState({ revision: 1, positionMs: 10_000, lengthMs: 200_000 })}
+          spectrogram={spec}
+        />,
+      );
+      const initialDraws = drawImage.mock.calls.length;
+      expect(initialDraws).toBe(2);
+
+      // Multiple playback ticks must not trigger any canvas redraw.
+      for (let i = 2; i <= 6; i += 1) {
+        rerender(
+          <CompareScreenView
+            {...props}
+            state={makeCompareState({ revision: i, positionMs: i * 10_000, lengthMs: 200_000 })}
+            spectrogram={spec}
+          />,
+        );
+      }
+      expect(drawImage.mock.calls.length).toBe(initialDraws);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
+  });
+
+  it("hides spectrograms and skips the command during blind test, then restores them after", async () => {
+    const spec = makeSyntheticSpectrogram({ columns: 24, rows: 16 });
+    let specCalls = 0;
+    const restoredJob = makeJob({ id: 7, restoreEnabled: true, state: "done" });
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs") return Promise.resolve([restoredJob]);
+      if (cmd === "list_triage_items") return Promise.resolve([]);
+      if (cmd === "open_compare") return Promise.resolve({ sessionId: 101 });
+      if (cmd === "close_compare") return Promise.resolve(null);
+      if (cmd === "get_compare_spectrogram") {
+        specCalls += 1;
+        return Promise.resolve(spec);
+      }
+      if (cmd === "compare_blind_start") {
+        return Promise.resolve(
+          makeCompareState({
+            sessionId: 101,
+            revision: 2,
+            version: null,
+            blind: { trial: 1, slot: "x" },
+          }),
+        );
+      }
+      if (cmd === "compare_blind_end") {
+        return Promise.resolve({
+          correct: 0,
+          trials: 0,
+          pValue: null,
+          outcomes: [],
+          a: "a",
+        });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+    });
+
+    render(<App setupClient={completedSetup} />);
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Queue" }));
+    const row = await screen.findByRole("article", { name: "Midnight Song.mp3" });
+    fireEvent.click(within(row).getByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    // Reloading or landing directly into blind mode must NOT call get_compare_spectrogram.
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({
+          sessionId: 101,
+          revision: 1,
+          version: null,
+          blind: { trial: 1, slot: "x" },
+        }),
+      });
+    });
+
+    await screen.findByText("Trial 1");
+    expect(screen.queryByRole("img", { name: "Source spectrogram" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Restored spectrogram" })).not.toBeInTheDocument();
+    expect(specCalls).toBe(0);
+
+    // End blind test and return to compare -> pictures appear and command runs.
+    fireEvent.click(screen.getByRole("button", { name: "End test" }));
+    await screen.findByRole("heading", { name: "Blind test result" });
+    expect(screen.queryByRole("img", { name: "Source spectrogram" })).not.toBeInTheDocument();
+    expect(specCalls).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Back to compare" }));
+    await waitFor(() => expect(specCalls).toBe(1));
+    expect(screen.getByRole("img", { name: "Source spectrogram" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Restored spectrogram" })).toBeInTheDocument();
+
+    // Starting blind test again removes the pictures from the DOM.
+    fireEvent.click(screen.getByRole("button", { name: "Blind test" }));
+    await screen.findByText("Trial 1");
+    expect(screen.queryByRole("img", { name: "Source spectrogram" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Restored spectrogram" })).not.toBeInTheDocument();
+    expect(specCalls).toBe(1);
+  });
+
+  it("keeps the player working with empty frames when get_compare_spectrogram fails", async () => {
+    const restoredJob = makeJob({ id: 7, restoreEnabled: true, state: "done" });
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs") return Promise.resolve([restoredJob]);
+      if (cmd === "list_triage_items") return Promise.resolve([]);
+      if (cmd === "open_compare") return Promise.resolve({ sessionId: 202 });
+      if (cmd === "close_compare") return Promise.resolve(null);
+      if (cmd === "get_compare_spectrogram") {
+        return Promise.reject(new Error("spectrogram failed"));
+      }
+      if (cmd === "compare_play") {
+        return Promise.resolve(makeCompareState({ sessionId: 202, revision: 2, playing: true }));
+      }
+      return Promise.reject(new Error(`Unexpected command: ${cmd}`));
+    });
+
+    render(<App setupClient={completedSetup} />);
+    const nav = await screen.findByRole("navigation", { name: "Primary" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Queue" }));
+    const row = await screen.findByRole("article", { name: "Midnight Song.mp3" });
+    fireEvent.click(within(row).getByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 202, revision: 1 }),
+      });
+    });
+
+    await screen.findByRole("button", { name: "Play" });
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.some(([c]) => c === "get_compare_spectrogram")).toBe(true),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Source spectrogram" })).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Restored spectrogram" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play" }));
+    await screen.findByRole("button", { name: "Pause" });
+  });
+
+  it("drops a late spectrogram response from an earlier song", async () => {
+    const specA = makeSyntheticSpectrogram({ columns: 10, rows: 8, seed: 1 });
+    const specB = makeSyntheticSpectrogram({ columns: 12, rows: 8, seed: 2 });
+    const resolvers: Array<(value: ReturnType<typeof makeSyntheticSpectrogram>) => void> = [];
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs") return Promise.resolve([]);
+      if (cmd === "list_triage_items") return Promise.resolve([]);
+      if (cmd === "open_compare") return Promise.resolve({ sessionId: 300 });
+      if (cmd === "close_compare") return Promise.resolve(null);
+      if (cmd === "get_compare_spectrogram") {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { useApp, AppStateProvider } = await import("../bridge/AppStateProvider");
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+
+    // Open song A and emit ready.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 1 }, "queue");
+    });
+    await waitFor(() => expect(createdChannels.length).toBe(1));
+    act(() => {
+      createdChannels[0].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 301, revision: 1 }),
+      });
+    });
+    await waitFor(() => expect(resolvers.length).toBe(1));
+
+    // Switch to song B before song A's spectrogram finishes.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 2 }, "queue");
+    });
+    await waitFor(() => expect(createdChannels.length).toBe(2));
+    act(() => {
+      createdChannels[1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 302, revision: 1 }),
+      });
+    });
+    await waitFor(() => expect(resolvers.length).toBe(2));
+
+    // Resolve song A LATE — it must be ignored!
+    await act(async () => {
+      resolvers[0](specA);
+      await Promise.resolve();
+    });
+    expect(api.compare.spectrogram).toBeNull();
+
+    // Resolve song B — it is accepted.
+    await act(async () => {
+      resolvers[1](specB);
+      await Promise.resolve();
+    });
+    expect(api.compare.spectrogram).toEqual(specB);
+
+    // Changing to song C clears song B's picture immediately.
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 3 }, "queue");
+    });
+    expect(api.compare.spectrogram).toBeNull();
   });
 });

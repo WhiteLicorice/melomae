@@ -128,6 +128,11 @@ describe("SettingsForm", () => {
     expect(
       screen.getByRole("button", { name: "Help: Restore by default" }),
     ).toBeInTheDocument();
+    expect(
+      document.getElementById("tip-restore-default"),
+    ).toHaveTextContent(
+      "If off, lets Melomae act as a music converter. No restoration step.",
+    );
     expect(screen.getByLabelText("Default output folder")).toHaveAttribute(
       "aria-describedby",
       "tip-output-folder",

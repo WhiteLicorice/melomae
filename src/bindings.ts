@@ -114,6 +114,11 @@ export const commands = {
 	attachCompare: (onEvent: Channel<CompareEvent>, options?: InvokeOptions) => __TAURI_INVOKE<CompareAttachView | null>("attach_compare", { onEvent }, options),
 	/** The current compare state, or null when no compare is open. */
 	getCompareState: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView | null>("get_compare_state", undefined, options),
+	/**
+	 * The spectrogram pair of the open compare session. A blind
+	 * session refuses the data.
+	 */
+	getCompareSpectrogram: (options?: InvokeOptions) => __TAURI_INVOKE<CompareSpectrogram>("get_compare_spectrogram", undefined, options),
 	/** Play the open compare. */
 	comparePlay: (options?: InvokeOptions) => __TAURI_INVOKE<CompareStateView>("compare_play", undefined, options),
 	/** Pause the open compare. */
@@ -468,6 +473,20 @@ job_id: number } |
 { kind: "history"; 
 /**  The history row ID. */
 history_id: number };
+
+/**  One spectrogram pair of the open compare session. */
+export type CompareSpectrogram = {
+	/**  The number of time slices over the whole song. */
+	columns: number,
+	/**  The number of frequency bands from 0 to `max_hz`. */
+	rows: number,
+	/**  The top of the frequency axis in Hertz. */
+	maxHz: number,
+	/**  Base64 of `columns * rows` bytes for the source, column by column, lowest band first. */
+	source: string,
+	/**  The same layout for the restored version. */
+	restored: string,
+};
 
 /**  The full state of a compare session, as the page reads it. */
 export type CompareStateView = {

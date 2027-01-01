@@ -373,6 +373,34 @@ marker.
   Linked to its control with `aria-describedby`.
 - **Focus:** a 2 px `focus` ring with a 2 px offset on the trigger button.
 
+### Compare spectrograms
+
+- **Alignment:** the source frame sits directly under `Source` and the restored
+  frame sits directly under `Restored`. The outer left edge matches `Source`,
+  the outer right edge matches `Restored`, and an `xs` gap (`8 px`) sits at the
+  center seam. Both frames keep the same width and height, and `Generated
+  detail` stays below the restored frame.
+- **Scale and marks:** both pictures share one linear frequency axis from `0`
+  at the bottom to `22.05 kHz` at the top and one dBFS ramp. Frequency marks
+  (`20k`, `15k`, `10k`, `5k`, `0`, with `Hz` once) sit once on the outer left
+  in muted label text and align across both frames with thin horizontal lines.
+- **Color ramp:** a single ramp moves from `surface` through `accent` to `ink`
+  in both themes, with the `accent` stop placed at its proportional CIE L*
+  position. Lightness moves in one direction from silence to full scale so a
+  color-blind reader can read level without hue. In forced-colors mode, the
+  frame uses `CanvasText` and `Canvas`, the ramp moves from `Canvas` to
+  `CanvasText`, the marks use `CanvasText`, and the playhead uses `Highlight`
+  bordered by `Canvas`.
+- **Playhead:** a 3 px vertical marker (`1 px` `surface`, `1 px` `ink`, `1 px`
+  `surface`) sits over each frame as its own element. It tracks the position
+  slider with no transition and no animation.
+- **Height and states:** each frame reserves its full height from first paint
+  (`80 px` to `260 px`, sized from viewport height) so loading causes no layout
+  shift. Loading and failed states keep calm empty frames and never block
+  playback. In a blind test, both spectrograms and their labels leave the page.
+- **Screen readers:** each frame is one `img` canvas named `Source spectrogram`
+  or `Restored spectrogram`, with no keyboard stop and no explanatory prose.
+
 ### Motion
 
 Motion is short and quiet. The A/B switch in the compare player has no

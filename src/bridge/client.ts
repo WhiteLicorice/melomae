@@ -8,12 +8,18 @@ import {
   type CompareEvent,
   type Envelope,
 } from "../bindings";
+import type { CompareSpectrogram } from "../screens/compare/spectrogram";
 
-export type { AppStateView, CompareEvent, Envelope };
+export type { AppStateView, CompareEvent, CompareSpectrogram, Envelope };
 
 /** Load the full app state. A reload calls this again and loses no batch. */
 export function loadAppState(): Promise<AppStateView> {
   return commands.getAppState();
+}
+
+/** Load spectrogram bytes for the open compare session. */
+export function fetchCompareSpectrogram(): Promise<CompareSpectrogram> {
+  return commands.getCompareSpectrogram();
 }
 
 /** Make one Tauri Channel that forwards every envelope to the handler. */
