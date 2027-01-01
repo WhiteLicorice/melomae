@@ -430,37 +430,35 @@ export function RestoreScreenView({
   // Apply SRS §4.5 defaults to untouched rows on every rescan; keep user
   // choices for touched rows. The choices live in the app state holder.
   // A remounted screen reads them back, so a cleared song stays cleared.
+  // Paths absent from the current list keep both choices. The list can
+  // stand empty for a moment, for example when a rescan proves each
+  // file gone. The batch builder and the footer counter read present
+  // rows only, so an absent path writes nothing and counts nothing.
+  // Its cleared or selected state applies again when the path returns.
   useEffect(() => {
-    const present = new Set<string>();
+    let changed = false;
+    const nextSelected = new Set(selectedPaths);
     for (const row of triageItems) {
-      present.add(row.path);
-    }
-    const nextTouched = new Set<string>();
-    for (const p of touchedPaths) {
-      if (present.has(p)) {
-        nextTouched.add(p);
-      }
-    }
-    const nextSelected = new Set<string>();
-    for (const row of triageItems) {
-      if (!isSelectable(row)) {
+      if (touchedPaths.has(row.path)) {
         continue;
       }
-      if (nextTouched.has(row.path)) {
-        if (selectedPaths.has(row.path)) {
-          nextSelected.add(row.path);
+      if (!isSelectable(row)) {
+        if (nextSelected.delete(row.path)) {
+          changed = true;
         }
-      } else if (defaultSelectedForVerdict(row.verdict)) {
+        continue;
+      }
+      const shouldSelect = defaultSelectedForVerdict(row.verdict);
+      if (shouldSelect && !nextSelected.has(row.path)) {
         nextSelected.add(row.path);
+        changed = true;
+      } else if (!shouldSelect && nextSelected.has(row.path)) {
+        nextSelected.delete(row.path);
+        changed = true;
       }
     }
-    const setsMatch = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
-      a.size === b.size && [...a].every((p) => b.has(p));
-    if (
-      !setsMatch(nextSelected, selectedPaths) ||
-      !setsMatch(nextTouched, touchedPaths)
-    ) {
-      onSelectionChange(nextSelected, nextTouched);
+    if (changed) {
+      onSelectionChange(nextSelected, new Set(touchedPaths));
     }
   }, [triageItems, selectedPaths, touchedPaths, onSelectionChange]);
 
