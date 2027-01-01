@@ -11,8 +11,8 @@ use melomae_core::inference::chunk_budget::{
     choose_chunk_for_machine, choose_gpu_chunk, host_available_bytes, FileShape,
 };
 use melomae_core::inference::{
-    chunk_settings, BackendOpener, Device, OnnxOpener, RestoreBackend, RestoreOutcome,
-    RestoreSettings, SAMPLE_RATE,
+    chunk_settings, BackendOpener, Device, RestoreBackend, RestoreOutcome, RestoreSettings,
+    SAMPLE_RATE,
 };
 
 use super::panic_detail;
@@ -482,10 +482,7 @@ impl super::BridgeService {
             }
             let opener: Arc<dyn BackendOpener + Send + Sync> = match opener {
                 Some(opener) => opener,
-                None => Arc::new(OnnxOpener::new(
-                    self.batch_runtime_path(),
-                    self.resolve_model_path(),
-                )),
+                None => self.restore_opener()?,
             };
             self.execute_benchmark(opener.as_ref(), &on_stage, &cancel)
         })) {
@@ -806,8 +803,8 @@ mod tests {
     use crate::bridge::types::*;
     use crate::bridge::{BridgeService, CollectSink, EXPECTED_MODEL_SHA256};
     use melomae_core::inference::{
-        BackendOpener, Device, InferenceError, RestoreBackend, RestoreOutcome, RestoreProgress,
-        RestoreSettings,
+        BackendOpener, Device, InferenceError, OnnxOpener, RestoreBackend, RestoreOutcome,
+        RestoreProgress, RestoreSettings,
     };
     #[cfg(windows)]
     use melomae_core::inference::{SystemRuntimeCheck, SystemRuntimeState};

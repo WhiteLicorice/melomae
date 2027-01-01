@@ -843,7 +843,42 @@ enum RuntimeState {
         path: PathBuf,
         /// The error text ONNX Runtime reported.
         message: String,
+        /// True when the library load itself failed. `ort` keeps no
+        /// loaded library after that failure, so a later load from
+        /// another path may still run. False after a loaded library
+        /// failed to build its environment. The process then holds
+        /// that library and no other path may load.
+        retry_other: bool,
     },
+}
+
+/// The one-time ONNX Runtime state of this process.
+static RUNTIME_STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::NotTried);
+
+/// The resolved library path this process holds, when a load succeeded.
+///
+/// A process loads ONNX Runtime once. Callers that pick a runtime library
+/// for the next load read this path first. While it holds a path, each
+/// load must use that path. A later load from another path fails.
+pub fn loaded_runtime_path() -> Option<PathBuf> {
+    let state = RUNTIME_STATE.lock().ok()?;
+    match &*state {
+        RuntimeState::Loaded { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// The resolved library path whose load failed, when a failure stands.
+///
+/// The path names the build that failed to load. No runtime holds the
+/// process in that state, so a later load from another path may still run.
+/// A load from the failed path itself returns the remembered error.
+pub fn failed_runtime_path() -> Option<PathBuf> {
+    let state = RUNTIME_STATE.lock().ok()?;
+    match &*state {
+        RuntimeState::Failed { path, .. } => Some(path.clone()),
+        _ => None,
+    }
 }
 
 /// Initialize the ONNX Runtime once per process from an explicit library path.
@@ -863,19 +898,21 @@ enum RuntimeState {
 /// C++ runtime check fails, the call returns
 /// [`InferenceError::SystemRuntimeMissing`] before ONNX Runtime is touched and
 /// keeps the process state untouched, so a later call in the same process can
-/// load after the runtime is installed. After ONNX Runtime itself fails, the
-/// failure is remembered for the rest of the process so later calls return the
-/// same [`InferenceError::Runtime`] deterministically without re-entering
-/// dynamic library or environment initialization. Restart the process to retry
-/// the load after a load failure.
+/// load after the runtime is installed. After the library load itself
+/// fails, the failure is remembered for that path. A later call with the
+/// same path returns the same [`InferenceError::Runtime`] without
+/// re-entering the load. A later call with another path may load that
+/// path, because `ort` keeps no loaded library after a load failure. A
+/// broken GPU build then takes no CPU restore away in the same process.
+/// After a loaded library fails to build its environment, the failure
+/// stands for the rest of the process. Restart the process to retry.
 pub fn init_runtime(library: &Path) -> Result<(), InferenceError> {
     runtime_environment(library).map(|_| ())
 }
 
 /// Load the runtime as [`init_runtime`] does, and return the process's environment.
 fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, InferenceError> {
-    static STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::NotTried);
-    let mut state = STATE
+    let mut state = RUNTIME_STATE
         .lock()
         .map_err(|_| InferenceError::Runtime("the runtime lock was poisoned".to_string()))?;
     match &*state {
@@ -892,11 +929,20 @@ fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, 
                 library.display()
             )));
         }
-        RuntimeState::Failed { path, message } => {
-            return Err(InferenceError::Runtime(format!(
-                "ONNX Runtime failed to load from `{}`: {message}",
-                path.display()
-            )));
+        RuntimeState::Failed {
+            path,
+            message,
+            retry_other,
+        } => {
+            let retry_other_path = *retry_other
+                && library.is_file()
+                && std::fs::canonicalize(library).ok().as_deref() != Some(path.as_path());
+            if !retry_other_path {
+                return Err(InferenceError::Runtime(format!(
+                    "ONNX Runtime failed to load from `{}`: {message}",
+                    path.display()
+                )));
+            }
         }
         RuntimeState::NotTried => {}
     }
@@ -919,10 +965,25 @@ fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, 
     if !system_runtime.is_present() {
         return Err(InferenceError::SystemRuntimeMissing(system_runtime.detail));
     }
-    match ort::init_from(&resolved)
-        .map_err(|error| error.to_string())
-        .and_then(|builder| builder.build().map_err(|error| error.to_string()))
-    {
+    // The load stage and the build stage fail apart. A load failure
+    // keeps no library in `ort`, so another path may retry. A build
+    // failure after a good load leaves that library loaded in `ort`.
+    let builder = match ort::init_from(&resolved).map_err(|error| error.to_string()) {
+        Ok(builder) => builder,
+        Err(message) => {
+            let failure = InferenceError::Runtime(format!(
+                "ONNX Runtime failed to load from `{}`: {message}",
+                resolved.display()
+            ));
+            *state = RuntimeState::Failed {
+                path: resolved,
+                message,
+                retry_other: true,
+            };
+            return Err(failure);
+        }
+    };
+    match builder.build().map_err(|error| error.to_string()) {
         Ok(environment) => {
             *state = RuntimeState::Loaded {
                 path: resolved,
@@ -938,6 +999,7 @@ fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, 
             *state = RuntimeState::Failed {
                 path: resolved,
                 message,
+                retry_other: false,
             };
             Err(failure)
         }

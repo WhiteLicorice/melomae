@@ -105,7 +105,7 @@ describe("AboutView", () => {
     rerender(
       <AboutView
         {...props}
-        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" }}
+        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib", restartNeeded: false }}
       />,
     );
     expect(screen.getByRole("heading", { name: "NVIDIA" })).toBeInTheDocument();

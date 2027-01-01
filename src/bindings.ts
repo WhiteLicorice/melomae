@@ -70,6 +70,12 @@ export const commands = {
 	/** Record the CUDA consent choice. Decline means the CPU. */
 	setCudaConsent: (accepted: boolean, options?: InvokeOptions) => __TAURI_INVOKE<CudaView>("set_cuda_consent", { accepted }, options),
 	/**
+	 * Restart the app so a finished GPU setup or a consent change takes
+	 * effect. A running batch, scan, download, or speed test refuses with
+	 * its busy error. Stopped restores stay resumable after the restart.
+	 */
+	restartApp: (options?: InvokeOptions) => __TAURI_INVOKE<null>("restart_app", undefined, options),
+	/**
 	 * Start the CUDA download on a worker thread. No download starts before
 	 * the stored acceptance.
 	 */
@@ -586,7 +592,11 @@ export type CudaView = {
 	downloadBytes?: number | null,
 	/**  Free bytes on the drive that holds the CUDA cache folder. */
 	freeDiskBytes?: number | null,
-	/**  True when the installed GPU build needs a restart to load. */
+	/**
+	 *  True when the consent is accepted, the install is complete, and
+	 *  this process holds another runtime build than the installed GPU
+	 *  build. The GPU works after a restart. Otherwise false.
+	 */
 	restartNeeded: boolean,
 };
 

@@ -410,7 +410,7 @@ describe("NvidiaSetupView", () => {
     rerender(
       <NvidiaSetupView
         {...props}
-        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" }}
+        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib", restartNeeded: false }}
         latestEvent={{
           jobId: null,
           runKind: "cuda",
@@ -521,6 +521,7 @@ describe("NvidiaSetupView", () => {
         consent: "accepted",
         installed: true,
         libDir: "C:\\cuda\\lib",
+        restartNeeded: false,
         downloadBytes: 0,
         freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
       },

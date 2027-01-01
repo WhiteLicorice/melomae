@@ -35,7 +35,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use melomae_core::decode::hash_file;
-use melomae_core::inference::{BackendOpener, OnnxOpener};
+use melomae_core::inference::{
+    BackendOpener, Device, InferenceError, OnnxOpener, RestoreBackend, ResumeParts,
+};
 use melomae_core::pipeline::{recover_and_clean, BatchHandle, PipelineItem};
 use melomae_core::store::{HistoryResult, Job, JobState, Store, StoreError, TriageItem, Verdict};
 
@@ -294,6 +296,118 @@ fn env_override(name: &str) -> Option<PathBuf> {
 /// Pick the runtime library for a new batch. A finished CUDA install in
 /// `cuda_lib_dir` wins when it holds the runtime library. A running batch
 /// never re-picks: it keeps the opener it started with.
+/// Whether two library paths name the same file. Canonical paths decide
+/// when both resolve. A path that does not resolve falls back to text.
+pub(crate) fn same_library_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// The store setting that remembers a GPU runtime build which failed
+/// to load. The value holds the path, the size, and the modification
+/// time of the failed file. A repaired file changes the fingerprint
+/// and the pick tries the GPU build again.
+const GPU_RUNTIME_FAILED_SETTING: &str = "gpu_runtime_failed";
+
+/// The failure fingerprint of one runtime file: display path, size, and
+/// modification time in nanoseconds under the Unix epoch.
+fn gpu_failure_fingerprint(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|span| span.as_nanos())?;
+    Some(format!("{}\n{}\n{}", display_path(path), meta.len(), nanos))
+}
+
+/// Remember a failed GPU runtime load in the store at `db_path`.
+fn record_gpu_failure_at(db_path: &Path, runtime: &Path) {
+    let Some(fingerprint) = gpu_failure_fingerprint(runtime) else {
+        return;
+    };
+    if let Ok(store) = Store::open(db_path) {
+        let _ = store.set_setting(GPU_RUNTIME_FAILED_SETTING, &fingerprint);
+    }
+}
+
+/// Whether the stored consent at `db_path` stands accepted. A store
+/// failure reads as not accepted, so the GPU stays off.
+fn consent_accepted_at(db_path: &Path) -> bool {
+    match Store::open(db_path) {
+        Ok(store) => matches!(
+            melomae_core::cuda_download::consent_from_store(&store),
+            Ok(melomae_core::cuda_download::CudaConsent::Accepted)
+        ),
+        Err(_) => false,
+    }
+}
+
+/// An opener that holds the GPU back while the consent is withdrawn.
+///
+/// The process may hold the GPU runtime build from before the
+/// withdrawal. Jobs then run on that build, but no job opens the GPU
+/// while the stored consent says declined. A GPU open reports a
+/// provider start failure, so the pipeline falls back to the CPU and
+/// keeps its fallback report. Resume parts and the VRAM figure pass
+/// through from the inner opener unchanged.
+pub(crate) struct ConsentGateOpener<I: BackendOpener> {
+    inner: I,
+    db_path: PathBuf,
+    runtime: PathBuf,
+}
+
+impl<I: BackendOpener> ConsentGateOpener<I> {
+    pub(crate) fn new(inner: I, db_path: PathBuf, runtime: PathBuf) -> Self {
+        Self {
+            inner,
+            db_path,
+            runtime,
+        }
+    }
+}
+
+impl<I: BackendOpener> BackendOpener for ConsentGateOpener<I> {
+    fn gpu_available(&self) -> bool {
+        consent_accepted_at(&self.db_path) && self.inner.gpu_available()
+    }
+
+    fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+        if device == Device::Gpu && !consent_accepted_at(&self.db_path) {
+            return Err(InferenceError::ProviderStart(
+                "the GPU is not used after the consent was withdrawn".to_string(),
+            ));
+        }
+        match self.inner.open(device) {
+            Ok(backend) => Ok(backend),
+            Err(error) => {
+                if matches!(error, InferenceError::Runtime(_))
+                    && melomae_core::inference::failed_runtime_path()
+                        .is_some_and(|failed| same_library_path(&failed, &self.runtime))
+                {
+                    record_gpu_failure_at(&self.db_path, &self.runtime);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn gpu_vram_bytes(&self) -> Option<u64> {
+        self.inner.gpu_vram_bytes()
+    }
+
+    fn resume_parts(&self) -> ResumeParts {
+        self.inner.resume_parts()
+    }
+}
+
+/// Map a runtime load failure to a command error for a batch start.
+fn runtime_failure_error(error: InferenceError) -> CommandError {
+    CommandError::new(ErrorCode::Internal, error.to_string())
+}
+
 pub fn pick_runtime_path(exe_runtime: &Path, cuda_lib_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = cuda_lib_dir {
         let candidate = dir.join(runtime_library_name());
@@ -510,6 +624,9 @@ pub struct BridgeService {
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<GpuCacheEntry>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
+    restart_hook: Mutex<Option<Arc<RestartHook>>>,
+    #[cfg(test)]
+    loaded_runtime_seam: Mutex<Option<Option<PathBuf>>>,
     benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
     link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
     compare: Arc<compare::CompareShared>,
@@ -533,6 +650,10 @@ pub struct BridgeService {
 /// plugin. Tests install a recording seam.
 type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
 
+/// The process restart hook. Production wires the Tauri app restart.
+/// Tests install a recording hook. The hook never returns in production.
+type RestartHook = dyn Fn() + Send + Sync;
+
 /// The output folder check seam for tests.
 #[cfg(test)]
 type FolderCheckSeam = Arc<dyn Fn(&Path) + Send + Sync>;
@@ -548,6 +669,19 @@ pub(crate) enum ClaimKind {
     Scan,
     Cuda,
     Benchmark,
+}
+
+/// The busy error of the run that holds the claim. The code and the
+/// message name the holding kind, so the user waits for or cancels the
+/// run that really is active.
+fn run_busy_error(holder: i64, kind: ClaimKind) -> CommandError {
+    let code = match kind {
+        ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
+        ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
+        ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
+        ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
+    };
+    CommandError::new(code, format!("run attempt {holder} is running"))
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -631,6 +765,9 @@ impl BridgeService {
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
             reveal_opener: Mutex::new(default_reveal_opener()),
+            restart_hook: Mutex::new(None),
+            #[cfg(test)]
+            loaded_runtime_seam: Mutex::new(None),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
             compare: Arc::new(compare::CompareShared::new(batch_slot)),
@@ -749,20 +886,7 @@ impl BridgeService {
     fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((holder, holder_kind)) = *held {
-            // The refusal names the run that holds the claim, never the
-            // asking kind: the code and its message describe the holder,
-            // so the user can wait for or cancel the run that really is
-            // active.
-            let code = match holder_kind {
-                ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
-                ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
-                ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
-                ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
-            };
-            return Err(CommandError::new(
-                code,
-                format!("run attempt {holder} is running"),
-            ));
+            return Err(run_busy_error(holder, holder_kind));
         }
         *held = Some((attempt_id, kind));
         Ok(())
@@ -922,23 +1046,176 @@ impl BridgeService {
         resolve_runtime_path(&self.exe_dir)
     }
 
-    /// The runtime library a new batch opener loads. A finished CUDA
-    /// install wins, but only while the stored consent is accepted.
-    /// Without acceptance the exe runtime loads, so a decline takes
-    /// effect at the next pick. A running batch keeps the opener it
-    /// started with, so a download that finishes mid-batch affects
-    /// only the next batch.
+    /// The runtime build this process holds, when a load succeeded.
+    /// The core tells the bridge. Tests install the seam instead.
+    pub(crate) fn loaded_runtime_path(&self) -> Option<PathBuf> {
+        // Unit tests never load a real runtime through fakes. An unset
+        // seam reads as no load, so picks stay hermetic when one test
+        // process runs many cases.
+        #[cfg(test)]
+        if let Some(seam) = self
+            .loaded_runtime_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return seam;
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+        #[cfg(not(test))]
+        {
+            melomae_core::inference::loaded_runtime_path()
+        }
+    }
+
+    /// Install the loaded runtime seam for tests. Production reads the
+    /// core state. `Some(None)` in the seam storage means no seam.
+    #[cfg(test)]
+    pub fn set_loaded_runtime_for_test(&self, loaded: Option<PathBuf>) {
+        *self
+            .loaded_runtime_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(loaded);
+    }
+
+    /// Install the process restart hook. Production wires the Tauri
+    /// app restart. Tests install a recording hook.
+    pub fn set_restart_hook(&self, hook: Arc<RestartHook>) {
+        *self.restart_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// Refuse a restart while a batch, a scan, a CUDA download, or a
+    /// speed test runs. The refusal is the busy error of the run that
+    /// holds the claim. An idle process passes.
+    pub fn check_restart_allowed(&self) -> Result<(), CommandError> {
+        let held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        match *held {
+            Some((holder, kind)) => Err(run_busy_error(holder, kind)),
+            None => Ok(()),
+        }
+    }
+
+    /// Restart the app through the installed hook. Stopped restores
+    /// stay resumable. The hook never returns in production.
+    pub fn restart_app(&self) -> Result<(), CommandError> {
+        self.check_restart_allowed()?;
+        let hook = self
+            .restart_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match hook {
+            Some(hook) => {
+                hook();
+                Ok(())
+            }
+            None => Err(CommandError::new(
+                ErrorCode::Internal,
+                "the restart hook is not set",
+            )),
+        }
+    }
+
+    /// The runtime library a new load uses. A loaded build wins over
+    /// every other pick. The process never loads a second runtime.
+    /// Without a loaded build, a finished CUDA install wins while the
+    /// stored consent is accepted. A GPU build with a remembered load
+    /// failure picks the exe runtime instead. A running batch keeps
+    /// the opener it started with.
     pub fn batch_runtime_path(&self) -> PathBuf {
-        let accepted = matches!(
-            self.store_read_retry(melomae_core::cuda_download::consent_from_store),
-            Ok(melomae_core::cuda_download::CudaConsent::Accepted)
-        );
+        if let Some(loaded) = self.loaded_runtime_path() {
+            return loaded;
+        }
+        let accepted = self.consent_accepted();
         let cuda_dir = if accepted {
             self.installed_cuda_lib_dir()
         } else {
             None
         };
-        pick_runtime_path(&self.resolve_runtime_path(), cuda_dir.as_deref())
+        let exe_runtime = self.resolve_runtime_path();
+        let candidate = pick_runtime_path(&exe_runtime, cuda_dir.as_deref());
+        if cuda_dir.is_some() && self.gpu_runtime_failed(&candidate) {
+            return exe_runtime;
+        }
+        candidate
+    }
+
+    /// Whether the stored consent stands accepted.
+    fn consent_accepted(&self) -> bool {
+        matches!(
+            self.store_read_retry(melomae_core::cuda_download::consent_from_store),
+            Ok(melomae_core::cuda_download::CudaConsent::Accepted)
+        )
+    }
+
+    /// Whether this GPU runtime file carries a remembered load failure,
+    /// in this process or in an earlier one.
+    fn gpu_runtime_failed(&self, runtime: &Path) -> bool {
+        if melomae_core::inference::failed_runtime_path()
+            .is_some_and(|failed| same_library_path(&failed, runtime))
+        {
+            return true;
+        }
+        let Some(expected) = gpu_failure_fingerprint(runtime) else {
+            return false;
+        };
+        matches!(
+            self.store_read_retry(|store| store.setting(GPU_RUNTIME_FAILED_SETTING)),
+            Ok(Some(recorded)) if recorded == expected
+        )
+    }
+
+    /// Remember that this GPU runtime file failed to load. Later picks
+    /// in this run and in the next run use the exe runtime until the
+    /// file changes.
+    pub(crate) fn record_gpu_runtime_failure(&self, runtime: &Path) {
+        let Some(fingerprint) = gpu_failure_fingerprint(runtime) else {
+            return;
+        };
+        let _ =
+            self.store_retry(|store| store.set_setting(GPU_RUNTIME_FAILED_SETTING, &fingerprint));
+    }
+
+    /// The production opener for a restore load. The pick loads first.
+    /// A GPU pick that fails to load records the failure and loads the
+    /// exe runtime instead, so one broken GPU install takes no CPU
+    /// restore away. The opener gates the GPU device by the consent.
+    pub(crate) fn restore_opener(
+        &self,
+    ) -> Result<Arc<dyn BackendOpener + Send + Sync>, CommandError> {
+        let mut runtime = self.batch_runtime_path();
+        let exe_runtime = self.resolve_runtime_path();
+        let gpu_pick = self
+            .installed_cuda_lib_dir()
+            .map(|dir| dir.join(runtime_library_name()));
+        let is_gpu_pick = gpu_pick
+            .as_ref()
+            .is_some_and(|gpu| same_library_path(&runtime, gpu));
+        match melomae_core::inference::init_runtime(&runtime) {
+            Ok(()) => {}
+            Err(InferenceError::SystemRuntimeMissing(detail)) => {
+                return Err(CommandError::new(ErrorCode::SystemRuntimeMissing, detail));
+            }
+            Err(error) => {
+                if is_gpu_pick {
+                    self.record_gpu_runtime_failure(&runtime);
+                    runtime = exe_runtime;
+                    melomae_core::inference::init_runtime(&runtime)
+                        .map_err(runtime_failure_error)?;
+                } else {
+                    return Err(runtime_failure_error(error));
+                }
+            }
+        }
+        let inner = OnnxOpener::new(runtime.clone(), self.resolve_model_path());
+        Ok(Arc::new(ConsentGateOpener::new(
+            inner,
+            self.db_path.clone(),
+            runtime,
+        )))
     }
 
     /// Install the GPU availability seam for tests. Production calls
@@ -997,8 +1274,45 @@ impl BridgeService {
         if let Some(seam) = seam {
             return seam();
         }
+        if let Some(cached) = self.cached_gpu_answer() {
+            return cached;
+        }
+        if !self.consent_accepted() {
+            // Cache the gated answer under the current pick. A consent
+            // change clears the cache, and a new install changes the
+            // pick, so no stale answer serves.
+            let model_path = self.resolve_model_path();
+            let runtime = self.batch_runtime_path();
+            *self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some(GpuCacheEntry {
+                model: (model_path.clone(), file_fingerprint(&model_path)),
+                runtime: (runtime.clone(), file_fingerprint(&runtime)),
+                available: false,
+            });
+            return false;
+        }
         let runtime = self.batch_runtime_path();
-        self.gpu_available_with(&OnnxOpener::new(runtime, self.resolve_model_path()))
+        let available =
+            self.gpu_available_with(&OnnxOpener::new(runtime.clone(), self.resolve_model_path()));
+        if !available
+            && melomae_core::inference::failed_runtime_path()
+                .is_some_and(|failed| same_library_path(&failed, &runtime))
+        {
+            self.record_gpu_runtime_failure(&runtime);
+        }
+        available
+    }
+
+    /// The cached GPU probe answer for the current pick, when one stands.
+    fn cached_gpu_answer(&self) -> Option<bool> {
+        let model_path = self.resolve_model_path();
+        let model_key = (model_path.clone(), file_fingerprint(&model_path));
+        let runtime = self.batch_runtime_path();
+        let runtime_key = (runtime.clone(), file_fingerprint(&runtime));
+        let cached = self.gpu_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cached
+            .as_ref()
+            .filter(|entry| entry.model == model_key && entry.runtime == runtime_key)
+            .map(|entry| entry.available)
     }
 
     /// The GPU probe answer for one opener, cached under the model and
@@ -5603,6 +5917,240 @@ mod tests {
             exe_runtime,
             "declined uses the exe runtime"
         );
+    }
+
+    #[test]
+    fn batch_runtime_path_stays_with_the_loaded_runtime() {
+        let work = TempWorkspace::new("loaded-runtime-pick");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let cuda_runtime = install_cuda_fixture(&service, &work);
+
+        service.set_loaded_runtime_for_test(Some(exe_runtime.clone()));
+        service.set_cuda_consent(true).expect("accept records");
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "a loaded CPU build wins over the GPU pick"
+        );
+
+        service.set_loaded_runtime_for_test(Some(cuda_runtime.clone()));
+        service.set_cuda_consent(false).expect("decline records");
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "a loaded GPU build wins over the exe pick"
+        );
+    }
+
+    #[test]
+    fn batch_runtime_path_skips_a_failed_gpu_runtime_until_it_changes() {
+        let work = TempWorkspace::new("failed-runtime-pick");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let cuda_runtime = install_cuda_fixture(&service, &work);
+        service.set_cuda_consent(true).expect("accept records");
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "accepted picks the cuda runtime before any failure"
+        );
+
+        service.record_gpu_runtime_failure(&cuda_runtime);
+        assert_eq!(
+            service.batch_runtime_path(),
+            exe_runtime,
+            "a failed GPU runtime picks the exe runtime"
+        );
+
+        fs::write(&cuda_runtime, b"cuda runtime, repaired and longer")
+            .expect("cuda runtime rewrites");
+        assert_eq!(
+            service.batch_runtime_path(),
+            cuda_runtime,
+            "a changed GPU runtime tries again"
+        );
+    }
+
+    #[test]
+    fn restart_needed_names_only_a_loaded_other_build_with_consent_and_install() {
+        let work = TempWorkspace::new("restart-needed");
+        let service = service_in(&work);
+        let exe_runtime = service.resolve_runtime_path();
+        fs::create_dir_all(exe_runtime.parent().expect("exe dir")).expect("exe dir creates");
+        fs::write(&exe_runtime, b"exe runtime").expect("exe runtime writes");
+        let cuda_runtime = install_cuda_fixture(&service, &work);
+
+        service.set_loaded_runtime_for_test(Some(exe_runtime.clone()));
+        service.set_cuda_consent(true).expect("accept records");
+        assert!(
+            service.get_cuda_state().expect("cuda state").restart_needed,
+            "consent, install, and a loaded CPU build ask for a restart"
+        );
+
+        service.set_loaded_runtime_for_test(Some(cuda_runtime));
+        assert!(
+            !service.get_cuda_state().expect("cuda state").restart_needed,
+            "the loaded GPU build itself needs no restart"
+        );
+
+        service.set_loaded_runtime_for_test(Some(exe_runtime));
+        service.set_cuda_consent(false).expect("decline records");
+        assert!(
+            !service.get_cuda_state().expect("cuda state").restart_needed,
+            "a decline needs no restart mark"
+        );
+    }
+
+    #[test]
+    fn restart_needed_is_false_when_no_runtime_is_loaded_yet() {
+        let work = TempWorkspace::new("restart-needed-unloaded");
+        let service = service_in(&work);
+        let _cuda_runtime = install_cuda_fixture(&service, &work);
+        service.set_cuda_consent(true).expect("accept records");
+        assert!(
+            !service.get_cuda_state().expect("cuda state").restart_needed,
+            "nothing loaded means the next load picks the GPU build"
+        );
+    }
+
+    /// A fake opener behind the consent gate. It records the devices it
+    /// opens and reports GPU availability from a flag.
+    struct GateFakeOpener {
+        available: bool,
+        opened: Arc<std::sync::Mutex<Vec<Device>>>,
+    }
+
+    impl BackendOpener for GateFakeOpener {
+        fn gpu_available(&self) -> bool {
+            self.available
+        }
+
+        fn open(&self, device: Device) -> Result<Box<dyn RestoreBackend>, InferenceError> {
+            self.opened.lock().expect("the opened list").push(device);
+            struct IdentityBackend;
+            impl RestoreBackend for IdentityBackend {
+                fn restore(
+                    &self,
+                    channels: &[Vec<f32>],
+                    _settings: &RestoreSettings,
+                    _progress: &mut dyn FnMut(RestoreProgress),
+                    _cancel: &AtomicBool,
+                ) -> Result<RestoreOutcome, InferenceError> {
+                    Ok(RestoreOutcome::Complete(channels.to_vec()))
+                }
+            }
+            Ok(Box::new(IdentityBackend))
+        }
+
+        fn gpu_vram_bytes(&self) -> Option<u64> {
+            Some(42)
+        }
+
+        fn resume_parts(&self) -> melomae_core::inference::ResumeParts {
+            melomae_core::inference::ResumeParts {
+                ort_version: "fake-version".to_string(),
+                ..melomae_core::inference::ResumeParts::default()
+            }
+        }
+    }
+
+    #[test]
+    fn the_consent_gate_blocks_the_gpu_and_passes_the_parts_through() {
+        let work = TempWorkspace::new("consent-gate");
+        let db_path = work.dir("gate").join("gate.db");
+        {
+            let store = Store::open(&db_path).expect("the gate store opens");
+            melomae_core::cuda_download::record_consent(
+                &store,
+                melomae_core::cuda_download::CudaConsent::Declined,
+            )
+            .expect("decline records");
+        }
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake = GateFakeOpener {
+            available: true,
+            opened: opened.clone(),
+        };
+        let gate = ConsentGateOpener::new(fake, db_path.clone(), PathBuf::from("fake-runtime.dll"));
+
+        assert!(
+            !gate.gpu_available(),
+            "a decline hides the GPU even when the loaded build carries it"
+        );
+        let gpu_error = gate
+            .open(Device::Gpu)
+            .err()
+            .expect("the GPU open must fail after a decline");
+        assert!(
+            matches!(gpu_error, InferenceError::ProviderStart(_)),
+            "the GPU open reports a provider start failure: {gpu_error:?}"
+        );
+        gate.open(Device::Cpu).expect("the CPU open still works");
+        assert_eq!(
+            gate.resume_parts().ort_version,
+            "fake-version",
+            "the resume parts pass through the gate"
+        );
+        assert_eq!(
+            gate.gpu_vram_bytes(),
+            Some(42),
+            "the VRAM figure passes through"
+        );
+
+        {
+            let store = Store::open(&db_path).expect("the gate store reopens");
+            melomae_core::cuda_download::record_consent(
+                &store,
+                melomae_core::cuda_download::CudaConsent::Accepted,
+            )
+            .expect("accept records");
+        }
+        assert!(gate.gpu_available(), "an accept shows the GPU again");
+        gate.open(Device::Gpu)
+            .expect("the GPU open works after an accept");
+        assert_eq!(
+            *opened.lock().expect("the opened list"),
+            vec![Device::Cpu, Device::Gpu],
+            "the gated GPU open never reached the inner opener"
+        );
+    }
+
+    #[test]
+    fn restart_app_runs_the_hook_when_idle_and_refuses_while_a_run_holds() {
+        let work = TempWorkspace::new("restart-app");
+        let service = service_in(&work);
+        let called = Arc::new(AtomicBool::new(false));
+        let called_in = called.clone();
+        service.set_restart_hook(Arc::new(move || {
+            called_in.store(true, Ordering::SeqCst);
+        }));
+
+        service.restart_app().expect("an idle restart runs");
+        assert!(called.load(Ordering::SeqCst), "the hook ran");
+
+        for (kind, code) in [
+            (ClaimKind::Batch, ErrorCode::BatchAlreadyRunning),
+            (ClaimKind::Scan, ErrorCode::ScanAlreadyRunning),
+            (ClaimKind::Cuda, ErrorCode::CudaAlreadyRunning),
+            (ClaimKind::Benchmark, ErrorCode::BenchmarkRunning),
+        ] {
+            service.claim_run(77, kind).expect("the claim takes");
+            called.store(false, Ordering::SeqCst);
+            let error = service
+                .restart_app()
+                .expect_err("a busy restart must refuse");
+            assert_eq!(error.code, code, "the busy error names the holding run");
+            assert!(
+                !called.load(Ordering::SeqCst),
+                "the hook must not run while a run holds"
+            );
+            service.release_run(77);
+        }
     }
 
     #[test]
