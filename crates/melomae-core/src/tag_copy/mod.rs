@@ -165,7 +165,13 @@ impl TagSet {
                 names.push(carried.name.clone());
             }
         }
-        names
+        let mut unique = Vec::with_capacity(names.len());
+        for name in names {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
+        }
+        unique
     }
 }
 
@@ -1818,6 +1824,26 @@ mod tests {
         assert!(tags.unsupported_for(OutputFormat::Wav).is_empty());
         assert!(tags.unsupported_for(OutputFormat::Mp3).is_empty());
         assert!(tags.unsupported_for(OutputFormat::Flac).is_empty());
+    }
+
+    #[test]
+    fn the_unsupported_list_names_each_field_once() {
+        let tags = set(
+            vec![
+                item(ItemKey::PodcastDescription, "First value"),
+                item(ItemKey::PodcastDescription, "Second value"),
+            ],
+            vec![
+                custom("BAD=KEY", &["one"]),
+                custom("BAD=KEY", &["two"]),
+            ],
+        );
+        let names = tags.unsupported_for(OutputFormat::Flac);
+        assert_eq!(
+            names,
+            vec!["PodcastDescription".to_string(), "BAD=KEY".to_string()],
+            "a repeated field name must appear once in the note"
+        );
     }
 
     #[test]
