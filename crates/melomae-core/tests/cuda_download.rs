@@ -26,7 +26,54 @@ use melomae_core::store::Store;
 const RUNTIME_DLL: &str = "onnxruntime.dll";
 const PROVIDER_DLL: &str = "onnxruntime_providers_cuda.dll";
 
-/// A unique temporary directory that removes itself on drop.
+/// Remove stale cache folders of one label below `base`. A folder
+/// counts as ours only when its name carries the label prefix and an
+/// all-numeric tail after it, the shape `TempCache::new` makes. Only
+/// a folder whose last change is more than one hour old goes, because
+/// a second run may be active. A failed delete is not an error.
+fn sweep_old_caches(base: &Path, label: &str) {
+    let prefix = format!("melomae-cuda-{label}-");
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(tail) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let numeric_tail = !tail.is_empty()
+            && tail
+                .split('-')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+        if !numeric_tail {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+            })
+            .unwrap_or(false);
+        if stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// A unique temporary directory below the cargo target temp folder
+/// that removes itself on drop. The folder then stays on the target
+/// drive instead of the user temp folder. A test that loads a library
+/// from the cache keeps its files locked until the process ends, so
+/// the drop delete can fail; the next run sweeps folders older than
+/// one hour.
 struct TempCache {
     path: PathBuf,
 }
@@ -39,7 +86,9 @@ impl TempCache {
             .duration_since(UNIX_EPOCH)
             .expect("the clock")
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        sweep_old_caches(&base, label);
+        let path = base.join(format!(
             "melomae-cuda-{label}-{}-{nanos}-{n}",
             std::process::id()
         ));

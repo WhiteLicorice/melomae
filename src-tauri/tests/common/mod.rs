@@ -48,16 +48,66 @@ fn long_form(path: &Path) -> PathBuf {
     }
 }
 
-/// A fresh temp root for one test process. The path prints so a later shell
-/// can remove leftovers. A loaded library stays locked until the process
-/// ends, so cleanup in the test is best effort only.
+/// Remove stale roots of one label below `base`. A root counts as ours
+/// only when its name carries the label prefix and numeric tail pairs
+/// after it, the shape `temp_root` makes. Only a folder whose last
+/// change is more than one hour old goes, because a second run may be
+/// active. A failed delete is not an error: a locked library from a
+/// finished run can hold a folder past the hour, and the next run
+/// tries again.
+fn sweep_old_roots(base: &Path, label: &str) {
+    let prefix = format!("melomae-gr-{label}-");
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(tail) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let numeric_tail = tail.rsplit_once('-').is_some_and(|(pid, stamp)| {
+            !pid.is_empty()
+                && pid.bytes().all(|byte| byte.is_ascii_digit())
+                && !stamp.is_empty()
+                && stamp.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if !numeric_tail {
+            continue;
+        }
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .map(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+            })
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// A fresh temp root for one test process, below the cargo target temp
+/// folder. The root then sits on the same drive as the pinned cache,
+/// so `link_or_copy` hard-links instead of copying gigabytes into the
+/// user temp folder. The path prints for the record. A loaded library
+/// stays locked until the process ends, so cleanup in the test is
+/// best effort only; the next run sweeps roots older than one hour.
 pub fn temp_root(label: &str) -> PathBuf {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    sweep_old_roots(&base, label);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|span| span.as_nanos())
         .unwrap_or(0);
-    let root =
-        std::env::temp_dir().join(format!("melomae-gr-{label}-{}-{stamp}", std::process::id()));
+    let root = base.join(format!("melomae-gr-{label}-{}-{stamp}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the temp root");
     let root = long_form(&root);
