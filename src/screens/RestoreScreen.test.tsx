@@ -727,6 +727,21 @@ describe("RestoreScreen", () => {
     vi.restoreAllMocks();
   });
 
+  it("does not lock the selection for a benchmark entry in the snapshot", async () => {
+    renderScreen({
+      triageItems: [makeRow({})],
+      appState: makeAppState({
+        running: [{ kind: "benchmark", attemptId: 3, lastSeq: 0 }],
+      }),
+    });
+
+    const checkbox = await screen.findByLabelText("Select 01.mp3 in Album");
+    expect(checkbox).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+  });
+
   it("renders the empty state with drop zone, line mark, two add buttons, and one status line", () => {
     renderScreen({ triageItems: [] });
 

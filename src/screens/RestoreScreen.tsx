@@ -277,7 +277,11 @@ function deriveBatchReport(
       stream.latest.stage !== "cancelled" &&
       stream.latest.stage !== "skipped",
   );
-  const hasRunningAppStateJob = (appState?.running.length ?? 0) > 0;
+  // Only a running batch locks the Restore screen. A scan entry has its
+  // own scan state. A speed test entry can outlive the test in a stale
+  // snapshot. Neither may lock the screen.
+  const hasRunningAppStateJob =
+    appState?.running.some((run) => run.kind === "batch") ?? false;
   return {
     running:
       hasActiveBatchSummary || hasActiveJobStream || hasRunningAppStateJob,

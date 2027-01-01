@@ -12,6 +12,7 @@ import type {
   UseCpuReasonView,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
+import { hasRestartBlockingRun } from "../bridge/reducer";
 import {
   isSetupError,
   toSetupError,
@@ -652,7 +653,7 @@ export function NvidiaSetupScreen() {
       cuda={appState.cuda}
       device={appState.device}
       latestEvent={bridge.streams["cuda"]?.latest ?? null}
-      anyRunRunning={appState.running.length > 0}
+      anyRunRunning={hasRestartBlockingRun(appState.running)}
       onSetConsent={setCudaConsent}
       onStartDownload={startCudaDownload}
       onCancelDownload={cancelCudaDownload}
