@@ -291,6 +291,13 @@ export function AppShell({
               event.preventDefault();
               void handleOpenLink("whiteLicoriceProfile");
             }}
+            onAuxClick={(event) => {
+              if (event.button !== 1) {
+                return;
+              }
+              event.preventDefault();
+              void handleOpenLink("whiteLicoriceProfile");
+            }}
           >
             by WhiteLicorice
           </a>

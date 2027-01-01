@@ -441,6 +441,34 @@ describe("App shell", () => {
     expect(openLink).toHaveBeenLastCalledWith("melomaeSource");
   });
 
+  it("routes a middle click on the profile link through openLink and leaves right click alone", async () => {
+    const openLink = vi.fn(async () => {});
+    render(<App setupClient={{ ...completedSetup, openLink }} />);
+
+    const profile = await screen.findByRole("link", {
+      name: /GitHub profile/i,
+    });
+
+    const middle = new MouseEvent("auxclick", {
+      bubbles: true,
+      cancelable: true,
+      button: 1,
+    });
+    profile.dispatchEvent(middle);
+    expect(middle.defaultPrevented).toBe(true);
+    expect(openLink).toHaveBeenLastCalledWith("whiteLicoriceProfile");
+
+    openLink.mockClear();
+    const right = new MouseEvent("auxclick", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+    });
+    profile.dispatchEvent(right);
+    expect(right.defaultPrevented).toBe(false);
+    expect(openLink).not.toHaveBeenCalled();
+  });
+
   it("places the profile link after the GitHub icon in keyboard order and focuses it", async () => {
     render(<App setupClient={completedSetup} />);
 
