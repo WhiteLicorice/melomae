@@ -138,9 +138,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::JobNotRetryable => {
             "That job cannot run again. Start a new batch for the file."
         }
-        ErrorCode::JobNotRunning => {
-            "That job is not running now. Refresh the queue to see its state."
-        }
+        ErrorCode::JobNotRunning => "That job is not running now.",
         ErrorCode::JobNoOutput => {
             "That job has no output file. Start a new batch for the file."
         }

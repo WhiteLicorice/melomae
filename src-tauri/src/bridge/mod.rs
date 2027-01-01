@@ -3417,6 +3417,15 @@ mod tests {
     }
 
     #[test]
+    fn job_not_running_message_is_true_after_the_queue_refresh() {
+        let error = CommandError::new(
+            ErrorCode::JobNotRunning,
+            "job 1 is not running in the current batch",
+        );
+        assert_eq!(error.message, "That job is not running now.");
+    }
+
+    #[test]
     fn every_error_message_is_fixed_text() {
         let codes = [
             ErrorCode::BatchAlreadyRunning,

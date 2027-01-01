@@ -3862,7 +3862,7 @@ describe("QueueScreen", () => {
         cancelJobCalls += 1;
         return Promise.reject({
           code: "job_not_running",
-          message: "That job is not running now. Refresh the queue to see its state.",
+          message: "That job is not running now.",
           detail: `job ${Number(args?.jobId)} is not running in the current batch`,
         });
       }
@@ -3883,9 +3883,7 @@ describe("QueueScreen", () => {
       expect(document.querySelector("[data-job-id='1']")?.textContent).toContain("Waiting"),
     );
     expect(cancelJobCalls).toBe(1);
-    expect(
-      await screen.findByText("That job is not running now. Refresh the queue to see its state."),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("That job is not running now.")).toBeInTheDocument();
   });
 
   it("reads at most about once a second for 2000 ended songs and keeps the last state", async () => {
