@@ -35,7 +35,7 @@ use lofty::TextEncoding;
 
 use melomae_core::decode::decode_file;
 use melomae_core::encode::{encode, OutputFormat};
-use melomae_core::tag_copy::{read_tags, TagErrorKind, TagSet};
+use melomae_core::tag_copy::{read_tags, write_into, TagErrorKind, TagSet};
 
 use crate::tag_fixtures::{
     expected_manifest, native_keys, native_manifest, native_pairs, source_kind, NativeKind, Source,
@@ -5228,5 +5228,121 @@ fn an_unnamed_field_gets_its_native_key_or_unnamed() {
         field.name() == "TXXX:" || field.name() == "(unnamed)",
         "an unnamed TXXX field must get its native key or (unnamed), got {:?}",
         field.name()
+    );
+}
+
+/// Split a packet into Ogg lacing values, with a zero terminator for a multiple of 255 bytes.
+fn ogg_lacing(packet_len: usize) -> Vec<u8> {
+    let mut segments = Vec::with_capacity(packet_len / 255 + 1);
+    let mut remaining = packet_len;
+    while remaining >= 255 {
+        segments.push(255);
+        remaining -= 255;
+    }
+    segments.push(remaining as u8);
+    segments
+}
+
+/// Write one Ogg page and fill its CRC-32 field.
+fn write_ogg_page(
+    out: &mut Vec<u8>,
+    sequence: u32,
+    serial: u32,
+    flags: u8,
+    granule: u64,
+    segments: &[u8],
+    body: &[u8],
+) {
+    let start = out.len();
+    out.extend_from_slice(b"OggS");
+    out.push(0);
+    out.push(flags);
+    out.extend_from_slice(&granule.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.push(segments.len() as u8);
+    out.extend_from_slice(segments);
+    out.extend_from_slice(body);
+    let mut crc = 0u32;
+    for byte in &out[start..] {
+        crc ^= u32::from(*byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Write one packet across as many Ogg pages as its lacing values need.
+fn write_ogg_packet_pages(
+    out: &mut Vec<u8>,
+    sequence: &mut u32,
+    serial: u32,
+    packet: &[u8],
+    first_flags: u8,
+) {
+    let segments = ogg_lacing(packet.len());
+    let mut segment_pos = 0usize;
+    let mut data_pos = 0usize;
+    let mut first_page = true;
+    while segment_pos < segments.len() {
+        let count = (segments.len() - segment_pos).min(255);
+        let page_segments = &segments[segment_pos..segment_pos + count];
+        let body_len: usize = page_segments.iter().map(|value| *value as usize).sum();
+        let body = &packet[data_pos..data_pos + body_len];
+        let last_page = segment_pos + count == segments.len();
+        let flags = if first_page { first_flags } else { 0x01 };
+        let granule = if last_page { 0 } else { u64::MAX };
+        write_ogg_page(out, *sequence, serial, flags, granule, page_segments, body);
+        *sequence += 1;
+        segment_pos += count;
+        data_pos += body_len;
+        first_page = false;
+    }
+}
+
+/// Write a minimal Ogg Opus file whose `OpusTags` packet holds a vendor string of `vendor_len`
+/// bytes. The two header packets are enough for the tag writer; no audio page is needed.
+fn write_opus_with_large_vendor(path: &Path, vendor_len: usize) {
+    const SERIAL: u32 = 0x4d45_4c4f;
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1);
+    head.push(2);
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&48_000u32.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes());
+    head.push(0);
+
+    let mut tags = Vec::with_capacity(16 + vendor_len);
+    tags.extend_from_slice(b"OpusTags");
+    tags.extend_from_slice(&(vendor_len as u32).to_le_bytes());
+    tags.resize(tags.len() + vendor_len, b'v');
+    tags.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut bytes = Vec::new();
+    let mut sequence = 0u32;
+    write_ogg_packet_pages(&mut bytes, &mut sequence, SERIAL, &head, 0x02);
+    write_ogg_packet_pages(&mut bytes, &mut sequence, SERIAL, &tags, 0);
+    std::fs::write(path, bytes).expect("write the large-vendor Opus file");
+}
+
+#[test]
+fn write_into_applies_the_tag_read_limit_on_a_new_thread() {
+    let dir = setup::TempDir::new("melomae-write-into-limit");
+    let opus = dir.join("large-vendor.opus");
+    write_opus_with_large_vendor(&opus, 17 * 1024 * 1024);
+    let tags = TagSet::default();
+    let result = std::thread::spawn(move || write_into(&opus, OutputFormat::Opus, &tags))
+        .join()
+        .expect("the writer thread must finish");
+    assert!(
+        result.is_ok(),
+        "write_into must apply the tag read limit on its own thread: {result:?}"
     );
 }

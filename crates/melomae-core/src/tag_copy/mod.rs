@@ -1340,6 +1340,7 @@ fn items_of(comments: &VorbisComments) -> Vec<(String, String)> {
 ///
 /// The caller reads [`TagSet::unsupported_for`] for the fields the target cannot hold.
 pub fn write_into(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<(), TagError> {
+    apply_tag_read_limit();
     match format {
         OutputFormat::Wav | OutputFormat::Mp3 => write_id3(path, tags),
         OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
