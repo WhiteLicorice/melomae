@@ -961,6 +961,7 @@ describe("App", () => {
         return Promise.resolve([
           {
             path: "D:\\Music\\a-restore.mp3",
+            scanRoot: "D:\\Music",
             sizeBytes: 4000000,
             modifiedAt: 1700000000,
             container: "mp3",
@@ -1031,6 +1032,7 @@ describe("App", () => {
         return Promise.resolve([
           {
             path: "D:\\Music\\a-restore.mp3",
+            scanRoot: "D:\\Music",
             sizeBytes: 4000000,
             modifiedAt: 1700000000,
             container: "mp3",
@@ -1112,6 +1114,7 @@ describe("App", () => {
           triageRows ?? [
             {
               path: "D:\\Music\\a-restore.mp3",
+              scanRoot: "D:\\Music",
               sizeBytes: 4000000,
               modifiedAt: 1700000000,
               container: "mp3",
@@ -1524,6 +1527,7 @@ describe("App", () => {
     window.location.hash = "#/restore";
     const triageRow = (path: string) => ({
       path,
+      scanRoot: "D:\\Music",
       sizeBytes: 4000000,
       modifiedAt: 1700000000,
       container: "mp3",
@@ -1699,6 +1703,7 @@ describe("App", () => {
         return Promise.resolve([
           {
             path: "D:\\Music\\a-restore.mp3",
+            scanRoot: "D:\\Music",
             sizeBytes: 4000000,
             modifiedAt: 1700000000,
             container: "mp3",
