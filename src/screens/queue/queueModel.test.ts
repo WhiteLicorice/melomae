@@ -778,4 +778,39 @@ describe("queueModel", () => {
     expect(plain.stageKey).toBe("done");
     expect(plain.skipReason).toBeNull();
   });
+
+  it("uses the stored tag and clamp notes when no batch outcome is there", () => {
+    const storedJob = {
+      id: 1, inputPath: "D:\\a.mp3", outputPath: "D:\\a.flac", outputFormat: "flac" as const,
+      restoreEnabled: true, state: "done" as const, createdAt: 1,
+      unsupportedFields: ["DESCRIPTION", "DATE"], clamped: 5,
+    };
+    const restarted = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(restarted.unsupportedFields).toEqual(["DESCRIPTION", "DATE"]);
+    expect(restarted.clamped).toBe(5);
+
+    // A live outcome still wins over the stored note.
+    const live = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, {
+        jobId: 1, inputPath: "D:\\a.mp3", result: "restored" as const,
+        unsupportedFields: ["ENCODER"], clamped: 2,
+      }]]),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(live.unsupportedFields).toEqual(["ENCODER"]);
+    expect(live.clamped).toBe(2);
+  });
 });

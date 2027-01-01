@@ -1012,13 +1012,13 @@ export type JobView = {
 	 */
 	skipReason?: string | null,
 	/**
-	 *  Tag fields the output format could not hold. The store holds no
-	 *  unsupported field list. A restarted app reads none here.
+	 *  Tag fields the output format could not hold. Since schema 10 the store
+	 *  holds the list on the job row. A restarted app reads it here.
 	 */
 	unsupportedFields: string[],
 	/**
-	 *  Samples the integer format clamped. The store holds no clamp
-	 *  count. A restarted app reads zero here.
+	 *  Samples the integer format clamped. Since schema 10 the store holds
+	 *  the count on the job row. A restarted app reads it here.
 	 */
 	clamped: number,
 };

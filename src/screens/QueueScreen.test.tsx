@@ -1182,6 +1182,58 @@ describe("QueueScreen", () => {
     });
   });
 
+  it("shows stored tag and clamp notes as soon as the song ends while the batch runs", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 12, lastSeq: 0 }],
+      }),
+      jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\note.mp3", state: "restoring" })],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "note.mp3" });
+
+    jobsRef.current = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\note.mp3",
+        state: "done",
+        unsupportedFields: ["DESCRIPTION", "DATE"],
+        clamped: 7,
+      }),
+    ];
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 12, 1, "done"));
+    });
+    expect(await screen.findByText("7 clamped")).toBeInTheDocument();
+    expect(screen.getByText("2 tag fields")).toBeInTheDocument();
+  });
+
+  it("shows stored tag and clamp notes after a restart", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          inputPath: "D:\\Music\\restarted.mp3",
+          state: "done",
+          unsupportedFields: ["DESCRIPTION"],
+          clamped: 3,
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    expect(await screen.findByText("3 clamped")).toBeInTheDocument();
+    expect(screen.getByText("1 tag fields")).toBeInTheDocument();
+  });
+
   it("keeps focus off body when cancelling the only job", async () => {
     const jobsRef = setupInvoke({
       jobs: [makeJob({ id: 1, inputPath: "D:\\Music\\solo.mp3", state: "queued" })],

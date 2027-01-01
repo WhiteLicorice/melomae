@@ -284,6 +284,9 @@ export function QueueScreen() {
           latestReportAt === null ? reportAt : Math.max(latestReportAt, reportAt);
         queueTracking.lastEventAt.set(jobId, reportAt);
         const event = payload.event;
+        if (event.stage === "done") {
+          void refreshJobs().catch(() => {});
+        }
 
         // Track whole-file monotonic progress high per attempt.
         const prevAttempt = queueTracking.maxPercentAttempt.get(jobId);
@@ -358,7 +361,7 @@ export function QueueScreen() {
       const arrival = latestReportAt;
       setClockMs((prev) => (arrival > prev ? arrival : prev));
     }
-  }, [bridge.streams, queueTracking]);
+  }, [bridge.streams, queueTracking, refreshJobs]);
 
   // Re-fetch jobs when live batch progress arrives for a job ID missing from
   // the loaded snapshot (the worker inserts the row asynchronously after start).
