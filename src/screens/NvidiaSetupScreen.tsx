@@ -22,13 +22,18 @@ import {
 import { ErrorAlert } from "../components/ErrorAlert";
 import { restoreFocus, restoreFocusIfLost } from "../components/focus";
 import { ProgressBar } from "../components/ProgressBar";
-import { StatusChip, type StatusTone } from "../components/StatusChip";
+import {
+  StatusChip,
+  type StatusShape,
+  type StatusTone,
+} from "../components/StatusChip";
 import "./NvidiaSetupScreen.css";
 
 interface NvidiaSetupViewProps {
   cuda: CudaView;
   device?: DeviceView;
   latestEvent: Envelope | null;
+  initialDismissedCancelKey?: string | null;
   anyRunRunning?: boolean;
   onSetConsent: (accepted: boolean) => Promise<CudaView>;
   onStartDownload: () => Promise<CudaAck>;
@@ -102,12 +107,24 @@ function formatBytes(bytes: number): string {
     : `${value.toFixed(1)} ${units[unitIndex]}`;
 }
 
+function cancelEventKey(event: Envelope | null): string | null {
+  if (
+    event !== null &&
+    event.payload.kind === "failed" &&
+    event.payload.error.code === "cancelled"
+  ) {
+    return `${event.attemptId}:${event.seq}`;
+  }
+  return null;
+}
+
 function cudaHeaderChip(
   cuda: CudaView,
   latestEvent: Envelope | null,
   finished: EnsureOutcomeView | null,
   noNvidiaGpu: boolean,
-): { label: string; tone: StatusTone } {
+  cancelled: boolean,
+): { label: string; tone: StatusTone; shape?: StatusShape } {
   if (noNvidiaGpu) {
     return { label: "No NVIDIA GPU", tone: "muted" };
   }
@@ -124,6 +141,9 @@ function cudaHeaderChip(
   }
   if (cuda.consent === "declined") {
     return { label: "Declined", tone: "muted" };
+  }
+  if (cancelled) {
+    return { label: "Cancelled", tone: "muted", shape: "slashed-ring" };
   }
   if (cuda.installed) {
     return cuda.restartNeeded
@@ -172,6 +192,7 @@ export function NvidiaSetupView({
   cuda,
   device,
   latestEvent,
+  initialDismissedCancelKey = null,
   anyRunRunning = false,
   onSetConsent,
   onStartDownload,
@@ -186,6 +207,9 @@ export function NvidiaSetupView({
   const [cancelling, setCancelling] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [actionError, setActionError] = useState<SetupCommandError | null>(null);
+  const [dismissedCancelKey, setDismissedCancelKey] = useState<string | null>(
+    initialDismissedCancelKey,
+  );
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const cancellingChipRef = useRef<HTMLSpanElement | null>(null);
   const acceptBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -217,11 +241,23 @@ export function NvidiaSetupView({
         : true)
       ? rawFinished
       : null;
-  const streamError =
+  const rawStreamError =
     latestEvent?.payload.kind === "failed" ? latestEvent.payload.error : null;
+  const currentCancelKey = cancelEventKey(latestEvent);
+  const streamError =
+    rawStreamError !== null && rawStreamError.code !== "cancelled"
+      ? rawStreamError
+      : null;
 
   const isProgressOpen = progress !== null;
   const isResultOpen = progress === null && finished !== null;
+  const isCancelled =
+    currentCancelKey !== null &&
+    currentCancelKey !== dismissedCancelKey &&
+    !noNvidiaGpu &&
+    progress === null &&
+    finished === null &&
+    cuda.consent !== "declined";
 
   useEffect(() => {
     if (isProgressOpen && !wasProgressOpenRef.current) {
@@ -264,13 +300,28 @@ export function NvidiaSetupView({
             ? "Restart needed"
             : "Ready"
           : "Using CPU"
-        : "";
+        : isCancelled
+          ? "Cancelled"
+          : "";
 
-  const chip = cudaHeaderChip(cuda, latestEvent, finished, noNvidiaGpu);
+  const chip = cudaHeaderChip(
+    cuda,
+    latestEvent,
+    finished,
+    noNvidiaGpu,
+    isCancelled,
+  );
+  const hasByteProgress = progress !== null && progress.stage === "downloading";
   const progressPercent =
-    progress && progress.bytesTotal > 0
+    hasByteProgress && progress.bytesTotal > 0
       ? Math.round((progress.bytesDone / progress.bytesTotal) * 100)
       : null;
+
+  const dismissCurrentCancel = () => {
+    if (currentCancelKey !== null) {
+      setDismissedCancelKey(currentCancelKey);
+    }
+  };
 
   const handleAccept = async () => {
     if (busy || noNvidiaGpu || cuda.installed || cuda.agreements.length === 0) {
@@ -278,6 +329,7 @@ export function NvidiaSetupView({
     }
     setBusy(true);
     setCancelling(false);
+    dismissCurrentCancel();
     setActionError(null);
     try {
       await onSetConsent(true);
@@ -296,6 +348,7 @@ export function NvidiaSetupView({
       return;
     }
     setBusy(true);
+    dismissCurrentCancel();
     setActionError(null);
     try {
       await onSetConsent(false);
@@ -368,7 +421,11 @@ export function NvidiaSetupView({
     }
   };
 
-  const activeError = actionError ?? streamError;
+  const visibleActionError =
+    actionError !== null && actionError.code !== "cancelled"
+      ? actionError
+      : null;
+  const activeError = visibleActionError ?? streamError;
   const sizeParts: string[] = [];
   if (
     !cuda.installed &&
@@ -403,7 +460,7 @@ export function NvidiaSetupView({
           NVIDIA GPU setup
         </h1>
         <div className="screen-header-status">
-          <StatusChip tone={chip.tone} label={chip.label} />
+          <StatusChip tone={chip.tone} shape={chip.shape} label={chip.label} />
         </div>
       </header>
 
@@ -478,9 +535,11 @@ export function NvidiaSetupView({
             <span className="muted-text tabular">
               {`Archive ${progress.archiveIndex} of ${progress.archiveCount}`}
             </span>
-            <span className="muted-text mono tabular">
-              {`${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`}
-            </span>
+            {hasByteProgress ? (
+              <span className="muted-text mono tabular">
+                {`${formatBytes(progress.bytesDone)} / ${formatBytes(progress.bytesTotal)}`}
+              </span>
+            ) : null}
           </div>
           <div className="nvidia-actions">
             {cancelling ? (
@@ -650,6 +709,11 @@ export function NvidiaSetupScreen() {
     navigate,
   } = useApp();
 
+  const latestEvent = bridge.streams["cuda"]?.latest ?? null;
+  const [initialDismissedCancelKey] = useState<string | null>(() =>
+    cancelEventKey(latestEvent),
+  );
+
   if (appState === null) {
     return (
       <section className="screen" aria-labelledby="heading-nvidia-setup">
@@ -667,7 +731,8 @@ export function NvidiaSetupScreen() {
     <NvidiaSetupView
       cuda={appState.cuda}
       device={appState.device}
-      latestEvent={bridge.streams["cuda"]?.latest ?? null}
+      latestEvent={latestEvent}
+      initialDismissedCancelKey={initialDismissedCancelKey}
       anyRunRunning={hasRestartBlockingRun(appState.running)}
       onSetConsent={setCudaConsent}
       onStartDownload={startCudaDownload}
