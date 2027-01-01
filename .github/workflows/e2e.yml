@@ -2,6 +2,16 @@ name: e2e
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: E2E mode
+        type: choice
+        options:
+          - theme
+          - full
+        default: theme
+
+# Full mode still hits the old harness mismatches (run 53159157713).
 
 permissions:
   contents: read
@@ -137,19 +147,19 @@ jobs:
           New-ItemProperty -Path "$pol\UserDataFolder" -Name 'melomae.exe' -Value $udf -PropertyType String -Force | Out-Null
           Write-Host "loader policy set for melomae.exe, user data folder $udf"
 
-      - name: Run the theme E2E check on Windows
+      - name: Run the E2E check on Windows
         if: matrix.os == 'windows-latest'
         env:
-          E2E_ONLY: theme
+          E2E_ONLY: ${{ inputs.mode == 'theme' && 'theme' || '' }}
           E2E_APP_BINARY: ${{ github.workspace }}/target/debug/melomae.exe
           E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver.exe
         run: node tests/e2e/run.mjs
 
-      - name: Run the theme E2E check on Linux
+      - name: Run the E2E check on Linux
         if: matrix.os == 'ubuntu-22.04'
         shell: bash
         env:
-          E2E_ONLY: theme
+          E2E_ONLY: ${{ inputs.mode == 'theme' && 'theme' || '' }}
           E2E_APP_BINARY: ${{ github.workspace }}/target/debug/melomae
           E2E_TAURI_DRIVER: ${{ github.workspace }}/.cache/tauri-driver-install/bin/tauri-driver
         run: |
