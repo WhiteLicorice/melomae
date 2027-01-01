@@ -3284,4 +3284,73 @@ describe("QueueScreen", () => {
     await waitFor(() => expect(retryCalls).toBe(2));
     expect(document.querySelector(".error-banner")).toBeNull();
   });
+
+  it("keeps the done row and its actions behind a newer skipped row", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "done",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+        makeJob({
+          id: 2,
+          state: "done",
+          skipReason: "exists already",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await screen.findAllByRole("article", { name: "song.mp3" });
+    expect(screen.getAllByRole("article", { name: "song.mp3" })).toHaveLength(2);
+    const doneRow = document.querySelector<HTMLElement>("[data-job-id='1']");
+    expect(doneRow).not.toBeNull();
+    expect(within(doneRow!).getByRole("button", { name: "Open location" })).toBeInTheDocument();
+    expect(within(doneRow!).getByRole("button", { name: "Compare" })).toBeInTheDocument();
+    expect(screen.getByText("exists already")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Done\s*2/i })).toBeInTheDocument();
+  });
+
+  it("keeps an old waiting row and its controls behind a newer done row", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "queued",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+        makeJob({
+          id: 2,
+          state: "done",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await screen.findAllByRole("article", { name: "song.mp3" });
+    expect(screen.getAllByRole("article", { name: "song.mp3" })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: /Waiting\s*1/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Done\s*1/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel all" })).toBeEnabled();
+    const waitingRow = document.querySelector<HTMLElement>("[data-job-id='1']");
+    expect(waitingRow).not.toBeNull();
+    expect(within(waitingRow!).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    const doneRow = document.querySelector<HTMLElement>("[data-job-id='2']");
+    expect(doneRow).not.toBeNull();
+    expect(within(doneRow!).getByRole("button", { name: "Open location" })).toBeInTheDocument();
+  });
 });

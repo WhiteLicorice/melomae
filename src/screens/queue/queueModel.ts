@@ -441,30 +441,20 @@ export function deriveQueueItems(params: {
     cancelled: 0,
   };
 
-  const newestByPair = new Map<string, number>();
-  for (const job of params.jobs) {
-    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
-    const newest = newestByPair.get(key);
-    if (newest === undefined || job.id > newest) {
-      newestByPair.set(key, job.id);
-    }
-  }
-  const visibleJobs = params.jobs.filter((job) => {
-    const key = `${job.inputPath}\u0000${job.outputPath ?? ""}`;
-    return newestByPair.get(key) === job.id;
-  });
+  type RowKind =
+    | "waiting"
+    | "working"
+    | "interrupted"
+    | "failed"
+    | "cancelled"
+    | "skipped"
+    | "doneWithOutput"
+    | "doneWithoutOutput";
 
-  const items: QueueJobItem[] = visibleJobs.map((job) => {
+  const derivedRows = params.jobs.map((job) => {
     const stream = params.streams[`batch:${job.id}`];
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
-    const triage = params.triageByPath.get(job.inputPath);
-    // An ended job reads only its outcome fact. A running job reads
-    // the stream fallback notice. Stream text alone never labels an
-    // ended song, because endings carry reason text in that stream.
-    const fallbackDetail = outcome
-      ? (outcome.fallbackReason ?? null)
-      : (stream?.fallbackMessage ?? null);
 
     let effectiveStage: JobStateView | EventStage = job.state;
     if (outcome) {
@@ -489,6 +479,81 @@ export function deriveQueueItems(params: {
     }
 
     const meta = stageMeta(effectiveStage);
+    const hasOutput =
+      meta.bucket === "done" &&
+      effectiveStage !== "skipped" &&
+      Boolean(job.outputPath);
+    let kind: RowKind;
+    switch (meta.bucket) {
+      case "waiting":
+        kind = "waiting";
+        break;
+      case "active":
+        // An active row with a live stream is working. One without a stream is
+        // an interrupted row from an earlier run.
+        kind = stream !== undefined ? "working" : "interrupted";
+        break;
+      case "failed":
+        kind = "failed";
+        break;
+      case "cancelled":
+        kind = "cancelled";
+        break;
+      case "done":
+        kind =
+          effectiveStage === "skipped"
+            ? "skipped"
+            : hasOutput
+              ? "doneWithOutput"
+              : "doneWithoutOutput";
+        break;
+    }
+    return { job, stream, progress, outcome, effectiveStage, meta, hasOutput, kind };
+  });
+
+  const pairKey = (job: JobView): string =>
+    `${job.inputPath}\u0000${job.outputPath ?? ""}`;
+  const rowsByPair = new Map<string, typeof derivedRows>();
+  for (const row of derivedRows) {
+    const key = pairKey(row.job);
+    const rows = rowsByPair.get(key);
+    if (rows) {
+      rows.push(row);
+    } else {
+      rowsByPair.set(key, [row]);
+    }
+  }
+  const visibleRows = derivedRows.filter((row) => {
+    const rows = rowsByPair.get(pairKey(row.job)) ?? [];
+    const newer = rows.filter((other) => other.job.id > row.job.id);
+    if (newer.length === 0) {
+      return true;
+    }
+    switch (row.kind) {
+      case "waiting":
+      case "working":
+        return true;
+      case "doneWithOutput":
+        return !newer.some((other) => other.kind === "doneWithOutput");
+      case "interrupted":
+      case "failed":
+      case "cancelled":
+      case "skipped":
+      case "doneWithoutOutput":
+        return false;
+    }
+  });
+
+  const items: QueueJobItem[] = visibleRows.map(
+    ({ job, stream, progress, outcome, effectiveStage, meta, hasOutput }) => {
+    const triage = params.triageByPath.get(job.inputPath);
+    // An ended job reads only its outcome fact. A running job reads
+    // the stream fallback notice. Stream text alone never labels an
+    // ended song, because endings carry reason text in that stream.
+    const fallbackDetail = outcome
+      ? (outcome.fallbackReason ?? null)
+      : (stream?.fallbackMessage ?? null);
+
     counts[meta.bucket] += 1;
 
     const isRestoringProgress =
@@ -538,11 +603,6 @@ export function deriveQueueItems(params: {
 
     const rawError =
       meta.bucket === "failed" ? (outcome?.error ?? job.error ?? null) : null;
-
-    const hasOutput =
-      meta.bucket === "done" &&
-      effectiveStage !== "skipped" &&
-      Boolean(job.outputPath);
 
     return {
       id: job.id,

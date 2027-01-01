@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { DeviceSetting, Envelope, JobOutcomeView } from "../../bindings";
-import { applyEnvelope, createBridgeState } from "../../bridge/reducer";
+import { applyEnvelope, createBridgeState, type TrackedStream } from "../../bridge/reducer";
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   MIN_ETA_STEP_SECONDS,
@@ -939,5 +939,135 @@ describe("queueModel", () => {
     });
     expect(twoOutputs.items.map((item) => item.id)).toEqual([4, 6]);
     expect(twoOutputs.counts.done).toBe(2);
+  });
+
+  it("hides an older row only when it holds nothing the user needs, for every old and new state pair", () => {
+    type Job = Parameters<typeof deriveQueueItems>[0]["jobs"][number];
+    const states = [
+      "waiting",
+      "working",
+      "interrupted",
+      "failed",
+      "cancelled",
+      "skipped",
+      "done",
+    ] as const;
+    type RowState = (typeof states)[number];
+
+    const rowJob = (state: RowState, id: number): Job =>
+      ({
+        id,
+        inputPath: "D:\\Music\\song.mp3",
+        outputPath: "D:\\Out\\song.mp3",
+        outputFormat: "mp3",
+        restoreEnabled: true,
+        state:
+          state === "waiting"
+            ? "queued"
+            : state === "working" || state === "interrupted"
+              ? "restoring"
+              : state === "skipped"
+                ? "done"
+                : state,
+        error: state === "failed" ? "boom" : null,
+        createdAt: id,
+        verdict: "restore",
+        settings: null,
+        provenance: null,
+        skipReason: state === "skipped" ? "exists already" : null,
+        unsupportedFields: [],
+        clamped: 0,
+      }) as Job;
+
+    const workingStream = (id: number): TrackedStream => {
+      const event = {
+        jobId: id,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 1,
+        stage: "restoring",
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId: id,
+            stage: "restoring",
+            chunk: 0,
+            chunks: 1,
+            channel: 0,
+            channels: 1,
+            etaSeconds: 60,
+            message: null,
+            device: "cpu",
+          },
+        },
+      } as Envelope;
+      return {
+        key: `batch:${id}`,
+        jobId: id,
+        attemptId: 1,
+        lastSeq: 1,
+        latest: event,
+        latestByStage: { restoring: event },
+        fallbackMessage: null,
+      };
+    };
+
+    const streamsFor = (state: RowState, id: number): Record<string, TrackedStream> =>
+      state === "working" ? { [`batch:${id}`]: workingStream(id) } : {};
+
+    const bucketOf = (state: RowState) =>
+      state === "working" || state === "interrupted"
+        ? "active"
+        : state === "waiting"
+          ? "waiting"
+          : state === "failed"
+            ? "failed"
+            : state === "cancelled"
+              ? "cancelled"
+              : "done";
+
+    for (const oldState of states) {
+      for (const newState of states) {
+        const derived = deriveQueueItems({
+          jobs: [rowJob(oldState, 1), rowJob(newState, 2)],
+          triageByPath: new Map(),
+          streams: {
+            ...streamsFor(oldState, 1),
+            ...streamsFor(newState, 2),
+          },
+          etaByJob: new Map(),
+          outcomesByJob: new Map(),
+          appDevice: null,
+          stalledJobIds: new Set<number>(),
+        });
+        const oldVisible =
+          oldState === "waiting" ||
+          oldState === "working" ||
+          (oldState === "done" && newState !== "done");
+        const expectedIds = oldVisible ? [1, 2] : [2];
+        expect(
+          derived.items.map((item) => item.id),
+          `${oldState} behind ${newState}`,
+        ).toEqual(expectedIds);
+
+        const expectedCounts = { active: 0, waiting: 0, done: 0, failed: 0, cancelled: 0 };
+        if (oldVisible) {
+          expectedCounts[bucketOf(oldState)] += 1;
+        }
+        expectedCounts[bucketOf(newState)] += 1;
+        expect(derived.counts, `${oldState} behind ${newState} counts`).toEqual(
+          expectedCounts,
+        );
+
+        const oldItem = derived.items.find((item) => item.id === 1);
+        if (oldState === "done" && oldVisible) {
+          expect(oldItem?.hasOutput, `old done behind ${newState}`).toBe(true);
+        }
+        const newItem = derived.items.find((item) => item.id === 2);
+        if (newState === "done") {
+          expect(newItem?.hasOutput, `new done after ${oldState}`).toBe(true);
+        }
+      }
+    }
   });
 });
