@@ -1423,8 +1423,8 @@ fn bare_opus(path: &Path) {
 }
 
 /// Equivalent forms of one name and one value are not losses in any output format: a compact
-/// date, the encoder frame text, a numeric genre, a boolean flag, a number pair with a leading
-/// zero, and a year alone.
+/// date, the encoder frame text, a boolean flag, a number pair with a leading zero, and a year
+/// alone. A literal numeric genre from a Vorbis source is a loss in an ID3 target.
 #[test]
 fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
     let dir = setup::TempDir::new("melomae-tag-equivalent");
@@ -1450,10 +1450,17 @@ fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
         let target = dir.join(&format!("out.{extension}"));
         let (_, report) = encode(&audio, &target, format, Some(&tags), None)
             .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
-        assert!(
-            report.is_empty(),
-            "{extension}: equivalent forms must not report a loss, got {report:?}"
-        );
+        if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+            assert!(
+                report.contains(&"GENRE".to_string()),
+                "{extension}: a literal number from a Vorbis source is read as a genre name in ID3, got {report:?}"
+            );
+        } else {
+            assert!(
+                report.is_empty(),
+                "{extension}: equivalent forms must not report a loss, got {report:?}"
+            );
+        }
     }
 
     // A leading zero in a track or disc number is one value with its shortened form.
@@ -3848,6 +3855,65 @@ fn txxx_lyrics_writes_a_lyric_frame_in_mp3_and_wav() {
             assert!(
                 id3_has_unsynchronized_text(&target, kind, text),
                 "{label} -> {extension}: TXXX:LYRICS must become a USLT frame with the exact text"
+            );
+        }
+    }
+}
+
+/// Blocking 3: a literal numeric genre from a non-ID3 source is named `GENRE` in MP3 and WAV
+/// only. An ID3 source with `17` or `(17)` means the genre name and gives no note.
+#[test]
+fn a_literal_genre_number_is_named_only_from_a_non_id3_source() {
+    let dir = setup::TempDir::new("melomae-genre-literal");
+    for value in ["17", "99"] {
+        let opus = dir.join(&format!("genre-{value}.opus"));
+        bare_opus(&opus);
+        write_vorbis(&opus, &[("genre", value)]);
+        let tags = read_tags(&opus).expect("read the genre source");
+        let audio = decode_file(&opus).expect("decode the genre source");
+        for (format, _kind, extension) in OUTPUTS {
+            let target = dir.join(&format!("genre-{value}.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("{value} -> {extension}: {error}"));
+            if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+                assert!(
+                    report.contains(&"GENRE".to_string()),
+                    "{value} -> {extension}: a literal number becomes a genre name, got {report:?}"
+                );
+            } else {
+                assert!(
+                    !report.contains(&"GENRE".to_string()),
+                    "{value} -> {extension}: the literal number stays, got {report:?}"
+                );
+            }
+        }
+    }
+
+    for (value, label) in [("17", "plain"), ("(17)", "paren")] {
+        let mp3 = dir.join(&format!("id3-{label}.mp3"));
+        write_id3(&mp3, |tag| {
+            tag.insert(text_frame("TCON", value));
+        });
+        let tags = read_tags(&mp3).expect("read the ID3 genre source");
+        let genre_values: Vec<&str> = tags
+            .standard()
+            .iter()
+            .filter(|item| item.key() == lofty::tag::ItemKey::Genre)
+            .filter_map(|item| item.value().text())
+            .collect();
+        assert_eq!(
+            genre_values,
+            vec!["Rock"],
+            "ID3 TCON={value} must read as the genre name"
+        );
+        let audio = decode_file(&mp3).expect("decode the ID3 genre source");
+        for (format, _kind, extension) in OUTPUTS {
+            let target = dir.join(&format!("id3-{label}.{extension}"));
+            let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+                .unwrap_or_else(|error| panic!("ID3 {value} -> {extension}: {error}"));
+            assert!(
+                !report.contains(&"GENRE".to_string()),
+                "ID3 {value} -> {extension}: the genre name gives no note, got {report:?}"
             );
         }
     }

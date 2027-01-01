@@ -1315,7 +1315,7 @@ fn canonical_values(
 /// One value in the canonical form for its field. Only transforms that keep the same information
 /// are folded: a date keeps its precision, a number keeps its value, and a genre index names the
 /// same genre as its name.
-fn canonical_field_value(name: &str, value: &str, _family: TagFamily) -> String {
+fn canonical_field_value(name: &str, value: &str, family: TagFamily) -> String {
     match name {
         "DATE" | "ORIGINALDATE" | "RELEASEDATE" | "ORIGINALYEAR" | "YEAR" => {
             if let Some(date) = canonical_date(value) {
@@ -1327,7 +1327,13 @@ fn canonical_field_value(name: &str, value: &str, _family: TagFamily) -> String 
                 return number.to_string();
             }
         }
-        "GENRE" => return canonical_genre(value),
+        "GENRE" => {
+            // An ID3 source genre index names the genre. A literal number from another source
+            // stays literal, because an ID3 target reads it as a genre name.
+            if family == TagFamily::Id3 {
+                return canonical_genre(value);
+            }
+        }
         "COMPILATION" => match value {
             "true" => return "1".to_string(),
             "false" => return "0".to_string(),
@@ -1342,7 +1348,12 @@ fn canonical_field_value(name: &str, value: &str, _family: TagFamily) -> String 
 /// otherwise. The ID3 reader maps those forms to the name, so the name is the canonical form.
 fn canonical_genre(value: &str) -> String {
     let trimmed = value.trim();
-    if let Ok(id) = trimmed.parse::<usize>() {
+    let numeric = trimmed
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    if let Ok(id) = numeric.parse::<usize>() {
         if let Some(name) = lofty::id3::v1::GENRES.get(id) {
             return (*name).to_string();
         }
@@ -2039,7 +2050,8 @@ mod tests {
     #[test]
     fn equivalent_number_flag_genre_and_year_forms_are_not_losses() {
         // Track 1 and 01 are one value, and a 1/12 pair matches its split number and total.
-        let source = set(
+        // An ID3 source genre index names the genre, so it matches its name.
+        let mut source = set(
             vec![
                 item(ItemKey::TrackNumber, "01"),
                 item(ItemKey::TrackTotal, "12"),
@@ -2050,6 +2062,7 @@ mod tests {
             ],
             Vec::new(),
         );
+        source.family = TagFamily::Id3;
         let output = set(
             vec![
                 item(ItemKey::TrackNumber, "1"),
@@ -2062,6 +2075,16 @@ mod tests {
             Vec::new(),
         );
         assert!(write_losses(&source, &output).is_empty());
+
+        // A literal number from a source that is not ID3 is not the genre name, so an ID3 output
+        // that reads it as Rock is a loss.
+        let mut literal_source = set(vec![item(ItemKey::Genre, "17")], Vec::new());
+        literal_source.family = TagFamily::Vorbis;
+        let rock_output = set(vec![item(ItemKey::Genre, "Rock")], Vec::new());
+        assert_eq!(
+            write_losses(&literal_source, &rock_output),
+            vec!["GENRE".to_string()]
+        );
 
         let changed_track = set(vec![item(ItemKey::TrackNumber, "2")], Vec::new());
         assert!(write_losses(&source, &changed_track).contains(&"TRACKNUMBER".to_string()));
