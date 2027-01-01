@@ -3405,3 +3405,372 @@ describe("Compare spectrograms (B-003)", () => {
     expect(api.compare.spectrogram).toBeNull();
   });
 });
+
+describe("Blind spectrogram event order (B2)", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+    window.sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  function makeBlindState(
+    trial: number,
+    overrides?: Partial<CompareStateView>,
+  ): CompareStateView {
+    return makeCompareState({
+      version: null,
+      volumeMatching: true,
+      gainADb: null,
+      gainBDb: null,
+      loudnessADb: null,
+      loudnessBDb: null,
+      blind: { trial, slot: "x" },
+      ...overrides,
+    });
+  }
+
+  async function openPendingPicture() {
+    const spec = makeSyntheticSpectrogram({ columns: 8, rows: 8 });
+    const resolvers: Array<(value: typeof spec) => void> = [];
+    let specCalls = 0;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs" || cmd === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "open_compare") return Promise.resolve({ sessionId: 401 });
+      if (cmd === "close_compare") return Promise.resolve(null);
+      if (cmd === "get_compare_spectrogram") {
+        specCalls += 1;
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { useApp, AppStateProvider } = await import(
+      "../bridge/AppStateProvider"
+    );
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(createdChannels.length).toBe(1));
+    const channel = createdChannels[0];
+    act(() => {
+      channel.onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 401, revision: 1 }),
+      });
+    });
+    await waitFor(() => expect(resolvers.length).toBe(1));
+    return {
+      getApi: () => api,
+      channel,
+      spec,
+      specCalls: () => specCalls,
+      resolvePicture: () => resolvers[0](spec),
+    };
+  }
+
+  const orderings: Array<{
+    name: string;
+    run: (
+      channel: { onmessage: ((event: unknown) => void) | null },
+      resolvePicture: () => void,
+    ) => Promise<void>;
+  }> = [
+    {
+      name: "blind state then picture in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 2 }),
+          });
+          resolvePicture();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "picture then blind state in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          resolvePicture();
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 2 }),
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "blind state then picture in the next tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 2 }),
+          });
+          await Promise.resolve();
+        });
+        await act(async () => {
+          resolvePicture();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "two blind state events then picture in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 2 }),
+          });
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(2, { sessionId: 401, revision: 3 }),
+          });
+          resolvePicture();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "blind state then picture then second blind state in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 2 }),
+          });
+          resolvePicture();
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(2, { sessionId: 401, revision: 3 }),
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "normal state then blind state then picture in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          channel.onmessage?.({
+            kind: "state",
+            state: makeCompareState({ sessionId: 401, revision: 2 }),
+          });
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 3 }),
+          });
+          resolvePicture();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+    {
+      name: "picture then normal and blind state in the same tick",
+      run: async (channel, resolvePicture) => {
+        await act(async () => {
+          resolvePicture();
+          channel.onmessage?.({
+            kind: "state",
+            state: makeCompareState({ sessionId: 401, revision: 2 }),
+          });
+          channel.onmessage?.({
+            kind: "state",
+            state: makeBlindState(1, { sessionId: 401, revision: 3 }),
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      },
+    },
+  ];
+
+  it.each(orderings)("keeps the page picture null for $name", async ({ run }) => {
+    const pending = await openPendingPicture();
+    await run(pending.channel, pending.resolvePicture);
+    expect(pending.getApi().compare.state?.blind).not.toBeNull();
+    expect(pending.getApi().compare.spectrogram).toBeNull();
+  });
+
+  it("attaches to a session already blind without loading a picture", async () => {
+    const spec = makeSyntheticSpectrogram({ columns: 8, rows: 8 });
+    let specCalls = 0;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs" || cmd === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "attach_compare") {
+        return Promise.resolve({
+          sessionId: 501,
+          source: { kind: "job", job_id: 7 },
+        });
+      }
+      if (cmd === "get_compare_spectrogram") {
+        specCalls += 1;
+        return Promise.resolve(spec);
+      }
+      if (cmd === "close_compare") return Promise.resolve(null);
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/compare";
+    window.sessionStorage.setItem(
+      "melomae.compare.session",
+      JSON.stringify({ origin: "queue" }),
+    );
+    const { useApp, AppStateProvider } = await import(
+      "../bridge/AppStateProvider"
+    );
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    const channel = createdChannels[createdChannels.length - 1];
+    act(() => {
+      channel.onmessage?.({
+        kind: "state",
+        state: makeBlindState(1, { sessionId: 501, revision: 2 }),
+      });
+    });
+    await waitFor(() => expect(api.compare.status).toBe("ready"));
+
+    // A second window state event arrives while the blind session is active.
+    act(() => {
+      channel.onmessage?.({
+        kind: "state",
+        state: makeBlindState(2, { sessionId: 501, revision: 3 }),
+      });
+    });
+    expect(api.compare.spectrogram).toBeNull();
+    expect(specCalls).toBe(0);
+  });
+
+  it("ignores a pending picture from before a reload into a blind session", async () => {
+    const spec = makeSyntheticSpectrogram({ columns: 8, rows: 8 });
+    let specCalls = 0;
+    const resolvers: Array<(value: typeof spec) => void> = [];
+    let attaching = false;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_app_state") return Promise.resolve(makeAppState());
+      if (cmd === "list_jobs" || cmd === "list_triage_items") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "open_compare") return Promise.resolve({ sessionId: 601 });
+      if (cmd === "attach_compare") {
+        attaching = true;
+        return Promise.resolve({
+          sessionId: 601,
+          source: { kind: "job", job_id: 7 },
+        });
+      }
+      if (cmd === "close_compare") return Promise.resolve(null);
+      if (cmd === "get_compare_spectrogram") {
+        specCalls += 1;
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { useApp, AppStateProvider } = await import(
+      "../bridge/AppStateProvider"
+    );
+    let api!: ReturnType<typeof useApp>;
+    function Harness() {
+      api = useApp();
+      return null;
+    }
+    const first = render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(api).toBeDefined());
+    act(() => {
+      api.openCompare({ kind: "job", job_id: 7 }, "queue");
+    });
+    await waitFor(() => expect(createdChannels.length).toBe(1));
+    act(() => {
+      createdChannels[0].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 601, revision: 1 }),
+      });
+    });
+    await waitFor(() => expect(resolvers.length).toBe(1));
+
+    // Reload: the old page goes away while its picture is still in flight.
+    first.unmount();
+    createdChannels.length = 0;
+    window.location.hash = "#/compare";
+    window.sessionStorage.setItem(
+      "melomae.compare.session",
+      JSON.stringify({ origin: "queue" }),
+    );
+    render(
+      <AppStateProvider setupClient={completedSetup}>
+        <Harness />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(createdChannels.length).toBeGreaterThanOrEqual(1),
+    );
+    expect(attaching).toBe(true);
+    const channel = createdChannels[createdChannels.length - 1];
+    act(() => {
+      channel.onmessage?.({
+        kind: "state",
+        state: makeBlindState(1, { sessionId: 601, revision: 2 }),
+      });
+    });
+    await waitFor(() => expect(api.compare.status).toBe("ready"));
+    await act(async () => {
+      resolvers[0](spec);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.compare.spectrogram).toBeNull();
+    expect(specCalls).toBe(1);
+  });
+});
