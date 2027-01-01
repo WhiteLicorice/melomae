@@ -756,10 +756,7 @@ impl BridgeService {
             // Retry while it waits or works in a batch that just started.
             let job = self.store_read_retry(|store| store.job(job_id))?;
             match job.state {
-                JobState::Queued
-                | JobState::Restoring
-                | JobState::Encoding
-                | JobState::Tagging => {
+                JobState::Queued | JobState::Restoring | JobState::Encoding | JobState::Tagging => {
                     std::thread::yield_now();
                 }
                 _ => break,

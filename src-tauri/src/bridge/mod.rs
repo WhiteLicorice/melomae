@@ -7023,7 +7023,10 @@ mod tests {
             .find(|job| job.id == job_id)
             .expect("cancelled job row");
         assert_eq!(stored.state, JobStateView::Cancelled);
-        assert!(!resume_file.exists(), "the resume file goes with the cancel");
+        assert!(
+            !resume_file.exists(),
+            "the resume file goes with the cancel"
+        );
         let error = service
             .cancel_job(9999)
             .expect_err("unknown job cannot cancel");
@@ -7114,7 +7117,10 @@ mod tests {
             .find(|job| job.id == outsider_id)
             .expect("outsider row");
         assert_eq!(stored.state, JobStateView::Cancelled);
-        assert!(!resume_file.exists(), "the resume file goes with the cancel");
+        assert!(
+            !resume_file.exists(),
+            "the resume file goes with the cancel"
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut arrived = false;
         while Instant::now() < deadline {
@@ -7286,10 +7292,7 @@ mod tests {
                 .iter()
                 .filter(|outcome| outcome.job_id == job_id)
                 .collect();
-            assert!(
-                outcomes.len() <= 1,
-                "round {round}: at most one outcome"
-            );
+            assert!(outcomes.len() <= 1, "round {round}: at most one outcome");
             if let Some(outcome) = outcomes.first() {
                 assert_eq!(
                     outcome.result,
