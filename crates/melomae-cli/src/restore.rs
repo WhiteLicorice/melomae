@@ -481,11 +481,10 @@ fn stage_error(message: String) -> Failure {
 /// The tags of the source file.
 ///
 /// The core reader tries the type from the content of the file first.
-/// It tries the type from the name of the file second. A known container with
-/// unreadable tags gives a typed failure. The run writes no output in that
-/// case. A container with no reader in this stack, such as WebM, gives an
-/// empty set. The restore still runs. One stderr line says that the tags were
-/// not copied, so the loss is not silent.
+/// It tries the type from the name of the file second. A container with no
+/// reader in this stack, such as WebM, gives an empty set and one stderr line.
+/// A source whose tags cannot be read gives an empty set whose one note names
+/// every tag as lost; the restore still runs. A disk error fails the run.
 fn source_tags(input: &Path) -> Result<TagSet, String> {
     match read_tags(input) {
         Ok(tags) => Ok(tags),
@@ -497,7 +496,8 @@ fn source_tags(input: &Path) -> Result<TagSet, String> {
             );
             Ok(TagSet::default())
         }
-        Err(error) => Err(format!("read the tags: {error}")),
+        Err(error) if error.is_disk_error() => Err(format!("read the tags: {error}")),
+        Err(_) => Ok(TagSet::unreadable()),
     }
 }
 

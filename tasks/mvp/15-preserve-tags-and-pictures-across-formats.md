@@ -78,3 +78,9 @@ ID3v2.3 stores several artists or composers in one text frame separated by `/` (
 cargo test -p melomae-core tag_copy
 pnpm verify
 ```
+
+## Known limits
+
+- Memory use with a large cover is not reduced. The review measured 5.20 copies of the cover during `read_tags` for a 5 MB cover and a 20 MB cover. Encode peaks were 5.61 copies for MP3 and WAV, 4.01 for FLAC, and 6.94 for Ogg and Opus with a 5 MB cover. A 20 MB cover peaks at 4.00 copies for MP3 and WAV, 2.00 for FLAC, 5.00 for Ogg, and 3.70 for Opus. The cause is the picture clones and the base64 comment copies. See `.claygo/tagfix/review-2/review.md` section 6.
+- A binary M4A `DESCRIPTION` atom gives a note that names `DESCRIPTION` while a standard `desc` value with the same portable name survives. The copier keeps the binary atom as a custom field with no values. This case stays as the review recorded it.
+- The Ogg decoder limits one packet to 16 MiB. An Ogg or Opus source with a cover above about 12 MB has a comment packet over that limit, so the song fails before the tag stage. The user sees the decode error `<path>: malformed stream: ogg: packet buffer would exceed max size`.

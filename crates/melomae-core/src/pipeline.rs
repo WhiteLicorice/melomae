@@ -1476,6 +1476,24 @@ fn run_one_job_inner(
                 TagSet::default(),
             );
         }
+        Err(error) if !error.is_disk_error() => {
+            // The source tags cannot be read: keep the audio and name every tag as lost.
+            return run_restored(
+                store,
+                config,
+                format,
+                bitrate,
+                spec,
+                opener,
+                handle,
+                winners,
+                events,
+                &base,
+                audio,
+                hash,
+                TagSet::unreadable(),
+            );
+        }
         Err(error) => {
             return finish_failed(
                 store,

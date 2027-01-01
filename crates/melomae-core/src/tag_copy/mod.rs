@@ -23,23 +23,97 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use lofty::config::{ParseOptions, WriteOptions};
+use lofty::config::{GlobalOptions, ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::id3::v2::{
-    CommentFrame, ExtendedTextFrame, Frame, FrameId, TextInformationFrame, UnsynchronizedTextFrame,
-    UrlLinkFrame,
+    AttachedPictureFrame, CommentFrame, ExtendedTextFrame, Frame, FrameId, Id3v2Tag,
+    TextInformationFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
+use lofty::iff::wav::WavFile;
 use lofty::mp4::{AtomData, AtomIdent};
 use lofty::ogg::tag::VorbisComments;
-use lofty::picture::Picture;
+use lofty::ogg::OggPictureStorage;
+use lofty::picture::{Picture, PictureInformation, PictureType};
 use lofty::tag::items::UNKNOWN_LANGUAGE;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 use lofty::TextEncoding;
 
 use crate::encode::OutputFormat;
+
+/// The note name for a picture that the output does not hold.
+const PICTURE_FIELD: &str = "PICTURE";
+
+/// The note name for every source tag when the source tags cannot be read.
+pub const ALL_TAGS_FIELD: &str = "All tags";
+
+/// The allocation limit for one lofty tag item on this thread.
+const TAG_READ_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Raise the lofty allocation limit for this thread. The option is thread local, so every entry
+/// that reads or tries a tag calls this helper.
+fn apply_tag_read_limit() {
+    lofty::config::apply_global_options(GlobalOptions::new().allocation_limit(TAG_READ_LIMIT));
+}
+
+/// The FLAC metadata block limit.
+const FLAC_BLOCK_LIMIT: usize = 16_777_215;
+
+/// The largest Vorbis comment packet that the Ogg decoder accepts, less 64 KiB of margin.
+const OGG_COMMENT_PACKET_LIMIT: usize = 16 * 1024 * 1024 - 64 * 1024;
+
+/// A conservative allowance for the vendor string and fixed packet fields.
+const VENDOR_ALLOWANCE: usize = 64 * 1024;
+
+/// The largest ID3v2 tag that our reader can read back, with a margin for the WAV chunk.
+const ID3_TAG_BUDGET: usize = TAG_READ_LIMIT - 64 * 1024;
+
+/// The name of a custom field. An unnamed field gets its native key, or `(unnamed)`.
+fn named_field(name: &str, native_key: &str) -> String {
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    if !native_key.is_empty() {
+        return native_key.to_string();
+    }
+    "(unnamed)".to_string()
+}
+
+/// A simulated tag error for the test-only last-net hook.
+#[cfg(test)]
+pub(crate) fn simulated_error(path: &Path, reason: &str, disk: bool) -> TagError {
+    TagError::with_disk(path, reason, disk)
+}
+
+/// Test-only work counters for the ID3 tag build.
+#[cfg(test)]
+mod work_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TRIALS: Cell<usize> = const { Cell::new(0) };
+        static COPIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        TRIALS.with(|counter| counter.set(0));
+        COPIES.with(|counter| counter.set(0));
+    }
+
+    pub(super) fn add_trial() {
+        TRIALS.with(|counter| counter.set(counter.get() + 1));
+    }
+
+    pub(super) fn add_copy(bytes: usize) {
+        COPIES.with(|counter| counter.set(counter.get() + bytes));
+    }
+
+    pub(super) fn counts() -> (usize, usize) {
+        (TRIALS.with(Cell::get), COPIES.with(Cell::get))
+    }
+}
 
 /// A field kept by its own name: an ID3 `TXXX`, a Vorbis key with no standard equivalent, or an
 /// MP4 freeform atom.
@@ -110,6 +184,14 @@ pub struct TagSet {
 }
 
 impl TagSet {
+    /// An empty tag set whose one note names every source tag as lost.
+    pub fn unreadable() -> Self {
+        Self {
+            lost: vec![ALL_TAGS_FIELD.to_string()],
+            ..Self::default()
+        }
+    }
+
     /// The standard fields, in lofty's generic model. A multi-value field is one entry per value.
     pub fn standard(&self) -> &[TagItem] {
         &self.standard
@@ -224,15 +306,37 @@ pub struct TagError {
     path: PathBuf,
     reason: String,
     kind: TagErrorKind,
+    disk: bool,
+}
+
+/// Whether an error or one of its sources is an operating-system I/O error.
+fn error_has_io(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if error.downcast_ref::<std::io::Error>().is_some() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
 }
 
 impl TagError {
-    fn new(path: &Path, reason: impl Into<String>) -> Self {
+    fn with_disk(path: &Path, reason: impl Into<String>, disk: bool) -> Self {
         Self {
             path: path.to_path_buf(),
             reason: reason.into(),
             kind: TagErrorKind::Unreadable,
+            disk,
         }
+    }
+
+    fn from_error(
+        path: &Path,
+        reason: impl Into<String>,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Self {
+        Self::with_disk(path, reason, error_has_io(error))
     }
 
     fn no_reader(path: &Path, reason: impl Into<String>) -> Self {
@@ -240,7 +344,13 @@ impl TagError {
             path: path.to_path_buf(),
             reason: reason.into(),
             kind: TagErrorKind::NoReader,
+            disk: false,
         }
+    }
+
+    /// Whether the failure is an operating-system I/O error, not a tag error.
+    pub fn is_disk_error(&self) -> bool {
+        self.disk
     }
 
     /// The class of failure.
@@ -611,6 +721,7 @@ fn is_valid_vorbis_key(key: &str) -> bool {
 /// [`TagErrorKind::NoReader`]. A known container with unreadable tags fails
 /// as [`TagErrorKind::Unreadable`].
 pub fn read_tags(path: &Path) -> Result<TagSet, TagError> {
+    apply_tag_read_limit();
     read_tags_inner(path, None)
 }
 
@@ -620,6 +731,7 @@ pub fn read_tags(path: &Path) -> Result<TagSet, TagError> {
 /// extension cannot decide the format. `format` names the tag family instead. The reading path is
 /// the same as [`read_tags`].
 pub fn read_written_tags(path: &Path, format: OutputFormat) -> Result<TagSet, TagError> {
+    apply_tag_read_limit();
     read_tags_inner(path, Some(file_type_for(format)))
 }
 
@@ -647,7 +759,8 @@ fn no_reader_error(path: &Path) -> TagError {
 
 /// The first bytes of a file, for the container magic check.
 fn first_bytes(path: &Path) -> Result<[u8; 4], TagError> {
-    let mut file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    let mut file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     let mut magic = [0u8; 4];
     let mut filled = 0;
     while filled < magic.len() {
@@ -655,7 +768,9 @@ fn first_bytes(path: &Path) -> Result<[u8; 4], TagError> {
             Ok(0) => break,
             Ok(read) => filled += read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(TagError::new(path, error.to_string())),
+            Err(error) => {
+                return Err(TagError::from_error(path, error.to_string(), &error));
+            }
         }
     }
     Ok(magic)
@@ -663,21 +778,25 @@ fn first_bytes(path: &Path) -> Result<[u8; 4], TagError> {
 
 /// The container type that the content of a file gives, if any.
 fn guess_content_type(path: &Path) -> Result<Option<FileType>, TagError> {
-    let file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    apply_tag_read_limit();
+    let file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     let probe = lofty::probe::Probe::new(BufReader::new(file));
     let probe = probe
         .guess_file_type()
-        .map_err(|error| TagError::new(path, error.to_string()))?;
+        .map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     Ok(probe.file_type())
 }
 
 /// Read a tagged file with one given type.
 fn read_with_type(path: &Path, file_type: FileType) -> Result<lofty::file::TaggedFile, TagError> {
-    let file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    apply_tag_read_limit();
+    let file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     lofty::probe::Probe::new(BufReader::new(file))
         .set_file_type(file_type)
         .read()
-        .map_err(|error| TagError::new(path, error.to_string()))
+        .map_err(|error| TagError::from_error(path, error.to_string(), &error))
 }
 
 /// Read with the content type first and the name type second.
@@ -748,10 +867,14 @@ fn read_by_content(path: &Path) -> Result<lofty::file::TaggedFile, TagError> {
 /// Read every tag and picture from a file, with an optional file type when the extension is not
 /// enough.
 fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagError> {
+    apply_tag_read_limit();
     let tagged = match forced {
         Some(file_type) => lofty::probe::Probe::open(path)
             .and_then(|probe| probe.set_file_type(file_type).read())
-            .map_err(|error| TagError::new(path, error.to_string()))?,
+            .map_err(|error| {
+                let reason = error.to_string();
+                TagError::from_error(path, reason, &error)
+            })?,
         None => read_by_content(path)?,
     };
     let file_type = tagged.file_type();
@@ -919,14 +1042,16 @@ fn read_id3_customs(path: &Path, file_type: FileType) -> Result<Id3Customs, TagE
                     // as a standard item, that item keeps the value under the portable name, so a
                     // custom copy would duplicate every value.
                     if ItemKey::from_key(TagType::Id3v2, description).is_none() {
+                        let name = named_field(mapping.portable, &format!("TXXX:{description}"));
                         fields.push(CustomField {
-                            name: mapping.portable.to_string(),
+                            name,
                             values: content.split('\0').map(str::to_string).collect(),
                         });
                     }
                 } else if ItemKey::from_key(TagType::Id3v2, description).is_none() {
+                    let name = named_field(description, &format!("TXXX:{description}"));
                     fields.push(CustomField {
-                        name: description.to_string(),
+                        name,
                         values: content.split('\0').map(str::to_string).collect(),
                     });
                 }
@@ -1062,8 +1187,11 @@ fn read_id3_tag(
     path: &Path,
     file_type: FileType,
 ) -> Result<Option<lofty::id3::v2::Id3v2Tag>, TagError> {
-    let failed = |error: lofty::error::FileParseError| TagError::new(path, error.to_string());
-    let mut file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    apply_tag_read_limit();
+    let failed =
+        |error: lofty::error::FileParseError| TagError::from_error(path, error.to_string(), &error);
+    let mut file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     let options = ParseOptions::new();
     let tag = match file_type {
         FileType::Mpeg => lofty::mpeg::MpegFile::read_from(&mut file, options)
@@ -1090,14 +1218,20 @@ fn read_id3_tag(
 /// The custom fields of an M4A: every freeform atom whose name has no standard mapping, plus every
 /// other atom the generic layer leaves behind.
 fn read_mp4_customs(path: &Path) -> Result<Vec<CustomField>, TagError> {
-    let mut file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    apply_tag_read_limit();
+    let mut file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     let mp4 = lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new())
-        .map_err(|error| TagError::new(path, error.to_string()))?;
+        .map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
 
     let mut fields = Vec::new();
     if let Some(ilst) = mp4.ilst() {
         for atom in ilst {
             let ident = atom.ident();
+            // A `covr` atom is a picture, already read through the tag's picture list.
+            if matches!(ident, AtomIdent::Fourcc(fourcc) if fourcc == b"covr") {
+                continue;
+            }
             // The library matches an atom by this string: a freeform atom keeps the
             // `----:mean:name` of its identifier, a four-byte atom its four characters.
             let (key, name) = match ident {
@@ -1115,6 +1249,7 @@ fn read_mp4_customs(path: &Path) -> Result<Vec<CustomField>, TagError> {
             if ItemKey::from_key(TagType::Mp4Ilst, &key).is_some() {
                 continue;
             }
+            let name = named_field(&name, &key);
             values_from_atom(atom, &mut fields, name);
         }
     }
@@ -1135,27 +1270,28 @@ fn values_from_atom(atom: &lofty::mp4::Atom<'static>, fields: &mut Vec<CustomFie
 
 /// Every key and value of a Vorbis comment tag.
 fn vorbis_items(path: &Path, file_type: FileType) -> Result<Vec<(String, String)>, TagError> {
-    let mut file = File::open(path).map_err(|error| TagError::new(path, error.to_string()))?;
+    apply_tag_read_limit();
+    let mut file =
+        File::open(path).map_err(|error| TagError::from_error(path, error.to_string(), &error))?;
     let options = ParseOptions::new();
+    let read_error =
+        |error: lofty::error::FileParseError| TagError::from_error(path, error.to_string(), &error);
     let items: Vec<(String, String)> = match file_type {
         FileType::Flac => {
-            let flac = lofty::flac::FlacFile::read_from(&mut file, options)
-                .map_err(|error| TagError::new(path, error.to_string()))?;
+            let flac = lofty::flac::FlacFile::read_from(&mut file, options).map_err(read_error)?;
             flac.vorbis_comments().map(items_of).unwrap_or_default()
         }
         FileType::Opus => {
-            let opus = lofty::ogg::OpusFile::read_from(&mut file, options)
-                .map_err(|error| TagError::new(path, error.to_string()))?;
+            let opus = lofty::ogg::OpusFile::read_from(&mut file, options).map_err(read_error)?;
             items_of(opus.vorbis_comments())
         }
         FileType::Vorbis => {
-            let vorbis = lofty::ogg::VorbisFile::read_from(&mut file, options)
-                .map_err(|error| TagError::new(path, error.to_string()))?;
+            let vorbis =
+                lofty::ogg::VorbisFile::read_from(&mut file, options).map_err(read_error)?;
             items_of(vorbis.vorbis_comments())
         }
         FileType::Speex => {
-            let speex = lofty::ogg::SpeexFile::read_from(&mut file, options)
-                .map_err(|error| TagError::new(path, error.to_string()))?;
+            let speex = lofty::ogg::SpeexFile::read_from(&mut file, options).map_err(read_error)?;
             items_of(speex.vorbis_comments())
         }
         _ => Vec::new(),
@@ -1181,10 +1317,7 @@ fn read_vorbis_customs(path: &Path, file_type: FileType) -> Result<Vec<CustomFie
         if ItemKey::from_key(TagType::VorbisComments, &key).is_some() {
             continue;
         }
-        match fields
-            .iter_mut()
-            .find(|field| field.name.eq_ignore_ascii_case(&key))
-        {
+        match fields.iter_mut().find(|field| field.name == key) {
             Some(field) => field.values.push(value),
             None => fields.push(CustomField {
                 name: key,
@@ -1209,7 +1342,9 @@ fn items_of(comments: &VorbisComments) -> Vec<(String, String)> {
 pub fn write_into(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<(), TagError> {
     match format {
         OutputFormat::Wav | OutputFormat::Mp3 => write_id3(path, tags),
-        OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => write_vorbis(path, tags),
+        OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
+            write_vorbis(path, format, tags)
+        }
     }
 }
 
@@ -1267,7 +1402,61 @@ pub fn write_losses(source: &TagSet, output: &TagSet) -> Vec<String> {
             lost.push(display.clone());
         }
     }
+    // Every source picture must appear in the output, or the note names `PICTURE`.
+    let mut output_pictures: Vec<&[u8]> = output
+        .pictures
+        .iter()
+        .map(|picture| picture.data())
+        .collect();
+    for picture in &source.pictures {
+        let data = picture.data();
+        if let Some(position) = output_pictures
+            .iter()
+            .position(|candidate| *candidate == data)
+        {
+            output_pictures.remove(position);
+        } else if !lost.contains(&PICTURE_FIELD.to_string()) {
+            lost.push(PICTURE_FIELD.to_string());
+        }
+    }
+    // Every carried frame must still be present with its value, or its own name is the note.
+    let mut remaining_carried: Vec<&CarriedFrame> = output.carried.iter().collect();
+    for carried in &source.carried {
+        if let Some(position) = remaining_carried.iter().position(|candidate| {
+            candidate.name == carried.name
+                && frame_payload_matches(&candidate.frame, &carried.frame)
+        }) {
+            remaining_carried.remove(position);
+        } else if !lost.contains(&carried.name) {
+            lost.push(carried.name.clone());
+        }
+    }
     lost
+}
+
+/// The names of every field the source holds, for the last net when the whole tag cannot be
+/// written or read back.
+pub(crate) fn source_field_names(tags: &TagSet) -> Vec<String> {
+    let mut names = tags.lost.clone();
+    for item in &tags.standard {
+        names.push(standard_name(item.key()));
+    }
+    for field in &tags.custom {
+        names.push(field.name.clone());
+    }
+    for carried in &tags.carried {
+        names.push(carried.name.clone());
+    }
+    if !tags.pictures.is_empty() {
+        names.push(PICTURE_FIELD.to_string());
+    }
+    let mut unique = Vec::with_capacity(names.len());
+    for name in names {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    unique
 }
 
 /// Remove one copy of every value from `written`.
@@ -1596,11 +1785,271 @@ fn multiset_holds(written: &[String], expected: &[String]) -> bool {
 /// Add a value to a `TXXX` frame's group, keyed by its exact description. The standard and the
 /// custom representation of one description carry the same native name, so they land in the same
 /// group; two distinct descriptions stay apart, so no identity merges.
-fn push_user_text(groups: &mut Vec<(String, Vec<String>)>, description: &str, value: String) {
-    match groups.iter_mut().find(|(name, _)| name == description) {
-        Some((_, values)) => values.push(value),
-        None => groups.push((description.to_string(), vec![value])),
+fn push_user_text_group(
+    groups: &mut Vec<(String, Vec<String>, Option<String>)>,
+    description: &str,
+    value: &str,
+    fallback: Option<String>,
+) {
+    match groups.iter_mut().find(|(name, _, _)| name == description) {
+        Some((_, values, existing_fallback)) => {
+            values.push(value.to_string());
+            if existing_fallback.is_none() {
+                *existing_fallback = fallback;
+            }
+        }
+        None => groups.push((description.to_string(), vec![value.to_string()], fallback)),
     }
+}
+
+/// A `TXXX` frame with a UTF-8 description and content.
+fn txxx_frame(description: &str, content: String) -> Frame<'static> {
+    Frame::UserText(ExtendedTextFrame::new(
+        TextEncoding::UTF8,
+        description.to_string(),
+        content,
+    ))
+}
+
+/// A text frame with a UTF-8 value.
+fn id3_text_frame(id: &str, value: String) -> Frame<'static> {
+    Frame::Text(TextInformationFrame::new(
+        FrameId::Valid(id.to_string().into()),
+        TextEncoding::UTF8,
+        value,
+    ))
+}
+
+/// The group of standard items that the generic ID3 conversion builds into one frame.
+fn native_id3_group(key: ItemKey) -> String {
+    match key {
+        ItemKey::TrackNumber | ItemKey::TrackTotal => "TRACK_PAIR".to_string(),
+        ItemKey::DiscNumber | ItemKey::DiscTotal => "DISC_PAIR".to_string(),
+        ItemKey::Producer
+        | ItemKey::Arranger
+        | ItemKey::Engineer
+        | ItemKey::MixDj
+        | ItemKey::MixEngineer => "TIPL".to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The plain `TXXX` fallbacks for one group of standard items: one per portable field name, with
+/// the values of that field joined by the ID3v2.4 multi-value separator.
+fn native_id3_fallbacks(items: &[TagItem]) -> Vec<(String, String)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for item in items {
+        let name = standard_name(item.key());
+        if name.is_empty() {
+            continue;
+        }
+        let value = item
+            .value()
+            .text()
+            .or_else(|| item.value().locator())
+            .unwrap_or_default()
+            .to_string();
+        match groups.iter_mut().find(|(candidate, _)| *candidate == name) {
+            Some((_, values)) => values.push(value),
+            None => groups.push((name, vec![value])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(name, values)| (name, values.join("\0")))
+        .collect()
+}
+
+/// A frame candidate: the native frame first, then the plain `TXXX` forms to try when the native
+/// frame does not write and read back.
+struct Id3Candidate {
+    frame: Frame<'static>,
+    fallbacks: Vec<(String, String)>,
+}
+
+/// Replace a language that is not three ASCII letters with `XXX`, the ID3 unknown language.
+fn normalize_id3_language(mut frame: Frame<'static>) -> Frame<'static> {
+    let valid = |language: [u8; 3]| language.iter().all(u8::is_ascii_alphabetic);
+    match &mut frame {
+        Frame::Comment(comment) if !valid(comment.language) => {
+            comment.language = UNKNOWN_LANGUAGE;
+        }
+        Frame::UnsynchronizedText(text) if !valid(text.language) => {
+            text.language = UNKNOWN_LANGUAGE;
+        }
+        _ => {}
+    }
+    frame
+}
+
+/// Whether the written frame carries the same payload as the original frame.
+fn frame_payload_matches<'a>(original: &Frame<'a>, read: &Frame<'a>) -> bool {
+    match (original, read) {
+        (Frame::Text(a), Frame::Text(b)) => a.id() == b.id() && a.value == b.value,
+        (Frame::UserText(a), Frame::UserText(b)) => {
+            a.description == b.description && a.content == b.content
+        }
+        (Frame::Url(a), Frame::Url(b)) => a.id() == b.id() && a.url() == b.url(),
+        (Frame::UserUrl(a), Frame::UserUrl(b)) => {
+            a.description == b.description && a.content == b.content
+        }
+        (Frame::Comment(a), Frame::Comment(b)) => {
+            a.description == b.description && a.content == b.content
+        }
+        (Frame::UnsynchronizedText(a), Frame::UnsynchronizedText(b)) => {
+            a.description == b.description && a.content == b.content
+        }
+        (Frame::Picture(a), Frame::Picture(b)) => a.picture == b.picture,
+        (Frame::Timestamp(a), Frame::Timestamp(b)) => {
+            a.id() == b.id() && a.timestamp == b.timestamp
+        }
+        (Frame::KeyValue(a), Frame::KeyValue(b)) => {
+            a.id() == b.id() && a.key_value_pairs == b.key_value_pairs
+        }
+        (Frame::UniqueFileIdentifier(a), Frame::UniqueFileIdentifier(b)) => {
+            a.owner == b.owner && a.identifier == b.identifier
+        }
+        (Frame::Popularimeter(a), Frame::Popularimeter(b)) => {
+            a.email == b.email && a.rating == b.rating && a.counter == b.counter
+        }
+        (Frame::Binary(a), Frame::Binary(b)) => a.id() == b.id() && a.data == b.data,
+        (Frame::Private(a), Frame::Private(b)) => {
+            a.owner == b.owner && a.private_data == b.private_data
+        }
+        (Frame::Ownership(a), Frame::Ownership(b)) => {
+            a.price_paid == b.price_paid
+                && a.date_of_purchase == b.date_of_purchase
+                && a.seller == b.seller
+        }
+        (Frame::RelativeVolumeAdjustment(a), Frame::RelativeVolumeAdjustment(b)) => {
+            a.identification == b.identification && a.channels == b.channels
+        }
+        (Frame::EventTimingCodes(a), Frame::EventTimingCodes(b)) => {
+            a.timestamp_format == b.timestamp_format && a.events == b.events
+        }
+        (Frame::Chapter(a), Frame::Chapter(b)) => {
+            a.id == b.id
+                && a.times == b.times
+                && a.offsets == b.offsets
+                && a.title() == b.title()
+                && a.subtitle() == b.subtitle()
+        }
+        (Frame::TableOfContents(a), Frame::TableOfContents(b)) => {
+            a.id == b.id
+                && a.entries == b.entries
+                && a.toc_flags() == b.toc_flags()
+                && a.title() == b.title()
+                && a.subtitle() == b.subtitle()
+        }
+        _ => false,
+    }
+}
+
+/// Whether a frame written alone to a buffer reads back with its value and flags.
+fn frame_roundtrips<'a>(original: &Frame<'a>, read: &Frame<'a>) -> bool {
+    if original.flags() != read.flags() {
+        return false;
+    }
+    match (original, read) {
+        (Frame::Comment(a), Frame::Comment(b)) => {
+            a.language == b.language && frame_payload_matches(original, read)
+        }
+        (Frame::UnsynchronizedText(a), Frame::UnsynchronizedText(b)) => {
+            a.language == b.language && frame_payload_matches(original, read)
+        }
+        _ => frame_payload_matches(original, read),
+    }
+}
+
+/// Write one frame alone in memory through the ID3v2 writer, then read the buffer back with the
+/// same parse options that `read_written_tags` uses. Returns the frame and its serialized tag
+/// length when the value comes back, and gives the frame back when it does not.
+fn id3_frame_roundtrips(
+    frame: Frame<'static>,
+) -> Result<(Frame<'static>, usize), Box<Frame<'static>>> {
+    apply_tag_read_limit();
+    #[cfg(test)]
+    work_count::add_trial();
+    let mut tag = Id3v2Tag::new();
+    tag.insert(frame);
+    // A minimal WAV around the ID3 chunk. The buffer is built in one allocation, so a 5 MB
+    // picture is not copied into a second tag buffer.
+    let mut buffer = Vec::new();
+    buffer.extend_from_slice(b"RIFF");
+    buffer.extend_from_slice(&0u32.to_le_bytes());
+    buffer.extend_from_slice(b"WAVE");
+    buffer.extend_from_slice(b"fmt ");
+    buffer.extend_from_slice(&16u32.to_le_bytes());
+    buffer.extend_from_slice(&1u16.to_le_bytes());
+    buffer.extend_from_slice(&2u16.to_le_bytes());
+    buffer.extend_from_slice(&44_100u32.to_le_bytes());
+    buffer.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    buffer.extend_from_slice(&4u16.to_le_bytes());
+    buffer.extend_from_slice(&16u16.to_le_bytes());
+    buffer.extend_from_slice(b"data");
+    buffer.extend_from_slice(&4u32.to_le_bytes());
+    buffer.extend_from_slice(&[0u8; 4]);
+    buffer.extend_from_slice(b"ID3 ");
+    let size_offset = buffer.len();
+    buffer.extend_from_slice(&0u32.to_le_bytes());
+    let tag_start = buffer.len();
+    let dump_ok = tag.dump_to(&mut buffer, WriteOptions::default()).is_ok();
+    let original = tag
+        .into_iter()
+        .next()
+        .expect("the single frame stays in the tag");
+    if !dump_ok {
+        return Err(Box::new(original));
+    }
+    let tag_len = buffer.len() - tag_start;
+    let Ok(tag_len_u32) = u32::try_from(tag_len) else {
+        return Err(Box::new(original));
+    };
+    buffer[size_offset..size_offset + 4].copy_from_slice(&tag_len_u32.to_le_bytes());
+    if tag_len % 2 == 1 {
+        buffer.push(0);
+    }
+    let Ok(riff_size) = u32::try_from(buffer.len() - 8) else {
+        return Err(Box::new(original));
+    };
+    buffer[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    let mut cursor = Cursor::new(buffer.as_slice());
+    let Ok(wav) = WavFile::read_from(&mut cursor, ParseOptions::new()) else {
+        return Err(Box::new(original));
+    };
+    let Some(read) = wav.id3v2() else {
+        return Err(Box::new(original));
+    };
+    if read.iter().any(|frame| frame_roundtrips(&original, frame)) {
+        Ok((original, tag_len))
+    } else {
+        Err(Box::new(original))
+    }
+}
+
+/// A picture frame whose description is cut at its first NUL. An ID3 description is NUL
+/// terminated, so text after a NUL cannot come back. The picture data, type, and MIME type stay.
+fn picture_without_nul_description(frame: &Frame<'_>) -> Option<Frame<'static>> {
+    let Frame::Picture(picture_frame) = frame else {
+        return None;
+    };
+    let description = picture_frame.picture.description()?;
+    if !description.contains('\0') {
+        return None;
+    }
+    let original = picture_frame.picture.as_ref();
+    let mut builder = Picture::unchecked(original.data().to_vec()).pic_type(original.pic_type());
+    if let Some(mime_type) = original.mime_type() {
+        builder = builder.mime_type(mime_type.clone());
+    }
+    let truncated = description.split('\0').next().unwrap_or_default();
+    if !truncated.is_empty() {
+        builder = builder.description(truncated.to_string());
+    }
+    Some(Frame::Picture(AttachedPictureFrame::new(
+        picture_frame.encoding,
+        builder.build(),
+    )))
 }
 
 /// Write ID3v2 to a WAV output.
@@ -1610,14 +2059,25 @@ fn push_user_text(groups: &mut Vec<(String, Vec<String>)>, description: &str, va
 /// license keep every value; one `WOAR` frame is written per website, because a URL frame holds a
 /// single URL.
 fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
-    let mut tag = Tag::new(TagType::Id3v2);
-    let mut user_text: Vec<(String, Vec<String>)> = Vec::new();
+    build_id3_tag(tags)
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|error| {
+            let reason = format!("write the ID3 tag: {error}");
+            TagError::from_error(path, reason, &error)
+        })
+}
+
+/// Build the ID3v2 tag for a tag set. Each frame is tried alone in memory first, and the plain
+/// `TXXX` form is tried when the native frame does not write and read back.
+fn build_id3_tag(tags: &TagSet) -> Id3v2Tag {
+    let mut user_text: Vec<(String, Vec<String>, Option<String>)> = Vec::new();
     let mut movement_number: Option<String> = None;
     let mut movement_total: Option<String> = None;
     let mut license: Vec<String> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
     let mut websites: Vec<String> = Vec::new();
-    let mut other: Vec<(String, String)> = Vec::new();
+    let mut other: Vec<(String, String, String)> = Vec::new();
+    let mut native_groups: Vec<(String, Vec<TagItem>)> = Vec::new();
     for item in &tags.standard {
         // Picard's movement row is one `MVIN` frame, `number` or `number/count`. The two generic
         // items are joined into one frame below.
@@ -1662,17 +2122,26 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
             // layer has no ID3 frame for it. Every value is collected, so they are written together.
             if mapping.id3_user_text {
                 if let (Some(value), Some(native)) = (item.value().text(), mapping.id3) {
-                    push_user_text(&mut user_text, native, value.to_string());
+                    push_user_text_group(
+                        &mut user_text,
+                        native,
+                        value,
+                        Some(mapping.portable.to_string()),
+                    );
                 }
                 continue;
             }
         }
         if standard_has_native_id3(item) {
-            tag.push(item.clone());
+            let group = native_id3_group(item.key());
+            match native_groups.iter_mut().find(|(name, _)| *name == group) {
+                Some((_, items)) => items.push(item.clone()),
+                None => native_groups.push((group, vec![item.clone()])),
+            }
         } else if let Some(value) = item.value().text().or_else(|| item.value().locator()) {
             let portable = standard_name(item.key());
             if !portable.is_empty() {
-                push_user_text(&mut user_text, &portable, value.to_string());
+                push_user_text_group(&mut user_text, &portable, value, None);
             }
         }
     }
@@ -1698,51 +2167,66 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
             Some(mapping) if mapping.id3_user_text => {
                 if let Some(native) = mapping.id3 {
                     for value in &field.values {
-                        push_user_text(&mut user_text, native, value.clone());
+                        push_user_text_group(
+                            &mut user_text,
+                            native,
+                            value,
+                            Some(mapping.portable.to_string()),
+                        );
                     }
                 } else {
                     for value in &field.values {
-                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                        push_user_text_group(&mut user_text, mapping.portable, value, None);
                     }
                 }
             }
             Some(mapping) => {
                 if let Some(native) = mapping.id3 {
-                    other.push((native.to_string(), field.values.join("\0")));
+                    other.push((
+                        native.to_string(),
+                        field.values.join("\0"),
+                        mapping.portable.to_string(),
+                    ));
                 } else {
                     for value in &field.values {
-                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                        push_user_text_group(&mut user_text, mapping.portable, value, None);
                     }
                 }
             }
             None => {
                 for value in &field.values {
-                    push_user_text(&mut user_text, &field.name, value.clone());
+                    push_user_text_group(&mut user_text, &field.name, value, None);
                 }
             }
         }
     }
-    for picture in &tags.pictures {
-        tag.push_picture(picture.clone());
-    }
 
-    let mut id3 = lofty::id3::v2::Id3v2Tag::from(tag);
-    // A frame the ID3 writer refuses is a note, never a failed song. The write check names the
-    // missing field from the read-back. The standard conversion can build a frame whose id and
-    // kind do not match, such as the podcast flag in a text frame.
-    id3.retain(id3_frame_is_writable);
-    // One `TXXX` frame per description, its values null-separated. The standard and custom
-    // representations of a description are already combined, so no value replaces another.
-    for (description, values) in user_text {
-        id3.insert_user_text(description, values.join("\0"));
+    let mut candidates: Vec<Id3Candidate> = Vec::new();
+    let mut picture_candidates: Vec<Id3Candidate> = Vec::new();
+    let mut carried_frames: Vec<Frame<'static>> = Vec::new();
+    // Movement: one `MVIN` frame, with the plain `MOVEMENT` or `MOVEMENTTOTAL` form as fallback.
+    if let Some(number) = movement_number {
+        let value = match movement_total {
+            Some(total) => format!("{number}/{total}"),
+            None => number,
+        };
+        candidates.push(Id3Candidate {
+            frame: id3_text_frame("MVIN", value.clone()),
+            fallbacks: vec![("MOVEMENT".to_string(), value)],
+        });
+    } else if let Some(total) = movement_total {
+        candidates.push(Id3Candidate {
+            frame: txxx_frame("MOVEMENTTOTAL", total),
+            fallbacks: Vec::new(),
+        });
     }
     // One `TPUB` frame for the record label, its values null-separated.
     if !labels.is_empty() {
-        id3.insert(Frame::Text(TextInformationFrame::new(
-            FrameId::Valid("TPUB".to_string().into()),
-            TextEncoding::UTF8,
-            labels.join("\0"),
-        )));
+        let value = labels.join("\0");
+        candidates.push(Id3Candidate {
+            frame: id3_text_frame("TPUB", value.clone()),
+            fallbacks: vec![("LABEL".to_string(), value)],
+        });
     }
     // Picard's website row becomes one `WOAR` frame. `Id3v2Tag` cannot hold two frames with the
     // same id: `UrlLinkFrame`'s equality and hash use only `header.id`
@@ -1750,78 +2234,223 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
     // `FrameList::push`, is crate private (`lofty-0.25.4/src/id3/v2/frame/list.rs:264`). So the first
     // website is written, and the write check names `WEBSITE` in the returned list for the rest.
     if let Some(url) = websites.into_iter().next() {
-        id3.insert(Frame::Url(UrlLinkFrame::new(
-            FrameId::Valid("WOAR".to_string().into()),
-            url,
-        )));
+        candidates.push(Id3Candidate {
+            frame: Frame::Url(UrlLinkFrame::new(
+                FrameId::Valid("WOAR".to_string().into()),
+                url.clone(),
+            )),
+            fallbacks: vec![("WEBSITE".to_string(), url)],
+        });
     }
-    for (native, value) in other {
-        insert_id3_text_or_url(&mut id3, &native, value);
-    }
-    if let Some(number) = movement_number {
-        let value = match movement_total {
-            Some(total) => format!("{number}/{total}"),
-            None => number,
-        };
-        id3.insert(Frame::Text(TextInformationFrame::new(
-            FrameId::Valid("MVIN".to_string().into()),
-            TextEncoding::UTF8,
-            value,
-        )));
+    // One `TXXX` frame per description, its values null-separated. The standard and custom
+    // representations of a description are already combined, so no value replaces another.
+    for (description, values, fallback) in user_text {
+        let content = values.join("\0");
+        let fallbacks = fallback
+            .filter(|name| name != &description)
+            .map(|name| vec![(name, content.clone())])
+            .unwrap_or_default();
+        candidates.push(Id3Candidate {
+            frame: txxx_frame(&description, content),
+            fallbacks,
+        });
     }
     // Picard's license row: one `WCOP` URL frame for a single URL, and one `TXXX:LICENSE` frame
     // otherwise. Two or more values become one null-separated `TXXX:LICENSE` frame, as ID3v2.4
     // defines a multi-value text frame, so no value is dropped.
     if !license.is_empty() {
         if license.len() == 1 && is_http_url(&license[0]) {
-            id3.insert(Frame::Url(UrlLinkFrame::new(
-                FrameId::Valid("WCOP".to_string().into()),
-                license[0].clone(),
-            )));
+            let url = license[0].clone();
+            candidates.push(Id3Candidate {
+                frame: Frame::Url(UrlLinkFrame::new(
+                    FrameId::Valid("WCOP".to_string().into()),
+                    url.clone(),
+                )),
+                fallbacks: vec![("LICENSE".to_string(), url)],
+            });
         } else {
-            id3.insert_user_text("LICENSE".to_string(), license.join("\0"));
+            candidates.push(Id3Candidate {
+                frame: txxx_frame("LICENSE", license.join("\0")),
+                fallbacks: Vec::new(),
+            });
         }
+    }
+    for (native, value, portable) in other {
+        match id3_text_or_url_frame(&native, value.clone()) {
+            Some(frame) => candidates.push(Id3Candidate {
+                frame,
+                fallbacks: vec![(portable, value)],
+            }),
+            None => candidates.push(Id3Candidate {
+                frame: txxx_frame(&portable, value),
+                fallbacks: Vec::new(),
+            }),
+        }
+    }
+    // Standard items with a native ID3 frame are converted through the library in their groups,
+    // so multi-value text frames and number pairs keep their shape. When the conversion makes no
+    // frame, or the frame does not write and read back, the plain `TXXX` form is tried.
+    for (_, items) in native_groups {
+        let mut conversion = Tag::new(TagType::Id3v2);
+        for item in &items {
+            conversion.push(item.clone());
+        }
+        let frames: Vec<Frame<'static>> = Id3v2Tag::from(conversion).into_iter().collect();
+        let fallbacks = native_id3_fallbacks(&items);
+        if frames.is_empty() {
+            for (name, value) in fallbacks {
+                candidates.push(Id3Candidate {
+                    frame: txxx_frame(&name, value),
+                    fallbacks: Vec::new(),
+                });
+            }
+        } else {
+            for frame in frames {
+                candidates.push(Id3Candidate {
+                    frame,
+                    fallbacks: fallbacks.clone(),
+                });
+            }
+        }
+    }
+    for picture in &tags.pictures {
+        #[cfg(test)]
+        work_count::add_copy(picture.data().len());
+        picture_candidates.push(Id3Candidate {
+            frame: Frame::Picture(AttachedPictureFrame::new(
+                TextEncoding::UTF8,
+                picture.clone(),
+            )),
+            fallbacks: Vec::new(),
+        });
     }
     // Re-insert the frames the generic model cannot represent, so a WAV output keeps them.
     for carried in &tags.carried {
-        if id3_frame_is_writable(&carried.frame) {
-            id3.insert(carried.frame.clone());
+        carried_frames.push(carried.frame.clone());
+    }
+
+    // Text fields first, from the smallest to the largest, then the pictures with the front cover
+    // first. Candidates that share one frame slot stay together in their original order, so the
+    // first source field for that slot keeps its place. A frame that does not fit the read-back
+    // budget is left out and the read-back comparison names its field.
+    let mut groups: Vec<(usize, Vec<Id3Candidate>)> = Vec::new();
+    for candidate in candidates {
+        let size = frame_value_len(&candidate.frame);
+        let slot = frame_slot(&candidate.frame);
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(_, group)| frame_slot(&group[0].frame) == slot)
+        {
+            group.push(candidate);
+        } else {
+            groups.push((size, vec![candidate]));
         }
     }
+    groups.sort_by_key(|(size, _)| *size);
+    let candidates: Vec<Id3Candidate> = groups.into_iter().flat_map(|(_, group)| group).collect();
+    picture_candidates.sort_by_key(|candidate| picture_priority(&candidate.frame));
 
-    id3.save_to_path(path, WriteOptions::default())
-        .map_err(|error| TagError::new(path, format!("write the ID3 tag: {error}")))
+    let mut id3 = Id3v2Tag::new();
+    let mut used = 10usize;
+    for candidate in candidates {
+        add_id3_candidate(&mut id3, &mut used, candidate);
+    }
+    // A carried frame replaces an equal frame made from the generic items, as it did when it
+    // was inserted last.
+    for carried in carried_frames {
+        let primary = normalize_id3_language(carried);
+        if let Ok((frame, tag_len)) = id3_frame_roundtrips(primary) {
+            let frame_len = tag_len.saturating_sub(10);
+            if used.saturating_add(frame_len) <= ID3_TAG_BUDGET {
+                id3.insert(frame);
+                used += frame_len;
+            }
+        }
+    }
+    for candidate in picture_candidates {
+        add_id3_candidate(&mut id3, &mut used, candidate);
+    }
+    id3
 }
 
-/// Whether lofty's ID3v2 writer accepts a frame with this id and content kind.
-///
-/// This mirrors the frame check in `lofty::id3::v2::write::frame::verify_frame`. A frame that
-/// fails it makes the whole tag save fail, so the copier drops that frame and lets the read-back
-/// comparison name the field in the report.
-fn id3_frame_is_writable(frame: &Frame<'_>) -> bool {
-    if !frame.id().is_valid() {
-        return false;
+/// The size of a frame's text or picture content, for the order of the text fields.
+fn frame_value_len(frame: &Frame<'_>) -> usize {
+    match frame {
+        Frame::Text(text) => text.value.len(),
+        Frame::UserText(text) => text.description.len() + text.content.len(),
+        Frame::Url(url) => url.url().len(),
+        Frame::UserUrl(url) => url.description.len() + url.content.len(),
+        Frame::Comment(comment) => comment.description.len() + comment.content.len(),
+        Frame::UnsynchronizedText(text) => text.description.len() + text.content.len(),
+        Frame::Picture(picture) => picture.picture.data().len(),
+        Frame::KeyValue(pairs) => pairs
+            .key_value_pairs
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum(),
+        Frame::UniqueFileIdentifier(ufid) => ufid.owner.len() + ufid.identifier.len(),
+        Frame::Popularimeter(popm) => popm.email.len(),
+        _ => 0,
     }
-    match (frame.id_str(), frame) {
-        ("APIC", Frame::Picture(_))
-        | ("USLT", Frame::UnsynchronizedText(_))
-        | ("COMM", Frame::Comment(_))
-        | ("TXXX", Frame::UserText(_))
-        | ("WXXX", Frame::UserUrl(_))
-        | (_, Frame::Binary(_))
-        | ("UFID", Frame::UniqueFileIdentifier(_))
-        | ("POPM", Frame::Popularimeter(_))
-        | ("TIPL" | "TMCL", Frame::KeyValue(_))
-        | ("WFED" | "GRP1" | "MVNM" | "MVIN", Frame::Text(_))
-        | ("TDEN" | "TDOR" | "TDRC" | "TDRL" | "TDTG", Frame::Timestamp(_))
-        | ("RVA2", Frame::RelativeVolumeAdjustment(_))
-        | ("PRIV", Frame::Private(_))
-        | ("CHAP", Frame::Chapter(_))
-        | ("CTOC", Frame::TableOfContents(_)) => true,
-        (id, Frame::Text(_)) if id.starts_with('T') => true,
-        (id, Frame::Url(_)) if id.starts_with('W') => true,
-        _ => false,
+}
+
+/// The frame slot that two candidates share when the library treats them as the same frame.
+fn frame_slot(frame: &Frame<'_>) -> String {
+    match frame {
+        Frame::UserText(text) => format!("TXXX:{}", text.description),
+        Frame::UserUrl(url) => format!("WXXX:{}", url.description),
+        Frame::Comment(comment) => format!("COMM:{}", comment.description),
+        Frame::UnsynchronizedText(text) => format!("USLT:{}", text.description),
+        other => other.id_str().to_string(),
     }
+}
+
+/// Put a front cover before the other pictures.
+fn picture_priority(frame: &Frame<'_>) -> u8 {
+    match frame {
+        Frame::Picture(picture) if picture.picture.pic_type() == PictureType::CoverFront => 0,
+        _ => 1,
+    }
+}
+
+/// Try one ID3 candidate and its fallbacks, and keep the frame when it fits the budget.
+fn add_id3_candidate(id3: &mut Id3v2Tag, used: &mut usize, candidate: Id3Candidate) {
+    let primary = normalize_id3_language(candidate.frame);
+    match id3_frame_roundtrips(primary) {
+        Ok((frame, tag_len)) => {
+            insert_id3_frame(id3, used, frame, tag_len);
+            return;
+        }
+        Err(frame) => {
+            if let Some(fallback) = picture_without_nul_description(&frame) {
+                if let Ok((fallback, tag_len)) = id3_frame_roundtrips(fallback) {
+                    insert_id3_frame(id3, used, fallback, tag_len);
+                    return;
+                }
+            }
+        }
+    }
+    for (name, value) in candidate.fallbacks {
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok((frame, tag_len)) = id3_frame_roundtrips(txxx_frame(&name, value)) {
+            insert_id3_frame(id3, used, frame, tag_len);
+        }
+    }
+}
+
+/// Keep one frame when it is new and the whole tag stays within the read-back budget.
+fn insert_id3_frame(id3: &mut Id3v2Tag, used: &mut usize, frame: Frame<'static>, tag_len: usize) {
+    if id3.iter().any(|existing| existing == &frame) {
+        return;
+    }
+    let frame_len = tag_len.saturating_sub(10);
+    if used.saturating_add(frame_len) > ID3_TAG_BUDGET {
+        return;
+    }
+    id3.insert(frame);
+    *used += frame_len;
 }
 
 /// Whether a license value is a URL, which ID3 stores in the `WCOP` frame rather than a `TXXX`.
@@ -1829,52 +2458,71 @@ fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
 }
 
-/// Insert a text value under an ID3v2 frame id, with the right frame kind for a lyric, comment,
-/// URL, or text frame. A frame kind the writer refuses is skipped, so the read-back comparison
-/// names the field instead of failing the song.
-fn insert_id3_text_or_url(id3: &mut lofty::id3::v2::Id3v2Tag, id: &str, value: String) {
-    let Some(frame) = id3_text_or_url_frame(id, value) else {
-        return;
-    };
-    id3.insert(frame);
-}
-
-/// The frame for a text value under a native ID3v2 frame id, or `None` when the writer refuses
-/// that kind of frame.
+/// The frame for a text value under a native ID3v2 frame id, or `None` when the id has no frame
+/// kind here. The frame is still tried in memory before it is kept.
 fn id3_text_or_url_frame(id: &str, value: String) -> Option<Frame<'static>> {
     let frame_id = FrameId::Valid(id.to_string().into());
-    let frame = match id {
-        "USLT" => Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+    match id {
+        "USLT" => Some(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
             TextEncoding::UTF8,
             UNKNOWN_LANGUAGE,
             "",
             value,
-        )),
-        "COMM" => Frame::Comment(CommentFrame::new(
+        ))),
+        "COMM" => Some(Frame::Comment(CommentFrame::new(
             TextEncoding::UTF8,
             UNKNOWN_LANGUAGE,
             "",
             value,
-        )),
-        _ if id.len() == 4 && id.starts_with('W') => Frame::Url(UrlLinkFrame::new(frame_id, value)),
-        _ if id.len() == 4 && id.starts_with('T') => Frame::Text(TextInformationFrame::new(
+        ))),
+        _ if id.len() == 4 && id.starts_with('W') => {
+            Some(Frame::Url(UrlLinkFrame::new(frame_id, value)))
+        }
+        _ if id.len() == 4 && id.starts_with('T') => Some(Frame::Text(TextInformationFrame::new(
             frame_id,
             TextEncoding::UTF8,
             value,
-        )),
-        _ => return None,
-    };
-    id3_frame_is_writable(&frame).then_some(frame)
+        ))),
+        _ => None,
+    }
 }
 
-/// Write Vorbis comments to a FLAC or Opus output.
+/// The raw FLAC `METADATA_BLOCK_PICTURE` bytes of one picture, without base64.
+fn flac_picture_len(picture: &Picture) -> usize {
+    let mime_len = picture
+        .mime_type()
+        .map(|mime| mime.as_str().len())
+        .unwrap_or(0);
+    let description_len = picture.description().map(str::len).unwrap_or(0);
+    32 + mime_len + description_len + picture.data().len()
+}
+
+/// The padded base64 length of `raw` bytes.
+fn base64_len(raw: usize) -> usize {
+    raw.div_ceil(3) * 4
+}
+
+/// Whether the Vorbis comment writer keeps this key and value as one comment. The writer drops an
+/// empty value and an invalid key, and refuses a value that does not fit its length field.
+fn vorbis_comment_fits_writer(key: &str, value: &str) -> bool {
+    !value.is_empty()
+        && is_valid_vorbis_key(key)
+        && u32::try_from(key.len() + 1 + value.len()).is_ok()
+}
+
+/// Write Vorbis comments to a FLAC, Ogg Vorbis, or Opus output.
 ///
 /// The `EncoderSoftware` field is written as the `ENCODER` comment rather than as the tag's vendor.
 /// The Ogg writer keeps the file's own vendor string and ignores the one on the tag, and melomae
 /// writes its own vendor, so the field must be a comment to survive.
-fn write_vorbis(path: &Path, tags: &TagSet) -> Result<(), TagError> {
-    let mut tag = Tag::new(TagType::VorbisComments);
-    let mut mapped: Vec<(String, String)> = Vec::new();
+///
+/// Text fields go first, from the smallest to the largest, then the pictures with the front cover
+/// first. An entry that would exceed the format limit is left out, and the read-back comparison
+/// names its field.
+fn write_vorbis(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<(), TagError> {
+    let mut comments = VorbisComments::new();
+    comments.set_vendor(concat!("melomae ", env!("CARGO_PKG_VERSION")).to_string());
+    let mut text_entries: Vec<(String, String)> = Vec::new();
     for item in &tags.standard {
         if item.key() == ItemKey::EncoderSoftware {
             continue;
@@ -1882,33 +2530,27 @@ fn write_vorbis(path: &Path, tags: &TagSet) -> Result<(), TagError> {
         if !standard_is_supported(item, TagType::VorbisComments) {
             continue;
         }
+        let Some(value) = item.value().text().or_else(|| item.value().locator()) else {
+            continue;
+        };
         // A Picard override decides the literal Vorbis key. Lofty's own conversion would name the
         // field differently: it writes `ENCODING` for the encoder settings where Picard uses
-        // `ENCODERSETTINGS`, and `INITIALKEY` for the initial key where Picard uses `KEY`. A mapped
-        // value is written by hand so the override wins; a URL field carries a locator, not text.
-        if let Some(mapping) = picard_mapping_for_key(item.key()) {
-            if let Some(value) = item.value().text().or_else(|| item.value().locator()) {
-                mapped.push((mapping.portable.to_string(), value.to_string()));
-                continue;
-            }
-        }
-        tag.push(item.clone());
-    }
-    for picture in &tags.pictures {
-        tag.push_picture(picture.clone());
-    }
-
-    let mut comments = VorbisComments::from(tag);
-    comments.set_vendor(concat!("melomae ", env!("CARGO_PKG_VERSION")).to_string());
-    for (name, value) in mapped {
-        comments.push(name, value);
+        // `ENCODERSETTINGS`, and `INITIALKEY` for the initial key where Picard uses `KEY`.
+        let key = if let Some(mapping) = picard_mapping_for_key(item.key()) {
+            mapping.portable.to_string()
+        } else if let Some(key) = item.key().map_key(TagType::VorbisComments) {
+            key.to_string()
+        } else {
+            continue;
+        };
+        text_entries.push((key, value.to_string()));
     }
     for item in &tags.standard {
         if item.key() != ItemKey::EncoderSoftware {
             continue;
         }
         if let Some(value) = item.value().text() {
-            comments.push("ENCODER".to_string(), value.to_string());
+            text_entries.push(("ENCODER".to_string(), value.to_string()));
         }
     }
     for field in &tags.custom {
@@ -1916,13 +2558,101 @@ fn write_vorbis(path: &Path, tags: &TagSet) -> Result<(), TagError> {
             continue;
         }
         for value in &field.values {
-            comments.push(field.name.clone(), value.clone());
+            text_entries.push((field.name.clone(), value.clone()));
+        }
+    }
+    text_entries.retain(|(key, value)| vorbis_comment_fits_writer(key, value));
+    // Keep the values of one field together and in order, and order the fields from the
+    // smallest to the largest.
+    let mut groups: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+    for (key, value) in text_entries {
+        let entry = key.len() + 1 + value.len();
+        if let Some((size, entries)) = groups
+            .iter_mut()
+            .find(|(_, entries)| entries[0].0.eq_ignore_ascii_case(&key))
+        {
+            *size = (*size).max(entry);
+            entries.push((key, value));
+        } else {
+            groups.push((entry, vec![(key, value)]));
+        }
+    }
+    groups.sort_by_key(|(size, _)| *size);
+
+    let flac = matches!(format, OutputFormat::Flac);
+    let budget = if flac {
+        FLAC_BLOCK_LIMIT
+    } else {
+        OGG_COMMENT_PACKET_LIMIT
+    };
+    let mut used = if flac {
+        4 + VENDOR_ALLOWANCE + 4
+    } else {
+        8 + 4 + VENDOR_ALLOWANCE + 4 + 1
+    };
+    let fits = |used: usize, entry: usize| -> bool {
+        if flac {
+            used.saturating_add(entry) <= budget
+        } else {
+            used.saturating_add(entry) < budget
+        }
+    };
+    for (_, entries) in groups {
+        for (key, value) in entries {
+            let entry = 4 + key.len() + 1 + value.len();
+            if fits(used, entry) {
+                comments.push(key, value);
+                used += entry;
+            }
+        }
+    }
+
+    let mut pictures: Vec<&Picture> = tags.pictures.iter().collect();
+    pictures.sort_by_key(|picture| {
+        if picture.pic_type() == PictureType::CoverFront {
+            0u8
+        } else {
+            1u8
+        }
+    });
+    for picture in pictures {
+        let information = PictureInformation::from_picture(picture).unwrap_or_default();
+        let duplicate_icon = matches!(
+            picture.pic_type(),
+            PictureType::Icon | PictureType::OtherIcon
+        ) && comments
+            .pictures()
+            .iter()
+            .any(|(existing, _)| existing.pic_type() == picture.pic_type());
+        let raw_len = flac_picture_len(picture);
+        if duplicate_icon {
+            let entry = 4 + "METADATA_BLOCK_PICTURE".len() + 1 + base64_len(raw_len);
+            if fits(used, entry) {
+                let encoded = picture.as_flac_bytes(information, true);
+                if let Ok(value) = String::from_utf8(encoded) {
+                    comments.push("METADATA_BLOCK_PICTURE".to_string(), value);
+                    used += entry;
+                }
+            }
+        } else if flac {
+            if raw_len <= FLAC_BLOCK_LIMIT {
+                let _ = comments.insert_picture(picture.clone(), Some(information));
+            }
+        } else {
+            let entry = 4 + "METADATA_BLOCK_PICTURE".len() + 1 + base64_len(raw_len);
+            if fits(used, entry) {
+                let _ = comments.insert_picture(picture.clone(), Some(information));
+                used += entry;
+            }
         }
     }
 
     comments
         .save_to_path(path, WriteOptions::default())
-        .map_err(|error| TagError::new(path, format!("write the Vorbis comments: {error}")))
+        .map_err(|error| {
+            let reason = format!("write the Vorbis comments: {error}");
+            TagError::from_error(path, reason, &error)
+        })
 }
 
 #[cfg(test)]
@@ -2486,12 +3216,13 @@ mod tests {
     }
 
     #[test]
-    fn a_field_the_writer_refuses_becomes_a_note_and_never_fails_the_song() {
+    fn a_field_the_writer_refuses_is_kept_in_the_plain_form_and_never_fails_the_song() {
         let dir =
             std::env::temp_dir().join(format!("melomae-tag-refused-field-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // `FlagPodcast` maps to the ID3 `PCST` frame. Lofty's converter builds a text frame for it,
-        // which the ID3 writer refuses because `PCST` is not a text frame id.
+        // which the ID3 writer refuses because `PCST` is not a text frame id. The plain `TXXX` form
+        // keeps the value instead of failing the song.
         let tags = set(vec![item(ItemKey::FlagPodcast, "1")], Vec::new());
         let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
         for (format, extension) in [(OutputFormat::Wav, "wav"), (OutputFormat::Mp3, "mp3")] {
@@ -2504,12 +3235,332 @@ mod tests {
                 "-> {extension}: the song must finish"
             );
             assert!(
-                report.contains(&"FlagPodcast".to_string()),
-                "-> {extension}: the refused field must become a note, got {report:?}"
+                report.is_empty(),
+                "-> {extension}: the plain form keeps the value, got {report:?}"
+            );
+            let written = read_tags(&target).expect("read the output tags");
+            assert!(
+                written.custom().iter().any(|field| {
+                    field.name() == "FlagPodcast" && field.values() == ["1".to_string()]
+                }),
+                "-> {extension}: the refused field must survive in the plain form, got {:?}",
+                written.custom()
             );
             assert!(target.exists(), "-> {extension}: the output must exist");
             let _ = std::fs::remove_file(&target);
         }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_carried_frame_with_an_encryption_flag_is_named_and_never_fails_the_song() {
+        let dir = std::env::temp_dir().join(format!(
+            "melomae-tag-encrypted-frame-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut encrypted = Frame::Text(TextInformationFrame::new(
+            FrameId::Valid("TIT2".to_string().into()),
+            TextEncoding::UTF8,
+            "Encrypted title".to_string(),
+        ));
+        let flags = lofty::id3::v2::FrameFlags {
+            encryption: Some(0x01),
+            ..Default::default()
+        };
+        encrypted.set_flags(flags);
+        let mut tags = set(Vec::new(), Vec::new());
+        tags.carried.push(CarriedFrame {
+            name: "ENCRYPTED".to_string(),
+            frame: encrypted,
+        });
+        let audio = crate::decode::AudioBuffer::new(44_100, vec![vec![0.0; 1024], vec![0.0; 1024]]);
+        for (format, extension) in [(OutputFormat::Wav, "wav"), (OutputFormat::Mp3, "mp3")] {
+            let target = dir.join(format!("encrypted.{extension}"));
+            let (result, report) =
+                crate::encode::encode(&audio, &target, format, Some(&tags), None)
+                    .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+            assert!(
+                matches!(result, crate::encode::EncodeResult::Complete(_)),
+                "-> {extension}: the song must finish"
+            );
+            assert!(
+                report.contains(&"ENCRYPTED".to_string()),
+                "-> {extension}: the refused frame must be named, got {report:?}"
+            );
+            assert!(target.exists(), "-> {extension}: the output must exist");
+            crate::decode::decode_file(&target)
+                .unwrap_or_else(|error| panic!("-> {extension}: decode: {error}"));
+            let _ = std::fs::remove_file(&target);
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn last_net_tags() -> TagSet {
+        let mut tags = set(
+            vec![
+                item(ItemKey::TrackTitle, "Last Net Title"),
+                item(ItemKey::TrackArtist, "Last Net Artist"),
+            ],
+            vec![custom("CUSTOM", &["value"])],
+        );
+        tags.pictures = vec![Picture::unchecked(vec![0x11u8; 64])
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Jpeg)
+            .build()];
+        tags
+    }
+
+    fn last_net_audio() -> crate::decode::AudioBuffer {
+        let rate = 44_100usize;
+        let samples: Vec<f32> = (0..4410)
+            .map(|index| {
+                (2.0 * std::f32::consts::PI * 440.0 * index as f32 / rate as f32).sin() * 0.2
+            })
+            .collect();
+        crate::decode::AudioBuffer::new(rate as u32, vec![samples.clone(), samples])
+    }
+
+    fn last_net_temp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read the test folder")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    fn assert_audio_matches(target: &Path, reference: &crate::decode::AudioBuffer) {
+        let decoded = crate::decode::decode_file(target).expect("decode the output audio");
+        assert_eq!(decoded.sample_rate(), reference.sample_rate());
+        assert_eq!(decoded.channel_count(), reference.channel_count());
+        assert_eq!(decoded.frames(), reference.frames());
+        assert_eq!(decoded.channels(), reference.channels());
+    }
+
+    fn assert_last_net_success(fault: crate::encode::test_fault::Fault, label: &str) {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-last-net-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = last_net_audio();
+        let tags = last_net_tags();
+        let reference_path = dir.join("reference.flac");
+        let (result, _) =
+            crate::encode::encode(&audio, &reference_path, OutputFormat::Flac, None, None)
+                .expect("encode the reference");
+        assert!(matches!(result, crate::encode::EncodeResult::Complete(_)));
+        let reference = crate::decode::decode_file(&reference_path).expect("decode the reference");
+
+        let target = dir.join("out.flac");
+        crate::encode::test_fault::set(Some(fault));
+        let encoded = crate::encode::encode(&audio, &target, OutputFormat::Flac, Some(&tags), None);
+        crate::encode::test_fault::set(None);
+        let (result, report) =
+            encoded.unwrap_or_else(|error| panic!("{label}: the song must finish: {error}"));
+        assert!(
+            matches!(result, crate::encode::EncodeResult::Complete(_)),
+            "{label}: the song must finish"
+        );
+        let mut expected = crate::tag_copy::source_field_names(&tags);
+        expected.sort();
+        let mut reported = report.clone();
+        reported.sort();
+        assert_eq!(
+            reported, expected,
+            "{label}: the notes must name every source field"
+        );
+        assert!(target.exists(), "{label}: the output must exist");
+        assert_audio_matches(&target, &reference);
+        let written = read_tags(&target).expect("read the audio-only output");
+        assert!(
+            written.standard().is_empty()
+                && written.custom().is_empty()
+                && written.pictures().is_empty(),
+            "{label}: the output must carry audio and no tag"
+        );
+        assert!(
+            last_net_temp_files(&dir).is_empty(),
+            "{label}: no temporary file may stay"
+        );
+        let _ = std::fs::remove_file(&reference_path);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn assert_last_net_failure(
+        fault: crate::encode::test_fault::Fault,
+        label: &str,
+        message: &str,
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-last-net-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = last_net_audio();
+        let tags = last_net_tags();
+        let target = dir.join("out.flac");
+        crate::encode::test_fault::set(Some(fault));
+        let encoded = crate::encode::encode(&audio, &target, OutputFormat::Flac, Some(&tags), None);
+        crate::encode::test_fault::set(None);
+        let error = encoded.expect_err("the disk failure must fail the song");
+        assert!(
+            error.to_string().contains(message),
+            "{label}: the error must say {message:?}, got {error}"
+        );
+        assert!(
+            !target.exists(),
+            "{label}: no target may remain after a failed write"
+        );
+        assert!(
+            last_net_temp_files(&dir).is_empty(),
+            "{label}: no temporary file may stay"
+        );
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn the_last_net_strips_tags_when_the_tag_write_fails() {
+        assert_last_net_success(
+            crate::encode::test_fault::Fault::WriteTag,
+            "tag-write-fails",
+        );
+    }
+
+    #[test]
+    fn the_last_net_strips_tags_when_the_read_back_fails() {
+        assert_last_net_success(
+            crate::encode::test_fault::Fault::ReadBack,
+            "read-back-fails",
+        );
+    }
+
+    #[test]
+    fn the_last_net_rewrites_audio_when_the_strip_fails() {
+        assert_last_net_success(crate::encode::test_fault::Fault::Strip, "strip-fails");
+    }
+
+    #[test]
+    fn the_last_net_fails_without_output_when_the_second_audio_write_fails() {
+        assert_last_net_failure(
+            crate::encode::test_fault::Fault::SecondWrite,
+            "second-write-fails",
+            "remove the unreadable tags: simulated second audio write failure",
+        );
+    }
+
+    #[test]
+    fn a_disk_error_writing_tags_fails_without_output() {
+        assert_last_net_failure(
+            crate::encode::test_fault::Fault::WriteTagDisk,
+            "disk-write-fails",
+            "write the tags:",
+        );
+    }
+
+    #[test]
+    fn a_disk_error_reading_back_tags_fails_without_output() {
+        assert_last_net_failure(
+            crate::encode::test_fault::Fault::ReadBackDisk,
+            "disk-read-fails",
+            "read the written tags:",
+        );
+    }
+
+    #[test]
+    fn a_disk_error_writing_tags_is_not_a_tag_error() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-tag-disk-error-{}", std::process::id()));
+        let missing = dir.join("gone.wav");
+        let error = write_into(&missing, OutputFormat::Wav, &set(Vec::new(), Vec::new()))
+            .expect_err("a missing file must fail");
+        assert!(
+            error.is_disk_error(),
+            "a missing file is a disk error, not a tag error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_missing_file_in_a_re_read_helper_keeps_the_disk_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("melomae-tag-disk-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("gone.wav");
+        assert!(first_bytes(&missing).expect_err("open").is_disk_error());
+        assert!(guess_content_type(&missing)
+            .expect_err("guess")
+            .is_disk_error());
+        assert!(read_with_type(&missing, FileType::Wav)
+            .err()
+            .expect("read")
+            .is_disk_error());
+        assert!(read_id3_tag(&missing, FileType::Wav)
+            .expect_err("id3")
+            .is_disk_error());
+        assert!(read_mp4_customs(&missing).expect_err("mp4").is_disk_error());
+        assert!(vorbis_items(&missing, FileType::Flac)
+            .expect_err("vorbis")
+            .is_disk_error());
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn tag_write_cost_stays_under_the_budget() {
+        let dir = std::env::temp_dir().join(format!("melomae-tag-cost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let normal = set(
+            vec![
+                item(ItemKey::TrackTitle, "Cost Title"),
+                item(ItemKey::TrackArtist, "Cost Artist"),
+                item(ItemKey::AlbumTitle, "Cost Album"),
+                item(ItemKey::RecordingDate, "2020-04-27"),
+                item(ItemKey::Genre, "Rock"),
+                item(ItemKey::TrackNumber, "3"),
+                item(ItemKey::TrackTotal, "12"),
+                item(ItemKey::Comment, "Cost comment"),
+                item(ItemKey::UnsyncLyrics, "Cost lyric text"),
+                item(ItemKey::Composer, "Cost Composer"),
+            ],
+            vec![custom("COSTCUSTOM", &["cost value"])],
+        );
+        work_count::reset();
+        let _ = build_id3_tag(&normal);
+        let (normal_trials, normal_copies) = work_count::counts();
+
+        let mut cover_tags = set(
+            vec![
+                item(ItemKey::TrackTitle, "Cost Title"),
+                item(ItemKey::TrackArtist, "Cost Artist"),
+                item(ItemKey::AlbumTitle, "Cost Album"),
+            ],
+            Vec::new(),
+        );
+        let cover_len = 5 * 1024 * 1024;
+        cover_tags.pictures = vec![Picture::unchecked(vec![0x5Au8; cover_len])
+            .pic_type(lofty::picture::PictureType::CoverFront)
+            .mime_type(lofty::picture::MimeType::Jpeg)
+            .build()];
+        work_count::reset();
+        let _ = build_id3_tag(&cover_tags);
+        let (cover_trials, cover_copies) = work_count::counts();
+        eprintln!(
+            "work: normal trials {normal_trials}, copied bytes {normal_copies}; \
+             5 MB cover trials {cover_trials}, copied bytes {cover_copies}"
+        );
+        assert!(
+            normal_trials <= 20,
+            "a normal song tag build must try at most 20 frames, got {normal_trials}"
+        );
+        assert_eq!(
+            normal_copies, 0,
+            "a normal song tag build must not copy picture bytes, got {normal_copies}"
+        );
+        assert!(
+            cover_trials <= 8,
+            "a 5 MB cover tag build must try at most 8 frames, got {cover_trials}"
+        );
+        assert!(
+            cover_copies <= cover_len,
+            "a 5 MB cover tag build must copy the cover at most once, got {cover_copies} bytes"
+        );
         let _ = std::fs::remove_dir(&dir);
     }
 }
