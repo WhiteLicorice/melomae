@@ -102,9 +102,22 @@ jobs:
           fi
           ls -l .cache/tauri-driver-install/bin
 
-      - name: Fetch the pinned Edge WebDriver
+      - name: Install the Edge WebDriver that matches the runner WebView2
         if: matrix.os == 'windows-latest'
-        run: python tools/fetch_e2e_drivers.py
+        shell: pwsh
+        run: |
+          $pv = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -Name pv -ErrorAction SilentlyContinue).pv
+          if (-not $pv) { throw 'WebView2 version not found in the registry' }
+          $dir = Join-Path $PWD ".cache/msedgedriver/$pv"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'edgedriver_win64.zip'
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$pv/edgedriver_win64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $driver = Join-Path $dir 'msedgedriver.exe'
+          if (-not (Test-Path $driver)) { throw "msedgedriver.exe missing for WebView2 $pv" }
+          "E2E_EDGE_DRIVER_VERSION=$pv" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "E2E_NATIVE_DRIVER=$driver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "msedgedriver $pv ready at $driver"
 
       - name: Build the E2E app binary
         run: pnpm tauri build --debug --no-bundle --config src-tauri/tauri.e2e.conf.json

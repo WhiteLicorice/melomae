@@ -30,6 +30,8 @@ const APP_BINARY = process.env.E2E_APP_BINARY
     );
 
 const PINNED_EDGE_DRIVER_VERSION = "159.0.4402.78";
+const EDGE_DRIVER_VERSION =
+  process.env.E2E_EDGE_DRIVER_VERSION ?? PINNED_EDGE_DRIVER_VERSION;
 const TAURI_DRIVER =
   process.env.E2E_TAURI_DRIVER ??
   join(
@@ -44,7 +46,7 @@ const TAURI_DRIVER =
 const NATIVE_DRIVER =
   process.env.E2E_NATIVE_DRIVER ??
   (process.platform === "win32"
-    ? join(repoRoot, ".cache", "msedgedriver", PINNED_EDGE_DRIVER_VERSION, "msedgedriver.exe")
+    ? join(repoRoot, ".cache", "msedgedriver", EDGE_DRIVER_VERSION, "msedgedriver.exe")
     : "WebKitWebDriver");
 
 const E2E_DATA_DIR = join(dirname(APP_BINARY), "e2e-data");
@@ -621,7 +623,11 @@ async function captureSuite(browser, themeLabel, measurements) {
           mainClientHeight: main ? main.clientHeight : null,
           hasVerticalScroll: main ? main.scrollHeight > main.clientHeight : false,
           navDirection: window.getComputedStyle(document.querySelector(".rail-list")).flexDirection,
-          brandLeft: textLeft(document.querySelector(".rail-title")),
+          brandLeft: (() => {
+            const icon = document.querySelector(".rail-brand .rail-icon-link");
+            if (!icon) return null;
+            return Number(icon.getBoundingClientRect().left.toFixed(2));
+          })(),
           headingLeft: textLeft(document.querySelector("h1")),
         };
       });
@@ -794,7 +800,7 @@ async function run() {
       throw new Error(`msedgedriver not found: ${NATIVE_DRIVER}`);
     }
     const webview2 = readInstalledWebView2Version();
-    assertWebView2MatchesDriver(webview2, PINNED_EDGE_DRIVER_VERSION);
+    assertWebView2MatchesDriver(webview2, EDGE_DRIVER_VERSION);
   }
 
   mkdirSync(SHOT_DIR, { recursive: true });
@@ -837,7 +843,7 @@ async function run() {
     await waitForFile(e2eDbPath);
     await markSetupComplete(browser);
 
-    // 1. Measure text alignment of "Melomae" vs each rail item.
+    // 1. Measure the left edge of the lute beside the name against each rail item.
     await browser.setWindowSize(1100, 720);
     await sleep(150);
     const alignment = await browser.execute(() => {
@@ -849,17 +855,23 @@ async function run() {
         range.selectNodeContents(node);
         return Number(range.getBoundingClientRect().left.toFixed(2));
       };
-      const titleLeft = textLeft(document.querySelector(".rail-title"));
+      const icon = document.querySelector(".rail-brand .rail-icon-link");
+      const brandLeft = icon
+        ? Number(icon.getBoundingClientRect().left.toFixed(2))
+        : null;
       const items = [...document.querySelectorAll("nav[aria-label='Primary'] button")].map(
         (btn) => ({ label: (btn.textContent ?? "").trim(), left: textLeft(btn) }),
       );
-      return { titleLeft, items };
+      return { brandLeft, items };
     });
     measurements.railTextAlignment = alignment;
+    if (alignment.brandLeft === null) {
+      throw new Error("Rail brand icon not found");
+    }
     for (const item of alignment.items) {
-      if (Math.abs(item.left - alignment.titleLeft) > 0.5) {
+      if (Math.abs(item.left - alignment.brandLeft) > 0.5) {
         throw new Error(
-          `Rail text misaligned: Melomae=${alignment.titleLeft}, ${item.label}=${item.left}`,
+          `Rail brand misaligned: brand=${alignment.brandLeft}, ${item.label}=${item.left}`,
         );
       }
     }
