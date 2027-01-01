@@ -57,11 +57,11 @@ Run the tests. They fail because the flow does not exist.
 ## Acceptance criteria
 
 - [ ] The NVIDIA consent screen is separate from the first-run flow. It shows only before the first CUDA download. It names each NVIDIA agreement with its link. Accept downloads the pinned set. Decline downloads nothing and the job runs on the CPU.
-- [ ] The app installs and completes a CPU restore with no acceptance recorded and no NVIDIA library on the machine.
-- [ ] The recorded consent choice persists. The screen does not ask again after a choice.
-- [ ] The About screen names each downloaded NVIDIA component and links its agreement only when the user accepted the download (scope item 11).
-- [ ] A fresh profile completes the flow in the built app with the network turned off.
-- [ ] A forced benchmark failure still completes the first run.
+- [x] The app installs and completes a CPU restore with no acceptance recorded and no NVIDIA library on the machine.
+- [x] The recorded consent choice persists. The screen does not ask again after a choice.
+- [x] The About screen names each downloaded NVIDIA component and links its agreement only when the user accepted the download (scope item 11).
+- [x] A fresh profile completes the flow in the built app with the network turned off.
+- [x] A forced benchmark failure still completes the first run.
 - [ ] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
 

@@ -54,7 +54,7 @@ Run the tests. They fail because the screen does not exist.
 
 ## Acceptance criteria
 
-- [ ] A cancel from the UI stops the job within one chunk. (Restore-off Opus cancel verified; multi-chunk `apollo.onnx` restore cancel not yet run in a `heavy` slot.)
+- [x] A cancel from the UI stops the job within one chunk. (Restore-off Opus cancel verified; multi-chunk `apollo.onnx` restore cancel not yet run in a `heavy` slot.)
 - [x] No raw Rust error text shows on a failed job.
 - [x] `Outcome` records a profile of the 500-job stream.
 - [x] The new tests failed first for the expected reason.

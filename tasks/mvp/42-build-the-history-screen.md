@@ -51,7 +51,7 @@ Run the tests. They fail because the screen does not exist.
 
 ## Acceptance criteria
 
-- [ ] After one restore in the built app, the History screen shows its row.
+- [x] After one restore in the built app, the History screen shows its row.
 - [x] The Compare action opens the player for that row.
 - [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
