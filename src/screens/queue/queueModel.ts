@@ -14,7 +14,7 @@ import type {
 } from "../../bindings";
 import type { TrackedStream } from "../../bridge/reducer";
 import type { StatusShape, StatusTone } from "../../components/StatusChip";
-import { VERDICT_META, formatCodecBitrate } from "../restore/triageModel";
+import { VERDICT_META, formatCodecBitrate, normalizePathKey } from "../restore/triageModel";
 import { formatWithBitrate } from "../outputFormat";
 
 /**
@@ -512,7 +512,7 @@ export function deriveQueueItems(params: {
   });
 
   const pairKey = (job: JobView): string =>
-    `${job.inputPath}\u0000${job.outputPath ?? ""}`;
+    `${normalizePathKey(job.inputPath)}\u0000${job.outputPath ? normalizePathKey(job.outputPath) : ""}`;
   const rowsByPair = new Map<string, typeof derivedRows>();
   for (const row of derivedRows) {
     const key = pairKey(row.job);
@@ -546,7 +546,7 @@ export function deriveQueueItems(params: {
 
   const items: QueueJobItem[] = visibleRows.map(
     ({ job, stream, progress, outcome, effectiveStage, meta, hasOutput }) => {
-    const triage = params.triageByPath.get(job.inputPath);
+    const triage = params.triageByPath.get(normalizePathKey(job.inputPath));
     // An ended job reads only its outcome fact. A running job reads
     // the stream fallback notice. Stream text alone never labels an
     // ended song, because endings carry reason text in that stream.

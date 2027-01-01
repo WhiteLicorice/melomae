@@ -1070,4 +1070,76 @@ describe("queueModel", () => {
       }
     }
   });
+
+  it("uses one path key for Windows case and slash differences and keeps case on Linux", () => {
+    const base = {
+      inputPath: "D:\\Music\\song.mp3",
+      outputPath: "D:\\Out\\song.mp3",
+      outputFormat: "mp3" as const,
+      restoreEnabled: true,
+      createdAt: 1,
+      verdict: "restore" as const,
+      settings: null,
+      provenance: null,
+      error: null,
+      skipReason: null,
+      unsupportedFields: [],
+      clamped: 0,
+    };
+    const derive = (jobs: Array<Record<string, unknown>>) =>
+      deriveQueueItems({
+        jobs: jobs as unknown as Parameters<typeof deriveQueueItems>[0]["jobs"],
+        triageByPath: new Map(),
+        streams: {},
+        etaByJob: new Map(),
+        outcomesByJob: new Map(),
+        appDevice: null,
+        stalledJobIds: new Set<number>(),
+      });
+
+    const caseDiff = derive([
+      { ...base, id: 1, state: "cancelled" },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "d:\\music\\song.mp3",
+        outputPath: "d:\\out\\song.mp3",
+      },
+    ]);
+    expect(caseDiff.items.map((item) => item.id)).toEqual([2]);
+    expect(caseDiff.counts).toMatchObject({ waiting: 1, cancelled: 0 });
+
+    const slashDiff = derive([
+      { ...base, id: 1, state: "cancelled" },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "D:/Music/song.mp3",
+        outputPath: "D:/Out/song.mp3",
+      },
+    ]);
+    expect(slashDiff.items.map((item) => item.id)).toEqual([2]);
+    expect(slashDiff.counts).toMatchObject({ waiting: 1, cancelled: 0 });
+
+    const linuxCase = derive([
+      {
+        ...base,
+        id: 1,
+        state: "cancelled",
+        inputPath: "/music/song.mp3",
+        outputPath: "/out/song.mp3",
+      },
+      {
+        ...base,
+        id: 2,
+        state: "queued",
+        inputPath: "/Music/song.mp3",
+        outputPath: "/Out/song.mp3",
+      },
+    ]);
+    expect(linuxCase.items.map((item) => item.id)).toEqual([1, 2]);
+    expect(linuxCase.counts).toMatchObject({ waiting: 1, cancelled: 1 });
+  });
 });

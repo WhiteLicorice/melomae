@@ -11,6 +11,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorAlert } from "../components/ErrorAlert";
 import { ListErrorAlert } from "../components/ListErrorAlert";
 import { isFocusLost, restoreFocusIfLost } from "../components/focus";
+import { normalizePathKey } from "./restore/triageModel";
 import { ActiveJobCard } from "./queue/ActiveJobCard";
 import { QueueJobRow } from "./queue/QueueJobRow";
 import {
@@ -410,7 +411,7 @@ export function QueueScreen() {
   const triageByPath = useMemo(() => {
     const map = new Map<string, TriageView>();
     for (const row of triageItems) {
-      map.set(row.path, row);
+      map.set(normalizePathKey(row.path), row);
     }
     return map;
   }, [triageItems]);

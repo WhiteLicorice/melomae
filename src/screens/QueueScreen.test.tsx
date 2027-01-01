@@ -3353,4 +3353,31 @@ describe("QueueScreen", () => {
     expect(doneRow).not.toBeNull();
     expect(within(doneRow!).getByRole("button", { name: "Open location" })).toBeInTheDocument();
   });
+
+  it("shows one row and one count for the same Windows song with other path case or slash", async () => {
+    setupInvoke({
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "done",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+        makeJob({
+          id: 2,
+          state: "done",
+          inputPath: "d:\\music\\song.mp3",
+          outputPath: "d:/out/song.mp3",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await screen.findByRole("article", { name: "song.mp3" });
+    expect(screen.getAllByRole("article", { name: "song.mp3" })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: /Done\s*1/i })).toBeInTheDocument();
+  });
 });
