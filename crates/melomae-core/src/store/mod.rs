@@ -1559,7 +1559,8 @@ mod tests {
             "migration 8 keeps the settings rows"
         );
         assert_eq!(
-            store.job(1).unwrap().input_path, "/music/a.mp3",
+            store.job(1).unwrap().input_path,
+            "/music/a.mp3",
             "migration 8 keeps the job rows"
         );
         assert_eq!(

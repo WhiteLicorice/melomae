@@ -3088,10 +3088,7 @@ mod tests {
     }
 
     fn assert_row_root(row: &TriageView, root: &Path) {
-        let stored = row
-            .scan_root
-            .as_deref()
-            .expect("the row holds a scan root");
+        let stored = row.scan_root.as_deref().expect("the row holds a scan root");
         assert!(
             same_folder_text(stored, root),
             "row {} holds root {stored}, want {}",
@@ -3209,10 +3206,12 @@ mod tests {
             })
             .collect();
 
-        let preview = service
-            .preview_batch(&items)
-            .expect("preview answers");
-        assert!(preview.errors.is_empty(), "preview errors: {:?}", preview.errors);
+        let preview = service.preview_batch(&items).expect("preview answers");
+        assert!(
+            preview.errors.is_empty(),
+            "preview errors: {:?}",
+            preview.errors
+        );
         let planned: Vec<String> = preview
             .planned
             .iter()
@@ -3236,20 +3235,23 @@ mod tests {
                 batch_sink.clone(),
             )
             .expect("batch starts");
-        wait_for("batch finished event", || finished_batch(&batch_sink).is_some());
+        wait_for("batch finished event", || {
+            finished_batch(&batch_sink).is_some()
+        });
         let report = finished_batch(&batch_sink).expect("finished report");
         assert_eq!(report.outcomes.len(), 2);
         for album in ["AlbumA", "AlbumB"] {
             let want = output_dir.join(album).join("song.flac");
-            assert!(want.is_file(), "the {album} output exists: {}", want.display());
             assert!(
-                report
-                    .outcomes
-                    .iter()
-                    .any(|outcome| outcome
-                        .output_path
-                        .as_deref()
-                        .is_some_and(|got| same_folder_text(got, &want))),
+                want.is_file(),
+                "the {album} output exists: {}",
+                want.display()
+            );
+            assert!(
+                report.outcomes.iter().any(|outcome| outcome
+                    .output_path
+                    .as_deref()
+                    .is_some_and(|got| same_folder_text(got, &want))),
                 "an outcome names the {album} output: {:?}",
                 report.outcomes
             );

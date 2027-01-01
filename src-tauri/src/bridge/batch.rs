@@ -189,8 +189,8 @@ impl BridgeService {
         let mut errors = Vec::new();
         // One triage query for the whole batch. A lock per item would
         // hold the other commands up behind the item loop.
-        let verdicts: std::collections::HashMap<String, (Verdict, Option<String>)> =
-            self.store_read_retry(|store| {
+        let verdicts: std::collections::HashMap<String, (Verdict, Option<String>)> = self
+            .store_read_retry(|store| {
                 Ok(store
                     .triage_items()?
                     .into_iter()
@@ -208,10 +208,7 @@ impl BridgeService {
                 ));
             };
             let verdict = stored.0;
-            let stored_root = stored
-                .1
-                .clone()
-                .filter(|text| !text.trim().is_empty());
+            let stored_root = stored.1.clone().filter(|text| !text.trim().is_empty());
             let Some(stored_root) = stored_root else {
                 return Err(CommandError::new(
                     ErrorCode::NotScanned,
