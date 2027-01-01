@@ -11,6 +11,9 @@
 mod common;
 mod setup;
 
+#[path = "random_tag.rs"]
+mod random_tag;
+
 #[path = "setup/tag_fixtures.rs"]
 mod tag_fixtures;
 
@@ -23,6 +26,7 @@ use lofty::id3::v2::{
     TextInformationFrame, UniqueFileIdentifierFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
 use lofty::ogg::tag::VorbisComments;
+use lofty::ogg::OggPictureStorage;
 use lofty::picture::PictureType;
 use lofty::picture::{MimeType, Picture};
 use lofty::prelude::TagExt;
@@ -4039,6 +4043,563 @@ fn vorbis_names_ignore_ascii_case_in_the_loss_note() {
         assert!(
             values.contains(&"upper value") && values.contains(&"lower value"),
             "{extension}: both values must survive, got {pairs:?}"
+        );
+    }
+}
+
+// --- Round 2: a tag never fails a song ------------------------------------
+
+/// An MP3 with a described `COMM` frame whose 3 language bytes are zero. The
+/// source is written with a valid language, then the raw bytes are patched so
+/// lofty's reader can still parse the frame, but its writer would refuse it.
+fn mp3_with_broken_comment_language(path: &Path, description: &str, content: &str) {
+    let description_owned = description.to_string();
+    let content_owned = content.to_string();
+    write_id3(path, move |tag| {
+        tag.insert(Frame::Comment(CommentFrame::new(
+            TextEncoding::UTF8,
+            *b"eng",
+            description_owned,
+            content_owned,
+        )));
+    });
+    let mut bytes = std::fs::read(path).expect("read the crafted MP3");
+    let position = bytes
+        .windows(description.len())
+        .position(|window| window == description.as_bytes())
+        .expect("find the comment description in the raw tag");
+    assert!(position >= 4, "the description must follow the frame header");
+    bytes[position - 4..position - 1].copy_from_slice(&[0, 0, 0]);
+    std::fs::write(path, &bytes).expect("write the patched MP3");
+}
+
+#[test]
+fn a_described_comment_with_a_broken_language_survives_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-broken-language");
+    let source = dir.join("broken.mp3");
+    let description = "carried-bad";
+    let content = "Broken language comment";
+    mp3_with_broken_comment_language(&source, description, content);
+
+    let tags = read_tags(&source).expect("read the broken-language source");
+    let audio = decode_file(&source).expect("decode the broken-language source");
+    for (format, kind, extension) in [
+        (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+        (OutputFormat::Wav, NativeKind::Wav, "wav"),
+    ] {
+        let target = dir.join(&format!("out.{extension}"));
+        let (result, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+            "-> {extension}: the song must finish"
+        );
+        assert!(
+            report.is_empty(),
+            "-> {extension}: the comment survives, got {report:?}"
+        );
+        let frames = id3_frames_of(&target, kind);
+        assert!(
+            frames.iter().any(|frame| matches!(frame,
+                Frame::Comment(comment)
+                    if comment.description == description
+                        && comment.content == content
+                        && comment.language == *b"XXX")),
+            "-> {extension}: the described comment must survive with language XXX, got {frames:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        assert!(
+            !written.custom().iter().any(|field| {
+                field.name() == "COMM" || field.name() == format!("COMM:{description}")
+            }),
+            "-> {extension}: the comment must not become a custom field"
+        );
+    }
+}
+
+/// The ID3v2 frames of an MP3 or WAV file.
+fn id3_frames_of(path: &Path, kind: NativeKind) -> Vec<Frame<'static>> {
+    match kind {
+        NativeKind::Mp3 => {
+            let mut file = std::fs::File::open(path).expect("open the MP3");
+            lofty::mpeg::MpegFile::read_from(&mut file, ParseOptions::new())
+                .expect("read the MP3")
+                .id3v2()
+                .map(|tag| tag.iter().cloned().collect())
+                .unwrap_or_default()
+        }
+        NativeKind::Wav => {
+            let mut file = std::fs::File::open(path).expect("open the WAV");
+            lofty::iff::wav::WavFile::read_from(&mut file, ParseOptions::new())
+                .expect("read the WAV")
+                .id3v2()
+                .map(|tag| tag.iter().cloned().collect())
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn a_comment_and_a_lyric_with_a_broken_language_are_kept_with_xxx() {
+    let dir = setup::TempDir::new("melomae-broken-language-standard");
+    let source = dir.join("broken-standard.mp3");
+    write_id3(&source, |tag| {
+        tag.insert(Frame::Comment(CommentFrame::new(
+            TextEncoding::UTF8,
+            *b"eng",
+            "",
+            "Standard comment",
+        )));
+        tag.insert(Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
+            TextEncoding::UTF8,
+            *b"eng",
+            "",
+            "Standard lyric",
+        )));
+    });
+    let mut bytes = std::fs::read(&source).expect("read the crafted MP3");
+    for marker in ["Standard comment", "Standard lyric"] {
+        let position = bytes
+            .windows(marker.len())
+            .position(|window| window == marker.as_bytes())
+            .expect("find the text in the raw tag");
+        assert!(position >= 4, "the text must follow the language bytes");
+        bytes[position - 4..position - 1].copy_from_slice(&[0, 0, 0]);
+    }
+    std::fs::write(&source, &bytes).expect("write the patched MP3");
+
+    let tags = read_tags(&source).expect("read the broken-language source");
+    let audio = decode_file(&source).expect("decode the broken-language source");
+    for (format, extension) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::Wav, "wav")] {
+        let target = dir.join(&format!("out.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "-> {extension}: both values survive with XXX, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        let values: Vec<String> = written
+            .standard()
+            .iter()
+            .filter_map(|item| item.value().text().map(str::to_string))
+            .collect();
+        assert!(
+            values.iter().any(|value| value == "Standard comment"),
+            "-> {extension}: the comment must survive, got {values:?}"
+        );
+        assert!(
+            values.iter().any(|value| value == "Standard lyric"),
+            "-> {extension}: the lyric must survive, got {values:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_date_keeps_its_text_through_the_plain_form_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-unreadable-date");
+    let source = dir.join("source.opus");
+    bare_opus(&source);
+    write_vorbis(&source, &[("date", "not-a-date")]);
+    let tags = read_tags(&source).expect("read the Opus source");
+    let audio = decode_file(&source).expect("decode the Opus source");
+
+    for (format, kind, extension) in [
+        (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+        (OutputFormat::Wav, NativeKind::Wav, "wav"),
+    ] {
+        let target = dir.join(&format!("out.{extension}"));
+        let (result, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+            "-> {extension}: the song must finish"
+        );
+        assert!(
+            report.is_empty(),
+            "-> {extension}: the date text survives, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        let has_date = written
+            .standard()
+            .iter()
+            .filter_map(|item| item.value().text())
+            .chain(
+                written
+                    .custom()
+                    .iter()
+                    .flat_map(|field| field.values().iter().map(String::as_str)),
+            )
+            .any(|value| value == "not-a-date");
+        assert!(has_date, "-> {extension}: the date text must survive");
+        let pairs = native_pairs(&target, kind);
+        assert!(
+            pairs
+                .iter()
+                .any(|(key, value)| key == "TXXX:DATE" && value == "not-a-date"),
+            "-> {extension}: the date must use TXXX:DATE, got {pairs:?}"
+        );
+    }
+}
+
+fn picture_with_data(data: Vec<u8>) -> Picture {
+    Picture::unchecked(data)
+        .pic_type(PictureType::CoverFront)
+        .mime_type(MimeType::Jpeg)
+        .description("Broken cover")
+        .build()
+}
+
+fn write_wav_with_picture(path: &Path, picture: Picture) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![vec![0.0; 1024], vec![0.0; 1024]],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut tag = Id3v2Tag::new();
+    tag.insert_picture(picture);
+    tag.save_to_path(path, WriteOptions::default())
+        .expect("write the WAV ID3 tag");
+}
+
+fn write_m4a_with_picture(path: &Path, picture: Picture) {
+    let mut file = std::fs::File::open(path).expect("open the M4A");
+    let mp4 =
+        lofty::mp4::Mp4File::read_from(&mut file, ParseOptions::new()).expect("read the M4A");
+    drop(file);
+    let mut ilst = mp4.ilst().cloned().unwrap_or_default();
+    ilst.remove_pictures();
+    ilst.insert_picture(picture);
+    ilst.save_to_path(path, WriteOptions::default())
+        .expect("write the M4A tags");
+}
+
+#[test]
+fn a_short_or_broken_picture_is_kept_in_flac_ogg_and_opus_or_named() {
+    let dir = setup::TempDir::new("melomae-broken-picture");
+    let broken_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("one-byte", vec![0x11]),
+        ("seven-bytes", vec![1, 2, 3, 4, 5, 6, 7]),
+        (
+            "malformed-png",
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+        ),
+    ];
+    for (label, data) in &broken_cases {
+        let picture = picture_with_data(data.clone());
+
+        let mp3_name = format!("source-{label}.mp3");
+        let mp3 = dir.join(&mp3_name);
+        write_id3(&mp3, |tag| {
+            tag.insert_picture(picture.clone());
+        });
+        let wav_name = format!("source-{label}.wav");
+        let wav = dir.join(&wav_name);
+        write_wav_with_picture(&wav, picture.clone());
+        let m4a_name = format!("source-{label}.m4a");
+        let m4a = ffmpeg_tagged(&dir, &m4a_name, &["-c:a", "aac", "-b:a", "128k"]);
+        write_m4a_with_picture(&m4a, picture.clone());
+
+        let mut sources: Vec<(&str, std::path::PathBuf)> =
+            vec![("mp3", mp3), ("wav", wav)];
+        // The MP4 picture writer drops a zero-byte picture, so an empty picture is not a
+        // representable M4A source. The short and malformed cases are.
+        if !data.is_empty() {
+            sources.push(("m4a", m4a));
+        }
+
+        for (source_label, source) in sources {
+            let tags = read_tags(&source)
+                .unwrap_or_else(|error| panic!("{source_label}#{label}: read: {error}"));
+            assert_eq!(
+                tags.pictures().len(),
+                1,
+                "{source_label}#{label}: the source holds one picture"
+            );
+            assert_eq!(
+                tags.pictures()[0].data(),
+                data.as_slice(),
+                "{source_label}#{label}: the source picture data"
+            );
+            let audio = decode_file(&source)
+                .unwrap_or_else(|error| panic!("{source_label}#{label}: decode: {error}"));
+            for (format, extension) in [
+                (OutputFormat::Flac, "flac"),
+                (OutputFormat::Vorbis, "ogg"),
+                (OutputFormat::Opus, "opus"),
+            ] {
+                let target_name = format!("out-{source_label}-{label}.{extension}");
+                let target = dir.join(&target_name);
+                let (result, report) = encode(&audio, &target, format, Some(&tags), None)
+                    .unwrap_or_else(|error| panic!("{source_label}#{label}->{extension}: {error}"));
+                assert!(
+                    matches!(result, melomae_core::encode::EncodeResult::Complete(_)),
+                    "{source_label}#{label}->{extension}: the song must finish"
+                );
+                let written = read_tags(&target).unwrap_or_else(|error| {
+                    panic!("{source_label}#{label}->{extension}: read: {error}")
+                });
+                let kept = written
+                    .pictures()
+                    .iter()
+                    .any(|picture| picture.data() == data.as_slice());
+                assert!(
+                    kept || report.contains(&"PICTURE".to_string()),
+                    "{source_label}#{label}->{extension}: the picture must be kept or named PICTURE, report {report:?}, output pictures {}",
+                    written.pictures().len()
+                );
+                if kept {
+                    assert!(
+                        report.is_empty(),
+                        "{source_label}#{label}->{extension}: no note names a kept picture, got {report:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_m4a_picture_is_not_named_covr_in_any_output() {
+    let dir = setup::TempDir::new("melomae-m4a-covr");
+    let source = ffmpeg_tagged(&dir, "source.m4a", &["-c:a", "aac", "-b:a", "128k"]);
+    write_m4a_with_picture(&source, picture_with_data(vec![0x11, 0x22, 0x33, 0x44]));
+    let tags = read_tags(&source).expect("read the M4A source");
+    let audio = decode_file(&source).expect("decode the M4A source");
+    for (format, extension) in [
+        (OutputFormat::Flac, "flac"),
+        (OutputFormat::Vorbis, "ogg"),
+        (OutputFormat::Opus, "opus"),
+        (OutputFormat::Mp3, "mp3"),
+        (OutputFormat::Wav, "wav"),
+    ] {
+        let target_name = format!("out.{extension}");
+        let target = dir.join(&target_name);
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            !report.contains(&"covr".to_string()),
+            "-> {extension}: a kept picture must not be named covr, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        assert!(
+            written
+                .pictures()
+                .iter()
+                .any(|picture| picture.data() == [0x11, 0x22, 0x33, 0x44]),
+            "-> {extension}: the M4A picture must survive"
+        );
+    }
+}
+
+#[test]
+fn two_icon_pictures_both_survive_in_vorbis_outputs() {
+    let dir = setup::TempDir::new("melomae-two-icons");
+    let source = dir.join("source.mp3");
+    let first = vec![0x10; 12];
+    let second = vec![0x20; 16];
+    let first_data = first.clone();
+    let second_data = second.clone();
+    write_id3(&source, move |tag| {
+        for (data, description) in [(first, "First icon"), (second, "Second icon")] {
+            let picture = Picture::unchecked(data)
+                .pic_type(PictureType::Icon)
+                .mime_type(MimeType::Jpeg)
+                .description(description)
+                .build();
+            tag.insert(Frame::Picture(lofty::id3::v2::AttachedPictureFrame::new(
+                TextEncoding::UTF8,
+                picture,
+            )));
+        }
+    });
+    let tags = read_tags(&source).expect("read the two-icon source");
+    assert_eq!(tags.pictures().len(), 2, "the source holds two icons");
+    let audio = decode_file(&source).expect("decode the two-icon source");
+    for (format, extension) in [
+        (OutputFormat::Flac, "flac"),
+        (OutputFormat::Vorbis, "ogg"),
+        (OutputFormat::Opus, "opus"),
+    ] {
+        let target_name = format!("out.{extension}");
+        let target = dir.join(&target_name);
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        let written = read_tags(&target).expect("read the output tags");
+        let data: Vec<&[u8]> = written
+            .pictures()
+            .iter()
+            .map(|picture| picture.data())
+            .collect();
+        assert!(
+            data.contains(&first_data.as_slice()) && data.contains(&second_data.as_slice()),
+            "-> {extension}: both icons must survive, got {data:?}, report {report:?}"
+        );
+    }
+}
+
+#[test]
+fn a_picture_description_with_nul_keeps_the_picture_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-picture-nul-description");
+    let source = dir.join("source.flac");
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![vec![0.0; 1024], vec![0.0; 1024]],
+    );
+    let (result, _) = encode(&audio, &source, OutputFormat::Flac, None, None).expect("encode FLAC");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut file = std::fs::File::open(&source).expect("open the FLAC");
+    let mut comments = lofty::flac::FlacFile::read_from(&mut file, ParseOptions::new())
+        .expect("read the FLAC")
+        .vorbis_comments()
+        .cloned()
+        .unwrap_or_default();
+    drop(file);
+    let data = vec![0x11u8; 16];
+    comments
+        .insert_picture(
+            Picture::unchecked(data.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(MimeType::Jpeg)
+                .description("a\0b")
+                .build(),
+            None,
+        )
+        .expect("insert the FLAC picture");
+    comments
+        .save_to_path(&source, WriteOptions::default())
+        .expect("write the FLAC comments");
+    let tags = read_tags(&source).expect("read the FLAC source");
+    assert_eq!(
+        tags.pictures()[0].description(),
+        Some("a\0b"),
+        "the FLAC source keeps the NUL in the description"
+    );
+    let audio = decode_file(&source).expect("decode the FLAC source");
+    for (format, extension) in [(OutputFormat::Mp3, "mp3"), (OutputFormat::Wav, "wav")] {
+        let target_name = format!("out.{extension}");
+        let target = dir.join(&target_name);
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "-> {extension}: the picture survives, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        assert_eq!(written.pictures().len(), 1, "-> {extension}");
+        assert_eq!(written.pictures()[0].data(), data.as_slice(), "-> {extension}");
+        assert_eq!(
+            written.pictures()[0].pic_type(),
+            PictureType::CoverFront,
+            "-> {extension}"
+        );
+        assert_eq!(
+            written.pictures()[0].mime_type(),
+            Some(&MimeType::Jpeg),
+            "-> {extension}"
+        );
+    }
+}
+
+fn write_wav_with_id3(path: &Path, build: impl FnOnce(&mut Id3v2Tag)) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![vec![0.0; 1024], vec![0.0; 1024]],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Wav, None, None).expect("encode WAV");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+    let mut tag = Id3v2Tag::new();
+    build(&mut tag);
+    tag.save_to_path(path, WriteOptions::default())
+        .expect("write the WAV ID3 tag");
+}
+
+#[test]
+fn a_described_comment_with_nul_content_keeps_its_text_in_mp3_and_wav() {
+    let dir = setup::TempDir::new("melomae-comment-nul-content");
+    let source = dir.join("source.wav");
+    write_wav_with_id3(&source, |tag| {
+        tag.insert(Frame::Comment(CommentFrame::new(
+            TextEncoding::UTF8,
+            *b"XXX",
+            "carried-997",
+            "nul\0separated",
+        )));
+    });
+    let tags = read_tags(&source).expect("read the WAV source");
+    let audio = decode_file(&source).expect("decode the WAV source");
+    for (format, kind, extension) in [
+        (OutputFormat::Mp3, NativeKind::Mp3, "mp3"),
+        (OutputFormat::Wav, NativeKind::Wav, "wav"),
+    ] {
+        let target_name = format!("out.{extension}");
+        let target = dir.join(&target_name);
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "-> {extension}: both comments survive, got {report:?}"
+        );
+        let frames = id3_frames_of(&target, kind);
+        assert!(
+            frames.iter().any(|frame| matches!(frame,
+                Frame::Comment(comment)
+                    if comment.description == "carried-997"
+                        && comment.content == "nul\0separated")),
+            "-> {extension}: the described comment keeps its full content, got {frames:?}"
+        );
+        let written = read_tags(&target).expect("read the output tags");
+        let values: Vec<&str> = written
+            .standard()
+            .iter()
+            .filter(|item| item.key() == lofty::tag::ItemKey::Comment)
+            .filter_map(|item| item.value().text())
+            .collect();
+        assert!(
+            values.contains(&"nul") && values.contains(&"separated"),
+            "-> {extension}: the comment values survive, got {values:?}"
+        );
+    }
+}
+
+#[test]
+fn a_vorbis_empty_value_is_named_as_a_loss() {
+    let dir = setup::TempDir::new("melomae-vorbis-empty");
+    let source = dir.join("source.mp3");
+    write_id3(&source, |tag| {
+        tag.insert(text_frame("TIT2", ""));
+        tag.insert(text_frame("TALB", "Kept Album"));
+    });
+    let tags = read_tags(&source).expect("read the MP3 source");
+    let audio = decode_file(&source).expect("decode the MP3 source");
+    for (format, extension) in [
+        (OutputFormat::Flac, "flac"),
+        (OutputFormat::Vorbis, "ogg"),
+        (OutputFormat::Opus, "opus"),
+    ] {
+        let target_name = format!("out.{extension}");
+        let target = dir.join(&target_name);
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.contains(&"TITLE".to_string()),
+            "-> {extension}: the dropped empty value must be named, got {report:?}"
+        );
+        assert!(
+            !report.contains(&"ALBUM".to_string()),
+            "-> {extension}: the kept album must not be named, got {report:?}"
         );
     }
 }

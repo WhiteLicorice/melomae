@@ -517,28 +517,63 @@ fn encode_transaction(
 
     let mut unsupported = Vec::new();
     if let Some(tags) = tags {
-        if let Err(error) = crate::tag_copy::write_into(&temporary, format, tags) {
-            let _ = fs::remove_file(&temporary);
-            return Err(EncodeError::new(target, format!("write the tags: {error}")));
-        }
-        // Read the tags back from the temporary file, so a value the writer dropped is named in the
-        // returned list instead of lost in silence. A read failure is a tag-write error, so the
-        // output never reaches the final path.
-        let written = match crate::tag_copy::read_written_tags(&temporary, format) {
-            Ok(written) => written,
-            Err(error) => {
+        let mut tag_failed = false;
+        match crate::tag_copy::write_into(&temporary, format, tags) {
+            Ok(()) => {
+                // Read the tags back from the temporary file, so a value the writer dropped is
+                // named in the returned list instead of lost in silence.
+                match crate::tag_copy::read_written_tags(&temporary, format) {
+                    Ok(written) => {
+                        unsupported = tags.unsupported_for(format);
+                        for name in crate::tag_copy::write_losses(tags, &written) {
+                            if !unsupported.contains(&name) {
+                                unsupported.push(name);
+                            }
+                        }
+                    }
+                    Err(error) if error.is_disk_error() => {
+                        let _ = fs::remove_file(&temporary);
+                        return Err(EncodeError::new(
+                            target,
+                            format!("read the written tags: {error}"),
+                        ));
+                    }
+                    Err(_) => {
+                        // The whole tag read back as unreadable: remove it so the audio remains.
+                        if let Err(error) =
+                            strip_written_tags(&temporary, format, source, bitrate, cancel)
+                        {
+                            let _ = fs::remove_file(&temporary);
+                            return Err(EncodeError::new(
+                                target,
+                                format!("remove the unreadable tags: {error}"),
+                            ));
+                        }
+                        tag_failed = true;
+                    }
+                }
+            }
+            Err(error) if error.is_disk_error() => {
                 let _ = fs::remove_file(&temporary);
-                return Err(EncodeError::new(
-                    target,
-                    format!("read the written tags: {error}"),
-                ));
+                return Err(EncodeError::new(target, format!("write the tags: {error}")));
             }
-        };
-        unsupported = tags.unsupported_for(format);
-        for name in crate::tag_copy::write_losses(tags, &written) {
-            if !unsupported.contains(&name) {
-                unsupported.push(name);
+            Err(_) => {
+                // The whole tag failed in the library before it touched the audio file. Remove
+                // any tag in case the format changed the file first.
+                if let Err(error) =
+                    strip_written_tags(&temporary, format, source, bitrate, cancel)
+                {
+                    let _ = fs::remove_file(&temporary);
+                    return Err(EncodeError::new(
+                        target,
+                        format!("remove the failed tags: {error}"),
+                    ));
+                }
+                tag_failed = true;
             }
+        }
+        if tag_failed {
+            unsupported = crate::tag_copy::source_field_names(tags);
         }
     }
 
@@ -560,6 +595,25 @@ fn encode_transaction(
                 format!("rename the completed file into place: {error}"),
             ))
         }
+    }
+}
+
+/// Remove the tag from a temporary file, or write the audio stream again when that fails. The
+/// result is a file that carries the audio and no tag.
+fn strip_written_tags(
+    temporary: &Path,
+    format: OutputFormat,
+    source: &AudioBuffer,
+    bitrate: Option<Bitrate>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    match crate::tag_copy::write_into(temporary, format, &TagSet::default()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_disk_error() => Err(error.to_string()),
+        Err(_) => match write_stream(temporary, source, format, bitrate, cancel) {
+            Ok(_) | Err(EncodeFailure::Cancelled) => Ok(()),
+            Err(reason) => Err(reason.to_string()),
+        },
     }
 }
 
