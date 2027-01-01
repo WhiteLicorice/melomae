@@ -285,6 +285,7 @@ fn triage_file_with(
             let duration_seconds = duration_seconds(&audio);
             TriageItem {
                 path: path_string,
+                scan_root: None,
                 size_bytes,
                 modified_at,
                 container: source.as_ref().and_then(|s| s.container.clone()),
@@ -315,6 +316,7 @@ fn triage_file_with(
         }
         Err(error) => TriageItem {
             path: path_string,
+            scan_root: None,
             size_bytes,
             modified_at,
             container: source.as_ref().and_then(|s| s.container.clone()),
@@ -342,6 +344,7 @@ fn triage_file_with(
 /// work and skips each file with a current row. A panic in `progress` unwinds the scan. Each
 /// row written before the panic stands complete, and the next scan repairs the rest.
 ///
+/// Each row holds the outermost added root that holds its file as its scan root, in the store.
 /// A root that is a file is triaged whatever its extension. A root that is a folder is searched
 /// recursively for [`AUDIO_EXTENSIONS`]. A file is read only when its size or modification time
 /// differs from the stored row, or when the stored row holds a different analysis version. On
@@ -461,21 +464,30 @@ fn scan_roots_with_hooks(
             }
             continue;
         }
-        match visit(path, stored_by_path.get(&key).copied()) {
+        let stored_item = stored_by_path.get(&key).copied();
+        let effective_root = effective_scan_root(path, &key, &roots, &root_keys, stored_item);
+        match visit(path, stored_item) {
             Visit::Gone => {}
             Visit::Cancelled => {
                 report.cancelled = true;
                 return Ok(report);
             }
             Visit::Unchanged => {
-                let winner = stored_by_path
-                    .get(&key)
+                if let Some(existing) = stored_item {
+                    if existing.scan_root.as_deref() != Some(effective_root.as_str()) {
+                        let mut updated = existing.clone();
+                        updated.scan_root = Some(effective_root.clone());
+                        store.upsert_triage_item(&updated)?;
+                    }
+                }
+                let winner = stored_item
                     .map(|item| item.path.clone())
                     .unwrap_or_else(|| path.to_string_lossy().into_owned());
                 present.insert(key, winner);
                 report.skipped += 1;
             }
-            Visit::Row(item) => {
+            Visit::Row(mut item) => {
+                item.scan_root = Some(effective_root);
                 if item.verdict == Verdict::Unreadable {
                     // Hold the row until the one root check after the candidate pass. A drive
                     // that went away can fail every call without `NotFound`, so the row alone
@@ -782,6 +794,7 @@ fn unreadable_row(
 ) -> TriageItem {
     TriageItem {
         path: path.to_string_lossy().into_owned(),
+        scan_root: None,
         size_bytes,
         modified_at,
         container: None,
@@ -999,6 +1012,58 @@ fn component_key(part: &std::ffi::OsStr) -> String {
 #[cfg(not(windows))]
 fn component_key(part: &std::ffi::OsStr) -> String {
     part.to_string_lossy().into_owned()
+}
+
+/// The scan root one collected file takes from the roots of this scan.
+///
+/// The outermost root wins, so a file under two added folders takes the
+/// wider folder in either order. A file root holds the file itself. It
+/// loses to each folder root that holds the file. The first root stands
+/// among roots of one depth, as the page root match did before the store
+/// held the root.
+fn scan_candidate_root(
+    file_key: &[String],
+    roots: &[PathBuf],
+    root_keys: &[Vec<String>],
+) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for (root, root_key) in roots.iter().zip(root_keys) {
+        if key_starts_with(file_key, root_key) {
+            let depth = root_key.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth < *best_depth)
+            {
+                best = Some((depth, root.clone()));
+            }
+        }
+    }
+    best.map(|(_, root)| root)
+}
+
+/// The root a row for `path` holds after this scan.
+///
+/// The outermost of the scan root and the stored root wins. A second scan
+/// with a wider folder widens the row, with no second read of the file. A
+/// scan with a narrower folder keeps the wider stored root. A stored root
+/// that no longer holds the file counts for nothing.
+fn effective_scan_root(
+    path: &Path,
+    file_key: &[String],
+    roots: &[PathBuf],
+    root_keys: &[Vec<String>],
+    stored: Option<&TriageItem>,
+) -> String {
+    let scan_root =
+        scan_candidate_root(file_key, roots, root_keys).unwrap_or_else(|| path.to_path_buf());
+    let scan_key = path_key(&scan_root);
+    if let Some(existing) = stored.and_then(|item| item.scan_root.as_deref()) {
+        let existing_key = path_key(Path::new(existing));
+        if key_starts_with(file_key, &existing_key) && existing_key.len() < scan_key.len() {
+            return existing.to_string();
+        }
+    }
+    scan_root.to_string_lossy().into_owned()
 }
 
 /// Whether `key` starts with every component of `prefix`.
@@ -2562,6 +2627,7 @@ mod tests {
         store
             .upsert_triage_item(&TriageItem {
                 path: file.to_string_lossy().into_owned(),
+                scan_root: None,
                 size_bytes: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
                 modified_at: modified_at_nanos(&metadata),
                 container: None,

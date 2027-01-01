@@ -405,8 +405,11 @@ fn e2e_triage_scan_a_folder_into_the_store() {
     assert_eq!(source.verdict, Verdict::Lossless);
 
     // The stored row matches a direct triage of the same file. The scan time differs by design.
+    // A direct triage holds no scan root. The scan writes the added folder on the row.
     let mut direct = triage_file(&calibration.path("cal_mp3_320.mp3")).unwrap();
     direct.scanned_at = mp3_320.scanned_at;
+    assert_eq!(mp3_320.scan_root, stored_scan_root(calibration.dir()));
+    direct.scan_root = mp3_320.scan_root.clone();
     assert_eq!(&direct, mp3_320);
 }
 
@@ -1091,6 +1094,7 @@ fn triage_scan_keeps_rows_under_a_missing_drive_root() {
     store
         .upsert_triage_item(&TriageItem {
             path: fake_path.clone(),
+            scan_root: None,
             size_bytes: 1000,
             modified_at: 1,
             container: Some("wav".into()),
@@ -1373,5 +1377,143 @@ fn triage_scan_treats_a_short_name_root_as_the_same_folder() {
     assert_eq!(
         rows[0].path,
         long_root.join("song.wav").to_string_lossy().into_owned()
+    );
+}
+
+/// The scan root text a row holds for `root`, in the long path form the scan walks.
+fn stored_scan_root(root: &Path) -> Option<String> {
+    Some(long_path_form(root).to_string_lossy().into_owned())
+}
+
+#[test]
+fn scan_stores_the_added_folder_as_the_scan_root_of_each_row() {
+    let dir = TempDir::new("melomae-triage-scanroot-folder");
+    write_fixture_at(&dir.join("AlbumA/song.wav"), 44_100, 1.0);
+    write_fixture_at(&dir.join("AlbumB/song.wav"), 44_100, 1.0);
+    fs::write(dir.join("AlbumA/broken.wav"), b"not audio").expect("broken fixture writes");
+
+    let db = TempDb::new("scanroot-folder");
+    let store = Store::open(db.path()).unwrap();
+    let report = scan_roots(
+        &store,
+        &[dir.path().to_path_buf()],
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 3, "two songs and one unreadable file scan");
+
+    let rows = store.triage_items().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(
+            row.scan_root,
+            stored_scan_root(dir.path()),
+            "row {} holds the added folder as its scan root",
+            row.path
+        );
+    }
+    let broken = rows
+        .iter()
+        .find(|row| row.path.ends_with("broken.wav"))
+        .expect("the unreadable file holds a row");
+    assert_eq!(broken.verdict, Verdict::Unreadable);
+}
+
+#[test]
+fn scan_stores_a_single_file_as_its_own_scan_root() {
+    let dir = TempDir::new("melomae-triage-scanroot-file");
+    write_fixture_at(&dir.join("AlbumA/song.wav"), 44_100, 1.0);
+    let file = dir.join("AlbumA/song.wav");
+
+    let db = TempDb::new("scanroot-file");
+    let store = Store::open(db.path()).unwrap();
+    scan_roots(
+        &store,
+        std::slice::from_ref(&file),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+
+    let rows = store.triage_items().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].scan_root, stored_scan_root(&file));
+}
+
+#[test]
+fn scan_keeps_the_outermost_root_for_a_file_under_two_added_folders() {
+    for outer_first in [true, false] {
+        let dir = TempDir::new("melomae-triage-scanroot-overlap");
+        write_fixture_at(&dir.join("AlbumA/song.wav"), 44_100, 1.0);
+        let outer = dir.path().to_path_buf();
+        let inner = dir.join("AlbumA");
+        let roots: Vec<PathBuf> = if outer_first {
+            vec![outer.clone(), inner]
+        } else {
+            vec![inner, outer.clone()]
+        };
+
+        let db = TempDb::new("scanroot-overlap");
+        let store = Store::open(db.path()).unwrap();
+        scan_roots(&store, &roots, &mut |_| {}, &AtomicBool::new(false)).unwrap();
+
+        let rows = store.triage_items().unwrap();
+        assert_eq!(rows.len(), 1, "outer first: {outer_first}");
+        assert_eq!(
+            rows[0].scan_root,
+            stored_scan_root(&outer),
+            "outer first: {outer_first}"
+        );
+    }
+}
+
+#[test]
+fn a_second_scan_never_narrows_the_scan_root() {
+    let dir = TempDir::new("melomae-triage-scanroot-second");
+    write_fixture_at(&dir.join("AlbumA/song.wav"), 44_100, 1.0);
+    let outer = dir.path().to_path_buf();
+    let inner = dir.join("AlbumA");
+
+    let db = TempDb::new("scanroot-second");
+    let store = Store::open(db.path()).unwrap();
+
+    scan_roots(
+        &store,
+        std::slice::from_ref(&inner),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rows = store.triage_items().unwrap();
+    assert_eq!(rows[0].scan_root, stored_scan_root(&inner));
+
+    let widened = scan_roots(
+        &store,
+        std::slice::from_ref(&outer),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(widened.skipped, 1, "the unchanged file is not read again");
+    let rows = store.triage_items().unwrap();
+    assert_eq!(
+        rows[0].scan_root,
+        stored_scan_root(&outer),
+        "the outer scan widens the stored root with no second read"
+    );
+
+    scan_roots(
+        &store,
+        std::slice::from_ref(&inner),
+        &mut |_| {},
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let rows = store.triage_items().unwrap();
+    assert_eq!(
+        rows[0].scan_root,
+        stored_scan_root(&outer),
+        "the inner scan keeps the outer root"
     );
 }
