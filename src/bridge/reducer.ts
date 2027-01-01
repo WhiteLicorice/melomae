@@ -51,10 +51,20 @@ function streamKey(event: Envelope): string {
 }
 
 function eventMessage(event: Envelope): string | null {
-  if (event.payload.kind === "batchProgress" && event.payload.event.message) {
-    return event.payload.event.message;
+  if (event.payload.kind !== "batchProgress") {
+    return null;
   }
-  return null;
+  // The core sends a message on the fallback notice and on endings.
+  // The notice is the restoring report with no chunk and no device.
+  // Endings carry their reason text in the same field and must not
+  // read as a fallback. Stage, chunk, and device facts decide here.
+  // The message words never decide.
+  const progress = event.payload.event;
+  const isFallbackNotice =
+    progress.stage === "restoring" &&
+    (progress.chunk === null || progress.chunk === undefined) &&
+    (progress.device === null || progress.device === undefined);
+  return isFallbackNotice ? (progress.message ?? null) : null;
 }
 
 /**

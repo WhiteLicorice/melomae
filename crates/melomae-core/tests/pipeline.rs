@@ -604,6 +604,15 @@ fn pipeline_skips_an_existing_output_before_decode() {
         store.job(outcome.job_id).expect("read the job").state,
         JobState::Done
     );
+    assert_eq!(
+        store
+            .job(outcome.job_id)
+            .expect("read the job")
+            .skip_reason
+            .as_deref(),
+        Some("exists already"),
+        "the stored job row keeps the skip reason for a later session"
+    );
 }
 
 #[test]
@@ -2656,7 +2665,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
         bitrate_kbps: None,
     };
     let error = store
-        .finish_job(job_id, Some(&bad), JobState::Done, None, None)
+        .finish_job(job_id, Some(&bad), JobState::Done, None, None, None)
         .expect_err("a restored row needs a hash");
     assert!(matches!(
         error,
@@ -2675,7 +2684,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
     };
     assert!(
         store
-            .finish_job(job_id, Some(&good), JobState::Encoding, None, None)
+            .finish_job(job_id, Some(&good), JobState::Encoding, None, None, None)
             .is_err(),
         "the final state must be terminal"
     );
@@ -2686,7 +2695,7 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
 
     // The walk from queued to done lands with its row in one step.
     store
-        .finish_job(job_id, Some(&good), JobState::Done, None, None)
+        .finish_job(job_id, Some(&good), JobState::Done, None, None, None)
         .expect("finish the job");
     let job = store.job(job_id).expect("read the job");
     assert_eq!(job.state, JobState::Done);
@@ -2837,7 +2846,7 @@ fn ticket76_a_retried_job_keeps_its_recorded_bitrate() {
         }])
         .expect("insert the job")[0];
     store
-        .finish_job(job_id, None, JobState::Cancelled, None, None)
+        .finish_job(job_id, None, JobState::Cancelled, None, None, None)
         .expect("cancel the old job");
 
     let mut cfg = config(output_root.clone());

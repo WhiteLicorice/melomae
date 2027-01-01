@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -196,6 +196,17 @@ ALTER TABLE history ADD COLUMN bitrate_kbps INTEGER;
 const MIGRATION_8: &str = r#"
 ALTER TABLE triage_items ADD COLUMN scan_root TEXT;
 DELETE FROM triage_items;
+"#;
+
+/// Migration 9: `jobs` gains `skip_reason`.
+///
+/// A skipped ending writes its reason on the job row in the same
+/// transaction that ends the job. A later session then reads the
+/// reason from the row and shows the skipped state. The column stays
+/// nullable: a job finished before this migration holds no reason
+/// and keeps its done read.
+const MIGRATION_9: &str = r#"
+ALTER TABLE jobs ADD COLUMN skip_reason TEXT;
 "#;
 
 /// The row identifier of a job.
@@ -419,6 +430,8 @@ pub struct Job {
     pub input_sha256: Option<String>,
     /// The lossy output bitrate in kilobits per second, when the job has one.
     pub bitrate_kbps: Option<u32>,
+    /// The reason a skipped ending wrote, when the job ended skipped.
+    pub skip_reason: Option<String>,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -699,7 +712,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -842,7 +855,7 @@ impl Store {
     /// Reads every job in insertion order.
     pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
              FROM jobs ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -986,6 +999,7 @@ impl Store {
         final_state: JobState,
         error: Option<&str>,
         keep_temp_path: Option<&str>,
+        skip_reason: Option<&str>,
     ) -> Result<(), StoreError> {
         let result = history.map(|row| row.result);
         let coherent = match final_state {
@@ -1004,13 +1018,22 @@ impl Store {
                 result,
             });
         }
+        // Only a skipped ending writes a reason, and a skipped ending
+        // always writes one. The reason lands on the job row in the
+        // same transaction that ends the job.
+        if skip_reason.is_some() != (result == Some(HistoryResult::Skipped)) {
+            return Err(StoreError::IncoherentFinish {
+                state: final_state,
+                result,
+            });
+        }
         if let Some(row) = history {
             validate_history_hash(row)?;
         }
         let transaction = self.connection.unchecked_transaction()?;
         let job = {
             let mut statement = transaction.prepare(
-                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
                  FROM jobs WHERE id = ?1",
             )?;
             let mut rows = statement.query([id])?;
@@ -1053,6 +1076,10 @@ impl Store {
         transaction.execute(
             "UPDATE jobs SET temp_path = ?1 WHERE id = ?2",
             params![keep_temp_path, id],
+        )?;
+        transaction.execute(
+            "UPDATE jobs SET skip_reason = ?1 WHERE id = ?2",
+            params![skip_reason, id],
         )?;
         if let Some(row) = history {
             insert_history_row(&transaction, row)?;
@@ -1263,6 +1290,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 8 {
         transaction.execute_batch(MIGRATION_8)?;
     }
+    if from < 9 {
+        transaction.execute_batch(MIGRATION_9)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -1293,6 +1323,7 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
         bitrate_kbps: row
             .get::<_, Option<i64>>(12)?
             .and_then(|value| u32::try_from(value).ok()),
+        skip_reason: row.get(13)?,
     })
 }
 
@@ -1502,7 +1533,7 @@ mod tests {
         let store = Store::open(db.path()).expect("open the store");
         assert_eq!(
             store.schema_version().unwrap(),
-            8,
+            9,
             "the store opens at the current version"
         );
         assert!(columns(&store, "jobs").contains(&"bitrate_kbps".to_string()));
@@ -1542,8 +1573,8 @@ mod tests {
 
         assert_eq!(
             store.schema_version().unwrap(),
-            8,
-            "migration 8 is the one new migration"
+            9,
+            "a version 7 store opens at version 9"
         );
         assert!(
             columns(&store, "triage_items").contains(&"scan_root".to_string()),
@@ -1647,7 +1678,7 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(db.path()).expect("open the old database");
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         assert_eq!(
             store.setting("output_format").unwrap().as_deref(),
             Some("opus"),
@@ -1722,7 +1753,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1802,7 +1833,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1877,7 +1908,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -1991,6 +2022,176 @@ mod tests {
     }
 
     #[test]
+    fn migration_9_keeps_rows_and_old_done_jobs_read_no_skip_reason() {
+        let db = TempDb::new("migrate9");
+        {
+            let connection = Connection::open(db.path()).unwrap();
+            for migration in [
+                MIGRATION_1,
+                MIGRATION_2,
+                MIGRATION_3,
+                MIGRATION_4,
+                MIGRATION_5,
+                MIGRATION_6,
+                MIGRATION_7,
+                MIGRATION_8,
+            ] {
+                connection.execute_batch(migration).unwrap();
+            }
+            connection
+                .execute_batch("PRAGMA user_version = 8;")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO jobs (input_path, restore_enabled, state, created_at)
+                     VALUES ('/music/a.wav', 1, 'done', 1700000000)",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO settings (key, value) VALUES ('output_dir', '/music/out')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO history
+                         (input_path, input_sha256, output_path, verdict, settings,
+                          provenance, result, recorded_at)
+                     VALUES ('/music/a.wav', 'aaa111', '/music/out/a.flac', 'restore',
+                             'restore=true', 'model=apollo', 'skipped', 1700000000)",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = Store::open(db.path()).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            9,
+            "a version 8 store opens at version 9"
+        );
+        assert_eq!(
+            store.setting("output_dir").unwrap().as_deref(),
+            Some("/music/out"),
+            "the setting row stays"
+        );
+        let job = store.job(1).unwrap();
+        assert_eq!(
+            job.state,
+            JobState::Done,
+            "the old done job keeps its state"
+        );
+        assert_eq!(
+            job.skip_reason, None,
+            "a job finished before the column reads no skip reason"
+        );
+        assert_eq!(store.history().unwrap().len(), 1, "the history row stays");
+    }
+
+    #[test]
+    fn finish_job_stores_the_skip_reason_with_the_ending() {
+        let db = TempDb::new("skip-reason-store");
+        let store = Store::open(db.path()).unwrap();
+        let id = store.insert_job("/music/a.mp3", true).unwrap();
+        let row = HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result: HistoryResult::Skipped,
+            recorded_at: 1_700_000_600,
+            restore_ran: None,
+            device: None,
+            bitrate_kbps: None,
+        };
+        store
+            .finish_job(
+                id,
+                Some(&row),
+                JobState::Done,
+                None,
+                None,
+                Some("exists already"),
+            )
+            .unwrap();
+        let job = store.job(id).unwrap();
+        assert_eq!(job.state, JobState::Done);
+        assert_eq!(
+            job.skip_reason.as_deref(),
+            Some("exists already"),
+            "the ending write stores the reason on the job row"
+        );
+        assert_eq!(store.history().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn finish_job_refuses_a_skip_reason_that_disagrees_with_the_history_row() {
+        let db = TempDb::new("skip-reason-coherence");
+        let store = Store::open(db.path()).unwrap();
+        let row = |result: HistoryResult| HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: None,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result,
+            recorded_at: 1_700_000_600,
+            restore_ran: None,
+            device: None,
+            bitrate_kbps: None,
+        };
+
+        // A reason with a Restored row is incoherent.
+        let restored_id = store.insert_job("/music/a.mp3", true).unwrap();
+        let error = store
+            .finish_job(
+                restored_id,
+                Some(&row(HistoryResult::Restored)),
+                JobState::Done,
+                None,
+                None,
+                Some("exists already"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::IncoherentFinish { .. }),
+            "a reason with a restored row is refused as incoherent, got {error:?}"
+        );
+        let job = store.job(restored_id).unwrap();
+        assert_eq!(job.state, JobState::Queued, "the refusal changes no state");
+        assert_eq!(job.skip_reason, None, "the refusal writes no reason");
+
+        // A Skipped row with no reason is incoherent.
+        let skipped_id = store.insert_job("/music/a.mp3", true).unwrap();
+        let error = store
+            .finish_job(
+                skipped_id,
+                Some(&row(HistoryResult::Skipped)),
+                JobState::Done,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::IncoherentFinish { .. }),
+            "a skipped row with no reason is refused as incoherent, got {error:?}"
+        );
+        let job = store.job(skipped_id).unwrap();
+        assert_eq!(job.state, JobState::Queued, "the refusal changes no state");
+        assert_eq!(job.skip_reason, None, "the refusal writes no reason");
+
+        assert!(
+            store.history().unwrap().is_empty(),
+            "a refusal writes no history row"
+        );
+    }
+
+    #[test]
     fn migration_4_opens_a_store_of_each_earlier_version_with_its_other_rows_intact() {
         for version in [1, 2, 3] {
             let db = earlier_version_db("migrate4", version);
@@ -1998,8 +2199,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                8,
-                "a version {version} store opens at version 8"
+                9,
+                "a version {version} store opens at version 9"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -2035,8 +2236,8 @@ mod tests {
             let store = Store::open(db.path()).unwrap();
             assert_eq!(
                 store.schema_version().unwrap(),
-                8,
-                "a version {version} store opens at version 8"
+                9,
+                "a version {version} store opens at version 9"
             );
             let job = store.job(1).unwrap();
             assert_eq!(
@@ -2068,7 +2269,7 @@ mod tests {
 
         let fresh = TempDb::new("migrate5-fresh");
         let store = Store::open(fresh.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
         let mut names = Vec::new();
         let mut rows = statement.query([]).unwrap();
@@ -2157,7 +2358,7 @@ mod tests {
         let db = version5_db_with_history("migrate6");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 8);
+        assert_eq!(store.schema_version().unwrap(), 9);
         let rows = store.history().unwrap();
         let by_name = |name: &str| {
             rows.iter()
@@ -2422,7 +2623,7 @@ mod tests {
             let id = new_job(&store);
             let given = result.map(&row);
             let error = store
-                .finish_job(id, given.as_ref(), state, None, None)
+                .finish_job(id, given.as_ref(), state, None, None, None)
                 .unwrap_err();
             assert!(
                 matches!(error, StoreError::IncoherentFinish { .. }),
@@ -2448,6 +2649,7 @@ mod tests {
                 JobState::Done,
                 None,
                 None,
+                None,
             )
             .unwrap();
         let failed_id = new_job(&store);
@@ -2458,11 +2660,12 @@ mod tests {
                 JobState::Failed,
                 Some("boom"),
                 None,
+                None,
             )
             .unwrap();
         let cancelled_id = new_job(&store);
         store
-            .finish_job(cancelled_id, None, JobState::Cancelled, None, None)
+            .finish_job(cancelled_id, None, JobState::Cancelled, None, None, None)
             .unwrap();
         assert_eq!(store.history().unwrap().len(), 2);
 
@@ -2473,6 +2676,7 @@ mod tests {
             Some(&row(HistoryResult::Failed)),
             JobState::Failed,
             Some("again"),
+            None,
             None,
         );
         assert!(again.is_err(), "a second ending is refused, got {again:?}");
@@ -2501,6 +2705,7 @@ mod tests {
                 JobState::Cancelled,
                 None,
                 Some("/music/.kept.tmp"),
+                None,
             )
             .unwrap();
         let kept = store.job(kept_id).unwrap();
@@ -2522,7 +2727,7 @@ mod tests {
             .transition_job(cleared_id, JobState::Encoding)
             .unwrap();
         store
-            .finish_job(cleared_id, None, JobState::Cancelled, None, None)
+            .finish_job(cleared_id, None, JobState::Cancelled, None, None, None)
             .unwrap();
         let cleared = store.job(cleared_id).unwrap();
         assert_eq!(cleared.state, JobState::Cancelled);

@@ -2,7 +2,8 @@
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 import { describe, expect, it } from "vitest";
 
-import type { DeviceSetting } from "../../bindings";
+import type { DeviceSetting, Envelope, JobOutcomeView } from "../../bindings";
+import { applyEnvelope, createBridgeState } from "../../bridge/reducer";
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   MIN_ETA_STEP_SECONDS,
@@ -523,5 +524,258 @@ describe("queueModel", () => {
       tone: "muted",
       shape: "slashed-ring",
     });
+  });
+
+  it("shows no fallback label for an ending without a fallback outcome", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const streamWithMessage = (message: string) => ({
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 9,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 9,
+        stage: "failed" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage: "failed" as const, message },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage: message,
+    });
+    const job = (state: "failed" | "done" | "cancelled") => ({
+      id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state, createdAt: 1, unsupportedFields: [], clamped: 0,
+    });
+    const derive = (jobState: "failed" | "done" | "cancelled", outcome: JobOutcomeView, message: string) =>
+      deriveQueueItems({
+        jobs: [job(jobState)],
+        triageByPath: new Map(),
+        streams: { "batch:1": streamWithMessage(message) },
+        etaByJob: new Map(),
+        outcomesByJob: new Map([[1, outcome]]),
+        appDevice: gpuSetting,
+        stalledJobIds: new Set<number>(),
+      }).items[0];
+
+    const failed = derive("failed", {
+      jobId: 1, inputPath: "D:\\a.mp3", result: "failed", error: "no suitable format reader found",
+      unsupportedFields: [], clamped: 0, fallbackReason: null,
+    }, "no suitable format reader found");
+    expect(failed.deviceChip).toBeNull();
+
+    const skipped = derive("done", {
+      jobId: 1, inputPath: "D:\\a.mp3", result: "skipped", skipReason: "exists already",
+      unsupportedFields: [], clamped: 0, fallbackReason: null, device: "gpu",
+    }, "exists already");
+    expect(skipped.deviceChip?.label).toBe("GPU");
+
+    const cancelled = derive("cancelled", {
+      jobId: 1, inputPath: "D:\\a.mp3", result: "cancelled",
+      unsupportedFields: [], clamped: 0, fallbackReason: null,
+    }, "cancelled by the user");
+    expect(cancelled.deviceChip).toBeNull();
+
+    const tagged = derive("done", {
+      jobId: 1, inputPath: "D:\\a.mp3", result: "restored", device: "gpu",
+      unsupportedFields: [], clamped: 0, fallbackReason: null, tagWarning: "cover dropped",
+    }, "finished with a tag warning");
+    expect(tagged.deviceChip?.label).toBe("GPU");
+  });
+
+  it("keeps the fallback label for a real GPU fallback in every phase", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const notice = "the GPU restore failed: boom. Falling back to the CPU.";
+    const baseJob = { id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, createdAt: 1, unsupportedFields: [], clamped: 0 };
+    const runningStream = {
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 9,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 9,
+        stage: "restoring" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage: "restoring" as const, channel: 0, chunk: 1, chunks: 4, channels: 1, device: "cpu" as const },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage: notice,
+    };
+
+    // While it runs: the stream notice drives the chip.
+    const running = deriveQueueItems({
+      jobs: [{ ...baseJob, state: "restoring" as const }],
+      triageByPath: new Map(),
+      streams: { "batch:1": runningStream },
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(running.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(running.deviceChip?.fallbackDetail).toBe(notice);
+
+    // When it is done: the outcome fact drives the chip.
+    const restored = {
+      jobId: 1, inputPath: "D:\\a.mp3", result: "restored" as const, device: "cpu" as const,
+      unsupportedFields: [], clamped: 0, fallbackReason: "CUDA out of memory",
+    };
+    const done = deriveQueueItems({
+      jobs: [{ ...baseJob, state: "done" as const }],
+      triageByPath: new Map(),
+      streams: { "batch:1": runningStream },
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, restored]]),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(done.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(done.deviceChip?.fallbackDetail).toBe("CUDA out of memory");
+
+    // When it fails later: the outcome fact keeps the chip.
+    const failedLater = deriveQueueItems({
+      jobs: [{ ...baseJob, state: "failed" as const }],
+      triageByPath: new Map(),
+      streams: { "batch:1": runningStream },
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, {
+        jobId: 1, inputPath: "D:\\a.mp3", result: "failed" as const, device: "cpu" as const,
+        error: "encode blew up", unsupportedFields: [], clamped: 0, fallbackReason: "CUDA out of memory",
+      }]]),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(failedLater.deviceChip?.label).toBe("CPU instead of GPU");
+
+    // After a page reload: no stream remains, the outcome fact alone drives the chip.
+    const reloaded = deriveQueueItems({
+      jobs: [{ ...baseJob, state: "done" as const }],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, restored]]),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(reloaded.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(reloaded.deviceChip?.fallbackDetail).toBe("CUDA out of memory");
+  });
+
+  it("keeps the fallback label from a replayed notice behind a failed ending", () => {
+    const notice =
+      "the GPU restore failed: CUDA out of memory. Falling back to the CPU.";
+    const envelope = (
+      jobId: number,
+      seq: number,
+      stage: string,
+      event: Record<string, unknown>,
+    ): Envelope =>
+      ({
+        jobId,
+        runKind: "batch",
+        attemptId: 4,
+        seq,
+        stage,
+        payload: { kind: "batchProgress", event: { jobId, stage, ...event } },
+      }) as unknown as Envelope;
+    let state = createBridgeState();
+    // Job 7 replay after a page reload: notice, chunk report, failed
+    // ending with a text. The ending text must not replace the notice.
+    state = applyEnvelope(state, envelope(7, 2, "restoring", {
+      chunk: null, device: null, message: notice,
+    }), 1000);
+    state = applyEnvelope(state, envelope(7, 3, "restoring", {
+      chunk: 3, chunks: 10, channel: 0, device: "cpu", message: null,
+    }), 1001);
+    state = applyEnvelope(state, envelope(7, 4, "failed", {
+      chunk: null, device: "cpu", message: "encode blew up",
+    }), 1002);
+    // Job 8 replay: chunk report and failed ending. No notice ever.
+    state = applyEnvelope(state, envelope(8, 5, "restoring", {
+      chunk: 1, chunks: 10, channel: 0, device: "cpu", message: null,
+    }), 1003);
+    state = applyEnvelope(state, envelope(8, 6, "failed", {
+      chunk: null, device: "cpu", message: "encode blew up",
+    }), 1004);
+
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const job = (id: number, inputPath: string) => ({
+      id, inputPath, restoreEnabled: true, state: "failed" as const,
+      createdAt: 1, unsupportedFields: [], clamped: 0,
+    });
+    const { items } = deriveQueueItems({
+      jobs: [job(7, "D:\\a.mp3"), job(8, "D:\\b.mp3")],
+      triageByPath: new Map(),
+      streams: state.streams,
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    });
+    const [fallbackSong, plainSong] = items;
+    expect(fallbackSong.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(fallbackSong.deviceChip?.fallbackDetail).toBe(notice);
+    expect(plainSong.deviceChip).toBeNull();
+  });
+
+  it("shows Skipped for a done job with a stored skip reason and no outcome", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const storedJob = {
+      id: 1, inputPath: "D:\\a.mp3", outputPath: "D:\\a.flac", outputFormat: "flac" as const,
+      restoreEnabled: true, state: "done" as const, createdAt: 1, unsupportedFields: [], clamped: 0,
+      skipReason: "exists already",
+    };
+    const derived = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    });
+    const item = derived.items[0];
+    expect(item.stageKey).toBe("skipped");
+    expect(item.stageLabel).toBe("Skipped");
+    expect(item.skipReason).toBe("exists already");
+    expect(item.hasOutput).toBe(false);
+    expect(derived.counts.done).toBe(1);
+
+    // The live outcome still wins over the stored reason.
+    const live = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, {
+        jobId: 1, inputPath: "D:\\a.mp3", result: "skipped" as const,
+        skipReason: "same output name as D:\\b.mp3", unsupportedFields: [], clamped: 0,
+      }]]),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(live.stageKey).toBe("skipped");
+    expect(live.skipReason).toBe("same output name as D:\\b.mp3");
+
+    // A done job with no stored reason stays Done.
+    const plain = deriveQueueItems({
+      jobs: [{ ...storedJob, skipReason: null }],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(plain.stageKey).toBe("done");
+    expect(plain.skipReason).toBeNull();
   });
 });

@@ -508,7 +508,7 @@ fn job_view(job: &Job) -> JobView {
         verdict: job.verdict.map(verdict_view),
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
-        skip_reason: None,
+        skip_reason: job.skip_reason.clone(),
         unsupported_fields: Vec::new(),
         clamped: 0,
     }
@@ -3150,6 +3150,77 @@ mod tests {
     }
 
     #[test]
+    fn replay_keeps_the_fallback_notice_behind_a_failed_ending() {
+        let hub = EventHub::new_with_window(3, RunKind::Batch, Duration::from_secs(3600));
+        let notice_payload = match progress_payload(1, EventStage::Restoring) {
+            BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
+                event: PipelineEventView {
+                    message: Some("the GPU restore failed. Falling back to the CPU.".to_string()),
+                    chunk: None,
+                    ..event
+                },
+            },
+            other => other,
+        };
+        hub.emit(Some(9), EventStage::Restoring, notice_payload);
+        hub.emit(
+            Some(9),
+            EventStage::Restoring,
+            progress_payload(2, EventStage::Restoring),
+        );
+        hub.flush_all();
+        let ending_payload = match progress_payload(0, EventStage::Failed) {
+            BridgeEventPayload::BatchProgress { event } => BridgeEventPayload::BatchProgress {
+                event: PipelineEventView {
+                    message: Some("encode blew up".to_string()),
+                    ..event
+                },
+            },
+            other => other,
+        };
+        hub.emit(Some(9), EventStage::Failed, ending_payload);
+        hub.flush_all();
+
+        let late = Arc::new(CollectSink::default());
+        hub.add_sink(late.clone());
+        let replayed = late.events();
+        assert_eq!(
+            replayed.len(),
+            3,
+            "notice, chunk report, and ending must all replay: {replayed:?}"
+        );
+        let seqs: Vec<i64> = replayed.iter().map(|event| event.seq).collect();
+        assert!(
+            seqs.windows(2).all(|pair| pair[1] > pair[0]),
+            "replay stands in seq order: {seqs:?}"
+        );
+        assert!(
+            matches!(
+                &replayed[0].payload,
+                BridgeEventPayload::BatchProgress { event }
+                    if event.message.as_deref() == Some("the GPU restore failed. Falling back to the CPU.")
+            ),
+            "the notice comes first: {replayed:?}"
+        );
+        assert!(
+            matches!(
+                &replayed[1].payload,
+                BridgeEventPayload::BatchProgress { event } if event.chunk == Some(2)
+            ),
+            "the chunk report comes second: {replayed:?}"
+        );
+        assert!(
+            matches!(
+                &replayed[2].payload,
+                BridgeEventPayload::BatchProgress { event }
+                    if event.stage == EventStage::Failed
+                        && event.message.as_deref() == Some("encode blew up")
+            ),
+            "the failed ending comes last: {replayed:?}"
+        );
+    }
+
+    #[test]
     fn restoring_progress_carries_the_channel_count() {
         let (work, input_dir, output_dir) = setup_batch_workspace("progress-channels");
         let service = service_in(&work);
@@ -3201,6 +3272,33 @@ mod tests {
         assert_eq!(jobs[0].skip_reason, None);
         assert_eq!(jobs[0].clamped, 0);
         assert!(jobs[0].unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn job_view_sends_the_stored_skip_reason() {
+        let job = Job {
+            id: 7,
+            input_path: "/music/a.mp3".to_string(),
+            output_path: Some("/music/out/a.flac".to_string()),
+            restore_enabled: true,
+            state: melomae_core::store::JobState::Done,
+            error: None,
+            created_at: 1_700_000_000,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            temp_path: None,
+            input_sha256: None,
+            bitrate_kbps: None,
+            skip_reason: Some("exists already".to_string()),
+        };
+        let view = job_view(&job);
+        assert_eq!(view.state, JobStateView::Done);
+        assert_eq!(
+            view.skip_reason.as_deref(),
+            Some("exists already"),
+            "the stored reason reaches the view"
+        );
     }
 
     #[test]

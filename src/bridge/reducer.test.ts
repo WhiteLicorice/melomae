@@ -183,4 +183,93 @@ describe("bridge reducer", () => {
     state = applyEnvelope(state, batchEvent(9, 2, 1, 0, "restoring"));
     expect(state.streams["batch:9"]?.fallbackMessage).toBeNull();
   });
+
+  function progressEnvelope(
+    stage: string,
+    message: string | null,
+    extra: { chunk?: number | null; device?: string | null } = {},
+  ): TestEnvelope {
+    return {
+      jobId: 9,
+      runKind: "batch",
+      attemptId: 1,
+      seq: 5,
+      stage,
+      payload: {
+        kind: "batchProgress",
+        event: {
+          jobId: 9,
+          stage,
+          chunk: extra.chunk ?? null,
+          chunks: null,
+          channel: null,
+          etaSeconds: null,
+          message,
+          device: extra.device ?? null,
+        },
+      },
+    } as unknown as TestEnvelope;
+  }
+
+  it("does not store an ending message as a fallback", () => {
+    const endings: Array<[string, string]> = [
+      ["failed", "D:\\a.mp3: no suitable format reader found"],
+      ["skipped", "exists already"],
+      ["cancelled", "cancelled by the user"],
+      ["done", "finished with a tag warning"],
+    ];
+    for (const [stage, message] of endings) {
+      const state = applyEnvelope(createBridgeState(), progressEnvelope(stage, message));
+      expect(state.streams["batch:9"]?.fallbackMessage).toBeNull();
+    }
+  });
+
+  it("does not store a non-fallback stage message as a fallback", () => {
+    const decoding = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("decoding", "reading the file"),
+    );
+    expect(decoding.streams["batch:9"]?.fallbackMessage).toBeNull();
+
+    const chunkReport = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("restoring", "half-way note", { chunk: 3, device: "cpu" }),
+    );
+    expect(chunkReport.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
+
+  it("does not store a restoring message with a chunk and no device as a fallback", () => {
+    const withChunk = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("restoring", "half-way note", { chunk: 3 }),
+    );
+    expect(withChunk.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
+
+  it("does not store a restoring message with a device and no chunk as a fallback", () => {
+    const withDevice = applyEnvelope(
+      createBridgeState(),
+      progressEnvelope("restoring", "half-way note", { device: "cpu" }),
+    );
+    expect(withDevice.streams["batch:9"]?.fallbackMessage).toBeNull();
+  });
+
+  it("keeps a real fallback notice when the job then fails", () => {
+    let state = createBridgeState();
+    state = applyEnvelope(
+      state,
+      progressEnvelope("restoring", "the GPU restore failed: boom. Falling back to the CPU."),
+    );
+    expect(state.streams["batch:9"]?.fallbackMessage).toBe(
+      "the GPU restore failed: boom. Falling back to the CPU.",
+    );
+    const failed = {
+      ...progressEnvelope("failed", "encode blew up"),
+      seq: 6,
+    } as unknown as TestEnvelope;
+    state = applyEnvelope(state, failed);
+    expect(state.streams["batch:9"]?.fallbackMessage).toBe(
+      "the GPU restore failed: boom. Falling back to the CPU.",
+    );
+  });
 });

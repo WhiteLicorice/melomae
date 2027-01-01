@@ -445,8 +445,12 @@ export function deriveQueueItems(params: {
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
     const triage = params.triageByPath.get(job.inputPath);
-    const fallbackDetail =
-      outcome?.fallbackReason ?? stream?.fallbackMessage ?? null;
+    // An ended job reads only its outcome fact. A running job reads
+    // the stream fallback notice. Stream text alone never labels an
+    // ended song, because endings carry reason text in that stream.
+    const fallbackDetail = outcome
+      ? (outcome.fallbackReason ?? null)
+      : (stream?.fallbackMessage ?? null);
 
     let effectiveStage: JobStateView | EventStage = job.state;
     if (outcome) {
@@ -459,6 +463,10 @@ export function deriveQueueItems(params: {
       } else {
         effectiveStage = "done";
       }
+    } else if (job.state === "done" && job.skipReason) {
+      // A later session has no outcome for this job. The stored skip
+      // reason on the row carries the skipped state across the restart.
+      effectiveStage = "skipped";
     } else if (progress) {
       // Never let a stale non-terminal event override a terminal DB row.
       if (!isTerminalState(job.state) || isTerminalState(progress.stage)) {
@@ -556,7 +564,7 @@ export function deriveQueueItems(params: {
       unsupportedFields: outcome?.unsupportedFields ?? [],
       errorMessage: meta.bucket === "failed" ? friendlyJobError(rawError) : null,
       errorDetail: rawError,
-      skipReason: outcome?.skipReason ?? null,
+      skipReason: outcome?.skipReason ?? job.skipReason ?? null,
       isStalled: meta.bucket === "active" && params.stalledJobIds.has(job.id),
     };
   });
