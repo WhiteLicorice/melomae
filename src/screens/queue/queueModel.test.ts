@@ -667,4 +667,57 @@ describe("queueModel", () => {
     expect(reloaded.deviceChip?.label).toBe("CPU instead of GPU");
     expect(reloaded.deviceChip?.fallbackDetail).toBe("CUDA out of memory");
   });
+
+  it("shows Skipped for a done job with a stored skip reason and no outcome", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const storedJob = {
+      id: 1, inputPath: "D:\\a.mp3", outputPath: "D:\\a.flac", outputFormat: "flac" as const,
+      restoreEnabled: true, state: "done" as const, createdAt: 1, unsupportedFields: [], clamped: 0,
+      skipReason: "exists already",
+    };
+    const derived = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    });
+    const item = derived.items[0];
+    expect(item.stageKey).toBe("skipped");
+    expect(item.stageLabel).toBe("Skipped");
+    expect(item.skipReason).toBe("exists already");
+    expect(item.hasOutput).toBe(false);
+    expect(derived.counts.done).toBe(1);
+
+    // The live outcome still wins over the stored reason.
+    const live = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, {
+        jobId: 1, inputPath: "D:\\a.mp3", result: "skipped" as const,
+        skipReason: "same output name as D:\\b.mp3", unsupportedFields: [], clamped: 0,
+      }]]),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(live.stageKey).toBe("skipped");
+    expect(live.skipReason).toBe("same output name as D:\\b.mp3");
+
+    // A done job with no stored reason stays Done.
+    const plain = deriveQueueItems({
+      jobs: [{ ...storedJob, skipReason: null }],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(plain.stageKey).toBe("done");
+    expect(plain.skipReason).toBeNull();
+  });
 });

@@ -2248,7 +2248,7 @@ pub(crate) mod test_support {
                     },
                     bitrate_kbps: None,
                 };
-                store.finish_job(id, Some(&row), JobState::Done, None, None)?;
+                store.finish_job(id, Some(&row), JobState::Done, None, None, None)?;
                 Ok(id)
             })
             .expect("seed the finished job");

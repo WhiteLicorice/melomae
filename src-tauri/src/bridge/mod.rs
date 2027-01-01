@@ -508,7 +508,7 @@ fn job_view(job: &Job) -> JobView {
         verdict: job.verdict.map(verdict_view),
         settings: job.settings.clone(),
         provenance: job.provenance.clone(),
-        skip_reason: None,
+        skip_reason: job.skip_reason.clone(),
         unsupported_fields: Vec::new(),
         clamped: 0,
     }
@@ -3201,6 +3201,33 @@ mod tests {
         assert_eq!(jobs[0].skip_reason, None);
         assert_eq!(jobs[0].clamped, 0);
         assert!(jobs[0].unsupported_fields.is_empty());
+    }
+
+    #[test]
+    fn job_view_sends_the_stored_skip_reason() {
+        let job = Job {
+            id: 7,
+            input_path: "/music/a.mp3".to_string(),
+            output_path: Some("/music/out/a.flac".to_string()),
+            restore_enabled: true,
+            state: melomae_core::store::JobState::Done,
+            error: None,
+            created_at: 1_700_000_000,
+            verdict: None,
+            settings: None,
+            provenance: None,
+            temp_path: None,
+            input_sha256: None,
+            bitrate_kbps: None,
+            skip_reason: Some("exists already".to_string()),
+        };
+        let view = job_view(&job);
+        assert_eq!(view.state, JobStateView::Done);
+        assert_eq!(
+            view.skip_reason.as_deref(),
+            Some("exists already"),
+            "the stored reason reaches the view"
+        );
     }
 
     #[test]

@@ -1152,6 +1152,7 @@ fn finish_failed(
             JobState::Failed,
             Some(&reason),
             keep,
+            None,
         )
     }) {
         Ok(()) => {
@@ -1196,7 +1197,7 @@ fn finish_cancelled(
     base: &JobOutcome,
 ) -> JobEnd {
     match finish_and_sweep_temp(store, spec.job_id, |keep| {
-        store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep)
+        store.finish_job(spec.job_id, None, JobState::Cancelled, None, keep, None)
     }) {
         Ok(()) => {
             emit(
@@ -1250,7 +1251,14 @@ fn finish_skipped(
         None,
     );
     match finish_and_sweep_temp(store, spec.job_id, |keep| {
-        store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
+        store.finish_job(
+            spec.job_id,
+            Some(&row),
+            JobState::Done,
+            None,
+            keep,
+            Some(reason.as_str()),
+        )
     }) {
         Ok(()) => {
             emit(
@@ -1833,7 +1841,7 @@ fn run_restored(
                 device_used.and_then(history_device_of),
             );
             match finish_and_sweep_temp(store, spec.job_id, |keep| {
-                store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep)
+                store.finish_job(spec.job_id, Some(&row), JobState::Done, None, keep, None)
             }) {
                 Ok(()) => {
                     emit(
@@ -2266,6 +2274,7 @@ pub fn recover_and_clean(store: &Store) -> Result<RecoveryReport, PipelineError>
                 JobState::Done,
                 None,
                 if gone { None } else { job.temp_path.as_deref() },
+                None,
             )
             .map_err(PipelineError::Store)?;
         // The repair ends the job as done outside the job runner, so it removes
@@ -2958,5 +2967,102 @@ mod tests {
             "both endings stand down on a claimed cancel: skipped={skipped_text} failed={failed_text}"
         );
         assert_eq!(event_count, 0, "a stood-down ending emits no second event");
+    }
+
+    #[test]
+    fn finish_skipped_stores_its_reason_and_a_claimed_cancel_stores_none() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "melomae-sk-probe-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let store = Store::open(&db_path).expect("open probe store");
+        let ids = store
+            .insert_jobs(&[
+                (
+                    "C:\\music\\a.wav".to_string(),
+                    true,
+                    Some("C:\\out\\a.flac".to_string()),
+                    None,
+                ),
+                (
+                    "C:\\music\\b.wav".to_string(),
+                    true,
+                    Some("C:\\out\\b.flac".to_string()),
+                    None,
+                ),
+            ])
+            .expect("insert probe jobs");
+        let spec = |job_id: JobId, input: &str, output: &str| JobSpec {
+            job_id,
+            input_path: PathBuf::from(input),
+            output_path: Some(PathBuf::from(output)),
+            verdict: None,
+            restore_enabled: true,
+            bitrate_kbps: None,
+        };
+        let base = |job_id: JobId, input: &str, output: &str| JobOutcome {
+            job_id,
+            input_path: PathBuf::from(input),
+            output_path: Some(PathBuf::from(output)),
+            result: JobResult::Failed,
+            error: None,
+            skip_reason: None,
+            unsupported_fields: Vec::new(),
+            clamped: 0,
+            device: None,
+            fallback_reason: None,
+            tag_warning: None,
+        };
+        let mut events = |_: PipelineEvent| {};
+
+        let skipped = match finish_skipped(
+            &store,
+            &spec(ids[0], "C:\\music\\a.wav", "C:\\out\\a.flac"),
+            "abc123".to_string(),
+            "exists already".to_string(),
+            false,
+            &mut events,
+            &base(ids[0], "C:\\music\\a.wav", "C:\\out\\a.flac"),
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("skip ending stands down"),
+        };
+        assert_eq!(skipped.result, JobResult::Skipped);
+        let stored = store.job(ids[0]).expect("read the skipped job");
+        assert_eq!(stored.state, JobState::Done);
+        assert_eq!(
+            stored.skip_reason.as_deref(),
+            Some("exists already"),
+            "the ending write stores the skip reason on the job row"
+        );
+
+        assert!(
+            store.finish_cancelled_if_queued(ids[1]).expect("claim two"),
+            "the claim writes the cancelled ending"
+        );
+        let stood_down = match finish_skipped(
+            &store,
+            &spec(ids[1], "C:\\music\\b.wav", "C:\\out\\b.flac"),
+            "abc123".to_string(),
+            "exists already".to_string(),
+            false,
+            &mut events,
+            &base(ids[1], "C:\\music\\b.wav", "C:\\out\\b.flac"),
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => panic!("stood-down ending stands down"),
+        };
+        assert_eq!(stood_down.result, JobResult::Cancelled);
+        let claimed = store.job(ids[1]).expect("read the cancelled job");
+        assert_eq!(claimed.state, JobState::Cancelled);
+        assert_eq!(
+            claimed.skip_reason, None,
+            "a claimed cancel stores no skip reason"
+        );
+        let _ = std::fs::remove_file(&db_path);
     }
 }
