@@ -7,7 +7,7 @@
 **Stack:** §I, §J
 **Assigned to:** Agent
 **Started:** 2026-12-31 on `lane/web` at base `41e9e434a50b3243318d35f5254eb21ed227fe41`.
-**Outcome:** DONE in the lane. The lane commit adds the hear section to `web/`, eight AAC clips and eight sound pictures in `web/audio/` with `LICENSES.md`, the README sound picture and licence rows, and the wider Share picture gap in `web/og-image.png`. The orchestrator runs the full gate and closes the ticket.
+**Outcome:** DONE in the lane. The lane commit adds the hear section to `web/`, eight AAC clips and eight sound pictures in `web/audio/` with `LICENSES.md`, the README sound picture and licence rows, and the wider Share picture gap in `web/og-image.png`. The orchestrator runs the full gate and closes the ticket. Records addendum: `rep/WEB-report.md` records the demo runs in full. The audio folder read 6304932 bytes under 8 MB. The first drift reading read 0.11 s over 2.89 s. Fix round 3 in the same report corrected the audio clock drift to 0.0203 s over ten switches. The red log stands at `rep/WEB-demo-red.txt`. The web test read 35 passed with the licence test in review R97.
 
 ## Goal
 

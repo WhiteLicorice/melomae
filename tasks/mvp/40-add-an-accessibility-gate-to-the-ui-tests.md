@@ -21,7 +21,7 @@ Fault found and fixed: `.restore-output-btn` in `src/screens/RestoreScreen.tsx:1
 
 Keyboard-only E2E journey (confirmed green): real Tab, Shift+Tab, Enter, Escape, ArrowLeft, ArrowRight, and Space keys pass skip link, all 4 sidebar destinations, all Settings controls (including focus retention during save on Output format, Device, Restore by default, and Equal loudness), About and GPU setup `Back to Settings`, and no-trap exit from Settings. Focus stayed visible with a 2 px outline at 2 px offset and never fell to `document.body`. Both the Restore list and the Queue list have exactly 1 tab stop (`tabindex="0"` count is 1).
 
-Red first: `.claygo/rep/40-red.txt` (no scan module), `.claygo/rep/40-red-e2e-contrast.txt` (E2E contrast probe), `.claygo/rep/AX2-empty-red.txt` (empty page check passed silently before the guard), and `.claygo/rep/AX2-work-red.txt` (`label-content-name-mismatch` on `.restore-output-btn`).
+Red first: `.claygo/rep/40-red.txt` (no scan module), `.claygo/rep/40-red-e2e-contrast.txt` (E2E contrast probe), `.claygo/rep/AX2-empty-red.txt` (empty page check passed silently before the guard), and `.claygo/rep/AX2-work-red.txt` (`label-content-name-mismatch` on `.restore-output-btn`). Records addendum: the built app scans read 86 scans passed with 0 serious or critical findings in `rep/AX2-report.md`. The count splits as 60 shell scans and 26 work scans. Red logs stand at `rep/40-red.txt` and `rep/AX2-work-red.txt`. The component scan stands in `src/screens/a11y-scan.test.tsx`.
 
 ## Goal
 
