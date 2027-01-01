@@ -7,7 +7,7 @@
 **Stack:** §I
 **Assigned to:** Agent
 **Started:** 2026-12-31 on `lane/web` at base `08bf888ec763b9c36aa63ac43f9c6cf4708896d4`.
-**Outcome:** DONE in the lane. `VOICE.md`, `FEATURES.md`, and the rewritten `README.md` are in the lane commit, with the developer parts moved to `CONTRIBUTING.md`. The orchestrator runs the full gate and closes the ticket. Records addendum: the lane counts in the boxes belong to the lane commit in `rep/WEB-report.md`. DOC measured HEAD again after the DOC edits. README holds 331 tokens before the License heading. The aim of 350 or fewer still holds. VOICE holds 867 tokens. Half of 1765 is 882.5 so that aim still holds. FEATURES now states the generated notes in two sentences at line 70. It states the claim once.
+**Outcome:** DONE in the lane. `VOICE.md`, `FEATURES.md`, and the rewritten `README.md` are in the lane commit, with the developer parts moved to `CONTRIBUTING.md`. The orchestrator runs the full gate and closes the ticket. Records addendum: the lane counts in the boxes belong to the lane commit in `rep/WEB-report.md`. DOC measured HEAD again after the DOC edits. README holds 336 tokens before the License heading. The aim of 350 or fewer still holds. VOICE holds 867 tokens. Half of 1765 is 882.5 so that aim still holds. FEATURES now states the generated notes in two sentences at line 70. It states the claim once.
 
 ## Goal
 
