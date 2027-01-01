@@ -946,7 +946,7 @@ describe("queueModel", () => {
     const states = [
       "waiting",
       "working",
-      "interrupted",
+      "noStreamActive",
       "failed",
       "cancelled",
       "skipped",
@@ -964,7 +964,7 @@ describe("queueModel", () => {
         state:
           state === "waiting"
             ? "queued"
-            : state === "working" || state === "interrupted"
+            : state === "working" || state === "noStreamActive"
               ? "restoring"
               : state === "skipped"
                 ? "done"
@@ -1016,7 +1016,7 @@ describe("queueModel", () => {
       state === "working" ? { [`batch:${id}`]: workingStream(id) } : {};
 
     const bucketOf = (state: RowState) =>
-      state === "working" || state === "interrupted"
+      state === "working" || state === "noStreamActive"
         ? "active"
         : state === "waiting"
           ? "waiting"
@@ -1043,6 +1043,7 @@ describe("queueModel", () => {
         const oldVisible =
           oldState === "waiting" ||
           oldState === "working" ||
+          oldState === "noStreamActive" ||
           (oldState === "done" && newState !== "done");
         const expectedIds = oldVisible ? [1, 2] : [2];
         expect(

@@ -444,7 +444,6 @@ export function deriveQueueItems(params: {
   type RowKind =
     | "waiting"
     | "working"
-    | "interrupted"
     | "failed"
     | "cancelled"
     | "skipped"
@@ -489,9 +488,10 @@ export function deriveQueueItems(params: {
         kind = "waiting";
         break;
       case "active":
-        // An active row with a live stream is working. One without a stream is
-        // an interrupted row from an earlier run.
-        kind = stream !== undefined ? "working" : "interrupted";
+        // Startup recovery moves an active row from an earlier run back to
+        // queued. So an active row is always a running song, with or without
+        // a stream yet.
+        kind = "working";
         break;
       case "failed":
         kind = "failed";
@@ -535,7 +535,6 @@ export function deriveQueueItems(params: {
         return true;
       case "doneWithOutput":
         return !newer.some((other) => other.kind === "doneWithOutput");
-      case "interrupted":
       case "failed":
       case "cancelled":
       case "skipped":

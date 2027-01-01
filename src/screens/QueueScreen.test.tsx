@@ -3425,6 +3425,38 @@ describe("QueueScreen", () => {
     expect(await screen.findByText("exists already")).toBeInTheDocument();
   });
 
+  it("shows a running song after reload with no stream yet beside a newer waiting row", async () => {
+    setupInvoke({
+      appState: makeAppState({ running: [{ kind: "batch", attemptId: 50, lastSeq: 0 }] }),
+      jobs: [
+        makeJob({
+          id: 1,
+          state: "restoring",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+        makeJob({
+          id: 2,
+          state: "queued",
+          inputPath: "D:\\Music\\song.mp3",
+          outputPath: "D:\\Out\\song.mp3",
+        }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findAllByRole("article", { name: "song.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(document.querySelector("[data-job-id='1']")).not.toBeNull();
+    expect(document.querySelector("[data-job-id='2']")).not.toBeNull();
+    expect(screen.getByRole("button", { name: /Active\s*1/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Waiting\s*1/i })).toBeInTheDocument();
+  });
+
   it("reads at most about once a second for 2000 ended songs and keeps the last state", async () => {
     const n = 2000;
     const initialJobs = Array.from({ length: n }, (_, index) =>
