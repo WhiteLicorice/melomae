@@ -193,7 +193,8 @@ jobs:
                   $elapsed = ((Get-Date) - $busySince[$rel]).TotalSeconds
                   Write-Host ("file still busy: {0} after {1:N2} s ({2})" -f $rel, $elapsed, $lastError[$rel])
                 }
-                return
+                $names = @($busyNow.Keys | Sort-Object) -join ', '
+                throw "install files still busy after $TimeoutSeconds s: $names"
               }
               Start-Sleep -Milliseconds 250
             }
