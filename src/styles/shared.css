@@ -593,8 +593,10 @@ input[type="search"]::-webkit-search-cancel-button {
   align-items: center;
 }
 
-.back-row .link-btn {
+.back-row .link-btn,
+.error-actions .link-btn {
   padding-left: 0;
+  padding-right: 0;
 }
 
 .progress-value {

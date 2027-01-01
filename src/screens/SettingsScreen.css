@@ -42,8 +42,13 @@
   min-width: 0;
 }
 
+form.setting-row {
+  flex-wrap: wrap;
+  row-gap: var(--space-xs);
+}
+
 .setting-folder-control {
-  flex: 1 1 280px;
+  flex: 1 1 300px;
   justify-content: flex-end;
   min-width: 0;
 }
