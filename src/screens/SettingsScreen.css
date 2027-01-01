@@ -1,16 +1,16 @@
 /* Settings screen styles */
 
 .screen:has(> .settings-panel) {
-  gap: var(--space-sm);
+  gap: var(--space-xs);
 }
 
 .settings-panel {
-  padding: var(--space-xs) var(--space-md) 0;
+  padding: var(--space-2xs) var(--space-md) 0;
   gap: 0;
 }
 
 .settings-panel-title {
-  padding-bottom: var(--space-2xs);
+  padding-bottom: 0;
 }
 
 .settings-rows {
