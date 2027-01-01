@@ -34,7 +34,7 @@ The owner decided on 2026-12-31: "Just do 2 which is what FOSS stuff do when Mic
 
 ## Acceptance criteria
 
-- [ ] The payload holds no file of the Visual C++ runtime, and a test proves the refusal.
-- [ ] On a Windows runner without the runtime, the app starts and shows the message. After the runtime is installed, one restore ends.
+- [x] The payload holds no file of the Visual C++ runtime, and a test proves the refusal.
+- [x] On a Windows runner without the runtime, the app starts and shows the message. After the runtime is installed, one restore ends.
 - [x] A computer with the runtime never sees the message.
 - [ ] The documents and the SRS match.

@@ -55,7 +55,7 @@ Run the tests. They fail because the screen does not exist.
 
 - [ ] A batch of three fixtures produces three outputs at their mirrored paths, with their tags.
 - [ ] A batch with one failed file still shows the other outputs and the failed row.
-- [ ] A batch with one cancelled file reports it as cancelled, and SRS §9.5 names that result.
+- [x] A batch with one cancelled file reports it as cancelled, and SRS §9.5 names that result.
 - [x] `Outcome` records the drop path and the source that confirmed it.
 - [x] The new tests failed first for the expected reason.
 - [ ] `pnpm verify` passes.
