@@ -302,17 +302,16 @@ async function runCase(testCase) {
         clicked: parsed.clicked === true,
       };
     } else {
-      const windowId = await waitLinuxWindow(processInfo, TIMEOUT_MS);
+      const read = runLinuxAtspi("read", processInfo.child.pid, 30);
+      if (!read.found) {
+        const dump = runLinuxAtspi("dump", processInfo.child.pid, 2);
+        throw new Error(`Linux dialog read failed: ${JSON.stringify(read)} dump=${JSON.stringify(dump)}`);
+      }
+      const windowId = await waitLinuxWindow(processInfo, 5000);
+      await sleep(200);
       const titleRun = runCommand("xdotool", ["getwindowname", windowId], { timeout: 5000 });
       const xdotoolTitle = String(titleRun.stdout ?? "").trim();
       captureLinuxWindow(windowId, screenshotPath);
-      const read = runLinuxAtspi("read", processInfo.child.pid, 15);
-      if (!read.found) {
-        const dump = runLinuxAtspi("dump", processInfo.child.pid, 2);
-        throw new Error(
-          `Linux dialog read failed: ${JSON.stringify(read)} window=${windowId} title=${JSON.stringify(xdotoolTitle)} dump=${JSON.stringify(dump)}`,
-        );
-      }
       const labels = Array.isArray(read.labels) ? read.labels : [];
       dialog = {
         title: xdotoolTitle || read.title,

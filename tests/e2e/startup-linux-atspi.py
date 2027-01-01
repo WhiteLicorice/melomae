@@ -22,15 +22,13 @@ def walk(node):
             yield from walk(child)
 
 
-def find_dialog(pid, timeout, need_content):
+def find_dialog(pid, timeout, need_content, button_name):
     deadline = time.time() + timeout
-    last_error = None
     while time.time() < deadline:
         try:
             desktop = pyatspi.Registry.getDesktop(0)
             apps = [desktop.getChildAtIndex(i) for i in range(desktop.childCount)]
-        except Exception as error:
-            last_error = str(error)
+        except Exception:
             apps = []
         for app in apps:
             if app is None:
@@ -43,16 +41,15 @@ def find_dialog(pid, timeout, need_content):
                 continue
             for node in walk(app):
                 try:
-                    name = (node.name or "").strip()
                     role = node.getRole()
                 except Exception:
-                    continue
-                if name != "Melomae":
                     continue
                 if role not in (pyatspi.ROLE_DIALOG, pyatspi.ROLE_ALERT):
                     continue
                 labels, buttons = collect(node)
-                if not need_content or (labels and buttons):
+                if button_name not in buttons:
+                    continue
+                if not need_content or labels:
                     return node, labels, buttons
         time.sleep(0.2)
     return None, [], []
@@ -127,7 +124,7 @@ def main():
         return 0
 
     need_content = args.command == "read"
-    dialog, labels, buttons = find_dialog(args.pid, args.timeout, need_content)
+    dialog, labels, buttons = find_dialog(args.pid, args.timeout, need_content, args.button)
     if dialog is None:
         print(json.dumps({"found": False, "error": "dialog not found"}))
         return 1
