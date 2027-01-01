@@ -305,6 +305,7 @@ export function SettingsForm({
     folderEdit !== null ? folderEdit.draft : (current.outputFolder ?? "");
   const savedFolder = (current.outputFolder ?? "").trim();
   const savedFolderRef = useRef(savedFolder);
+  const folderAutoTitleRef = useRef<string | null>(null);
   const folderDirty = folderDraft.trim() !== savedFolder;
   const isFieldSaving = (key: SettingsFieldKey): boolean =>
     fieldStatuses[key]?.kind === "saving";
@@ -325,6 +326,17 @@ export function SettingsForm({
             }
           : null;
   const visibleFolderError = visibleFolderErrorState?.error ?? null;
+  const folderSaveLabel = (() => {
+    const status = fieldStatuses.outputFolder;
+    if (status?.kind === "saving") return "Saving";
+    if (status?.kind === "failed") return "Save folder";
+    if (!folderDirty && outputFolderStatusError !== null) return "Save folder";
+    if (status?.kind === "saved") return "Saved";
+    if (outputFolderCheckVisible && visibleFolderError === null) {
+      return "Checking";
+    }
+    return "Save folder";
+  })();
 
   const setFieldStatus = (key: SettingsFieldKey, next: FieldSaveStatus) => {
     fieldStatusesRef.current = { ...fieldStatusesRef.current, [key]: next };
@@ -334,6 +346,36 @@ export function SettingsForm({
   useEffect(() => {
     savedFolderRef.current = savedFolder;
   }, [savedFolder]);
+
+  useEffect(() => {
+    const input = folderInputRef.current;
+    if (input === null) return;
+    const updateTitle = () => {
+      const currentTitle = input.getAttribute("title");
+      const ownsTitle =
+        currentTitle === null || currentTitle === folderAutoTitleRef.current;
+      if (input.scrollWidth > input.clientWidth) {
+        if (ownsTitle && folderDraft.length > 0) {
+          input.title = folderDraft;
+          folderAutoTitleRef.current = folderDraft;
+        }
+      } else if (ownsTitle && folderAutoTitleRef.current !== null) {
+        input.removeAttribute("title");
+        folderAutoTitleRef.current = null;
+      }
+    };
+    updateTitle();
+    window.addEventListener("resize", updateTitle);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(updateTitle);
+      observer.observe(input);
+    }
+    return () => {
+      window.removeEventListener("resize", updateTitle);
+      observer?.disconnect();
+    };
+  }, [folderDraft]);
 
   useEffect(() => {
     fieldStatusesRef.current = fieldStatuses;
@@ -458,18 +500,8 @@ export function SettingsForm({
     if (status?.kind === "failed") {
       return <StatusChip tone="danger" label="Failed" />;
     }
-    if (key === "outputFolder" && !folderDirty && outputFolderStatusError !== null) {
-      return <StatusChip tone="danger" label="Failed" />;
-    }
     if (status?.kind === "saved") {
       return <StatusChip tone="ok" label="Saved" />;
-    }
-    if (
-      key === "outputFolder" &&
-      outputFolderCheckVisible &&
-      visibleFolderError === null
-    ) {
-      return <StatusChip tone="muted" shape="open-dot" label="Checking" />;
     }
     return null;
   };
@@ -808,7 +840,7 @@ export function SettingsForm({
         </h2>
         <div className="settings-rows">
           <div className="setting-row-block">
-            <form className="setting-row" onSubmit={handleFolderSubmit}>
+            <form className="setting-row setting-folder-row" onSubmit={handleFolderSubmit}>
               <div className="setting-label label-with-tip">
                 <label htmlFor="setting-output-folder" className="field-label">
                   Default output folder
@@ -820,9 +852,6 @@ export function SettingsForm({
                 />
               </div>
               <div className="setting-control setting-folder-control">
-                <span className="setting-chip-slot" aria-live="polite">
-                  {renderFieldChip("outputFolder")}
-                </span>
                 <span
                   className="setting-input-wrap"
                   onClick={() => folderInputRef.current?.focus()}
@@ -861,14 +890,15 @@ export function SettingsForm({
                 </button>
                 <button
                   type="submit"
-                  className="btn"
+                  className="btn setting-folder-save"
+                  aria-live="polite"
                   aria-disabled={
                     !folderDirty || isFieldSaving("outputFolder")
                       ? "true"
                       : undefined
                   }
                 >
-                  Save folder
+                  {folderSaveLabel}
                 </button>
               </div>
             </form>

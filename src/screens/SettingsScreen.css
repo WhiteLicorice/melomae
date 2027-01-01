@@ -54,6 +54,15 @@ form.setting-row {
   min-width: 0;
 }
 
+.setting-folder-control .setting-input-wrap {
+  max-width: none;
+}
+
+.setting-folder-save {
+  flex: 0 0 93px;
+  width: 93px;
+}
+
 .setting-input-wrap {
   display: inline-flex;
   align-items: center;
@@ -205,6 +214,20 @@ form.setting-row {
 
   .setting-folder-control > .btn:first-of-type {
     margin-left: auto;
+  }
+
+  .settings-panel .setting-folder-row .setting-label {
+    flex: 0 0 84px;
+    flex-wrap: wrap;
+    gap: var(--space-2xs);
+  }
+
+  .settings-panel .setting-folder-row .setting-label .field-label {
+    flex: 1 1 100%;
+  }
+
+  .setting-folder-row .setting-input-wrap {
+    flex: 1 1 240px;
   }
 
   .setting-control-format .segmented-option,

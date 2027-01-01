@@ -652,8 +652,127 @@ describe("SettingsForm", () => {
     expect(input).toHaveValue("E:\\Picked");
     expect(screen.getByText("Saved")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Save folder" }),
+      screen.getByRole("button", { name: "Saved" }),
     ).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("shows the folder save state in the Save folder button with no chip slot and keeps focus and the live announcement", async () => {
+    let resolveSave!: (value: SettingsView) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<SettingsView>((resolve) => {
+          resolveSave = resolve;
+        }),
+    );
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const folderRow = input.closest(".setting-row-block") as HTMLElement;
+    const saveBtn = within(folderRow).getByRole("button", { name: "Save folder" });
+    expect(folderRow.querySelector(".setting-chip-slot")).toBeNull();
+    expect(saveBtn).toHaveClass("setting-folder-save");
+    expect(saveBtn).toHaveAttribute("aria-live", "polite");
+
+    fireEvent.change(input, { target: { value: "D:\\Music\\Next" } });
+    saveBtn.focus();
+    fireEvent.click(saveBtn);
+    expect(saveBtn).toHaveTextContent("Saving");
+    expect(saveBtn).toHaveAttribute("aria-disabled", "true");
+    expect(saveBtn).toHaveFocus();
+
+    resolveSave({ ...baseSettings, outputFolder: "D:\\Music\\Next" });
+    await waitFor(() => expect(saveBtn).toHaveTextContent("Saved"));
+    expect(within(folderRow).getByRole("button", { name: "Saved" })).toBe(saveBtn);
+    expect(saveBtn).toHaveAttribute("aria-live", "polite");
+    expect(saveBtn).toHaveFocus();
+    expect(folderRow.querySelector(".setting-chip-slot")).toBeNull();
+    expect(folderRow.querySelector(".status-chip")).toBeNull();
+  });
+
+  it("returns the Save folder button to Save folder after a failed save and keeps the error line", async () => {
+    const refusedMsg =
+      "Melomae cannot write in the output folder D:\\ReadOnly. Pick a folder Melomae can write to, or fix the folder permissions.";
+    const onSave = vi.fn().mockRejectedValueOnce({
+      code: "output_folder_unusable",
+      message: refusedMsg,
+      detail: "Access is denied. (os error 5)",
+    });
+
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Good" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder");
+    const folderRow = input.closest(".setting-row-block") as HTMLElement;
+    fireEvent.change(input, { target: { value: "D:\\ReadOnly" } });
+    fireEvent.click(within(folderRow).getByRole("button", { name: "Save folder" }));
+
+    expect(await within(folderRow).findByRole("alert")).toHaveTextContent(refusedMsg);
+    await waitFor(() => {
+      expect(within(folderRow).getByRole("button", { name: "Save folder" })).toHaveAttribute(
+        "aria-live",
+        "polite",
+      );
+    });
+    expect(within(folderRow).queryByText("Failed")).not.toBeInTheDocument();
+    expect(folderRow.querySelector(".setting-chip-slot")).toBeNull();
+    expect(within(folderRow).getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(input).toHaveValue("D:\\Good");
+  });
+
+  it("gives the folder field a title with the full path only when the text overflows and no title exists", () => {
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, outputFolder: "D:\\Music\\Initial" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByLabelText("Default output folder") as HTMLInputElement;
+    let scrollWidth = 300;
+    const clientWidth = 100;
+    Object.defineProperty(input, "scrollWidth", {
+      configurable: true,
+      get: () => scrollWidth,
+    });
+    Object.defineProperty(input, "clientWidth", {
+      configurable: true,
+      get: () => clientWidth,
+    });
+
+    fireEvent.change(input, {
+      target: { value: "D:\\Music\\A very long path that does not fit" },
+    });
+    expect(input).toHaveAttribute(
+      "title",
+      "D:\\Music\\A very long path that does not fit",
+    );
+
+    scrollWidth = 50;
+    fireEvent.change(input, { target: { value: "D:\\Music\\Short" } });
+    expect(input).not.toHaveAttribute("title");
+
+    input.title = "Keep me";
+    scrollWidth = 300;
+    fireEvent.change(input, {
+      target: { value: "D:\\Music\\Another very long path" },
+    });
+    expect(input).toHaveAttribute("title", "Keep me");
   });
 
   it("ignores a second click on Browse while the dialog is open", async () => {
@@ -1257,19 +1376,21 @@ describe("SettingsForm", () => {
     fireEvent.change(input, { target: { value: "D:\\ReadOnly" } });
     fireEvent.click(screen.getByRole("button", { name: "Save folder" }));
 
-    expect(await within(folderRow).findByText("Failed")).toBeInTheDocument();
+    expect(await within(folderRow).findByRole("alert")).toHaveTextContent(refusedMsg);
     expect(input).toHaveValue("D:\\Good");
+    expect(within(folderRow).getByRole("button", { name: "Save folder" })).toBeInTheDocument();
     const retryBtn = within(folderRow).getByRole("button", { name: "Try again" });
     expect(retryBtn).toBeInTheDocument();
 
-    // First retry fails again: must keep Failed and Try again for the refused folder.
+    // First retry fails again: must keep the error line and Try again for the refused folder.
     fireEvent.click(retryBtn);
     await waitFor(() => {
       expect(onSave).toHaveBeenCalledTimes(2);
       expect(onSave).toHaveBeenLastCalledWith({ outputFolder: "D:\\ReadOnly" });
     });
-    expect(await within(folderRow).findByText("Failed")).toBeInTheDocument();
+    expect(await within(folderRow).findByRole("alert")).toHaveTextContent(refusedMsg);
     expect(input).toHaveValue("D:\\Good");
+    expect(within(folderRow).getByRole("button", { name: "Save folder" })).toBeInTheDocument();
     expect(within(folderRow).getByRole("button", { name: "Try again" })).toBeInTheDocument();
 
     // Second retry succeeds: saves D:\ReadOnly and shows Saved.
@@ -1308,7 +1429,8 @@ describe("SettingsForm", () => {
 
     const input = screen.getByLabelText("Default output folder");
     const folderRow = input.closest(".setting-row-block") as HTMLElement;
-    expect(within(folderRow).getByText("Failed")).toBeInTheDocument();
+    expect(within(folderRow).getByRole("alert")).toHaveTextContent(statusErr.message);
+    expect(within(folderRow).getByRole("button", { name: "Save folder" })).toBeInTheDocument();
     const retryBtn = within(folderRow).getByRole("button", { name: "Try again" });
     fireEvent.click(retryBtn);
 
