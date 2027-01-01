@@ -785,7 +785,7 @@ describe("accessibility scans of all screens and states", () => {
           cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: true }}
           device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
           latestEvent={null}
-          batchRunning={true}
+          anyRunRunning={true}
         />
       </AppShell>,
     );
@@ -860,10 +860,10 @@ describe("accessibility scans of all screens and states", () => {
           device={{ configured: "auto", gpuAvailable: false, nvidiaGpu: true }}
           model={makeAppState().model}
           cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: true }}
-          batchRunning={true}
+          anyRunRunning={true}
           onSave={vi.fn()}
           onOpenNvidiaSetup={vi.fn()}
-          onRestartApp={vi.fn(async () => null)}
+          onRestartApp={vi.fn(async () => {})}
         />
       </AppShell>,
     );

@@ -678,7 +678,7 @@ describe("NvidiaSetupView", () => {
   });
 
   it("shows Restart needed in header and result panel with primary Restart Melomae and Open licenses folder", () => {
-    const onRestartApp = vi.fn(async () => null);
+    const onRestartApp = vi.fn(async () => {});
     const restartCuda: CudaView = {
       ...baseCuda,
       consent: "accepted",
@@ -745,7 +745,7 @@ describe("NvidiaSetupView", () => {
     };
     const props = makeProps({
       cuda: restartCuda,
-      batchRunning: true,
+      anyRunRunning: true,
       onRestartApp,
     });
     const { rerender } = render(<NvidiaSetupView {...props} />);
@@ -758,7 +758,7 @@ describe("NvidiaSetupView", () => {
     expect(onRestartApp).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(restartBtn);
 
-    rerender(<NvidiaSetupView {...props} batchRunning={false} />);
+    rerender(<NvidiaSetupView {...props} anyRunRunning={false} />);
     fireEvent.click(restartBtn);
     expect(await screen.findByRole("alert")).toHaveTextContent(busyError.message);
     expect(screen.getByText(busyError.detail)).toBeInTheDocument();
@@ -769,7 +769,7 @@ describe("NvidiaSetupView", () => {
     rerender(
       <NvidiaSetupView
         {...props}
-        batchRunning={false}
+        anyRunRunning={false}
         cuda={{ ...restartCuda, restartNeeded: false }}
       />,
     );
@@ -777,5 +777,38 @@ describe("NvidiaSetupView", () => {
       expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
       expect(document.activeElement).not.toBe(document.body);
     });
+  });
+
+  it("guards Restart Melomae while any run runs and shows the true busy text for a bare busy code", async () => {
+    const onRestartApp = vi.fn().mockRejectedValue({ code: "benchmark_running" });
+    const restartCuda: CudaView = {
+      ...baseCuda,
+      consent: "accepted",
+      installed: true,
+      libDir: "C:\\cuda\\lib",
+      restartNeeded: true,
+    };
+    const props = makeProps({
+      cuda: restartCuda,
+      anyRunRunning: true,
+      onRestartApp,
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    const restartBtn = screen.getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveAttribute("aria-disabled", "true");
+    expect(restartBtn).not.toBeDisabled();
+    restartBtn.focus();
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(restartBtn);
+
+    rerender(<NvidiaSetupView {...props} anyRunRunning={false} />);
+    fireEvent.click(restartBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The speed test is already running. Wait for it to finish or cancel it first.",
+    );
+    expect(screen.queryByText(/could not restart/i)).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
   });
 });
