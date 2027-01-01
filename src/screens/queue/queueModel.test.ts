@@ -1142,4 +1142,90 @@ describe("queueModel", () => {
     expect(linuxCase.items.map((item) => item.id)).toEqual([1, 2]);
     expect(linuxCase.counts).toMatchObject({ waiting: 1, cancelled: 1 });
   });
+
+  it("reads a failed or skipped reason from the ending event before any job refresh", () => {
+    const base = {
+      inputPath: "D:\\Music\\a.mp3",
+      outputPath: "D:\\Out\\a.mp3",
+      outputFormat: "mp3" as const,
+      restoreEnabled: true,
+      state: "restoring" as const,
+      createdAt: 1,
+      verdict: "restore" as const,
+      settings: null,
+      provenance: null,
+      error: null,
+      skipReason: null,
+      unsupportedFields: [],
+      clamped: 0,
+    };
+    const makeEvent = (
+      jobId: number,
+      stage: "failed" | "skipped",
+      message: string,
+    ): Envelope =>
+      ({
+        jobId,
+        runKind: "batch",
+        attemptId: 1,
+        seq: 1,
+        stage,
+        payload: {
+          kind: "batchProgress",
+          event: {
+            jobId,
+            stage,
+            chunk: null,
+            chunks: null,
+            channel: null,
+            channels: null,
+            etaSeconds: null,
+            message,
+            device: null,
+          },
+        },
+      }) as Envelope;
+    const failed = makeEvent(1, "failed", "decode error: invalid frame header");
+    const skipped = makeEvent(2, "skipped", "exists already");
+    const derived = deriveQueueItems({
+      jobs: [
+        { ...base, id: 1 },
+        { ...base, id: 2, inputPath: "D:\\Music\\b.mp3", outputPath: "D:\\Out\\b.mp3" },
+      ],
+      triageByPath: new Map(),
+      streams: {
+        "batch:1": {
+          key: "batch:1",
+          jobId: 1,
+          attemptId: 1,
+          lastSeq: 1,
+          latest: failed,
+          latestByStage: { failed },
+          fallbackMessage: null,
+        },
+        "batch:2": {
+          key: "batch:2",
+          jobId: 2,
+          attemptId: 1,
+          lastSeq: 1,
+          latest: skipped,
+          latestByStage: { skipped },
+          fallbackMessage: null,
+        },
+      },
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    const failedItem = derived.items.find((item) => item.id === 1);
+    expect(failedItem?.stageKey).toBe("failed");
+    expect(failedItem?.errorMessage).toBe(
+      "Could not read this file. Check that it plays and try again.",
+    );
+    expect(failedItem?.errorDetail).toBe("decode error: invalid frame header");
+    const skippedItem = derived.items.find((item) => item.id === 2);
+    expect(skippedItem?.stageKey).toBe("skipped");
+    expect(skippedItem?.skipReason).toBe("exists already");
+  });
 });

@@ -48,6 +48,7 @@ const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
 ];
 
 const QUEUE_TWO_LINE_QUERY = "(max-width: 1249px)";
+const ENDING_REFRESH_INTERVAL_MS = 1000;
 const QUEUE_ROW_HEIGHT_ONE_LINE = 52;
 const QUEUE_FAILED_HEIGHT_ONE_LINE = 96;
 const QUEUE_ROW_HEIGHT_TWO_LINE = 75;
@@ -114,6 +115,8 @@ export function QueueScreen() {
   const continuePendingRef = useRef(false);
   const observedBatchRunningRef = useRef(false);
   const continueAttemptIdRef = useRef<number | null>(null);
+  const endingRefreshTimerRef = useRef<number | null>(null);
+  const lastEndingRefreshAtRef = useRef(0);
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const emptyActionRef = useRef<HTMLButtonElement | null>(null);
@@ -157,6 +160,37 @@ export function QueueScreen() {
     void refreshJobs().catch(() => {});
     void refreshTriage().catch(() => {});
   }, [refreshJobs, refreshTriage]);
+
+  // A song that ends can update its reason and output from the event itself.
+  // Coalesce the row read so many endings cause at most one read each second,
+  // with one trailing read after the last ending.
+  const requestEndingRefresh = useCallback(() => {
+    if (endingRefreshTimerRef.current !== null) {
+      return;
+    }
+    const now = Date.now();
+    const elapsed = now - lastEndingRefreshAtRef.current;
+    if (elapsed >= ENDING_REFRESH_INTERVAL_MS) {
+      lastEndingRefreshAtRef.current = now;
+      void refreshJobs().catch(() => {});
+      return;
+    }
+    endingRefreshTimerRef.current = window.setTimeout(() => {
+      endingRefreshTimerRef.current = null;
+      lastEndingRefreshAtRef.current = Date.now();
+      void refreshJobs().catch(() => {});
+    }, ENDING_REFRESH_INTERVAL_MS - elapsed);
+  }, [refreshJobs]);
+
+  useEffect(
+    () => () => {
+      if (endingRefreshTimerRef.current !== null) {
+        window.clearTimeout(endingRefreshTimerRef.current);
+        endingRefreshTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -226,6 +260,7 @@ export function QueueScreen() {
     const now = Date.now();
     let etaChanged = false;
     let latestReportAt: number | null = null;
+    let endingSeen = false;
 
     const batchSummary = bridge.streams["batch:null"];
     const finished = batchSummary?.latest?.payload;
@@ -290,7 +325,7 @@ export function QueueScreen() {
           event.stage === "failed" ||
           event.stage === "skipped"
         ) {
-          void refreshJobs().catch(() => {});
+          endingSeen = true;
         }
 
         // Track whole-file monotonic progress high per attempt.
@@ -357,6 +392,9 @@ export function QueueScreen() {
         etaChanged = true;
       }
     }
+    if (endingSeen) {
+      requestEndingRefresh();
+    }
     if (etaChanged) {
       setEtaVersion((v) => v + 1);
     }
@@ -366,7 +404,7 @@ export function QueueScreen() {
       const arrival = latestReportAt;
       setClockMs((prev) => (arrival > prev ? arrival : prev));
     }
-  }, [bridge.streams, queueTracking, refreshJobs]);
+  }, [bridge.streams, queueTracking, requestEndingRefresh]);
 
   // Re-fetch jobs when live batch progress arrives for a job ID missing from
   // the loaded snapshot (the worker inserts the row asynchronously after start).

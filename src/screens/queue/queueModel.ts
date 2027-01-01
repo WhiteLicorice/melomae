@@ -602,7 +602,11 @@ export function deriveQueueItems(params: {
         : null;
 
     const rawError =
-      meta.bucket === "failed" ? (outcome?.error ?? job.error ?? null) : null;
+      meta.bucket === "failed"
+        ? (outcome?.error ??
+          job.error ??
+          (progress?.stage === "failed" ? (progress.message ?? null) : null))
+        : null;
 
     return {
       id: job.id,
@@ -638,7 +642,12 @@ export function deriveQueueItems(params: {
       unsupportedFields: outcome?.unsupportedFields ?? job.unsupportedFields ?? [],
       errorMessage: meta.bucket === "failed" ? friendlyJobError(rawError) : null,
       errorDetail: rawError,
-      skipReason: outcome?.skipReason ?? job.skipReason ?? null,
+      skipReason:
+        outcome?.skipReason ??
+        job.skipReason ??
+        (effectiveStage === "skipped" && progress?.stage === "skipped"
+          ? (progress.message ?? null)
+          : null),
       isStalled: meta.bucket === "active" && params.stalledJobIds.has(job.id),
     };
   });

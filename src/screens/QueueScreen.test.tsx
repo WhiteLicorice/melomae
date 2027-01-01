@@ -170,12 +170,15 @@ function setupInvoke(opts: {
   resumeBatch?: () => Promise<{ attemptId: number }>;
   retryJob?: (jobId: number) => Promise<{ attemptId: number; oldJobId: number }>;
   attachBatch?: () => Promise<number | null>;
+  listJobs?: () => Promise<JobView[]>;
 }) {
   const jobsRef = { current: opts.jobs ?? [] };
   const appStateRef = { current: opts.appState ?? makeAppState() };
   invokeMock.mockImplementation((command: string, args?: Record<string, unknown>) => {
     if (command === "get_app_state") return Promise.resolve(appStateRef.current);
-    if (command === "list_jobs") return Promise.resolve(jobsRef.current);
+    if (command === "list_jobs") {
+      return opts.listJobs ? opts.listJobs() : Promise.resolve(jobsRef.current);
+    }
     if (command === "list_triage_items") return Promise.resolve(opts.triage ?? []);
     if (command === "attach_batch") {
       return opts.attachBatch
@@ -3379,5 +3382,100 @@ describe("QueueScreen", () => {
     await screen.findByRole("article", { name: "song.mp3" });
     expect(screen.getAllByRole("article", { name: "song.mp3" })).toHaveLength(1);
     expect(screen.getByRole("button", { name: /Done\s*1/i })).toBeInTheDocument();
+  });
+
+  it("shows a failed and a skipped reason from the ending event without a finished list read", async () => {
+    const jobsRef = setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 41, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\broken.mp3", state: "restoring" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\dup.mp3", state: "restoring" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "broken.mp3" });
+    // Hold every later list read so only the event can supply the reason.
+    jobsRef.current = [];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return new Promise(() => {});
+      if (command === "list_triage_items") return Promise.resolve([]);
+      return Promise.resolve(null);
+    });
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(1, 41, 1, "failed", { message: "decode error: invalid frame header" }),
+      );
+    });
+    expect(
+      await screen.findByText("Could not read this file. Check that it plays and try again."),
+    ).toBeInTheDocument();
+    act(() => {
+      createdChannels[0].onmessage?.(
+        progressEvent(2, 41, 2, "skipped", { message: "exists already" }),
+      );
+    });
+    expect(await screen.findByText("exists already")).toBeInTheDocument();
+  });
+
+  it("reads at most about once a second for 2000 ended songs and keeps the last state", async () => {
+    const n = 2000;
+    const initialJobs = Array.from({ length: n }, (_, index) =>
+      makeJob({
+        id: index + 1,
+        inputPath: `D:\\Music\\batch-${index + 1}.mp3`,
+        outputPath: `D:\\Out\\batch-${index + 1}.flac`,
+        state: "restoring",
+      }),
+    );
+    const finalJobs = initialJobs.map((job, index) => ({
+      ...job,
+      state: "done" as const,
+      clamped: index === 0 ? 9 : 0,
+      unsupportedFields: index === 0 ? ["DESCRIPTION"] : [],
+    }));
+    let serveFinal = false;
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 42, lastSeq: 0 }],
+      }),
+      jobs: initialJobs,
+      listJobs: () => Promise.resolve(serveFinal ? finalJobs : initialJobs),
+    });
+    const raf = spyAnimationFrames();
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "batch-1.mp3" });
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    act(() => {
+      for (let index = 0; index < n - 1; index += 1) {
+        createdChannels[0].onmessage?.(progressEvent(index + 1, 42, index + 1, "done"));
+      }
+      raf.flush();
+    });
+    await waitFor(() => expect(listJobsCalls()).toBe(baseline + 1));
+    serveFinal = true;
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(n, 42, n, "done"));
+      raf.flush();
+    });
+    expect(await screen.findByText("9 clamped", {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.getByText("1 tag fields")).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(listJobsCalls() - baseline).toBeLessThanOrEqual(2);
+    raf.restore();
   });
 });
