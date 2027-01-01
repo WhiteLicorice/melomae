@@ -404,7 +404,7 @@ async function main() {
     {
       name: "data-folder-is-file",
       expectedPath: DATA_DIR,
-      expectedFragment: "data folder",
+      expectedFragment: "because a file has that name",
       protectedPath: DATA_DIR,
       setup: () => {
         writeFileSync(DATA_DIR, "not a folder\n", "utf8");

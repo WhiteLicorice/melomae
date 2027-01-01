@@ -163,12 +163,17 @@ fn startup_system_canvas(read_system_dark: impl FnOnce() -> bool) -> Option<bool
 }
 
 /// The class of a startup failure that shows a native message box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupFailureKind {
     DataFolder,
+    DataFolderIsFile,
+    DataFolderBlockedByFile(std::path::PathBuf),
     CacheFolder,
+    CacheFolderIsFile,
+    CacheFolderBlockedByFile(std::path::PathBuf),
     NewerDatabase,
     DamagedDatabase,
+    DatabaseIsFolder,
     DatabaseInUse,
     DatabaseReadOnly,
     DatabaseDiskFull,
@@ -195,18 +200,39 @@ fn startup_run_failure_message() -> &'static str {
 fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> String {
     let path_text = path.display().to_string();
     let path = path_text.strip_prefix(r"\\?\").unwrap_or(&path_text);
+    let file_text = |file: &std::path::Path| {
+        let text = file.display().to_string();
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_string()
+    };
     match kind {
         StartupFailureKind::DataFolder => format!(
             "Melomae could not open its data folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
         ),
+        StartupFailureKind::DataFolderIsFile => format!(
+            "Melomae could not open its data folder at {path} because a file has that name. Move or rename the file, then start again."
+        ),
+        StartupFailureKind::DataFolderBlockedByFile(file) => format!(
+            "Melomae could not open its data folder at {path} because a file is at {}. Move or rename the file, then start again.",
+            file_text(&file)
+        ),
         StartupFailureKind::CacheFolder => format!(
             "Melomae could not open its cache folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
+        ),
+        StartupFailureKind::CacheFolderIsFile => format!(
+            "Melomae could not open its cache folder at {path} because a file has that name. Move or rename the file, then start again."
+        ),
+        StartupFailureKind::CacheFolderBlockedByFile(file) => format!(
+            "Melomae could not open its cache folder at {path} because a file is at {}. Move or rename the file, then start again.",
+            file_text(&file)
         ),
         StartupFailureKind::NewerDatabase => format!(
             "Melomae could not open the database at {path} because a newer version of Melomae made it. Install that newer version and start again."
         ),
         StartupFailureKind::DamagedDatabase => format!(
-            "Melomae could not open the database at {path} because the file is damaged. Restore it from a backup, or move the damaged file aside and start again."
+            "Melomae could not open the database at {path} because the file is damaged. Restore it from a backup, or move the damaged file aside, keep it, and start again."
+        ),
+        StartupFailureKind::DatabaseIsFolder => format!(
+            "Melomae could not open the database at {path} because a folder has that name. Move or rename the folder, then start again."
         ),
         StartupFailureKind::DatabaseInUse => format!(
             "Melomae could not open the database at {path} because another program is using it or Melomae has no permission. Close other copies of Melomae and check the file and folder permissions, then start again."
@@ -226,18 +252,62 @@ fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> 
     }
 }
 
+/// The nearest path that exists as a file on the way to `path`, if one blocks its folder.
+fn file_blocking_folder(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    for ancestor in path.ancestors() {
+        match std::fs::metadata(ancestor) {
+            Ok(metadata) => {
+                return if metadata.is_dir() {
+                    None
+                } else {
+                    Some(ancestor.to_path_buf())
+                };
+            }
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+fn folder_failure(
+    path: &std::path::Path,
+    folder: StartupFailureKind,
+    is_file: StartupFailureKind,
+    blocked_by_file: impl FnOnce(std::path::PathBuf) -> StartupFailureKind,
+) -> (StartupFailureKind, std::path::PathBuf) {
+    let kind = match file_blocking_folder(path) {
+        Some(file) if file == path => is_file,
+        Some(file) => blocked_by_file(file),
+        None => folder,
+    };
+    (kind, path.to_path_buf())
+}
+
 fn open_startup_service(
     data_dir: &std::path::Path,
     cache_dir: &std::path::Path,
     bundle_dir: std::path::PathBuf,
 ) -> Result<Arc<BridgeService>, (StartupFailureKind, std::path::PathBuf)> {
     if std::fs::create_dir_all(data_dir).is_err() {
-        return Err((StartupFailureKind::DataFolder, data_dir.to_path_buf()));
+        return Err(folder_failure(
+            data_dir,
+            StartupFailureKind::DataFolder,
+            StartupFailureKind::DataFolderIsFile,
+            StartupFailureKind::DataFolderBlockedByFile,
+        ));
     }
     if std::fs::create_dir_all(cache_dir).is_err() {
-        return Err((StartupFailureKind::CacheFolder, cache_dir.to_path_buf()));
+        return Err(folder_failure(
+            cache_dir,
+            StartupFailureKind::CacheFolder,
+            StartupFailureKind::CacheFolderIsFile,
+            StartupFailureKind::CacheFolderBlockedByFile,
+        ));
     }
     let db_path = data_dir.join("melomae.db");
+    if db_path.is_dir() {
+        return Err((StartupFailureKind::DatabaseIsFolder, db_path));
+    }
     BridgeService::open_store(db_path.clone(), bundle_dir, cache_dir.to_path_buf())
         .map(Arc::new)
         .map_err(|error| (startup_failure_kind(&error), db_path))
@@ -1215,9 +1285,29 @@ mod tests {
         let path = std::path::Path::new("D:/Users/Ada/AppData/Roaming/Melomae/melomae.db");
         let cases = [
             (StartupFailureKind::DataFolder, "data folder"),
+            (
+                StartupFailureKind::DataFolderIsFile,
+                "because a file has that name",
+            ),
+            (
+                StartupFailureKind::CacheFolderIsFile,
+                "because a file has that name",
+            ),
+            (
+                StartupFailureKind::DataFolderBlockedByFile(PathBuf::from("D:/Users/Ada/blocker")),
+                "a file is at D:/Users/Ada/blocker",
+            ),
+            (
+                StartupFailureKind::CacheFolderBlockedByFile(PathBuf::from("D:/Users/Ada/blocker")),
+                "a file is at D:/Users/Ada/blocker",
+            ),
             (StartupFailureKind::CacheFolder, "cache folder"),
             (StartupFailureKind::NewerDatabase, "newer version"),
             (StartupFailureKind::DamagedDatabase, "damaged"),
+            (
+                StartupFailureKind::DatabaseIsFolder,
+                "because a folder has that name",
+            ),
             (StartupFailureKind::DatabaseInUse, "another program"),
             (StartupFailureKind::DatabaseReadOnly, "read-only"),
             (StartupFailureKind::DatabaseDiskFull, "disk is full"),
@@ -1228,7 +1318,7 @@ mod tests {
             (StartupFailureKind::DatabaseOther, "could not open"),
         ];
         for (kind, phrase) in cases {
-            let message = startup_failure_message(kind, path);
+            let message = startup_failure_message(kind.clone(), path);
             assert!(
                 message.contains("D:/Users/Ada/AppData/Roaming/Melomae/melomae.db"),
                 "{kind:?} must name the full path: {message}"
@@ -1370,6 +1460,123 @@ mod tests {
     }
 
     #[test]
+    fn startup_failure_names_a_folder_at_the_database_path() {
+        let root = temp_root("startup-f1");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let data_dir = root.join("folder-data");
+        let db_path = data_dir.join("melomae.db");
+        std::fs::create_dir_all(&db_path).expect("folder at db path");
+        let result = open_startup_service(&data_dir, &root.join("folder-cache"), exe_dir);
+        match result {
+            Err((kind, path)) => {
+                assert_eq!(path, db_path);
+                let message = startup_failure_message(kind, &path);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Melomae could not open the database at {} because a folder has that name. Move or rename the folder, then start again.",
+                        db_path.display()
+                    )
+                );
+            }
+            Ok(_) => panic!("a folder at the database path must fail startup"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_failure_names_a_file_at_a_folder_path_and_a_file_parent() {
+        let root = temp_root("startup-f2");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+
+        let data_file = root.join("data-file");
+        std::fs::write(&data_file, b"file").expect("data file");
+        let result = open_startup_service(&data_file, &root.join("cache-ok"), exe_dir.clone());
+        match result {
+            Err((kind, path)) => {
+                assert_eq!(path, data_file);
+                let message = startup_failure_message(kind, &path);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Melomae could not open its data folder at {} because a file has that name. Move or rename the file, then start again.",
+                        data_file.display()
+                    )
+                );
+            }
+            Ok(_) => panic!("a file at the data folder path must fail startup"),
+        }
+
+        let cache_file = root.join("cache-file");
+        std::fs::write(&cache_file, b"file").expect("cache file");
+        let result = open_startup_service(&root.join("data-ok"), &cache_file, exe_dir.clone());
+        match result {
+            Err((kind, path)) => {
+                assert_eq!(path, cache_file);
+                let message = startup_failure_message(kind, &path);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Melomae could not open its cache folder at {} because a file has that name. Move or rename the file, then start again.",
+                        cache_file.display()
+                    )
+                );
+            }
+            Ok(_) => panic!("a file at the cache folder path must fail startup"),
+        }
+
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"file").expect("blocking file");
+        let blocked_data = blocker.join("data");
+        let result = open_startup_service(&blocked_data, &root.join("cache-ok-2"), exe_dir.clone());
+        match result {
+            Err((kind, path)) => {
+                assert_eq!(path, blocked_data);
+                let message = startup_failure_message(kind, &path);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Melomae could not open its data folder at {} because a file is at {}. Move or rename the file, then start again.",
+                        blocked_data.display(),
+                        blocker.display()
+                    )
+                );
+            }
+            Ok(_) => panic!("a file parent of the data folder must fail startup"),
+        }
+
+        let blocked_cache = blocker.join("cache");
+        let result = open_startup_service(&root.join("data-ok-2"), &blocked_cache, exe_dir);
+        match result {
+            Err((kind, path)) => {
+                assert_eq!(path, blocked_cache);
+                let message = startup_failure_message(kind, &path);
+                assert_eq!(
+                    message,
+                    format!(
+                        "Melomae could not open its cache folder at {} because a file is at {}. Move or rename the file, then start again.",
+                        blocked_cache.display(),
+                        blocker.display()
+                    )
+                );
+            }
+            Ok(_) => panic!("a file parent of the cache folder must fail startup"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_failure_damaged_message_says_to_keep_the_moved_file() {
+        let path = std::path::Path::new("D:/Users/Ada/AppData/Roaming/Melomae/melomae.db");
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DamagedDatabase, path),
+            "Melomae could not open the database at D:/Users/Ada/AppData/Roaming/Melomae/melomae.db because the file is damaged. Restore it from a backup, or move the damaged file aside, keep it, and start again."
+        );
+    }
+
+    #[test]
     fn startup_failure_keeps_each_database_file_byte_for_byte_same() {
         let root = temp_root("startup-bytes");
         let exe_dir = root.join("exe");
@@ -1418,12 +1625,12 @@ mod tests {
         let result = open_startup_service(&file_in_place, &root.join("cache-ok"), exe_dir.clone());
         assert!(matches!(
             result,
-            Err((StartupFailureKind::DataFolder, ref path)) if path == &file_in_place
+            Err((StartupFailureKind::DataFolderIsFile, ref path)) if path == &file_in_place
         ));
         let result = open_startup_service(&root.join("data-ok"), &file_in_place, exe_dir);
         assert!(matches!(
             result,
-            Err((StartupFailureKind::CacheFolder, ref path)) if path == &file_in_place
+            Err((StartupFailureKind::CacheFolderIsFile, ref path)) if path == &file_in_place
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
