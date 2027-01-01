@@ -16,6 +16,8 @@ use tauri::ipc::Channel;
 use tauri::window::Color;
 use tauri::{Manager, Runtime, State};
 
+use melomae_core::store::{StoreError, StoreOpenFailure};
+
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
     BridgeService, CommandError, CompareAttachView, CompareBlindResult, CompareBlindSlot,
@@ -158,6 +160,78 @@ fn startup_system_canvas_for(
 
 fn startup_system_canvas(read_system_dark: impl FnOnce() -> bool) -> Option<bool> {
     startup_system_canvas_for(cfg!(windows), read_system_dark)
+}
+
+/// The class of a startup failure that shows a native message box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupFailureKind {
+    DataFolder,
+    CacheFolder,
+    NewerDatabase,
+    DamagedDatabase,
+    DatabaseInUse,
+    DatabaseOther,
+}
+
+fn startup_failure_kind(error: &StoreError) -> StartupFailureKind {
+    match error.open_failure() {
+        StoreOpenFailure::NewerSchema => StartupFailureKind::NewerDatabase,
+        StoreOpenFailure::DamagedFile => StartupFailureKind::DamagedDatabase,
+        StoreOpenFailure::InUseOrPermission => StartupFailureKind::DatabaseInUse,
+        StoreOpenFailure::Other => StartupFailureKind::DatabaseOther,
+    }
+}
+
+fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> String {
+    let path = path.display();
+    match kind {
+        StartupFailureKind::DataFolder => format!(
+            "Melomae could not open its data folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
+        ),
+        StartupFailureKind::CacheFolder => format!(
+            "Melomae could not open its cache folder at {path}. Check that the folder exists and that Melomae can write to it, then start again."
+        ),
+        StartupFailureKind::NewerDatabase => format!(
+            "Melomae could not open the database at {path} because a newer version of Melomae made it. Install that newer version and start again."
+        ),
+        StartupFailureKind::DamagedDatabase => format!(
+            "Melomae could not open the database at {path} because the file is damaged. Restore it from a backup, or move the damaged file aside and start again."
+        ),
+        StartupFailureKind::DatabaseInUse => format!(
+            "Melomae could not open the database at {path} because another program is using it or Melomae has no permission. Close other copies of Melomae and check the folder permission, then start again."
+        ),
+        StartupFailureKind::DatabaseOther => format!(
+            "Melomae could not open the database at {path}. Close other copies of Melomae and try again."
+        ),
+    }
+}
+
+fn open_startup_service(
+    data_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+    bundle_dir: std::path::PathBuf,
+) -> Result<Arc<BridgeService>, (StartupFailureKind, std::path::PathBuf)> {
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return Err((StartupFailureKind::DataFolder, data_dir.to_path_buf()));
+    }
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return Err((StartupFailureKind::CacheFolder, cache_dir.to_path_buf()));
+    }
+    let db_path = data_dir.join("melomae.db");
+    BridgeService::open_store(db_path.clone(), bundle_dir, cache_dir.to_path_buf())
+        .map(Arc::new)
+        .map_err(|error| (startup_failure_kind(&error), db_path))
+}
+
+fn fail_startup(kind: StartupFailureKind, path: &std::path::Path) -> ! {
+    let message = startup_failure_message(kind, path);
+    let _ = rfd::MessageDialog::new()
+        .set_title("Melomae")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    std::process::exit(1);
 }
 
 /// Apply the saved theme at startup, then show the main window. The Linux
@@ -805,16 +879,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
-            std::fs::create_dir_all(&data_dir)?;
-            let cache_dir = app
-                .path()
-                .app_cache_dir()
-                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?;
-            std::fs::create_dir_all(&cache_dir)?;
+            let data_dir = match app.path().app_data_dir() {
+                Ok(path) => path,
+                Err(_) => fail_startup(
+                    StartupFailureKind::DataFolder,
+                    std::path::Path::new("(unknown path)"),
+                ),
+            };
+            let cache_dir = match app.path().app_cache_dir() {
+                Ok(path) => path,
+                Err(_) => fail_startup(
+                    StartupFailureKind::CacheFolder,
+                    std::path::Path::new("(unknown path)"),
+                ),
+            };
             let exe_dir = std::env::current_exe()
                 .ok()
                 .and_then(|path| path.parent().map(|dir| dir.to_path_buf()))
@@ -834,10 +912,10 @@ pub fn run() {
             } else {
                 exe_dir
             };
-            let service = Arc::new(
-                BridgeService::new(data_dir.join("melomae.db"), bundle_dir, cache_dir)
-                    .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })?,
-            );
+            let service = match open_startup_service(&data_dir, &cache_dir, bundle_dir) {
+                Ok(service) => service,
+                Err((kind, path)) => fail_startup(kind, &path),
+            };
             service.set_link_opener(Arc::new(TauriLinkOpener {
                 app: app.handle().clone(),
             }));
@@ -1055,6 +1133,132 @@ mod tests {
         show_main_window(app.handle(), ThemeSetting::Dark);
         assert_eq!(shown_theme(), ThemeSetting::Dark);
         drop(app);
+    }
+
+    #[test]
+    fn startup_failure_messages_name_each_case_and_the_full_path() {
+        let path = std::path::Path::new("D:/Users/Ada/AppData/Roaming/Melomae/melomae.db");
+        let cases = [
+            (StartupFailureKind::DataFolder, "data folder"),
+            (StartupFailureKind::CacheFolder, "cache folder"),
+            (StartupFailureKind::NewerDatabase, "newer version"),
+            (StartupFailureKind::DamagedDatabase, "damaged"),
+            (StartupFailureKind::DatabaseInUse, "another program"),
+            (StartupFailureKind::DatabaseOther, "could not open"),
+        ];
+        for (kind, phrase) in cases {
+            let message = startup_failure_message(kind, path);
+            assert!(
+                message.contains("D:/Users/Ada/AppData/Roaming/Melomae/melomae.db"),
+                "{kind:?} must name the full path: {message}"
+            );
+            assert!(
+                message.contains(phrase),
+                "{kind:?} must name its case with {phrase}: {message}"
+            );
+            assert!(
+                message.matches(". ").count() <= 1,
+                "{kind:?} must use two short sentences at most: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_failure_kind_maps_each_store_error_case() {
+        let damaged = |code: i32| {
+            melomae_core::store::StoreError::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("sqlite".to_string()),
+            ))
+        };
+        assert_eq!(
+            startup_failure_kind(&melomae_core::store::StoreError::UnsupportedSchema {
+                found: 11,
+                supported: 10,
+            }),
+            StartupFailureKind::NewerDatabase
+        );
+        assert_eq!(
+            startup_failure_kind(&damaged(11)),
+            StartupFailureKind::DamagedDatabase
+        );
+        assert_eq!(
+            startup_failure_kind(&damaged(26)),
+            StartupFailureKind::DamagedDatabase
+        );
+        for code in [5, 6, 3, 8, 14] {
+            assert_eq!(
+                startup_failure_kind(&damaged(code)),
+                StartupFailureKind::DatabaseInUse
+            );
+        }
+        assert_eq!(
+            startup_failure_kind(&damaged(13)),
+            StartupFailureKind::DatabaseOther
+        );
+        assert_eq!(
+            startup_failure_kind(&melomae_core::store::StoreError::JobNotFound(1)),
+            StartupFailureKind::DatabaseOther
+        );
+    }
+
+    #[test]
+    fn startup_failure_keeps_each_database_file_byte_for_byte_same() {
+        let root = temp_root("startup-bytes");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+
+        let damaged_data = root.join("damaged-data");
+        let damaged_cache = root.join("damaged-cache");
+        std::fs::create_dir_all(&damaged_data).expect("damaged data dir");
+        let damaged_db = damaged_data.join("melomae.db");
+        std::fs::write(&damaged_db, b"not a sqlite database").expect("damaged db writes");
+        let damaged_before = std::fs::read(&damaged_db).expect("damaged db reads");
+        let result = open_startup_service(&damaged_data, &damaged_cache, exe_dir.clone());
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::DamagedDatabase, ref path)) if path == &damaged_db
+        ));
+        assert_eq!(
+            std::fs::read(&damaged_db).expect("damaged db reads after"),
+            damaged_before
+        );
+
+        let newer_data = root.join("newer-data");
+        let newer_cache = root.join("newer-cache");
+        std::fs::create_dir_all(&newer_data).expect("newer data dir");
+        let newer_db = newer_data.join("melomae.db");
+        drop(melomae_core::store::Store::open(&newer_db).expect("newer store opens"));
+        {
+            let connection = rusqlite::Connection::open(&newer_db).expect("raw connection opens");
+            connection
+                .execute_batch("PRAGMA user_version = 11;")
+                .expect("newer version writes");
+        }
+        let newer_before = std::fs::read(&newer_db).expect("newer db reads");
+        let result = open_startup_service(&newer_data, &newer_cache, exe_dir.clone());
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::NewerDatabase, ref path)) if path == &newer_db
+        ));
+        assert_eq!(
+            std::fs::read(&newer_db).expect("newer db reads after"),
+            newer_before
+        );
+
+        let file_in_place = root.join("not-a-folder");
+        std::fs::write(&file_in_place, b"file").expect("blocking file writes");
+        let result = open_startup_service(&file_in_place, &root.join("cache-ok"), exe_dir.clone());
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::DataFolder, ref path)) if path == &file_in_place
+        ));
+        let result = open_startup_service(&root.join("data-ok"), &file_in_place, exe_dir);
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::CacheFolder, ref path)) if path == &file_in_place
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

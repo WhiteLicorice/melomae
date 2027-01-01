@@ -169,6 +169,7 @@ Task numbers record creation order. The executor still selects the lowest eligib
 | 41 | [Validate the output folder in Settings](mvp/41-validate-the-output-folder-in-settings.md) | DONE | 19 |
 | 42 | [Build the history screen](mvp/42-build-the-history-screen.md) | DONE | 19, 23, 31 |
 | 78 | [Add a theme setting in Settings](mvp/78-add-a-theme-setting-in-settings.md) | DONE | 19 |
+| 79 | [Show a message when Melomae cannot start](mvp/79-show-a-message-when-melomae-cannot-start.md) | DONE | 18 |
 
 Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19`. The same audit added scope, tests, and acceptance criteria to tasks 18, 19, 21, 23, 24, 25, and 32. The audit read the source and the records. It did not run the app. The MVP ruling in `tasks/ux/interface-proposal.md` decides which parts of the proposal these tasks build.
 

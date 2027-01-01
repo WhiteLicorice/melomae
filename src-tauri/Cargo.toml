@@ -29,6 +29,9 @@ melomae-core = { path = "../crates/melomae-core" }
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "=2.9.0"
+# Already pulled in by tauri-plugin-dialog; used directly for the startup
+# error box before the event loop runs.
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
 fastrand = "2"
 base64 = "0.22.1"
 serde = { version = "1", features = ["derive"] }

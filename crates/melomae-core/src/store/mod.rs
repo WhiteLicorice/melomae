@@ -588,6 +588,40 @@ pub enum StoreError {
     UnsupportedSchema { found: i64, supported: i64 },
 }
 
+/// The startup class of a database open error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOpenFailure {
+    /// The database schema is newer than this build supports.
+    NewerSchema,
+    /// The database file is damaged or is not a SQLite database.
+    DamagedFile,
+    /// The database file is in use or the process has no permission.
+    InUseOrPermission,
+    /// Any other database open error.
+    Other,
+}
+
+impl StoreError {
+    /// Classify a database open error for the startup message.
+    pub fn open_failure(&self) -> StoreOpenFailure {
+        match self {
+            StoreError::UnsupportedSchema { .. } => StoreOpenFailure::NewerSchema,
+            StoreError::Database(rusqlite::Error::SqliteFailure(error, _)) => match error.code {
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                    StoreOpenFailure::DamagedFile
+                }
+                rusqlite::ErrorCode::DatabaseBusy
+                | rusqlite::ErrorCode::DatabaseLocked
+                | rusqlite::ErrorCode::PermissionDenied
+                | rusqlite::ErrorCode::ReadOnly
+                | rusqlite::ErrorCode::CannotOpen => StoreOpenFailure::InUseOrPermission,
+                _ => StoreOpenFailure::Other,
+            },
+            _ => StoreOpenFailure::Other,
+        }
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

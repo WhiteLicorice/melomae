@@ -742,13 +742,22 @@ impl BridgeService {
         exe_dir: PathBuf,
         cache_dir: PathBuf,
     ) -> Result<Self, CommandError> {
+        Self::open_store(db_path, exe_dir, cache_dir).map_err(CommandError::from_store)
+    }
+
+    /// Open the service and keep the raw store error for startup messages.
+    pub(crate) fn open_store(
+        db_path: PathBuf,
+        exe_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Result<Self, StoreError> {
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
         }
         let _ = fs::create_dir_all(&cache_dir);
-        let store = Store::open(&db_path).map_err(CommandError::from_store)?;
+        let store = Store::open(&db_path)?;
         let batch_slot = Arc::new(Mutex::new(None));
         Ok(Self {
             db_path,
