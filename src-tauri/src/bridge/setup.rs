@@ -310,9 +310,10 @@ fn now_iso8601() -> String {
     )
 }
 
-/// The running benchmark slot: its cancel flag.
+/// The running benchmark slot: its cancel flag and attempt.
 pub struct RunningBenchmark {
     pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) attempt_id: i64,
 }
 
 impl super::BridgeService {
@@ -469,6 +470,7 @@ impl super::BridgeService {
             }
             *slot = Some(RunningBenchmark {
                 cancel: cancel.clone(),
+                attempt_id: claim_id,
             });
         }
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

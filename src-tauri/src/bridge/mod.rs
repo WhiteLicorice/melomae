@@ -476,6 +476,7 @@ fn worker_failure_code(kind: RunKind) -> ErrorCode {
         RunKind::Batch => ErrorCode::WorkerFailed,
         RunKind::Scan => ErrorCode::ScanFailed,
         RunKind::Cuda => ErrorCode::CudaFailed,
+        RunKind::Benchmark => ErrorCode::BenchmarkFailed,
     }
 }
 
@@ -669,6 +670,7 @@ pub(crate) enum ClaimKind {
     Scan,
     Cuda,
     Benchmark,
+    Restart,
 }
 
 /// The busy error of the run that holds the claim. The code and the
@@ -680,6 +682,7 @@ fn run_busy_error(holder: i64, kind: ClaimKind) -> CommandError {
         ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
         ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
         ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
+        ClaimKind::Restart => ErrorCode::RestartRunning,
     };
     CommandError::new(code, format!("run attempt {holder} is running"))
 }
@@ -1087,21 +1090,15 @@ impl BridgeService {
         *self.restart_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
-    /// Refuse a restart while a batch, a scan, a CUDA download, or a
-    /// speed test runs. The refusal is the busy error of the run that
-    /// holds the claim. An idle process passes.
-    pub fn check_restart_allowed(&self) -> Result<(), CommandError> {
-        let held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
-        match *held {
-            Some((holder, kind)) => Err(run_busy_error(holder, kind)),
-            None => Ok(()),
-        }
-    }
-
-    /// Restart the app through the installed hook. Stopped restores
-    /// stay resumable. The hook never returns in production.
+    /// Restart the app through the installed hook. The restart takes
+    /// the run claim first. No run can start after the claim lands.
+    /// A refusal names the run that holds the claim. The guard
+    /// releases the claim when the hook returns, so a hook that
+    /// returns leaves the app usable. The hook never returns in
+    /// production. Stopped restores stay resumable.
     pub fn restart_app(&self) -> Result<(), CommandError> {
-        self.check_restart_allowed()?;
+        let attempt_id = self.mint_attempt();
+        let _guard = self.claim_run_guarded(attempt_id, ClaimKind::Restart)?;
         let hook = self
             .restart_hook
             .lock()
@@ -1469,6 +1466,18 @@ impl BridgeService {
                 kind: RunKind::Cuda,
                 attempt_id: slot.attempt_id,
                 last_seq: slot.hub.last_seq(),
+            });
+        }
+        if let Some(slot) = self
+            .benchmark_slot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            running.push(RunningView {
+                kind: RunKind::Benchmark,
+                attempt_id: slot.attempt_id,
+                last_seq: 0,
             });
         }
         running
@@ -3179,6 +3188,8 @@ mod tests {
             ErrorCode::SystemRuntimeMissing,
             ErrorCode::WorkerFailed,
             ErrorCode::Cancelled,
+            ErrorCode::BenchmarkRunning,
+            ErrorCode::RestartRunning,
             ErrorCode::Internal,
         ];
         for code in codes {
@@ -4842,8 +4853,8 @@ mod tests {
         // Every refusal names the run that holds the claim: the code is
         // the holder kind code, the message names the holder kind, and
         // the detail carries the holder attempt id. The table covers
-        // all twelve cross pairs and the four same-kind pairs.
-        let kinds: [(ClaimKind, ErrorCode, &str, &str); 4] = [
+        // all twenty cross pairs and the five same-kind pairs.
+        let kinds: [(ClaimKind, ErrorCode, &str, &str); 5] = [
             (
                 ClaimKind::Batch,
                 ErrorCode::BatchAlreadyRunning,
@@ -4855,6 +4866,12 @@ mod tests {
                 ErrorCode::BenchmarkRunning,
                 "speed benchmark",
                 "benchmark",
+            ),
+            (
+                ClaimKind::Restart,
+                ErrorCode::RestartRunning,
+                "restarting",
+                "restart",
             ),
             (
                 ClaimKind::Scan,
@@ -6151,6 +6168,59 @@ mod tests {
             );
             service.release_run(77);
         }
+    }
+
+    #[test]
+    fn restart_app_holds_the_claim_while_the_hook_runs() {
+        let work = TempWorkspace::new("restart-claim-race");
+        let service = service_in(&work);
+        let outcome: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+        let outcome_in = outcome.clone();
+        let service_in_hook = service.clone();
+        service.set_restart_hook(Arc::new(move || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let rival = service_in_hook.clone();
+            std::thread::spawn(move || {
+                let result = rival.claim_run(99, ClaimKind::Batch);
+                let text = match result {
+                    Ok(()) => "claimed".to_string(),
+                    Err(error) => format!("{:?}", error.code),
+                };
+                let _ = sender.send(text);
+            });
+            let text = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| "timeout".to_string());
+            *outcome_in.lock().expect("the outcome lock") = Some(text);
+        }));
+
+        service.restart_app().expect("the restart runs");
+        assert_eq!(
+            outcome.lock().expect("the outcome lock").as_deref(),
+            Some("RestartRunning"),
+            "a batch start must refuse while the restart hook runs"
+        );
+        service
+            .claim_run(100, ClaimKind::Batch)
+            .expect("the app stays usable after a hook that returns");
+        service.release_run(100);
+    }
+
+    #[test]
+    fn running_views_include_the_benchmark() {
+        let work = TempWorkspace::new("running-benchmark");
+        let service = service_in(&work);
+        *service
+            .benchmark_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(setup::RunningBenchmark {
+            cancel: Arc::new(AtomicBool::new(false)),
+            attempt_id: 55,
+        });
+        let running = service.running_views();
+        assert_eq!(running.len(), 1, "one running entry: {running:?}");
+        assert_eq!(running[0].kind, RunKind::Benchmark);
+        assert_eq!(running[0].attempt_id, 55);
     }
 
     #[test]
