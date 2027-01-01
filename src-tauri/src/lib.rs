@@ -48,21 +48,46 @@ fn canvas_color(dark: bool) -> Color {
 /// Apply one saved theme choice to the app and its window. The page reads
 /// `prefers-color-scheme` from the native theme, so the CSS tokens follow
 /// without a second definition of the dark colors. The window background
-/// follows the same choice so a change shows no other canvas first.
+/// follows the same choice so a change shows no other canvas first. The
+/// System query runs on another thread, so the save answers without waiting
+/// for the desktop portal.
+fn apply_window_theme<R: Runtime>(
+    window: tauri::WebviewWindow<R>,
+    theme: ThemeSetting,
+    show_after: bool,
+) {
+    match theme {
+        ThemeSetting::Dark => {
+            let _ = window.set_background_color(Some(DARK_CANVAS));
+            if show_after {
+                let _ = window.show();
+            }
+        }
+        ThemeSetting::Light => {
+            let _ = window.set_background_color(Some(LIGHT_CANVAS));
+            if show_after {
+                let _ = window.show();
+            }
+        }
+        ThemeSetting::System => {
+            std::thread::spawn(move || {
+                let dark = window
+                    .theme()
+                    .map(|theme| theme == tauri::Theme::Dark)
+                    .unwrap_or(false);
+                let _ = window.set_background_color(Some(canvas_color(dark)));
+                if show_after {
+                    let _ = window.show();
+                }
+            });
+        }
+    }
+}
+
 fn apply_theme<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
-    let window = app.get_webview_window("main");
     app.set_theme(theme_to_tauri(theme));
-    let dark = match theme {
-        ThemeSetting::Dark => true,
-        ThemeSetting::Light => false,
-        ThemeSetting::System => window
-            .as_ref()
-            .and_then(|window| window.theme().ok())
-            .map(|theme| theme == tauri::Theme::Dark)
-            .unwrap_or(false),
-    };
-    if let Some(window) = window {
-        let _ = window.set_background_color(Some(canvas_color(dark)));
+    if let Some(window) = app.get_webview_window("main") {
+        apply_window_theme(window, theme, false);
     }
 }
 
@@ -72,28 +97,8 @@ fn apply_theme<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
 /// because the window getter waits for the event loop.
 fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
     app.set_theme(theme_to_tauri(theme));
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    match theme {
-        ThemeSetting::Dark => {
-            let _ = window.set_background_color(Some(DARK_CANVAS));
-            let _ = window.show();
-        }
-        ThemeSetting::Light => {
-            let _ = window.set_background_color(Some(LIGHT_CANVAS));
-            let _ = window.show();
-        }
-        ThemeSetting::System => {
-            std::thread::spawn(move || {
-                let dark = window
-                    .theme()
-                    .map(|theme| theme == tauri::Theme::Dark)
-                    .unwrap_or(false);
-                let _ = window.set_background_color(Some(canvas_color(dark)));
-                let _ = window.show();
-            });
-        }
+    if let Some(window) = app.get_webview_window("main") {
+        apply_window_theme(window, theme, true);
     }
 }
 

@@ -860,20 +860,36 @@ async function run() {
       const themeRow =
         "//div[@id='setting-theme']/ancestor::div[contains(@class,'setting-row')][1]";
       const waitForThemeSaved = async (label) => {
-        await browser.waitUntil(
-          async () => {
-            const radio = await themeRadio(label);
-            const checked = (await radio.getAttribute("aria-checked")) === "true";
-            const saved =
-              (
-                await browser.$$(
-                  `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
-                )
-              ).length > 0;
-            return checked && saved;
-          },
-          { timeout: 10000, timeoutMsg: `Theme ${label} did not save` },
-        );
+        try {
+          await browser.waitUntil(
+            async () => {
+              const radio = await themeRadio(label);
+              const checked = (await radio.getAttribute("aria-checked")) === "true";
+              const saved =
+                (
+                  await browser.$$(
+                    `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
+                  )
+                ).length > 0;
+              return checked && saved;
+            },
+            { timeout: 20000, timeoutMsg: `Theme ${label} did not save` },
+          );
+        } catch {
+          const diagnostic = await browser.execute(() => ({
+            body: document.body.innerText.slice(0, 600),
+            alerts: [...document.querySelectorAll("[role='alert']")].map((node) =>
+              (node.textContent ?? "").trim(),
+            ),
+            checked: [...document.querySelectorAll("#setting-theme [role='radio']")]
+              .filter((node) => node.getAttribute("aria-checked") === "true")
+              .map((node) => (node.textContent ?? "").trim()),
+            chips: [...document.querySelectorAll("#setting-theme .status-chip")].map((node) =>
+              (node.textContent ?? "").trim(),
+            ),
+          }));
+          throw new Error(`Theme ${label} did not save: ${JSON.stringify(diagnostic)}`);
+        }
       };
       const waitForThemeState = async (label, expected) => {
         await browser.waitUntil(
@@ -892,7 +908,7 @@ async function run() {
               })
             );
           },
-          { timeout: 10000, timeoutMsg: `Theme ${label} did not apply` },
+          { timeout: 20000, timeoutMsg: `Theme ${label} did not apply` },
         );
       };
       const initialTheme = await readThemeState(browser);
