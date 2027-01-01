@@ -220,7 +220,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | --- | --- | --- | --- |
 | B-001 | [Assess the macOS target](backlog/B-001-assess-the-macos-target.md) | TODO | 04 |
 | B-002 | [Run the Android feasibility spike](backlog/B-002-run-the-android-feasibility-spike.md) | TODO | 01, 04 |
-| B-003 | [Add a spectrogram view to the compare player](backlog/B-003-add-a-spectrogram-view-to-the-compare-player.md) | TODO | 23 |
+| B-003 | [Add a spectrogram view to the compare player](backlog/B-003-add-a-spectrogram-view-to-the-compare-player.md) | DONE | 23 |
 | B-004 | [Offer a faster reduced-precision model](backlog/B-004-offer-a-faster-reduced-precision-model.md) | TODO | 01, 04 |
 | B-005 | [Stream decoding and encoding for very long inputs](backlog/B-005-stream-decoding-and-encoding-for-very-long-inputs.md) | TODO | 04, 05 |
 | B-006 | [Add signed in-app updates](backlog/B-006-add-signed-in-app-updates.md) | TODO | 27, 28 |

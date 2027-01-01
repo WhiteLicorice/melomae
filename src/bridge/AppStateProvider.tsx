@@ -41,9 +41,11 @@ import type {
 } from "../bindings";
 import {
   commands,
+  fetchCompareSpectrogram,
   loadAppState,
   makeCompareChannel,
   makeEventChannel,
+  type CompareSpectrogram,
 } from "./client";
 import { toCommandError } from "./errors";
 import { outputFolderViewToError } from "../components/outputFolder";
@@ -170,6 +172,7 @@ export interface CompareSessionState {
   status: CompareStatus;
   stage: CompareLoadStage | null;
   state: CompareStateView | null;
+  spectrogram: CompareSpectrogram | null;
   error: CommandError | null;
   commandError: CommandError | null;
   blindResult: CompareBlindResult | null;
@@ -240,6 +243,7 @@ function createInitialCompareSession(initialRoute: RouteId): CompareSessionState
       status: "loading",
       stage: null,
       state: null,
+      spectrogram: null,
       error: null,
       commandError: null,
       blindResult: null,
@@ -254,6 +258,7 @@ function createInitialCompareSession(initialRoute: RouteId): CompareSessionState
     status: "idle",
     stage: null,
     state: null,
+    spectrogram: null,
     error: null,
     commandError: null,
     blindResult: null,
@@ -489,6 +494,8 @@ export function AppStateProvider({
   const compareBlindActionPendingRef = useRef(false);
   const compareBlindEndingRef = useRef(false);
   const compareDeferredEndStateRef = useRef<CompareStateView | null>(null);
+  const compareSpecFetchedRef = useRef<{ token: symbol; sessionId: number } | null>(null);
+  const compareSpecReqIdRef = useRef(0);
 
   useEffect(() => {
     routeRef.current = route;
@@ -777,11 +784,16 @@ export function AppStateProvider({
         }
         setCompare((prev) => {
           const isActiveBlind = (event.state.blind ?? null) !== null;
+          if (isActiveBlind) {
+            compareSpecFetchedRef.current = null;
+            compareSpecReqIdRef.current += 1;
+          }
           return {
             ...prev,
             status: "ready",
             stage: null,
             state: event.state,
+            spectrogram: isActiveBlind ? null : prev.spectrogram,
             error: null,
             blindResult: isActiveBlind ? null : prev.blindResult,
             blindRecordedTrial:
@@ -800,11 +812,14 @@ export function AppStateProvider({
         compareBlindActionPendingRef.current = false;
         compareBlindEndingRef.current = false;
         compareDeferredEndStateRef.current = null;
+        compareSpecFetchedRef.current = null;
+        compareSpecReqIdRef.current += 1;
         setCompare((prev) => ({
           ...prev,
           status: "failed",
           stage: null,
           state: null,
+          spectrogram: null,
           error: event.error,
           blindResult: null,
           blindPending: false,
@@ -817,11 +832,14 @@ export function AppStateProvider({
         compareBlindActionPendingRef.current = false;
         compareBlindEndingRef.current = false;
         compareDeferredEndStateRef.current = null;
+        compareSpecFetchedRef.current = null;
+        compareSpecReqIdRef.current += 1;
         setCompare((prev) => ({
           ...prev,
           status: "replaced",
           stage: null,
           state: null,
+          spectrogram: null,
           blindResult: null,
           blindPending: false,
           blindRecordedTrial: null,
@@ -881,6 +899,8 @@ export function AppStateProvider({
     compareBlindActionPendingRef.current = false;
     compareBlindEndingRef.current = false;
     compareDeferredEndStateRef.current = null;
+    compareSpecFetchedRef.current = null;
+    compareSpecReqIdRef.current += 1;
     detachCompareChannel();
     clearCompareSession();
     setCompare((prev) => ({
@@ -890,6 +910,7 @@ export function AppStateProvider({
       status: "idle",
       stage: null,
       state: null,
+      spectrogram: null,
       error: null,
       commandError: null,
       blindResult: null,
@@ -914,6 +935,8 @@ export function AppStateProvider({
       compareBlindActionPendingRef.current = false;
       compareBlindEndingRef.current = false;
       compareDeferredEndStateRef.current = null;
+      compareSpecFetchedRef.current = null;
+      compareSpecReqIdRef.current += 1;
 
       const nextState: CompareSessionState = {
         origin,
@@ -922,6 +945,7 @@ export function AppStateProvider({
         status: "loading",
         stage: "checking_files",
         state: null,
+        spectrogram: null,
         error: null,
         commandError: null,
         blindResult: null,
@@ -1152,6 +1176,8 @@ export function AppStateProvider({
           compareBlindActionPendingRef.current = false;
           compareBlindEndingRef.current = false;
           compareDeferredEndStateRef.current = null;
+          compareSpecFetchedRef.current = null;
+          compareSpecReqIdRef.current += 1;
           detachCompareChannel();
           clearCompareSession();
           setCompare((prev) => ({
@@ -1159,6 +1185,7 @@ export function AppStateProvider({
             status: "empty",
             stage: null,
             state: null,
+            spectrogram: null,
             blindResult: null,
             blindPending: false,
             blindRecordedTrial: null,
@@ -1192,11 +1219,14 @@ export function AppStateProvider({
         compareBlindActionPendingRef.current = false;
         compareBlindEndingRef.current = false;
         compareDeferredEndStateRef.current = null;
+        compareSpecFetchedRef.current = null;
+        compareSpecReqIdRef.current += 1;
         setCompare((prev) => ({
           ...prev,
           status: "failed",
           stage: null,
           state: null,
+          spectrogram: null,
           blindResult: null,
           blindPending: false,
           blindRecordedTrial: null,
@@ -1358,6 +1388,55 @@ export function AppStateProvider({
     [runCompareCommand],
   );
 
+  // Load spectrogram once per ready non-blind compare session. Never runs in
+  // blind mode or on the blind result panel, and drops late answers after song
+  // changes or entering a blind test.
+  useEffect(() => {
+    const token = compareTokenRef.current;
+    const state = compare.state;
+    const isReady = compare.status === "ready" && state !== null && token !== null;
+    const isBlind = state !== null && (state.blind ?? null) !== null;
+    const showingResult = compare.blindResult !== null;
+
+    if (!isReady || isBlind || showingResult) {
+      return;
+    }
+
+    const sessionId = state.sessionId;
+    const fetched = compareSpecFetchedRef.current;
+    if (fetched && fetched.token === token && fetched.sessionId === sessionId) {
+      return;
+    }
+
+    compareSpecFetchedRef.current = { token, sessionId };
+    const reqId = ++compareSpecReqIdRef.current;
+
+    void fetchCompareSpectrogram()
+      .then((spec) => {
+        if (
+          !aliveRef.current ||
+          compareSpecReqIdRef.current !== reqId ||
+          compareTokenRef.current !== token
+        ) {
+          return;
+        }
+        const cur = compareRef.current;
+        if (
+          cur.status !== "ready" ||
+          cur.state === null ||
+          cur.state.sessionId !== sessionId ||
+          (cur.state.blind ?? null) !== null ||
+          cur.blindResult !== null
+        ) {
+          return;
+        }
+        setCompare((prev) => ({ ...prev, spectrogram: spec }));
+      })
+      .catch(() => {
+        // Spectrogram failure keeps the frames empty and never blocks playback.
+      });
+  }, [compare.status, compare.state, compare.blindResult]);
+
   const compareBlindStart = useCallback(async () => {
     const token = compareTokenRef.current;
     compareBlindActionPendingRef.current = false;
@@ -1369,11 +1448,14 @@ export function AppStateProvider({
         return;
       }
       if (acceptCompareRevision(nextState)) {
+        compareSpecFetchedRef.current = null;
+        compareSpecReqIdRef.current += 1;
         setCompare((prev) => ({
           ...prev,
           status: "ready",
           stage: null,
           state: nextState,
+          spectrogram: null,
           error: null,
           blindResult: null,
           blindPending: false,

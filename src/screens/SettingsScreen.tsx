@@ -960,7 +960,7 @@ export function SettingsForm({
                 <HelpTip
                   id="tip-restore-default"
                   label="Restore by default"
-                  text="When off, Melomae only converts the file."
+                  text="If off, lets Melomae act as a music converter. No restoration step."
                 />
               </div>
               <div className="setting-control">

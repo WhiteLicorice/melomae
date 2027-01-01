@@ -726,6 +726,63 @@ describe("queueModel", () => {
     expect(plainSong.deviceChip).toBeNull();
   });
 
+  it("keeps the opened device label on ended rows until the batch outcome arrives", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const notice = "the GPU restore failed: CUDA out of memory. Falling back to the CPU.";
+    const terminalStream = (
+      stage: "done" | "failed" | "cancelled" | "skipped",
+      device: DeviceSetting | null,
+      fallbackMessage: string | null = null,
+    ) => ({
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 9,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 9,
+        stage,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage, device },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage,
+    });
+    const derive = (
+      stage: "done" | "failed" | "cancelled" | "skipped",
+      device: DeviceSetting | null,
+      fallbackMessage: string | null = null,
+      restoreEnabled = true,
+    ) =>
+      deriveQueueItems({
+        jobs: [{
+          id: 1, inputPath: "D:\\a.mp3", restoreEnabled, state: "restoring" as const,
+          createdAt: 1, unsupportedFields: [], clamped: 0,
+        }],
+        triageByPath: new Map(),
+        streams: { "batch:1": terminalStream(stage, device, fallbackMessage) },
+        etaByJob: new Map(),
+        outcomesByJob: new Map(),
+        appDevice: gpuSetting,
+        stalledJobIds: new Set<number>(),
+      }).items[0];
+
+    expect(derive("done", "gpu").deviceChip?.label).toBe("GPU");
+    expect(derive("done", "cpu").deviceChip?.label).toBe("CPU");
+
+    const fellBack = derive("done", "gpu", notice);
+    expect(fellBack.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(fellBack.deviceChip?.fallbackDetail).toBe(notice);
+
+    expect(derive("failed", "cpu").deviceChip).toBeNull();
+    expect(derive("cancelled", "gpu").deviceChip).toBeNull();
+    expect(derive("done", null, null, false).deviceChip?.label).toBe("Encoded only");
+  });
+
   it("shows Skipped for a done job with a stored skip reason and no outcome", () => {
     const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
     const storedJob = {
@@ -777,5 +834,110 @@ describe("queueModel", () => {
     }).items[0];
     expect(plain.stageKey).toBe("done");
     expect(plain.skipReason).toBeNull();
+  });
+
+  it("uses the stored tag and clamp notes when no batch outcome is there", () => {
+    const storedJob = {
+      id: 1, inputPath: "D:\\a.mp3", outputPath: "D:\\a.flac", outputFormat: "flac" as const,
+      restoreEnabled: true, state: "done" as const, createdAt: 1,
+      unsupportedFields: ["DESCRIPTION", "DATE"], clamped: 5,
+    };
+    const restarted = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(restarted.unsupportedFields).toEqual(["DESCRIPTION", "DATE"]);
+    expect(restarted.clamped).toBe(5);
+
+    // A live outcome still wins over the stored note.
+    const live = deriveQueueItems({
+      jobs: [storedJob],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map([[1, {
+        jobId: 1, inputPath: "D:\\a.mp3", result: "restored" as const,
+        unsupportedFields: ["ENCODER"], clamped: 2,
+      }]]),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(live.unsupportedFields).toEqual(["ENCODER"]);
+    expect(live.clamped).toBe(2);
+  });
+
+  it("shows only the newest job of one input and output pair and counts only it", () => {
+    const oldCancelled = {
+      id: 1, inputPath: "D:\\Music\\song.mp3", outputPath: "D:\\Out\\song.mp3",
+      outputFormat: "mp3" as const, restoreEnabled: true, state: "cancelled" as const,
+      createdAt: 1, unsupportedFields: [], clamped: 0,
+    };
+    const retried = {
+      ...oldCancelled, id: 2, state: "queued" as const, createdAt: 2,
+    };
+    const derived = deriveQueueItems({
+      jobs: [oldCancelled, retried],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(derived.items.map((item) => item.id)).toEqual([2]);
+    expect(derived.counts.waiting).toBe(1);
+    expect(derived.counts.cancelled).toBe(0);
+
+    const oldFailed = { ...oldCancelled, id: 3, state: "failed" as const };
+    const retriedDone = { ...oldCancelled, id: 4, state: "done" as const };
+    const doneDerived = deriveQueueItems({
+      jobs: [oldFailed, retriedDone],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(doneDerived.items.map((item) => item.id)).toEqual([4]);
+    expect(doneDerived.counts.done).toBe(1);
+    expect(doneDerived.counts.failed).toBe(0);
+
+    // A retry that is cancelled again shows as the one cancelled row.
+    const retryCancelled = { ...oldCancelled, id: 5, state: "cancelled" as const };
+    const cancelledDerived = deriveQueueItems({
+      jobs: [oldCancelled, retryCancelled],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(cancelledDerived.items.map((item) => item.id)).toEqual([5]);
+    expect(cancelledDerived.items[0].bucket).toBe("cancelled");
+    expect(cancelledDerived.counts.cancelled).toBe(1);
+
+    // Two different output files of one input stay two rows.
+    const otherOutput = {
+      ...oldCancelled, id: 6, outputPath: "D:\\Out\\other.flac", outputFormat: "flac" as const,
+      state: "done" as const,
+    };
+    const twoOutputs = deriveQueueItems({
+      jobs: [retriedDone, otherOutput],
+      triageByPath: new Map(),
+      streams: {},
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: null,
+      stalledJobIds: new Set<number>(),
+    });
+    expect(twoOutputs.items.map((item) => item.id)).toEqual([4, 6]);
+    expect(twoOutputs.counts.done).toBe(2);
   });
 });

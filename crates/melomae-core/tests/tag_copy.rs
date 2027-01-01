@@ -22,6 +22,7 @@ use lofty::id3::v2::{
     BinaryFrame, CommentFrame, Frame, FrameId, Id3v2Tag, KeyValueFrame, PopularimeterFrame,
     TextInformationFrame, UniqueFileIdentifierFrame, UnsynchronizedTextFrame, UrlLinkFrame,
 };
+use lofty::ogg::tag::VorbisComments;
 use lofty::picture::PictureType;
 use lofty::picture::{MimeType, Picture};
 use lofty::prelude::TagExt;
@@ -412,8 +413,13 @@ fn original_year_and_date_stay_separate() {
     let (_, unsupported) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        unsupported.contains(&"ORIGINALYEAR".to_string()),
-        "the WAV output must report the original year, got {unsupported:?}"
+        unsupported.is_empty(),
+        "the original year fits a WAV TXXX frame, got {unsupported:?}"
+    );
+    assert!(
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:ORIGINALYEAR".to_string(), ORIGINAL_YEAR.to_string())),
+        "the original year must survive in a WAV TXXX frame"
     );
     assert!(
         native_manifest(&target, NativeKind::Wav)
@@ -535,19 +541,18 @@ fn e2e_tag_copy_reports_a_field_the_target_cannot_hold() {
     let tags = read_tags(&path).expect("read the source tags");
     let audio = decode_file(&path).expect("decode the source");
 
-    // ID3v2 has no frame for the original year, so a WAV output reports it.
+    // ID3v2 has no frame for the original year, so a WAV output keeps it in a TXXX frame.
     let target = outputs.join("unsupported.wav");
     let (_, unsupported) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        unsupported.contains(&"ORIGINALYEAR".to_string()),
-        "the original year must be reported for WAV, got {unsupported:?}"
+        unsupported.is_empty(),
+        "the original year fits a WAV TXXX frame, got {unsupported:?}"
     );
     assert!(
-        !native_manifest(&target, NativeKind::Wav)
-            .iter()
-            .any(|(name, _)| name == "ORIGINALYEAR"),
-        "a field the target cannot hold must not appear"
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:ORIGINALYEAR".to_string(), ORIGINAL_YEAR.to_string())),
+        "the original year must appear in a WAV TXXX frame"
     );
 
     // The same field survives in FLAC and Opus, which do hold it.
@@ -1390,6 +1395,86 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
     );
 }
 
+/// Replace the Vorbis comments of an existing FLAC or Opus file with the given fields.
+fn write_vorbis(path: &Path, items: &[(&str, &str)]) {
+    let mut comments = VorbisComments::new();
+    for (key, value) in items {
+        comments.push((*key).to_string(), (*value).to_string());
+    }
+    comments
+        .save_to_path(path, WriteOptions::default())
+        .expect("write the Vorbis comments");
+}
+
+/// A one-second stereo Opus file with no tags.
+fn bare_opus(path: &Path) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![
+            common::sine(44_100, 440.0, 0.4, 44_100),
+            common::sine(44_100, 660.0, 0.4, 44_100),
+        ],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Opus, None, None).expect("encode Opus");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
+/// Equivalent forms of one name and one value are not losses in any output format: a compact
+/// date, the encoder frame text, a numeric genre, a boolean flag, a number pair with a leading
+/// zero, and a year alone.
+#[test]
+fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
+    let dir = setup::TempDir::new("melomae-tag-equivalent");
+    let opus = dir.join("synthetic.opus");
+    bare_opus(&opus);
+    write_vorbis(
+        &opus,
+        &[
+            ("language", "eng"),
+            ("encoder", "FixtureEncoder 1.0"),
+            ("title", "Fixture Title"),
+            ("date", "20200427"),
+            ("originaldate", "2020"),
+            ("tracknumber", "1/12"),
+            ("genre", "17"),
+            ("compilation", "true"),
+            ("album", "Fixture Album"),
+        ],
+    );
+    let tags = read_tags(&opus).expect("read the synthetic Opus tags");
+    let audio = decode_file(&opus).expect("decode the synthetic Opus");
+    for (format, _kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("out.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: equivalent forms must not report a loss, got {report:?}"
+        );
+    }
+
+    // A leading zero in a track or disc number is one value with its shortened form.
+    let mp3 = dir.join("leading-zero.mp3");
+    write_id3(&mp3, |tag| {
+        tag.insert(text_frame("TRCK", "01/12"));
+        tag.insert(text_frame("TPOS", "01/02"));
+    });
+    let tags = read_tags(&mp3).expect("read the leading-zero MP3 tags");
+    let audio = decode_file(&mp3).expect("decode the leading-zero MP3");
+    for (format, _kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("leading.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: a leading zero must not report a loss, got {report:?}"
+        );
+    }
+}
+
 /// An ordinary ID3 `USLT` frame maps to the Vorbis `LYRICS` key, not `UNSYNCEDLYRICS`.
 /// The WAV output keeps the `USLT` frame, and a Vorbis `LYRICS` source writes the `USLT` frame.
 #[test]
@@ -1576,8 +1661,13 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
     let (_, report) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        report.contains(&"BPM".to_string()),
-        "a fractional BPM that ID3 cannot hold must be reported, got {report:?}"
+        report.is_empty(),
+        "a fractional BPM fits a WAV TXXX frame, got {report:?}"
+    );
+    assert!(
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:BPM".to_string(), BPM_FRACTIONAL.to_string())),
+        "a fractional BPM must keep its exact text in a WAV TXXX frame"
     );
 
     // A Vorbis COMPOSERSORT source writes the ID3 TSOC frame.

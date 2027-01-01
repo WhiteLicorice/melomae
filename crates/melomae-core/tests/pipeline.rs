@@ -34,7 +34,7 @@ use melomae_core::provenance::{
     parse as parse_provenance, stamp, Provenance, Restore as ProvRestore,
 };
 use melomae_core::store::{
-    HistoryDevice, HistoryResult, JobId, JobState, NewJobRow, Store, Verdict,
+    HistoryDevice, HistoryResult, JobId, JobNotes, JobState, NewJobRow, Store, Verdict,
 };
 use melomae_core::tag_copy::read_tags;
 
@@ -2665,7 +2665,15 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
         bitrate_kbps: None,
     };
     let error = store
-        .finish_job(job_id, Some(&bad), JobState::Done, None, None, None)
+        .finish_job(
+            job_id,
+            Some(&bad),
+            JobState::Done,
+            None,
+            None,
+            None,
+            &JobNotes::default(),
+        )
         .expect_err("a restored row needs a hash");
     assert!(matches!(
         error,
@@ -2684,7 +2692,15 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
     };
     assert!(
         store
-            .finish_job(job_id, Some(&good), JobState::Encoding, None, None, None)
+            .finish_job(
+                job_id,
+                Some(&good),
+                JobState::Encoding,
+                None,
+                None,
+                None,
+                &JobNotes::default(),
+            )
             .is_err(),
         "the final state must be terminal"
     );
@@ -2695,7 +2711,15 @@ fn pipeline_finish_job_writes_history_state_and_error_together() {
 
     // The walk from queued to done lands with its row in one step.
     store
-        .finish_job(job_id, Some(&good), JobState::Done, None, None, None)
+        .finish_job(
+            job_id,
+            Some(&good),
+            JobState::Done,
+            None,
+            None,
+            None,
+            &JobNotes::default(),
+        )
         .expect("finish the job");
     let job = store.job(job_id).expect("read the job");
     assert_eq!(job.state, JobState::Done);
@@ -2846,7 +2870,15 @@ fn ticket76_a_retried_job_keeps_its_recorded_bitrate() {
         }])
         .expect("insert the job")[0];
     store
-        .finish_job(job_id, None, JobState::Cancelled, None, None, None)
+        .finish_job(
+            job_id,
+            None,
+            JobState::Cancelled,
+            None,
+            None,
+            None,
+            &JobNotes::default(),
+        )
         .expect("cancel the old job");
 
     let mut cfg = config(output_root.clone());

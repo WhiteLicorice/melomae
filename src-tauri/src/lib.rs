@@ -18,10 +18,10 @@ use tauri::{Manager, Runtime, State};
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
     BridgeService, CommandError, CompareAttachView, CompareBlindResult, CompareBlindSlot,
-    CompareEvent, CompareOpenAck, CompareSink, CompareSource, CompareStateView, CompareVersion,
-    CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryListView, HistoryPageView,
-    HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck, SettingsPatch,
-    SettingsView, SetupStep, SetupView, ThemeSetting, TriageView,
+    CompareEvent, CompareOpenAck, CompareSink, CompareSource, CompareSpectrogram, CompareStateView,
+    CompareVersion, CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryListView,
+    HistoryPageView, HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck,
+    SettingsPatch, SettingsView, SetupStep, SetupView, ThemeSetting, TriageView,
 };
 
 /// The light and dark canvas colors of DESIGN.md.
@@ -390,6 +390,16 @@ async fn get_compare_state(
     .await
 }
 
+/// The spectrogram pair of the open compare session. A blind
+/// session refuses the data.
+#[tauri::command]
+async fn get_compare_spectrogram(
+    state: State<'_, AppBridge>,
+) -> Result<CompareSpectrogram, CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.get_compare_spectrogram()).await
+}
+
 /// Play the open compare.
 #[tauri::command]
 async fn compare_play(state: State<'_, AppBridge>) -> Result<CompareStateView, CommandError> {
@@ -669,6 +679,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             close_compare,
             attach_compare,
             get_compare_state,
+            get_compare_spectrogram,
             compare_play,
             compare_pause,
             compare_seek_to,

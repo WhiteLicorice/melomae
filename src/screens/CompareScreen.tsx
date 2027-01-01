@@ -48,6 +48,8 @@ import {
   type CompareOrigin,
   type CompareStatus,
 } from "./compare/compareModel";
+import { CompareSpectrograms } from "./compare/CompareSpectrograms";
+import type { CompareSpectrogram } from "./compare/spectrogram";
 import "./CompareScreen.css";
 
 const VERSION_OPTIONS: ReadonlyArray<SegmentedOption<CompareVersion>> = [
@@ -67,6 +69,7 @@ export interface CompareScreenViewProps {
   status: CompareStatus;
   stage: CompareLoadStage | null;
   state: CompareStateView | null;
+  spectrogram?: CompareSpectrogram | null;
   error: CommandError | null;
   commandError: CommandError | null;
   canRetry: boolean;
@@ -163,6 +166,7 @@ export function CompareScreenView({
   status,
   stage,
   state,
+  spectrogram = null,
   error,
   commandError,
   canRetry,
@@ -1043,7 +1047,10 @@ export function CompareScreenView({
                 </div>
               </>
             ) : (
-              <div className="compare-switch-group">
+              <div className="compare-ab-grid">
+                <span className="compare-spec-unit" aria-hidden="true">
+                  Hz
+                </span>
                 <SegmentedControl
                   id="compare-version-switch"
                   ariaLabel="Version"
@@ -1052,18 +1059,19 @@ export function CompareScreenView({
                   value={state.version ?? "a"}
                   onChange={onSelectVersion}
                 />
-                <div className="compare-side-labels">
-                  <div className="compare-side-slot compare-side-source" aria-hidden="true" />
-                  <div className="compare-side-slot compare-side-restored">
-                    <span id="compare-generated-label" className="label-with-tip compare-generated-tag">
-                      <span className="label-text">Generated detail</span>
-                      <HelpTip
-                        id="tip-compare-generated-detail"
-                        label="Generated detail"
-                        text={GENERATED_DETAIL_HELP}
-                      />
-                    </span>
-                  </div>
+                <CompareSpectrograms
+                  spectrogram={spectrogram}
+                  progressRatio={progressPct / 100}
+                />
+                <div className="compare-side-slot compare-side-restored">
+                  <span id="compare-generated-label" className="label-with-tip compare-generated-tag">
+                    <span className="label-text">Generated detail</span>
+                    <HelpTip
+                      id="tip-compare-generated-detail"
+                      label="Generated detail"
+                      text={GENERATED_DETAIL_HELP}
+                    />
+                  </span>
                 </div>
               </div>
             )}
@@ -1258,6 +1266,7 @@ export function CompareScreen() {
       status={compare.status}
       stage={compare.stage}
       state={compare.state}
+      spectrogram={compare.spectrogram}
       error={compare.error}
       commandError={compare.commandError}
       canRetry={canRetry}

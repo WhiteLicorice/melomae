@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, Row};
 
 /// The schema version this build writes. Each migration increments it.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// The tables and columns of migration 1.
 const MIGRATION_1: &str = r#"
@@ -207,6 +207,17 @@ DELETE FROM triage_items;
 /// and keeps its done read.
 const MIGRATION_9: &str = r#"
 ALTER TABLE jobs ADD COLUMN skip_reason TEXT;
+"#;
+
+/// Migration 10: `jobs` gains `unsupported_fields` and `clamped`.
+///
+/// A restored ending writes the fields the output could not hold and the count of clamped samples
+/// on the job row in the same transaction that ends the job. A later session reads both notes from
+/// the row. The columns stay nullable or default zero: a job finished before this migration holds
+/// no note and reads an empty list and zero.
+const MIGRATION_10: &str = r#"
+ALTER TABLE jobs ADD COLUMN unsupported_fields TEXT;
+ALTER TABLE jobs ADD COLUMN clamped INTEGER NOT NULL DEFAULT 0;
 "#;
 
 /// The row identifier of a job.
@@ -432,6 +443,19 @@ pub struct Job {
     pub bitrate_kbps: Option<u32>,
     /// The reason a skipped ending wrote, when the job ended skipped.
     pub skip_reason: Option<String>,
+    /// The fields the output format could not hold, stored at the ending.
+    pub unsupported_fields: Vec<String>,
+    /// The count of samples clamped to the output range, stored at the ending.
+    pub clamped: usize,
+}
+
+/// The notes a finished job keeps for the Queue.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobNotes {
+    /// The fields the output format could not hold.
+    pub unsupported_fields: Vec<String>,
+    /// The count of samples clamped to the output range.
+    pub clamped: usize,
 }
 
 /// One triaged input file. The fields match the task 16 measurements.
@@ -712,7 +736,7 @@ impl Store {
     /// Reads one job by id.
     pub fn job(&self, id: JobId) -> Result<Job, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason, unsupported_fields, clamped
              FROM jobs WHERE id = ?1",
         )?;
         let mut rows = statement.query([id])?;
@@ -855,7 +879,7 @@ impl Store {
     /// Reads every job in insertion order.
     pub fn jobs(&self) -> Result<Vec<Job>, StoreError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
+            "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason, unsupported_fields, clamped
              FROM jobs ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -992,6 +1016,7 @@ impl Store {
     /// `Restored` or `Skipped` row. `Failed` carries a `Failed` row.
     /// `Cancelled` carries no row. Any other pair returns
     /// [`StoreError::IncoherentFinish`] and writes nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_job(
         &self,
         id: JobId,
@@ -1000,6 +1025,7 @@ impl Store {
         error: Option<&str>,
         keep_temp_path: Option<&str>,
         skip_reason: Option<&str>,
+        notes: &JobNotes,
     ) -> Result<(), StoreError> {
         let result = history.map(|row| row.result);
         let coherent = match final_state {
@@ -1033,7 +1059,7 @@ impl Store {
         let transaction = self.connection.unchecked_transaction()?;
         let job = {
             let mut statement = transaction.prepare(
-                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason
+                "SELECT id, input_path, output_path, restore_enabled, state, error, created_at, verdict, settings, provenance, temp_path, input_sha256, bitrate_kbps, skip_reason, unsupported_fields, clamped
                  FROM jobs WHERE id = ?1",
             )?;
             let mut rows = statement.query([id])?;
@@ -1080,6 +1106,18 @@ impl Store {
         transaction.execute(
             "UPDATE jobs SET skip_reason = ?1 WHERE id = ?2",
             params![skip_reason, id],
+        )?;
+        let unsupported_fields = if notes.unsupported_fields.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_string(&notes.unsupported_fields)
+                    .expect("a string list serializes to JSON"),
+            )
+        };
+        transaction.execute(
+            "UPDATE jobs SET unsupported_fields = ?1, clamped = ?2 WHERE id = ?3",
+            params![unsupported_fields, notes.clamped as i64, id],
         )?;
         if let Some(row) = history {
             insert_history_row(&transaction, row)?;
@@ -1293,6 +1331,9 @@ fn migrate(connection: &mut Connection, from: i64) -> Result<(), StoreError> {
     if from < 9 {
         transaction.execute_batch(MIGRATION_9)?;
     }
+    if from < 10 {
+        transaction.execute_batch(MIGRATION_10)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
@@ -1324,6 +1365,15 @@ fn job_from_row(row: &Row<'_>) -> Result<Job, StoreError> {
             .get::<_, Option<i64>>(12)?
             .and_then(|value| u32::try_from(value).ok()),
         skip_reason: row.get(13)?,
+        unsupported_fields: row
+            .get::<_, Option<String>>(14)?
+            .map(|text| serde_json::from_str::<Vec<String>>(&text).unwrap_or_default())
+            .unwrap_or_default(),
+        clamped: row
+            .get::<_, i64>(15)
+            .ok()
+            .and_then(|value| usize::try_from(value).ok())
+            .unwrap_or(0),
     })
 }
 
@@ -1418,7 +1468,7 @@ mod tests {
 
     use super::*;
 
-    const PINNED_MIGRATION_HASHES: [(i64, &str, &str); 9] = [
+    const PINNED_MIGRATION_HASHES: [(i64, &str, &str); 10] = [
         (
             1,
             MIGRATION_1,
@@ -1464,6 +1514,11 @@ mod tests {
             MIGRATION_9,
             "225776ebbf0b3a13aaca8cb02517d13b83a383ff2ed4fa11abc787a9b56906ac",
         ),
+        (
+            10,
+            MIGRATION_10,
+            "82f752211252f1fdcff013482323570757dd2f9fcc7e7e49e5113d29798bb780",
+        ),
     ];
 
     fn migration_sha256(text: &str) -> String {
@@ -1472,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn migrations_1_to_9_keep_their_exact_text() {
+    fn migrations_1_to_10_keep_their_exact_text() {
         for (number, text, expected) in PINNED_MIGRATION_HASHES {
             let actual = migration_sha256(text);
             assert_eq!(
@@ -1599,7 +1654,7 @@ mod tests {
         let store = Store::open(db.path()).expect("open the store");
         assert_eq!(
             store.schema_version().unwrap(),
-            9,
+            10,
             "the store opens at the current version"
         );
         assert!(columns(&store, "jobs").contains(&"bitrate_kbps".to_string()));
@@ -1639,8 +1694,8 @@ mod tests {
 
         assert_eq!(
             store.schema_version().unwrap(),
-            9,
-            "a version 7 store opens at version 9"
+            10,
+            "a version 7 store opens at version 10"
         );
         assert!(
             columns(&store, "triage_items").contains(&"scan_root".to_string()),
@@ -1744,7 +1799,7 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(db.path()).expect("open the old database");
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert_eq!(
             store.setting("output_format").unwrap().as_deref(),
             Some("opus"),
@@ -1819,7 +1874,7 @@ mod tests {
         let db = TempDb::new("migrate");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
 
         let triage = columns(&store, "triage_items");
         for column in [
@@ -1899,7 +1954,7 @@ mod tests {
 
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         assert!(
             store.triage_items().unwrap().is_empty(),
             "migration 2 clears every cached triage row"
@@ -1974,7 +2029,7 @@ mod tests {
         let db = version2_db_with_history("migrate3");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let expected = vec![
             HistoryRow {
                 input_path: "/music/a.mp3".to_string(),
@@ -2134,8 +2189,8 @@ mod tests {
         let store = Store::open(db.path()).unwrap();
         assert_eq!(
             store.schema_version().unwrap(),
-            9,
-            "a version 8 store opens at version 9"
+            10,
+            "a version 8 store opens at version 10"
         );
         assert_eq!(
             store.setting("output_dir").unwrap().as_deref(),
@@ -2153,6 +2208,91 @@ mod tests {
             "a job finished before the column reads no skip reason"
         );
         assert_eq!(store.history().unwrap().len(), 1, "the history row stays");
+    }
+
+    #[test]
+    fn migration_10_keeps_rows_and_old_jobs_read_no_note() {
+        let db = TempDb::new("migrate10");
+        {
+            let connection = Connection::open(db.path()).unwrap();
+            for migration in [
+                MIGRATION_1,
+                MIGRATION_2,
+                MIGRATION_3,
+                MIGRATION_4,
+                MIGRATION_5,
+                MIGRATION_6,
+                MIGRATION_7,
+                MIGRATION_8,
+                MIGRATION_9,
+            ] {
+                connection.execute_batch(migration).unwrap();
+            }
+            connection
+                .execute_batch("PRAGMA user_version = 9;")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO jobs (input_path, restore_enabled, state, created_at)
+                     VALUES ('/music/a.wav', 1, 'done', 1700000000)",
+                    [],
+                )
+                .unwrap();
+        }
+        let store = Store::open(db.path()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 10);
+        let jobs = columns(&store, "jobs");
+        assert!(jobs.iter().any(|name| name == "unsupported_fields"));
+        assert!(jobs.iter().any(|name| name == "clamped"));
+        let job = store.job(1).unwrap();
+        assert_eq!(job.state, JobState::Done);
+        assert!(job.unsupported_fields.is_empty());
+        assert_eq!(job.clamped, 0);
+    }
+
+    #[test]
+    fn finish_job_stores_the_dropped_fields_and_clamp_count() {
+        let db = TempDb::new("job-notes");
+        let store = Store::open(db.path()).unwrap();
+        let id = store.insert_job("/music/a.mp3", true).unwrap();
+        let row = HistoryRow {
+            input_path: "/music/a.mp3".to_string(),
+            input_sha256: Some("abc123".to_string()),
+            output_path: Some("/music/out/a.mp3".to_string()),
+            verdict: None,
+            settings: None,
+            provenance: None,
+            result: HistoryResult::Restored,
+            recorded_at: 1_700_000_600,
+            restore_ran: Some(true),
+            device: None,
+            bitrate_kbps: None,
+        };
+        let notes = JobNotes {
+            unsupported_fields: vec!["DESCRIPTION".to_string(), "DATE".to_string()],
+            clamped: 7,
+        };
+        store
+            .finish_job(id, Some(&row), JobState::Done, None, None, None, &notes)
+            .unwrap();
+        let job = store.job(id).unwrap();
+        assert_eq!(job.unsupported_fields, notes.unsupported_fields);
+        assert_eq!(job.clamped, 7);
+        drop(store);
+        let reopened = Store::open(db.path()).unwrap();
+        let job = reopened.job(id).unwrap();
+        assert_eq!(job.unsupported_fields, notes.unsupported_fields);
+        assert_eq!(job.clamped, 7);
+
+        // A refused ending writes no note.
+        let refused_id = reopened.insert_job("/music/b.mp3", true).unwrap();
+        let error = reopened
+            .finish_job(refused_id, None, JobState::Done, None, None, None, &notes)
+            .unwrap_err();
+        assert!(matches!(error, StoreError::IncoherentFinish { .. }));
+        let refused = reopened.job(refused_id).unwrap();
+        assert!(refused.unsupported_fields.is_empty());
+        assert_eq!(refused.clamped, 0);
     }
 
     #[test]
@@ -2181,6 +2321,7 @@ mod tests {
                 None,
                 None,
                 Some("exists already"),
+                &JobNotes::default(),
             )
             .unwrap();
         let job = store.job(id).unwrap();
@@ -2221,6 +2362,7 @@ mod tests {
                 None,
                 None,
                 Some("exists already"),
+                &JobNotes::default(),
             )
             .unwrap_err();
         assert!(
@@ -2241,6 +2383,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &JobNotes::default(),
             )
             .unwrap_err();
         assert!(
@@ -2265,8 +2408,8 @@ mod tests {
 
             assert_eq!(
                 store.schema_version().unwrap(),
-                9,
-                "a version {version} store opens at version 9"
+                10,
+                "a version {version} store opens at version 10"
             );
             assert_eq!(
                 store.setting("output_dir").unwrap().as_deref(),
@@ -2302,8 +2445,8 @@ mod tests {
             let store = Store::open(db.path()).unwrap();
             assert_eq!(
                 store.schema_version().unwrap(),
-                9,
-                "a version {version} store opens at version 9"
+                10,
+                "a version {version} store opens at version 10"
             );
             let job = store.job(1).unwrap();
             assert_eq!(
@@ -2335,7 +2478,7 @@ mod tests {
 
         let fresh = TempDb::new("migrate5-fresh");
         let store = Store::open(fresh.path()).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let mut statement = store.connection.prepare("PRAGMA table_info(jobs)").unwrap();
         let mut names = Vec::new();
         let mut rows = statement.query([]).unwrap();
@@ -2424,7 +2567,7 @@ mod tests {
         let db = version5_db_with_history("migrate6");
         let store = Store::open(db.path()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 9);
+        assert_eq!(store.schema_version().unwrap(), 10);
         let rows = store.history().unwrap();
         let by_name = |name: &str| {
             rows.iter()
@@ -2689,7 +2832,15 @@ mod tests {
             let id = new_job(&store);
             let given = result.map(&row);
             let error = store
-                .finish_job(id, given.as_ref(), state, None, None, None)
+                .finish_job(
+                    id,
+                    given.as_ref(),
+                    state,
+                    None,
+                    None,
+                    None,
+                    &JobNotes::default(),
+                )
                 .unwrap_err();
             assert!(
                 matches!(error, StoreError::IncoherentFinish { .. }),
@@ -2716,6 +2867,7 @@ mod tests {
                 None,
                 None,
                 None,
+                &JobNotes::default(),
             )
             .unwrap();
         let failed_id = new_job(&store);
@@ -2727,11 +2879,20 @@ mod tests {
                 Some("boom"),
                 None,
                 None,
+                &JobNotes::default(),
             )
             .unwrap();
         let cancelled_id = new_job(&store);
         store
-            .finish_job(cancelled_id, None, JobState::Cancelled, None, None, None)
+            .finish_job(
+                cancelled_id,
+                None,
+                JobState::Cancelled,
+                None,
+                None,
+                None,
+                &JobNotes::default(),
+            )
             .unwrap();
         assert_eq!(store.history().unwrap().len(), 2);
 
@@ -2744,6 +2905,7 @@ mod tests {
             Some("again"),
             None,
             None,
+            &JobNotes::default(),
         );
         assert!(again.is_err(), "a second ending is refused, got {again:?}");
         assert_eq!(store.job(failed_id).unwrap().state, JobState::Failed);
@@ -2772,6 +2934,7 @@ mod tests {
                 None,
                 Some("/music/.kept.tmp"),
                 None,
+                &JobNotes::default(),
             )
             .unwrap();
         let kept = store.job(kept_id).unwrap();
@@ -2793,7 +2956,15 @@ mod tests {
             .transition_job(cleared_id, JobState::Encoding)
             .unwrap();
         store
-            .finish_job(cleared_id, None, JobState::Cancelled, None, None, None)
+            .finish_job(
+                cleared_id,
+                None,
+                JobState::Cancelled,
+                None,
+                None,
+                None,
+                &JobNotes::default(),
+            )
             .unwrap();
         let cleared = store.job(cleared_id).unwrap();
         assert_eq!(cleared.state, JobState::Cancelled);

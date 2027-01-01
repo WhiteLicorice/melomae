@@ -165,7 +165,13 @@ impl TagSet {
                 names.push(carried.name.clone());
             }
         }
-        names
+        let mut unique = Vec::with_capacity(names.len());
+        for name in names {
+            if !unique.contains(&name) {
+                unique.push(name);
+            }
+        }
+        unique
     }
 }
 
@@ -500,16 +506,35 @@ fn standard_name(key: ItemKey) -> String {
 /// format that stores text only, cannot be carried. A Picard override decides the mapped fields,
 /// so lofty's own mapping cannot hide a field that Picard names differently. The override is keyed
 /// by [`ItemKey`], so two Picard names that share a Vorbis key, such as integer and fractional BPM,
-/// are not conflated.
+/// are not conflated. An ID3v2 target can store any text field in a `TXXX` frame under its portable
+/// name, so only an empty name is unsupported there.
 fn standard_is_supported(item: &TagItem, tag_type: TagType) -> bool {
     let text = matches!(item.value(), ItemValue::Text(_) | ItemValue::Locator(_));
     if !text {
         return false;
     }
     if let Some(mapping) = picard_mapping_for_key(item.key()) {
-        return mapped_native(mapping, tag_type).is_some();
+        if mapped_native(mapping, tag_type).is_some() {
+            return true;
+        }
+        return tag_type == TagType::Id3v2 && !mapping.portable.is_empty();
     }
-    item.key().map_key(tag_type).is_some()
+    if item.key().map_key(tag_type).is_some() {
+        return true;
+    }
+    tag_type == TagType::Id3v2 && !standard_name(item.key()).is_empty()
+}
+
+/// Whether the ID3v2 writer carries a standard item in its own native frame. A text field with no
+/// native frame is written in a `TXXX` frame under its portable name instead.
+fn standard_has_native_id3(item: &TagItem) -> bool {
+    if !matches!(item.value(), ItemValue::Text(_) | ItemValue::Locator(_)) {
+        return false;
+    }
+    if let Some(mapping) = picard_mapping_for_key(item.key()) {
+        return mapping.id3.is_some();
+    }
+    item.key().map_key(TagType::Id3v2).is_some()
 }
 
 /// Whether the target format holds a custom field.
@@ -519,11 +544,8 @@ fn custom_is_supported(field: &CustomField, format: OutputFormat) -> bool {
         return false;
     }
     match format {
-        // A TXXX frame needs a non-empty description. A mapped field needs an ID3 name at all.
-        OutputFormat::Wav | OutputFormat::Mp3 => match picard_mapping(&field.name) {
-            Some(mapping) => mapping.id3.is_some(),
-            None => !field.name.is_empty(),
-        },
+        // A TXXX frame needs a non-empty description. Any field with a name fits one.
+        OutputFormat::Wav | OutputFormat::Mp3 => !field.name.is_empty(),
         // A Vorbis key holds ASCII 0x20 through 0x7D, and no `=`. A Picard field whose Vorbis key is
         // parameterized or two-part has no plain key the copier can write, so it is named instead.
         OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
@@ -1165,7 +1187,18 @@ pub fn write_losses(source: &TagSet, output: &TagSet) -> Vec<String> {
         let holds = produced
             .get(name)
             .is_some_and(|written| multiset_holds(written, values));
-        if !holds && !lost.contains(name) {
+        // A Vorbis `ENCODER` comment and an ID3 `TSSE` frame carry the same encoder text. The
+        // copier writes the Vorbis source through `TSSE`, which reads back as `ENCODERSETTINGS`.
+        let holds_under_alias = match name.as_str() {
+            "ENCODER" => produced
+                .get("ENCODERSETTINGS")
+                .is_some_and(|written| multiset_holds(written, values)),
+            "ENCODERSETTINGS" => produced
+                .get("ENCODER")
+                .is_some_and(|written| multiset_holds(written, values)),
+            _ => false,
+        };
+        if !holds && !holds_under_alias && !lost.contains(name) {
             lost.push(name.clone());
         }
     }
@@ -1196,20 +1229,20 @@ fn portable_values(tags: &TagSet) -> Vec<(String, String)> {
 
 /// The portable values of a tag set, grouped by field name and sorted, with the movement pair
 /// joined into the one `MOVEMENT` field the copier uses. A value is split on the ID3v2.4
-/// multi-value separator, so one null-separated frame counts as its separate values.
+/// multi-value separator, so one null-separated frame counts as its separate values. Equivalent
+/// forms of one name or one value share a canonical form, so a writer transform that keeps the
+/// value does not count as a loss.
 fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
     let mut numbers = Vec::new();
     let mut totals = Vec::new();
     let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, value) in portable_values(tags) {
         for part in value.split('\0') {
+            let part = canonical_field_value(&name, part);
             match name.as_str() {
-                "MOVEMENT" => numbers.push(part.to_string()),
-                "MOVEMENTTOTAL" => totals.push(part.to_string()),
-                _ => fields
-                    .entry(name.clone())
-                    .or_default()
-                    .push(part.to_string()),
+                "MOVEMENT" => numbers.push(part),
+                "MOVEMENTTOTAL" => totals.push(part),
+                _ => fields.entry(name.clone()).or_default().push(part),
             }
         }
     }
@@ -1223,6 +1256,195 @@ fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
         values.sort();
     }
     fields
+}
+
+/// One value in the canonical form for its field. Only transforms that keep the same information
+/// are folded: a date keeps its precision, a number keeps its value, and a genre index names the
+/// same genre as its name.
+fn canonical_field_value(name: &str, value: &str) -> String {
+    match name {
+        "DATE" | "ORIGINALDATE" | "RELEASEDATE" | "ORIGINALYEAR" | "YEAR" => {
+            if let Some(date) = canonical_date(value) {
+                return date;
+            }
+        }
+        "TRACKNUMBER" | "TRACKTOTAL" | "DISCNUMBER" | "DISCTOTAL" => {
+            if let Ok(number) = value.trim().parse::<u32>() {
+                return number.to_string();
+            }
+        }
+        "GENRE" => return canonical_genre(value),
+        "COMPILATION" => match value {
+            "true" => return "1".to_string(),
+            "false" => return "0".to_string(),
+            _ => {}
+        },
+        _ => {}
+    }
+    value.to_string()
+}
+
+/// The genre name for an ID3 numeric genre index or its short alias, and the value itself
+/// otherwise. The ID3 reader maps those forms to the name, so the name is the canonical form.
+fn canonical_genre(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Ok(id) = trimmed.parse::<usize>() {
+        if let Some(name) = lofty::id3::v1::GENRES.get(id) {
+            return (*name).to_string();
+        }
+    }
+    match trimmed {
+        "RX" => "Remix".to_string(),
+        "CR" => "Cover".to_string(),
+        _ => value.to_string(),
+    }
+}
+
+/// The ISO 8601 form of a date value, or `None` when the text is not a complete date.
+///
+/// The ID3 writer turns a timestamp value into its dashed form, so `20200427` and `2020-04-27`
+/// describe the same date. A value that loses a component, or adds or changes one, gives a
+/// different canonical text and stays a loss. The whole text must parse; trailing text is not
+/// dropped.
+fn canonical_date(value: &str) -> Option<String> {
+    fn number(text: &str) -> Option<u32> {
+        if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<u32>().ok()
+    }
+
+    let text = value.trim();
+    if text.is_empty() || !text.is_ascii() {
+        return None;
+    }
+    let (date_part, time_part) = match text.split_once('T') {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let separated_date = date_part.contains('-') || date_part.contains('.');
+    let (year, month, day) = if separated_date {
+        let pieces: Vec<&str> = date_part.split(['-', '.']).collect();
+        if pieces.is_empty() || pieces.len() > 3 || pieces[0].len() != 4 {
+            return None;
+        }
+        if !pieces[0].bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let year = pieces[0].parse::<u32>().ok()?;
+        let month = match pieces.get(1) {
+            Some(part) => Some(number(part)?),
+            None => None,
+        };
+        let day = match pieces.get(2) {
+            Some(part) => Some(number(part)?),
+            None => None,
+        };
+        (year, month, day)
+    } else {
+        if !date_part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        match date_part.len() {
+            4 => (date_part.parse::<u32>().ok()?, None, None),
+            6 => (
+                date_part[..4].parse::<u32>().ok()?,
+                Some(date_part[4..6].parse::<u32>().ok()?),
+                None,
+            ),
+            8 => (
+                date_part[..4].parse::<u32>().ok()?,
+                Some(date_part[4..6].parse::<u32>().ok()?),
+                Some(date_part[6..8].parse::<u32>().ok()?),
+            ),
+            _ => return None,
+        }
+    };
+    let (hour, minute, second) = match time_part {
+        None => (None, None, None),
+        Some(time) => {
+            day?;
+            if separated_date {
+                let pieces: Vec<&str> = time.split(':').collect();
+                if pieces.is_empty() || pieces.len() > 3 {
+                    return None;
+                }
+                let hour = number(pieces[0])?;
+                let minute = match pieces.get(1) {
+                    Some(part) => Some(number(part)?),
+                    None => None,
+                };
+                let second = match pieces.get(2) {
+                    Some(part) => Some(number(part)?),
+                    None => None,
+                };
+                (Some(hour), minute, second)
+            } else {
+                if !time.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                match time.len() {
+                    2 => (Some(time.parse::<u32>().ok()?), None, None),
+                    4 => (
+                        Some(time[..2].parse::<u32>().ok()?),
+                        Some(time[2..4].parse::<u32>().ok()?),
+                        None,
+                    ),
+                    6 => (
+                        Some(time[..2].parse::<u32>().ok()?),
+                        Some(time[2..4].parse::<u32>().ok()?),
+                        Some(time[4..6].parse::<u32>().ok()?),
+                    ),
+                    _ => return None,
+                }
+            }
+        }
+    };
+    if year > 9999 {
+        return None;
+    }
+    if let Some(month) = month {
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+    }
+    if let Some(day) = day {
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+    }
+    if let Some(hour) = hour {
+        if hour > 23 {
+            return None;
+        }
+    }
+    if let Some(minute) = minute {
+        if minute > 59 {
+            return None;
+        }
+    }
+    if let Some(second) = second {
+        if second > 59 {
+            return None;
+        }
+    }
+    let mut canonical = format!("{year:04}");
+    if let Some(month) = month {
+        canonical.push_str(&format!("-{month:02}"));
+        if let Some(day) = day {
+            canonical.push_str(&format!("-{day:02}"));
+            if let Some(hour) = hour {
+                canonical.push_str(&format!("T{hour:02}"));
+                if let Some(minute) = minute {
+                    canonical.push_str(&format!(":{minute:02}"));
+                    if let Some(second) = second {
+                        canonical.push_str(&format!(":{second:02}"));
+                    }
+                }
+            }
+        }
+    }
+    Some(canonical)
 }
 
 /// The `MVIN` tokens of a movement number and total list. A number with a total at the same
@@ -1332,8 +1554,13 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
                 continue;
             }
         }
-        if standard_is_supported(item, TagType::Id3v2) {
+        if standard_has_native_id3(item) {
             tag.push(item.clone());
+        } else if let Some(value) = item.value().text().or_else(|| item.value().locator()) {
+            let portable = standard_name(item.key());
+            if !portable.is_empty() {
+                push_user_text(&mut user_text, &portable, value.to_string());
+            }
         }
     }
     for field in &tags.custom {
@@ -1352,18 +1579,27 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
             continue;
         }
         // A mapped custom field uses its native ID3 name: a user-text frame is identified by its
-        // description, and any other frame by its id.
+        // description, and any other frame by its id. A field with no ID3 frame of its own uses a
+        // `TXXX` frame under its portable name.
         match picard_mapping(&field.name) {
             Some(mapping) if mapping.id3_user_text => {
                 if let Some(native) = mapping.id3 {
                     for value in &field.values {
                         push_user_text(&mut user_text, native, value.clone());
                     }
+                } else {
+                    for value in &field.values {
+                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                    }
                 }
             }
             Some(mapping) => {
                 if let Some(native) = mapping.id3 {
                     other.push((native.to_string(), field.values.join("\0")));
+                } else {
+                    for value in &field.values {
+                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                    }
                 }
             }
             None => {
@@ -1579,14 +1815,30 @@ mod tests {
     }
 
     #[test]
-    fn a_standard_field_with_no_target_mapping_is_reported() {
-        // EBU R128 gain exists as a Vorbis key, but ID3v2 has no frame for it.
+    fn a_standard_text_field_with_no_native_id3_frame_fits_a_txxx_frame() {
+        // EBU R128 gain exists as a Vorbis key, and ID3v2 has no frame for it, so MP3 and WAV
+        // carry it in TXXX under the portable name.
         let tags = set(vec![item(ItemKey::R128TrackGain, "-3.0 dB")], Vec::new());
-        assert_eq!(
-            tags.unsupported_for(OutputFormat::Wav),
-            vec!["R128_TRACK_GAIN".to_string()]
-        );
+        assert!(tags.unsupported_for(OutputFormat::Wav).is_empty());
+        assert!(tags.unsupported_for(OutputFormat::Mp3).is_empty());
         assert!(tags.unsupported_for(OutputFormat::Flac).is_empty());
+    }
+
+    #[test]
+    fn the_unsupported_list_names_each_field_once() {
+        let tags = set(
+            vec![
+                item(ItemKey::PodcastDescription, "First value"),
+                item(ItemKey::PodcastDescription, "Second value"),
+            ],
+            vec![custom("BAD=KEY", &["one"]), custom("BAD=KEY", &["two"])],
+        );
+        let names = tags.unsupported_for(OutputFormat::Flac);
+        assert_eq!(
+            names,
+            vec!["PodcastDescription".to_string(), "BAD=KEY".to_string()],
+            "a repeated field name must appear once in the note"
+        );
     }
 
     #[test]
@@ -1629,5 +1881,85 @@ mod tests {
         assert!(standard_is_supported(&tags.standard[0], TagType::Id3v2));
         assert!(tags.unsupported_for(OutputFormat::Wav).is_empty());
         assert!(tags.unsupported_for(OutputFormat::Flac).is_empty());
+    }
+
+    #[test]
+    fn a_date_that_only_changes_its_form_is_not_a_loss() {
+        let source = set(vec![item(ItemKey::RecordingDate, "20200427")], Vec::new());
+        let output = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
+        assert!(write_losses(&source, &output).is_empty());
+        assert!(write_losses(&output, &source).is_empty());
+    }
+
+    #[test]
+    fn a_date_that_loses_precision_or_changes_value_stays_a_loss() {
+        let source = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
+        let shortened = set(vec![item(ItemKey::RecordingDate, "2020-04")], Vec::new());
+        assert_eq!(write_losses(&source, &shortened), vec!["DATE".to_string()]);
+        let changed = set(vec![item(ItemKey::RecordingDate, "2020-04-28")], Vec::new());
+        assert_eq!(write_losses(&source, &changed), vec!["DATE".to_string()]);
+        let year_only = set(vec![item(ItemKey::RecordingDate, "2020")], Vec::new());
+        let full = set(vec![item(ItemKey::RecordingDate, "2020-04-27")], Vec::new());
+        assert_eq!(write_losses(&year_only, &full), vec!["DATE".to_string()]);
+        assert!(write_losses(&year_only, &year_only).is_empty());
+    }
+
+    #[test]
+    fn the_encoder_text_in_the_encoder_frame_is_not_a_loss() {
+        let source = set(
+            vec![item(ItemKey::EncoderSoftware, "Lavf63.6.100")],
+            Vec::new(),
+        );
+        let output = set(
+            vec![item(ItemKey::EncoderSettings, "Lavf63.6.100")],
+            Vec::new(),
+        );
+        assert!(write_losses(&source, &output).is_empty());
+        let other = set(
+            vec![item(ItemKey::EncoderSettings, "OtherEncoder")],
+            Vec::new(),
+        );
+        assert_eq!(write_losses(&source, &other).len(), 1);
+    }
+
+    #[test]
+    fn equivalent_number_flag_genre_and_year_forms_are_not_losses() {
+        // Track 1 and 01 are one value, and a 1/12 pair matches its split number and total.
+        let source = set(
+            vec![
+                item(ItemKey::TrackNumber, "01"),
+                item(ItemKey::TrackTotal, "12"),
+                item(ItemKey::DiscNumber, "01"),
+                item(ItemKey::FlagCompilation, "true"),
+                item(ItemKey::Genre, "17"),
+                item(ItemKey::Year, "2020"),
+            ],
+            Vec::new(),
+        );
+        let output = set(
+            vec![
+                item(ItemKey::TrackNumber, "1"),
+                item(ItemKey::TrackTotal, "12"),
+                item(ItemKey::DiscNumber, "1"),
+                item(ItemKey::FlagCompilation, "1"),
+                item(ItemKey::Genre, "Rock"),
+                item(ItemKey::Year, "2020"),
+            ],
+            Vec::new(),
+        );
+        assert!(write_losses(&source, &output).is_empty());
+
+        let changed_track = set(vec![item(ItemKey::TrackNumber, "2")], Vec::new());
+        assert!(write_losses(&source, &changed_track).contains(&"TRACKNUMBER".to_string()));
+        let mut changed_genre = output.clone();
+        for item in &mut changed_genre.standard {
+            if item.key() == ItemKey::Genre {
+                *item = TagItem::new(ItemKey::Genre, ItemValue::Text("Jazz".to_string()));
+            }
+        }
+        assert_eq!(
+            write_losses(&source, &changed_genre),
+            vec!["GENRE".to_string()]
+        );
     }
 }

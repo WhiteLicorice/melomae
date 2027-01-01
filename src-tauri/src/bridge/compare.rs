@@ -19,10 +19,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use melomae_core::decode::TARGET_SAMPLE_RATE;
 use melomae_core::playback::{
     DeviceError, DeviceInfo, LoadError, LoadRequest, LoadStage, Session, VersionId,
 };
+use melomae_core::spectrogram::{spectrogram_grid_planes, COLUMNS, MAX_HZ, ROWS};
 use melomae_core::store::{HistoryResult, JobState};
 use serde::{Deserialize, Serialize};
 
@@ -322,6 +325,22 @@ pub struct CompareOpenAck {
     pub session_id: i64,
 }
 
+/// One spectrogram pair of the open compare session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareSpectrogram {
+    /// The number of time slices over the whole song.
+    pub columns: usize,
+    /// The number of frequency bands from 0 to `max_hz`.
+    pub rows: usize,
+    /// The top of the frequency axis in Hertz.
+    pub max_hz: u32,
+    /// Base64 of `columns * rows` bytes for the source, column by column, lowest band first.
+    pub source: String,
+    /// The same layout for the restored version.
+    pub restored: String,
+}
+
 /// The answer of `attachCompare`: the session ID and the source
 /// the session opened with. The page reads the name and format
 /// from the source after a reload.
@@ -551,6 +570,7 @@ struct CompareState {
     last_view: Option<CompareStateView>,
     last_sent_key: Option<StateKey>,
     next_seq: u64,
+    spectrogram: Option<Arc<CompareSpectrogram>>,
 }
 
 impl CompareState {
@@ -570,6 +590,7 @@ impl CompareState {
             last_view: None,
             last_sent_key: None,
             next_seq: 0,
+            spectrogram: None,
         }
     }
 
@@ -634,6 +655,7 @@ impl CompareState {
         self.stage = None;
         self.last_view = None;
         self.last_sent_key = None;
+        self.spectrogram = None;
         let seq = self.take_seq();
         Some((gate, seq))
     }
@@ -642,6 +664,10 @@ impl CompareState {
 /// Runs at the start of a load thread, before the budget read.
 /// Production holds no hook. Tests gate the load start with it.
 pub(crate) type CompareLoadStartSeam = Arc<dyn Fn() + Send + Sync>;
+
+/// Runs at the start of a spectrogram compute, after the state lock is
+/// released. Production holds no hook. Tests gate the compute with it.
+pub(crate) type CompareSpectrogramStartSeam = Arc<dyn Fn() + Send + Sync>;
 
 /// The compare state one bridge service owns. One session at a time.
 pub struct CompareShared {
@@ -653,6 +679,7 @@ pub struct CompareShared {
     load_start_seam: Mutex<Option<CompareLoadStartSeam>>,
     start_seam: Mutex<Option<CompareStartSeam>>,
     blind_seed: Mutex<Option<u64>>,
+    spectrogram_start_seam: Mutex<Option<CompareSpectrogramStartSeam>>,
 }
 
 /// The parts of one state view the event dedup compares. The ticker
@@ -684,6 +711,7 @@ impl CompareShared {
             load_start_seam: Mutex::new(None),
             start_seam: Mutex::new(None),
             blind_seed: Mutex::new(None),
+            spectrogram_start_seam: Mutex::new(None),
         }
     }
 
@@ -705,6 +733,18 @@ impl CompareShared {
     pub(crate) fn load_start_hook(&self) {
         let seam = self
             .load_start_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(seam) = seam {
+            seam();
+        }
+    }
+
+    /// Run the spectrogram start hook, when a test set one.
+    pub(crate) fn run_spectrogram_start_hook(&self) {
+        let seam = self
+            .spectrogram_start_seam
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
@@ -778,6 +818,7 @@ impl CompareShared {
             state.stage = None;
             state.last_view = None;
             state.last_sent_key = None;
+            state.spectrogram = None;
             taken
         };
         self.changed.notify_all();
@@ -1535,6 +1576,7 @@ impl BridgeService {
             state.device_info = None;
             state.last_view = None;
             state.last_sent_key = None;
+            state.spectrogram = None;
             (session_id, fresh, closing, old_session)
         };
         self.compare.changed.notify_all();
@@ -1664,6 +1706,58 @@ impl BridgeService {
     /// last real view stands. `None` means no compare runs.
     pub fn get_compare_state(&self) -> Option<CompareStateView> {
         self.compare.lock_state().view()
+    }
+
+    /// The spectrogram pair of the ready compare session. The first
+    /// call computes it from the buffers the session holds and keeps
+    /// it for the session. A blind session returns `compare_blind_active`
+    /// and no data. No state lock stands while the compute runs.
+    pub fn get_compare_spectrogram(&self) -> Result<CompareSpectrogram, CommandError> {
+        let generation = self.compare.wait_ready()?;
+        let (source_planes, restored_planes) = {
+            let state = self.compare.lock_state();
+            if state.generation != generation
+                || state.phase != ComparePhase::Ready
+                || state.session.is_none()
+            {
+                return Err(no_session());
+            }
+            if state.blind.is_some() {
+                return Err(blind_active());
+            }
+            let kept = state.spectrogram.clone();
+            if let Some(kept) = kept {
+                drop(state);
+                return Ok(kept.as_ref().clone());
+            }
+            state
+                .session
+                .as_ref()
+                .expect("ready holds a session")
+                .spectrogram_planes()
+        };
+        self.compare.run_spectrogram_start_hook();
+        let source = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &source_planes);
+        let restored = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &restored_planes);
+        let result = CompareSpectrogram {
+            columns: COLUMNS,
+            rows: ROWS,
+            max_hz: MAX_HZ,
+            source: BASE64_STANDARD.encode(&source.bytes),
+            restored: BASE64_STANDARD.encode(&restored.bytes),
+        };
+        let mut state = self.compare.lock_state();
+        if state.generation != generation
+            || state.phase != ComparePhase::Ready
+            || state.session.is_none()
+        {
+            return Err(no_session());
+        }
+        if state.blind.is_some() {
+            return Err(blind_active());
+        }
+        state.spectrogram = Some(Arc::new(result.clone()));
+        Ok(result)
     }
 
     /// Apply one command to the open session, send its state once,
@@ -2108,6 +2202,16 @@ impl BridgeService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
     }
+
+    /// Install a spectrogram compute start hook seam for tests.
+    #[cfg(test)]
+    pub fn set_compare_spectrogram_start_seam(&self, seam: Option<CompareSpectrogramStartSeam>) {
+        *self
+            .compare
+            .spectrogram_start_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = seam;
+    }
 }
 
 /// Shared helpers for the bridge tests of this lane.
@@ -2249,7 +2353,15 @@ pub(crate) mod test_support {
                     },
                     bitrate_kbps: None,
                 };
-                store.finish_job(id, Some(&row), JobState::Done, None, None, None)?;
+                store.finish_job(
+                    id,
+                    Some(&row),
+                    JobState::Done,
+                    None,
+                    None,
+                    None,
+                    &melomae_core::store::JobNotes::default(),
+                )?;
                 Ok(id)
             })
             .expect("seed the finished job");
@@ -5473,6 +5585,253 @@ mod tests {
         let current = service.get_compare_state().expect("a session is open");
         assert_eq!(current.session_id, highest);
         service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_without_a_session_returns_the_sibling_error() {
+        let work = TestWorkspace::new("spectrogram-no-session");
+        let service = test_service(&work);
+        let error = service
+            .get_compare_spectrogram()
+            .expect_err("no ready session refuses");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+    }
+
+    #[test]
+    fn get_compare_spectrogram_refuses_a_blind_test() {
+        let work = TestWorkspace::new("spectrogram-blind");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        service.compare_blind_start().expect("blind starts");
+        let error = service
+            .get_compare_spectrogram()
+            .expect_err("a blind test refuses the spectrogram");
+        assert_eq!(error.code, ErrorCode::CompareBlindActive);
+        service.compare_blind_end().expect("blind ends");
+
+        let normal = service
+            .get_compare_spectrogram()
+            .expect("the normal session computes the spectrogram");
+        assert_eq!(normal.columns, 600);
+        assert_eq!(normal.rows, 160);
+        assert_eq!(normal.max_hz, 22_050);
+
+        service.compare_blind_start().expect("blind starts again");
+        let cached_error = service
+            .get_compare_spectrogram()
+            .expect_err("a blind test refuses also when a result is kept");
+        assert_eq!(cached_error.code, ErrorCode::CompareBlindActive);
+        service.compare_blind_end().expect("blind ends again");
+        let after = service
+            .get_compare_spectrogram()
+            .expect("the kept result returns after the blind test");
+        assert_eq!(after, normal);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_keeps_the_result_and_decodes_nothing_twice() {
+        use base64::Engine as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let work = TestWorkspace::new("spectrogram-kept");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        // The open session keeps the decoded buffers. No file is read again.
+        std::fs::remove_file(&input).expect("remove input after open");
+        std::fs::remove_file(&output).expect("remove output after open");
+
+        let computes = Arc::new(AtomicUsize::new(0));
+        let counter = computes.clone();
+        service.set_compare_spectrogram_start_seam(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let first = service
+            .get_compare_spectrogram()
+            .expect("the first call computes");
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        assert_eq!(first.columns, 600);
+        assert_eq!(first.rows, 160);
+        assert_eq!(first.max_hz, 22_050);
+        let source = base64::engine::general_purpose::STANDARD
+            .decode(&first.source)
+            .expect("source is base64");
+        let restored = base64::engine::general_purpose::STANDARD
+            .decode(&first.restored)
+            .expect("restored is base64");
+        assert_eq!(source.len(), 600 * 160);
+        assert_eq!(restored.len(), 600 * 160);
+        assert!(source.iter().any(|byte| *byte > 0));
+        assert!(restored.iter().any(|byte| *byte > 0));
+
+        let second = service
+            .get_compare_spectrogram()
+            .expect("the second call returns the kept result");
+        assert_eq!(second, first);
+        assert_eq!(
+            computes.load(Ordering::SeqCst),
+            1,
+            "the second call must not compute again"
+        );
+        service.set_compare_spectrogram_start_seam(None);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_is_freed_on_close_and_on_a_new_open() {
+        use std::sync::atomic::AtomicUsize;
+
+        let work = TestWorkspace::new("spectrogram-free");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input1, output1) = pair_files(&work, "pair1", 0.5);
+        let (job1, _h1) = seed_finished_job(&service, &input1, &output1, true, Some(CPU_LINE));
+        let (input2, output2) = pair_files(&work, "pair2", 0.25);
+        let (job2, _h2) = seed_finished_job(&service, &input2, &output2, true, Some(CPU_LINE));
+
+        let computes = Arc::new(AtomicUsize::new(0));
+        let counter = computes.clone();
+        service.set_compare_spectrogram_start_seam(Some(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let sink1 = Arc::new(CollectCompareSink::default());
+        let ack1 = service
+            .open_compare(CompareSource::Job { job_id: job1 }, sink1.clone())
+            .expect("open first");
+        wait_for_state(&sink1, ack1.session_id);
+        let first = service
+            .get_compare_spectrogram()
+            .expect("first picture computes");
+        assert_eq!(computes.load(Ordering::SeqCst), 1);
+        assert!(service.compare.lock_state().spectrogram.is_some());
+
+        service.close_compare().expect("close");
+        assert!(
+            service.compare.lock_state().spectrogram.is_none(),
+            "close must free the kept picture"
+        );
+        let error = service
+            .get_compare_spectrogram()
+            .expect_err("a closed session has no picture");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+
+        let sink2 = Arc::new(CollectCompareSink::default());
+        let ack2 = service
+            .open_compare(CompareSource::Job { job_id: job1 }, sink2.clone())
+            .expect("open first again");
+        wait_for_state(&sink2, ack2.session_id);
+        let again = service
+            .get_compare_spectrogram()
+            .expect("a new session computes again");
+        assert_eq!(computes.load(Ordering::SeqCst), 2);
+        assert_eq!(again, first);
+
+        let sink3 = Arc::new(CollectCompareSink::default());
+        let ack3 = service
+            .open_compare(CompareSource::Job { job_id: job2 }, sink3.clone())
+            .expect("open second song");
+        assert!(
+            service.compare.lock_state().spectrogram.is_none(),
+            "the load of another song must free the kept picture"
+        );
+        wait_for_state(&sink3, ack3.session_id);
+        let second = service
+            .get_compare_spectrogram()
+            .expect("the second song computes");
+        assert_eq!(computes.load(Ordering::SeqCst), 3);
+        assert_ne!(second, first);
+        service.set_compare_spectrogram_start_seam(None);
+        service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_close_while_it_computes() {
+        let work = TestWorkspace::new("spectrogram-close-compute");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let (input, output) = pair_files(&work, "pair", 0.5);
+        let (job_id, _history_id) =
+            seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+        let sink = Arc::new(CollectCompareSink::default());
+        let ack = service
+            .open_compare(CompareSource::Job { job_id }, sink.clone())
+            .expect("open");
+        wait_for_state(&sink, ack.session_id);
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        service.set_compare_spectrogram_start_seam(Some(Arc::new(move || {
+            {
+                let (lock, ready) = &*entered_hook;
+                let mut flag = lock.lock().expect("entered lock");
+                *flag = true;
+                ready.notify_all();
+            }
+            let (lock, go) = &*release_hook;
+            let mut flag = lock.lock().expect("release lock");
+            while !*flag {
+                flag = go.wait(flag).expect("release wait");
+            }
+        })));
+
+        let worker = service.clone();
+        let handle = std::thread::spawn(move || worker.get_compare_spectrogram());
+        {
+            let (lock, ready) = &*entered;
+            let mut flag = lock.lock().expect("entered lock");
+            while !*flag {
+                flag = ready.wait(flag).expect("entered wait");
+            }
+        }
+
+        let close_start = Instant::now();
+        service
+            .close_compare()
+            .expect("close must not wait for the compute");
+        assert!(
+            close_start.elapsed() < Duration::from_secs(2),
+            "close waited {:?} for a compute",
+            close_start.elapsed()
+        );
+        assert!(service.get_compare_state().is_none());
+        assert!(service.compare.lock_state().spectrogram.is_none());
+
+        {
+            let (lock, go) = &*release;
+            let mut flag = lock.lock().expect("release lock");
+            *flag = true;
+            go.notify_all();
+        }
+        let result = handle.join().expect("compute thread joins");
+        let error = result.expect_err("a closed session returns no data");
+        assert_eq!(error.code, ErrorCode::CompareNoSession);
+        assert!(
+            service.compare.lock_state().spectrogram.is_none(),
+            "the closed compute must store no picture"
+        );
+        service.set_compare_spectrogram_start_seam(None);
     }
 
     fn process_rss_bytes() -> u64 {

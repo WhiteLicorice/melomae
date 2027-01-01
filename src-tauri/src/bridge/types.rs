@@ -717,11 +717,11 @@ pub struct JobView {
     /// Why the job skipped, when it skipped. Since schema 9 the store
     /// holds the reason on the job row. A restarted app reads it here.
     pub skip_reason: Option<String>,
-    /// Tag fields the output format could not hold. The store holds no
-    /// unsupported field list. A restarted app reads none here.
+    /// Tag fields the output format could not hold. Since schema 10 the store
+    /// holds the list on the job row. A restarted app reads it here.
     pub unsupported_fields: Vec<String>,
-    /// Samples the integer format clamped. The store holds no clamp
-    /// count. A restarted app reads zero here.
+    /// Samples the integer format clamped. Since schema 10 the store holds
+    /// the count on the job row. A restarted app reads it here.
     pub clamped: usize,
 }
 
