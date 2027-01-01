@@ -23,7 +23,8 @@ Every surface has one kind. The kind sets the tone.
 
 | Kind | Tone | Surfaces |
 | --- | --- | --- |
-| Public pitch | Bard. Visual first. Plain gains. | Landing page in `web/`, `README.md`, the narrative in `FEATURES.md` |
+| Public pitch | Bard. Visual first. Plain gains. | Landing page in `web/`, `README.md` |
+| Reference | Plain and short. No story. A busy reader finds one fact fast. | `FEATURES.md` |
 | App screens | No voice added. Labels, status, values, and errors only. | Every window in the app |
 | Plain zone: errors and settings | Plain. What happened, then the next step. | Row reasons, failed job text, settings values, confirm dialogs |
 | Plain zone: consent and legal | Plain and complete. No shortening. | The first-run caveat, the CUDA consent screen, the About attribution, licence text |

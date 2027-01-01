@@ -46,7 +46,7 @@ As available in releases:
 
 ## Links
 
-- [Features](FEATURES.md) follows one song from folder to finished file.
+- [Features](FEATURES.md) lists what Melomae does, its formats, and its limits.
 - [Contributing](CONTRIBUTING.md) holds the developer setup, the gate, and the voice guide.
 
 _Melomae, after the French mélomane, a lover of music._
