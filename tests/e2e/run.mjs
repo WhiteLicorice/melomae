@@ -56,11 +56,22 @@ const SHOT_DIR = process.env.E2E_SHOT_DIR
 const REPORT_FILE = join(SHOT_DIR, "e2e-measurements.json");
 
 const ROUTES = ["Restore", "Queue", "History", "Settings"];
+const IS_WINDOWS = process.platform === "win32";
 // 800x600 at 200% OS/browser zoom gives an effective CSS viewport of 400x300.
+// On Linux, WebKitGTK enforces the 800x600 minimum window from tauri.conf.json
+// (tao sets GTK MIN_SIZE geometry hints), so setWindowSize(400, 300) stays
+// 800x600: innerWidth 800, devicePixelRatio 1, (max-width: 639px) false and
+// the rail stays a column (run 53209231275). On Linux this size checks the
+// minimum-window layout; the 400x300 narrow layout check runs on Windows.
 const SIZES = [
   { name: "1100x720", width: 1100, height: 720, expectNavDir: "column" },
   { name: "800x600", width: 800, height: 600, expectNavDir: "column" },
-  { name: "800x600-200pct", width: 400, height: 300, expectNavDir: "row" },
+  {
+    name: "800x600-200pct",
+    width: 400,
+    height: 300,
+    expectNavDir: IS_WINDOWS ? "row" : "column",
+  },
 ];
 
 function snapshotDirectory(dir) {
@@ -603,6 +614,7 @@ async function captureSuite(browser, themeLabel, measurements) {
     for (const route of ROUTES) {
       await (await navButton(browser, route)).click();
       await sleep(150);
+      const windowSize = await browser.getWindowSize();
       const layout = await browser.execute(() => {
         const textLeft = (el) => {
           if (!el) return null;
@@ -615,6 +627,13 @@ async function captureSuite(browser, themeLabel, measurements) {
         };
         const main = document.querySelector("#main-content");
         return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          devicePixelRatio: window.devicePixelRatio,
+          outerWidth: window.outerWidth,
+          outerHeight: window.outerHeight,
+          narrowMedia: window.matchMedia("(max-width: 639px)").matches,
+          midMedia: window.matchMedia("(min-width: 640px) and (max-width: 960px)").matches,
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
           documentScrollHeight: document.documentElement.scrollHeight,
@@ -631,24 +650,50 @@ async function captureSuite(browser, themeLabel, measurements) {
           headingLeft: textLeft(document.querySelector("h1")),
         };
       });
+      measurements.layoutChecks.push({
+        theme: themeLabel,
+        route,
+        size: size.name,
+        windowSize,
+        layout,
+      });
+      const viewport = {
+        innerWidth: layout.innerWidth,
+        innerHeight: layout.innerHeight,
+        devicePixelRatio: layout.devicePixelRatio,
+        outerWidth: layout.outerWidth,
+        outerHeight: layout.outerHeight,
+        narrowMedia: layout.narrowMedia,
+        midMedia: layout.midMedia,
+        windowSize,
+      };
+      if (
+        !IS_WINDOWS &&
+        size.name === "800x600-200pct" &&
+        (layout.innerWidth < 800 || layout.innerHeight < 600 || layout.narrowMedia)
+      ) {
+        throw new Error(
+          `WebKitGTK did not keep the 800x600 minimum window on ${route}: viewport=${JSON.stringify(viewport)}`,
+        );
+      }
       if (layout.scrollWidth > layout.clientWidth) {
         throw new Error(
-          `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth}`,
+          `Horizontal overflow on ${route} (${themeLabel} ${size.name}): ${layout.scrollWidth} > ${layout.clientWidth} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (layout.documentScrollHeight > layout.documentClientHeight) {
         throw new Error(
-          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight}`,
+          `Document scrolls on ${route} (${themeLabel} ${size.name}): scrollHeight=${layout.documentScrollHeight} > clientHeight=${layout.documentClientHeight} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (route === "Settings" && size.name === "1100x720" && layout.hasVerticalScroll) {
         throw new Error(
-          `Settings scrolled at 1100x720 (${themeLabel}): scrollHeight=${layout.mainScrollHeight} > clientHeight=${layout.mainClientHeight}`,
+          `Settings scrolled at 1100x720 (${themeLabel}): scrollHeight=${layout.mainScrollHeight} > clientHeight=${layout.mainClientHeight} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (layout.navDirection !== size.expectNavDir) {
         throw new Error(
-          `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection}`,
+          `Unexpected nav direction on ${route} (${themeLabel} ${size.name}): expected ${size.expectNavDir}, got ${layout.navDirection} viewport=${JSON.stringify(viewport)}`,
         );
       }
       if (
@@ -658,7 +703,7 @@ async function captureSuite(browser, themeLabel, measurements) {
           Math.abs(layout.brandLeft - layout.headingLeft) > 0.5)
       ) {
         throw new Error(
-          `Narrow brand/title misaligned on ${route} (${themeLabel} ${size.name}): brand=${layout.brandLeft}, title=${layout.headingLeft}`,
+          `Narrow brand/title misaligned on ${route} (${themeLabel} ${size.name}): brand=${layout.brandLeft}, title=${layout.headingLeft} viewport=${JSON.stringify(viewport)}`,
         );
       }
       const suffix = themeLabel === "light" ? size.name : `${themeLabel}-${size.name}`;
@@ -724,6 +769,77 @@ function assertThemeState(label, state, { prefersDark, background }) {
       );
     }
   }
+}
+
+async function themeRadio(browser, label) {
+  return browser.$(
+    `//div[@id='setting-theme']//button[@role='radio' and normalize-space(.)='${label}']`,
+  );
+}
+
+async function waitForThemeSaved(browser, label) {
+  const themeRow = "//div[@id='setting-theme']/ancestor::div[contains(@class,'setting-row')][1]";
+  try {
+    await browser.waitUntil(
+      async () => {
+        const radio = await themeRadio(browser, label);
+        const checked = (await radio.getAttribute("aria-checked")) === "true";
+        const saved =
+          (
+            await browser.$$(
+              `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
+            )
+          ).length > 0;
+        return checked && saved;
+      },
+      { timeout: 20000, timeoutMsg: `Theme ${label} did not save` },
+    );
+  } catch {
+    const diagnostic = await browser.execute(() => ({
+      body: document.body.innerText.slice(0, 600),
+      alerts: [...document.querySelectorAll("[role='alert']")].map((node) =>
+        (node.textContent ?? "").trim(),
+      ),
+      checked: [...document.querySelectorAll("#setting-theme [role='radio']")]
+        .filter((node) => node.getAttribute("aria-checked") === "true")
+        .map((node) => (node.textContent ?? "").trim()),
+      chips: [...document.querySelectorAll("#setting-theme .status-chip")].map((node) =>
+        (node.textContent ?? "").trim(),
+      ),
+    }));
+    throw new Error(`Theme ${label} did not save: ${JSON.stringify(diagnostic)}`);
+  }
+}
+
+async function waitForThemeState(browser, label, expected) {
+  await browser.waitUntil(
+    async () => {
+      const state = await readThemeState(browser);
+      const expectedRgb = parseRgb(expected.background);
+      return (
+        state.prefersDark === expected.prefersDark &&
+        [state.bodyBg, state.htmlBg].every((value) => {
+          const rgb = parseRgb(value);
+          return (
+            rgb &&
+            expectedRgb &&
+            rgb.every((channel, index) => channel === expectedRgb[index])
+          );
+        })
+      );
+    },
+    { timeout: 20000, timeoutMsg: `Theme ${label} did not apply` },
+  );
+}
+
+async function selectTheme(browser, label, expected) {
+  await browser.waitUntil(
+    async () => (await browser.$$("#setting-theme")).length > 0,
+    { timeout: 15000, timeoutMsg: "Theme control did not render in Settings" },
+  );
+  await (await themeRadio(browser, label)).click();
+  await waitForThemeSaved(browser, label);
+  await waitForThemeState(browser, label, expected);
 }
 
 async function tabUntil(browser, predicateFn, maxTabs = 30) {
@@ -822,6 +938,7 @@ async function run() {
     focusOrder: [],
     focusStyles: {},
     contrastSamples: {},
+    layoutChecks: [],
     screenshots: [],
     darkThemeProbe: null,
     settingsPersistence: null,
@@ -853,73 +970,15 @@ async function run() {
         async () => (await browser.$$("#setting-theme")).length > 0,
         { timeout: 15000, timeoutMsg: "Theme control did not render in Settings" },
       );
-      const themeRadio = (label) =>
-        browser.$(
-          `//div[@id='setting-theme']//button[@role='radio' and normalize-space(.)='${label}']`,
-        );
-      const themeRow =
-        "//div[@id='setting-theme']/ancestor::div[contains(@class,'setting-row')][1]";
-      const waitForThemeSaved = async (label) => {
-        try {
-          await browser.waitUntil(
-            async () => {
-              const radio = await themeRadio(label);
-              const checked = (await radio.getAttribute("aria-checked")) === "true";
-              const saved =
-                (
-                  await browser.$$(
-                    `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
-                  )
-                ).length > 0;
-              return checked && saved;
-            },
-            { timeout: 20000, timeoutMsg: `Theme ${label} did not save` },
-          );
-        } catch {
-          const diagnostic = await browser.execute(() => ({
-            body: document.body.innerText.slice(0, 600),
-            alerts: [...document.querySelectorAll("[role='alert']")].map((node) =>
-              (node.textContent ?? "").trim(),
-            ),
-            checked: [...document.querySelectorAll("#setting-theme [role='radio']")]
-              .filter((node) => node.getAttribute("aria-checked") === "true")
-              .map((node) => (node.textContent ?? "").trim()),
-            chips: [...document.querySelectorAll("#setting-theme .status-chip")].map((node) =>
-              (node.textContent ?? "").trim(),
-            ),
-          }));
-          throw new Error(`Theme ${label} did not save: ${JSON.stringify(diagnostic)}`);
-        }
-      };
-      const waitForThemeState = async (label, expected) => {
-        await browser.waitUntil(
-          async () => {
-            const state = await readThemeState(browser);
-            const expectedRgb = parseRgb(expected.background);
-            return (
-              state.prefersDark === expected.prefersDark &&
-              [state.bodyBg, state.htmlBg].every((value) => {
-                const rgb = parseRgb(value);
-                return (
-                  rgb &&
-                  expectedRgb &&
-                  rgb.every((channel, index) => channel === expectedRgb[index])
-                );
-              })
-            );
-          },
-          { timeout: 20000, timeoutMsg: `Theme ${label} did not apply` },
-        );
-      };
       const initialTheme = await readThemeState(browser);
-      const systemRadio = await themeRadio("System");
+      const systemRadio = await themeRadio(browser, "System");
       if ((await systemRadio.getAttribute("aria-checked")) !== "true") {
         throw new Error("Theme must default to System");
       }
 
-      await (await themeRadio("Dark")).click();
-      await waitForThemeSaved("Dark");
-      await waitForThemeState("Dark", {
+      await (await themeRadio(browser, "Dark")).click();
+      await waitForThemeSaved(browser, "Dark");
+      await waitForThemeState(browser, "Dark", {
         prefersDark: true,
         background: "rgb(23, 22, 20)",
       });
@@ -929,9 +988,9 @@ async function run() {
         background: "rgb(23, 22, 20)",
       });
 
-      await (await themeRadio("Light")).click();
-      await waitForThemeSaved("Light");
-      await waitForThemeState("Light", {
+      await (await themeRadio(browser, "Light")).click();
+      await waitForThemeSaved(browser, "Light");
+      await waitForThemeState(browser, "Light", {
         prefersDark: false,
         background: "rgb(244, 241, 236)",
       });
@@ -941,9 +1000,9 @@ async function run() {
         background: "rgb(244, 241, 236)",
       });
 
-      await (await themeRadio("System")).click();
-      await waitForThemeSaved("System");
-      await waitForThemeState("System", {
+      await (await themeRadio(browser, "System")).click();
+      await waitForThemeSaved(browser, "System");
+      await waitForThemeState(browser, "System", {
         prefersDark: initialTheme.prefersDark,
         background: initialTheme.bodyBg,
       });
@@ -953,9 +1012,9 @@ async function run() {
         background: initialTheme.bodyBg,
       });
 
-      await (await themeRadio("Dark")).click();
-      await waitForThemeSaved("Dark");
-      await waitForThemeState("Dark", {
+      await (await themeRadio(browser, "Dark")).click();
+      await waitForThemeSaved(browser, "Dark");
+      await waitForThemeState(browser, "Dark", {
         prefersDark: true,
         background: "rgb(23, 22, 20)",
       });
@@ -984,7 +1043,7 @@ async function run() {
         prefersDark: true,
         background: "rgb(23, 22, 20)",
       });
-      const darkAfterRestart = await themeRadio("Dark");
+      const darkAfterRestart = await themeRadio(browser, "Dark");
       if ((await darkAfterRestart.getAttribute("aria-checked")) !== "true") {
         throw new Error("Theme Dark radio was not checked after restart");
       }
@@ -1121,46 +1180,77 @@ async function run() {
     measurements.contrastSamples.light = await readContrastSample(browser);
     assertContrastSample("light", measurements.contrastSamples.light);
 
-    // 7. Dark-theme screenshots, focus rings, and contrast via msedgedriver CDP.
+    // 7. Dark-theme screenshots, focus rings, and contrast.
     const cdpAttempts = [];
     let darkActive = false;
-    for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
-      const response = await fetch(
-        `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            cmd: "Emulation.setEmulatedMedia",
-            params: {
-              features: [{ name: "prefers-color-scheme", value: "dark" }],
-            },
-          }),
-        },
-      );
-      const bodyText = await response.text();
-      await sleep(250);
-      const darkSample = await readContrastSample(browser);
-      cdpAttempts.push({
-        endpoint,
-        status: response.status,
-        body: bodyText.slice(0, 200),
-        prefersDark: darkSample.prefersDark,
-      });
-      if (darkSample.prefersDark) {
-        measurements.contrastSamples.dark = darkSample;
-        assertContrastSample("dark", darkSample);
-        await measureFocusRings(browser, "dark", measurements);
-        await captureSuite(browser, "dark", measurements);
-        await captureTooltip(browser, 1100, 720, "tooltip-dark-1100x720.png", measurements);
-        darkActive = true;
-        break;
+    if (IS_WINDOWS) {
+      for (const endpoint of ["ms/cdp/execute", "goog/cdp/execute"]) {
+        const response = await fetch(
+          `http://${HOST}:${DRIVER_PORT}/session/${browser.sessionId}/${endpoint}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              cmd: "Emulation.setEmulatedMedia",
+              params: {
+                features: [{ name: "prefers-color-scheme", value: "dark" }],
+              },
+            }),
+          },
+        );
+        const bodyText = await response.text();
+        await sleep(250);
+        const darkSample = await readContrastSample(browser);
+        cdpAttempts.push({
+          endpoint,
+          status: response.status,
+          body: bodyText.slice(0, 200),
+          prefersDark: darkSample.prefersDark,
+        });
+        if (darkSample.prefersDark) {
+          measurements.contrastSamples.dark = darkSample;
+          assertContrastSample("dark", darkSample);
+          await measureFocusRings(browser, "dark", measurements);
+          await captureSuite(browser, "dark", measurements);
+          await captureTooltip(browser, 1100, 720, "tooltip-dark-1100x720.png", measurements);
+          darkActive = true;
+          break;
+        }
       }
+      measurements.darkThemeProbe = cdpAttempts;
+    } else {
+      // WebKitGTK has no CDP endpoint. On Linux the Theme setting forces
+      // prefers-color-scheme for the dark checks, then returns to System.
+      const themeBeforeDark = await readThemeState(browser);
+      await (await navButton(browser, "Settings")).click();
+      await sleep(150);
+      await selectTheme(browser, "Dark", {
+        prefersDark: true,
+        background: "rgb(23, 22, 20)",
+      });
+      const darkSample = await readContrastSample(browser);
+      measurements.darkThemeProbe = [
+        {
+          endpoint: "settings-theme",
+          status: 200,
+          body: "",
+          prefersDark: darkSample.prefersDark,
+        },
+      ];
+      measurements.contrastSamples.dark = darkSample;
+      assertContrastSample("dark", darkSample);
+      await measureFocusRings(browser, "dark", measurements);
+      await captureSuite(browser, "dark", measurements);
+      await captureTooltip(browser, 1100, 720, "tooltip-dark-1100x720.png", measurements);
+      darkActive = true;
+      await selectTheme(browser, "System", {
+        prefersDark: themeBeforeDark.prefersDark,
+        background: themeBeforeDark.bodyBg,
+      });
     }
-    measurements.darkThemeProbe = cdpAttempts;
     if (!darkActive) {
       throw new Error(
-        `Could not enable prefers-color-scheme: dark via CDP: ${JSON.stringify(cdpAttempts)}`,
+        `Could not enable prefers-color-scheme: dark: ${JSON.stringify(measurements.darkThemeProbe)}`,
       );
     }
 
@@ -1338,8 +1428,6 @@ async function run() {
     }
 
     await runThemeCheck();
-
-    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {
     if (browser) {
       try {
@@ -1352,6 +1440,7 @@ async function run() {
     if (driverStderr.trim().length > 0 && !existsSync(REPORT_FILE)) {
       console.error("tauri-driver stderr:", driverStderr.trim());
     }
+    writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
     const changedReports = [];
     for (const { dir, snap } of beforeSnapshots) {
       const after = snapshotDirectory(dir);

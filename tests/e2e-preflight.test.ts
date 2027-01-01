@@ -192,7 +192,8 @@ describe("E2E workflow mode input", () => {
     expect(workflow).toMatch(/default:\s*theme/);
     expect(workflow).not.toMatch(/E2E_ONLY:\s*theme\s*$/m);
     expect(workflow).toContain("inputs.mode");
-    expect(workflow).toContain("53159157713");
+    expect(workflow).not.toContain("53159157713");
+    expect(workflow).not.toContain("old harness mismatches");
     expect(workflow).toContain("tests/e2e/startup.mjs");
   });
 });

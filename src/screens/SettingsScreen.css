@@ -64,8 +64,9 @@ form.setting-row {
 }
 
 .setting-folder-save {
-  flex: 0 0 93px;
-  width: 93px;
+  flex: 0 0 auto;
+  min-width: 93px;
+  white-space: nowrap;
 }
 
 .setting-input-wrap {
