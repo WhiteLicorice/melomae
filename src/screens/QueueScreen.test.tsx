@@ -123,6 +123,7 @@ function progressEvent(
     channels?: number | null;
     etaSeconds?: number | null;
     message?: string | null;
+    device?: "auto" | "cpu" | "gpu" | null;
   },
 ): Envelope {
   return {
@@ -142,6 +143,7 @@ function progressEvent(
         etaSeconds: opts?.etaSeconds ?? null,
         message: opts?.message ?? null,
         ...(opts?.channels !== undefined ? { channels: opts.channels } : {}),
+        ...(opts?.device !== undefined ? { device: opts.device } : {}),
       } as Envelope["payload"] extends { kind: "batchProgress"; event: infer E } ? E : never,
     },
   };
@@ -455,6 +457,59 @@ describe("QueueScreen", () => {
 
     await waitFor(() => expect(screen.getByText("Encoded only")).toBeInTheDocument());
     expect(screen.queryByText("Restoring")).not.toBeInTheDocument();
+  });
+
+  it("keeps the GPU label on a finished row while the next song of the batch runs", async () => {
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 8, lastSeq: 0 }],
+      }),
+      jobs: [
+        makeJob({ id: 1, inputPath: "D:\\Music\\one.mp3", state: "queued" }),
+        makeJob({ id: 2, inputPath: "D:\\Music\\two.mp3", state: "queued" }),
+      ],
+    });
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    const ch = createdChannels[0];
+    act(() => {
+      ch.onmessage?.(progressEvent(1, 8, 1, "decoding"));
+      ch.onmessage?.(
+        progressEvent(1, 8, 2, "restoring", {
+          chunk: 0,
+          chunks: 2,
+          channel: 0,
+          channels: 1,
+          device: "gpu",
+        }),
+      );
+      ch.onmessage?.(progressEvent(1, 8, 3, "encoding", { device: "gpu" }));
+      ch.onmessage?.(progressEvent(1, 8, 4, "tagging", { device: "gpu" }));
+      ch.onmessage?.(progressEvent(1, 8, 5, "done", { device: "gpu" }));
+      ch.onmessage?.(progressEvent(2, 8, 6, "decoding"));
+      ch.onmessage?.(
+        progressEvent(2, 8, 7, "restoring", {
+          chunk: 0,
+          chunks: 2,
+          channel: 0,
+          channels: 1,
+          device: "gpu",
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      const firstRow = screen.getByLabelText("one.mp3");
+      expect(within(firstRow).getByText("Done")).toBeInTheDocument();
+      expect(within(firstRow).getByText("GPU")).toBeInTheDocument();
+      const secondCard = screen.getByRole("article", { name: "two.mp3" });
+      expect(within(secondCard).getByText("GPU")).toBeInTheDocument();
+    });
   });
 
   it("shows caution chip when GPU falls back to CPU and keeps technical reason behind Details", async () => {

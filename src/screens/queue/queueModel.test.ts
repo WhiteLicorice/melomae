@@ -726,6 +726,63 @@ describe("queueModel", () => {
     expect(plainSong.deviceChip).toBeNull();
   });
 
+  it("keeps the opened device label on ended rows until the batch outcome arrives", () => {
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const notice = "the GPU restore failed: CUDA out of memory. Falling back to the CPU.";
+    const terminalStream = (
+      stage: "done" | "failed" | "cancelled" | "skipped",
+      device: DeviceSetting | null,
+      fallbackMessage: string | null = null,
+    ) => ({
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 9,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 9,
+        stage,
+        payload: {
+          kind: "batchProgress" as const,
+          event: { jobId: 1, stage, device },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage,
+    });
+    const derive = (
+      stage: "done" | "failed" | "cancelled" | "skipped",
+      device: DeviceSetting | null,
+      fallbackMessage: string | null = null,
+      restoreEnabled = true,
+    ) =>
+      deriveQueueItems({
+        jobs: [{
+          id: 1, inputPath: "D:\\a.mp3", restoreEnabled, state: "restoring" as const,
+          createdAt: 1, unsupportedFields: [], clamped: 0,
+        }],
+        triageByPath: new Map(),
+        streams: { "batch:1": terminalStream(stage, device, fallbackMessage) },
+        etaByJob: new Map(),
+        outcomesByJob: new Map(),
+        appDevice: gpuSetting,
+        stalledJobIds: new Set<number>(),
+      }).items[0];
+
+    expect(derive("done", "gpu").deviceChip?.label).toBe("GPU");
+    expect(derive("done", "cpu").deviceChip?.label).toBe("CPU");
+
+    const fellBack = derive("done", "gpu", notice);
+    expect(fellBack.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(fellBack.deviceChip?.fallbackDetail).toBe(notice);
+
+    expect(derive("failed", "cpu").deviceChip).toBeNull();
+    expect(derive("cancelled", "gpu").deviceChip).toBeNull();
+    expect(derive("done", null, null, false).deviceChip?.label).toBe("Encoded only");
+  });
+
   it("shows Skipped for a done job with a stored skip reason and no outcome", () => {
     const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
     const storedJob = {

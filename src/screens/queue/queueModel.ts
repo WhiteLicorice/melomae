@@ -398,9 +398,10 @@ function resolveDeviceChip(params: {
   if (explicit === "cpu") {
     return { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
   }
-  if (params.bucket === "active") {
+  if (params.bucket === "active" || params.bucket === "done") {
     // The job shows the device it opened. A setting change during
-    // the batch does not move this chip. Null until a backend opens.
+    // the batch does not move this chip. A finished row keeps it
+    // until the batch outcome arrives. Null until a backend opens.
     if (params.openedDevice === "gpu" || params.openedDevice === "cpu") {
       return params.openedDevice === "gpu"
         ? { label: "GPU", tone: "muted", shape: "dot", fallbackDetail: null }
