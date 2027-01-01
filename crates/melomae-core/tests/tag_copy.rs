@@ -3860,6 +3860,46 @@ fn txxx_lyrics_writes_a_lyric_frame_in_mp3_and_wav() {
     }
 }
 
+/// Finding 7: two encoder fields with the same text collapse into one ID3 `TSSE` frame. The
+/// collapse must become a note. Vorbis targets keep both fields with no note.
+#[test]
+fn two_encoder_fields_with_same_text_keep_both_or_name_the_lost_one() {
+    let dir = setup::TempDir::new("melomae-encoder-both");
+    let opus = dir.join("both.opus");
+    bare_opus(&opus);
+    write_vorbis(
+        &opus,
+        &[
+            ("ENCODER", "EncoderSame"),
+            ("ENCODERSETTINGS", "EncoderSame"),
+        ],
+    );
+    let tags = read_tags(&opus).expect("read the encoder source");
+    let audio = decode_file(&opus).expect("decode the encoder source");
+    for (format, kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("both.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        if matches!(format, OutputFormat::Mp3 | OutputFormat::Wav) {
+            assert!(
+                report.contains(&"ENCODER".to_string()),
+                "{extension}: the collapsed encoder field must be named, got {report:?}"
+            );
+        } else {
+            assert!(
+                report.is_empty(),
+                "{extension}: both encoder fields stay, got {report:?}"
+            );
+            let pairs = native_pairs(&target, kind);
+            assert!(
+                pairs.contains(&("ENCODER".to_string(), "EncoderSame".to_string()))
+                    && pairs.contains(&("ENCODERSETTINGS".to_string(), "EncoderSame".to_string())),
+                "{extension}: both encoder fields must survive, got {pairs:?}"
+            );
+        }
+    }
+}
+
 /// Blocking 3: a literal numeric genre from a non-ID3 source is named `GENRE` in MP3 and WAV
 /// only. An ID3 source with `17` or `(17)` means the genre name and gives no note.
 #[test]

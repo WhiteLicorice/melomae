@@ -1223,27 +1223,78 @@ pub fn write_losses(source: &TagSet, output: &TagSet) -> Vec<String> {
     let case_insensitive = output.family == TagFamily::Vorbis;
     let expected = canonical_values(source, case_insensitive);
     let produced = canonical_values(output, case_insensitive);
+    let mut remaining: BTreeMap<String, Vec<String>> = produced
+        .iter()
+        .map(|(name, (_, values))| (name.clone(), values.clone()))
+        .collect();
     let mut lost = Vec::new();
+    let mut pending: Vec<(&String, &String, &Vec<String>)> = Vec::new();
     for (name, (display, values)) in &expected {
-        let holds = produced
+        let holds = remaining
             .get(name)
-            .is_some_and(|(_, written)| multiset_holds(written, values));
+            .is_some_and(|written| multiset_holds(written, values));
+        if holds {
+            consume_values(remaining.get_mut(name).expect("checked above"), values);
+        } else {
+            pending.push((name, display, values));
+        }
+    }
+    for (name, display, values) in pending {
         // A Vorbis `ENCODER` comment and an ID3 `TSSE` frame carry the same encoder text. The
         // copier writes the Vorbis source through `TSSE`, which reads back as `ENCODERSETTINGS`.
-        let holds_under_alias = match name.as_str() {
-            "ENCODER" => produced
-                .get("ENCODERSETTINGS")
-                .is_some_and(|(_, written)| multiset_holds(written, values)),
-            "ENCODERSETTINGS" => produced
-                .get("ENCODER")
-                .is_some_and(|(_, written)| multiset_holds(written, values)),
+        // One produced frame can satisfy one source field only, so two source fields with the
+        // same text cannot hide the collapse.
+        let holds = match name.as_str() {
+            "ENCODER" | "ENCODERSETTINGS" => {
+                let alias = if name == "ENCODER" {
+                    "ENCODERSETTINGS"
+                } else {
+                    "ENCODER"
+                };
+                let mut combined = remaining.get(name).cloned().unwrap_or_default();
+                combined.extend(remaining.get(alias).cloned().unwrap_or_default());
+                if multiset_holds(&combined, values) {
+                    consume_across(&mut remaining, name, alias, values);
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         };
-        if !holds && !holds_under_alias && !lost.contains(display) {
+        if !holds && !lost.contains(display) {
             lost.push(display.clone());
         }
     }
     lost
+}
+
+/// Remove one copy of every value from `written`.
+fn consume_values(written: &mut Vec<String>, values: &[String]) {
+    for value in values {
+        if let Some(position) = written.iter().position(|candidate| candidate == value) {
+            written.remove(position);
+        }
+    }
+}
+
+/// Remove one copy of every value from the two alias keys together.
+fn consume_across(
+    remaining: &mut BTreeMap<String, Vec<String>>,
+    name: &str,
+    alias: &str,
+    values: &[String],
+) {
+    for value in values {
+        for key in [name, alias] {
+            if let Some(written) = remaining.get_mut(key) {
+                if let Some(position) = written.iter().position(|candidate| candidate == value) {
+                    written.remove(position);
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The `(name, value)` pairs of a tag set in the portable key space: a standard field by its Picard
@@ -2098,6 +2149,41 @@ mod tests {
             write_losses(&source, &changed_genre),
             vec!["GENRE".to_string()]
         );
+    }
+
+    #[test]
+    fn two_encoder_fields_with_the_same_text_report_the_collapsed_name() {
+        let source = set(
+            vec![
+                item(ItemKey::EncoderSoftware, "EncoderSame"),
+                item(ItemKey::EncoderSettings, "EncoderSame"),
+            ],
+            Vec::new(),
+        );
+        let output = set(
+            vec![item(ItemKey::EncoderSettings, "EncoderSame")],
+            Vec::new(),
+        );
+        assert_eq!(write_losses(&source, &output), vec!["ENCODER".to_string()]);
+
+        let different = set(
+            vec![
+                item(ItemKey::EncoderSoftware, "EncoderA"),
+                item(ItemKey::EncoderSettings, "EncoderB"),
+            ],
+            Vec::new(),
+        );
+        let different_output = set(vec![item(ItemKey::EncoderSettings, "EncoderA")], Vec::new());
+        assert_eq!(
+            write_losses(&different, &different_output),
+            vec!["ENCODERSETTINGS".to_string()]
+        );
+
+        let one = set(
+            vec![item(ItemKey::EncoderSoftware, "EncoderSame")],
+            Vec::new(),
+        );
+        assert!(write_losses(&one, &output).is_empty());
     }
 
     enum ExpectedFrame {
