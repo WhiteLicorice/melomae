@@ -2,7 +2,8 @@
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 import { describe, expect, it } from "vitest";
 
-import type { DeviceSetting, JobOutcomeView } from "../../bindings";
+import type { DeviceSetting, Envelope, JobOutcomeView } from "../../bindings";
+import { applyEnvelope, createBridgeState } from "../../bridge/reducer";
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   MIN_ETA_STEP_SECONDS,
@@ -666,6 +667,63 @@ describe("queueModel", () => {
     }).items[0];
     expect(reloaded.deviceChip?.label).toBe("CPU instead of GPU");
     expect(reloaded.deviceChip?.fallbackDetail).toBe("CUDA out of memory");
+  });
+
+  it("keeps the fallback label from a replayed notice behind a failed ending", () => {
+    const notice =
+      "the GPU restore failed: CUDA out of memory. Falling back to the CPU.";
+    const envelope = (
+      jobId: number,
+      seq: number,
+      stage: string,
+      event: Record<string, unknown>,
+    ): Envelope =>
+      ({
+        jobId,
+        runKind: "batch",
+        attemptId: 4,
+        seq,
+        stage,
+        payload: { kind: "batchProgress", event: { jobId, stage, ...event } },
+      }) as unknown as Envelope;
+    let state = createBridgeState();
+    // Job 7 replay after a page reload: notice, chunk report, failed
+    // ending with a text. The ending text must not replace the notice.
+    state = applyEnvelope(state, envelope(7, 2, "restoring", {
+      chunk: null, device: null, message: notice,
+    }), 1000);
+    state = applyEnvelope(state, envelope(7, 3, "restoring", {
+      chunk: 3, chunks: 10, channel: 0, device: "cpu", message: null,
+    }), 1001);
+    state = applyEnvelope(state, envelope(7, 4, "failed", {
+      chunk: null, device: "cpu", message: "encode blew up",
+    }), 1002);
+    // Job 8 replay: chunk report and failed ending. No notice ever.
+    state = applyEnvelope(state, envelope(8, 5, "restoring", {
+      chunk: 1, chunks: 10, channel: 0, device: "cpu", message: null,
+    }), 1003);
+    state = applyEnvelope(state, envelope(8, 6, "failed", {
+      chunk: null, device: "cpu", message: "encode blew up",
+    }), 1004);
+
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+    const job = (id: number, inputPath: string) => ({
+      id, inputPath, restoreEnabled: true, state: "failed" as const,
+      createdAt: 1, unsupportedFields: [], clamped: 0,
+    });
+    const { items } = deriveQueueItems({
+      jobs: [job(7, "D:\\a.mp3"), job(8, "D:\\b.mp3")],
+      triageByPath: new Map(),
+      streams: state.streams,
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    });
+    const [fallbackSong, plainSong] = items;
+    expect(fallbackSong.deviceChip?.label).toBe("CPU instead of GPU");
+    expect(fallbackSong.deviceChip?.fallbackDetail).toBe(notice);
+    expect(plainSong.deviceChip).toBeNull();
   });
 
   it("shows Skipped for a done job with a stored skip reason and no outcome", () => {

@@ -91,7 +91,7 @@ pub struct EventHub {
     attach_lock: Mutex<()>,
     delivery_lock: Mutex<()>,
     latest: Mutex<HashMap<(Option<i64>, EventStage), Envelope>>,
-    latest_message: Mutex<HashMap<i64, Envelope>>,
+    latest_restoring_message: Mutex<HashMap<i64, Envelope>>,
     last_progress_at: Mutex<HashMap<i64, Instant>>,
     last_progress_stage: Mutex<HashMap<i64, EventStage>>,
     held: Mutex<HashMap<i64, Envelope>>,
@@ -115,7 +115,7 @@ impl EventHub {
             attach_lock: Mutex::new(()),
             delivery_lock: Mutex::new(()),
             latest: Mutex::new(HashMap::new()),
-            latest_message: Mutex::new(HashMap::new()),
+            latest_restoring_message: Mutex::new(HashMap::new()),
             last_progress_at: Mutex::new(HashMap::new()),
             last_progress_stage: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
@@ -170,10 +170,12 @@ impl EventHub {
             .values()
             .cloned()
             .collect();
-        // A fallback message can sit behind later progress of the same
-        // stage. Keep the last message of each job in the replay too.
+        // A fallback notice can sit behind later progress of the same
+        // stage. Keep the last restoring message of each job in the
+        // replay too, so a reload still reads it after later progress
+        // or an ending.
         for message in self
-            .latest_message
+            .latest_restoring_message
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
@@ -341,13 +343,18 @@ impl EventHub {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert((job_id, stage), event.clone());
-            let carries_message = matches!(
-                &event.payload,
-                BridgeEventPayload::BatchProgress { event } if event.message.is_some()
-            );
+            // Only a restoring message earns the per-job slot. An
+            // ending carries its reason text too. It must not push
+            // the fallback notice out of the replay. The ending
+            // stays in `latest` under its own stage.
+            let carries_message = stage == EventStage::Restoring
+                && matches!(
+                    &event.payload,
+                    BridgeEventPayload::BatchProgress { event } if event.message.is_some()
+                );
             if carries_message {
                 if let Some(id) = job_id {
-                    self.latest_message
+                    self.latest_restoring_message
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(id, event.clone());
