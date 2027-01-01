@@ -24,6 +24,7 @@ use lofty::id3::v2::{
 };
 use lofty::picture::PictureType;
 use lofty::picture::{MimeType, Picture};
+use lofty::ogg::tag::VorbisComments;
 use lofty::prelude::TagExt;
 use lofty::tag::TagType;
 use lofty::TextEncoding;
@@ -1388,6 +1389,86 @@ fn picard_tag_mapping_audit_holds_for_every_dual_format_row() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Replace the Vorbis comments of an existing FLAC or Opus file with the given fields.
+fn write_vorbis(path: &Path, items: &[(&str, &str)]) {
+    let mut comments = VorbisComments::new();
+    for (key, value) in items {
+        comments.push((*key).to_string(), (*value).to_string());
+    }
+    comments
+        .save_to_path(path, WriteOptions::default())
+        .expect("write the Vorbis comments");
+}
+
+/// A one-second stereo Opus file with no tags.
+fn bare_opus(path: &Path) {
+    let audio = melomae_core::decode::AudioBuffer::new(
+        44_100,
+        vec![
+            common::sine(44_100, 440.0, 0.4, 44_100),
+            common::sine(44_100, 660.0, 0.4, 44_100),
+        ],
+    );
+    let (result, _) = encode(&audio, path, OutputFormat::Opus, None, None).expect("encode Opus");
+    assert!(matches!(
+        result,
+        melomae_core::encode::EncodeResult::Complete(_)
+    ));
+}
+
+/// Equivalent forms of one name and one value are not losses in any output format: a compact
+/// date, the encoder frame text, a numeric genre, a boolean flag, a number pair with a leading
+/// zero, and a year alone.
+#[test]
+fn equivalent_tag_forms_report_no_loss_in_every_output_format() {
+    let dir = setup::TempDir::new("melomae-tag-equivalent");
+    let opus = dir.join("synthetic.opus");
+    bare_opus(&opus);
+    write_vorbis(
+        &opus,
+        &[
+            ("language", "eng"),
+            ("encoder", "FixtureEncoder 1.0"),
+            ("title", "Fixture Title"),
+            ("date", "20200427"),
+            ("originaldate", "2020"),
+            ("tracknumber", "1/12"),
+            ("genre", "17"),
+            ("compilation", "true"),
+            ("album", "Fixture Album"),
+        ],
+    );
+    let tags = read_tags(&opus).expect("read the synthetic Opus tags");
+    let audio = decode_file(&opus).expect("decode the synthetic Opus");
+    for (format, _kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("out.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: equivalent forms must not report a loss, got {report:?}"
+        );
+    }
+
+    // A leading zero in a track or disc number is one value with its shortened form.
+    let mp3 = dir.join("leading-zero.mp3");
+    write_id3(&mp3, |tag| {
+        tag.insert(text_frame("TRCK", "01/12"));
+        tag.insert(text_frame("TPOS", "01/02"));
+    });
+    let tags = read_tags(&mp3).expect("read the leading-zero MP3 tags");
+    let audio = decode_file(&mp3).expect("decode the leading-zero MP3");
+    for (format, _kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("leading.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: a leading zero must not report a loss, got {report:?}"
+        );
+    }
 }
 
 /// An ordinary ID3 `USLT` frame maps to the Vorbis `LYRICS` key, not `UNSYNCEDLYRICS`.
