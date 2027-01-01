@@ -445,8 +445,12 @@ export function deriveQueueItems(params: {
     const progress = extractProgress(stream);
     const outcome = params.outcomesByJob.get(job.id);
     const triage = params.triageByPath.get(job.inputPath);
-    const fallbackDetail =
-      outcome?.fallbackReason ?? stream?.fallbackMessage ?? null;
+    // An ended job reads only its outcome fact. A running job reads
+    // the stream fallback notice. Stream text alone never labels an
+    // ended song, because endings carry reason text in that stream.
+    const fallbackDetail = outcome
+      ? (outcome.fallbackReason ?? null)
+      : (stream?.fallbackMessage ?? null);
 
     let effectiveStage: JobStateView | EventStage = job.state;
     if (outcome) {
