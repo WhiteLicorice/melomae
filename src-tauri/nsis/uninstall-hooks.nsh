@@ -34,6 +34,14 @@
 ; app-running check of the template. An update never enters
 ; this path.
 
+; Match the Modern UI header and Welcome/Finish surfaces to DESIGN.md
+; (canvas-light #F4F1EC, ink-light #1C1A17) and place the header
+; image on the right. Tauri includes this file before MUI_PAGE_WELCOME,
+; so these defines run before MUI_INTERFACE applies its defaults.
+!define MUI_BGCOLOR "F4F1EC"
+!define MUI_TEXTCOLOR "1C1A17"
+!define MUI_HEADERIMAGE_RIGHT
+
 Var MelomaeKeepFiles
 Var MelomaeDeleteAppData
 Var MelomaeRealFolder

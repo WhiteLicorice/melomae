@@ -786,3 +786,68 @@ def test_machine_path_needles_cover_the_repo_root(monkeypatch):
     monkeypatch.setenv("CARGO_HOME", r"C:\custom-cargo-home")
     needles = checker.machine_path_needles()
     assert r"C:\custom-cargo-home".encode("utf-16le") in needles
+
+
+def test_windows_config_sets_installer_icons_and_images():
+    conf = bundle_conf("tauri.windows.conf.json")
+    nsis = conf["bundle"]["windows"]["nsis"]
+    assert nsis.get("installerIcon") == "icons/icon.ico"
+    assert nsis.get("uninstallerIcon") == "icons/icon.ico"
+    assert nsis.get("headerImage") == "nsis/header.bmp"
+    assert nsis.get("uninstallerHeaderImage") == "nsis/header.bmp"
+    assert nsis.get("sidebarImage") == "nsis/sidebar.bmp"
+
+
+def test_installer_assets_pass_checker():
+    checker = load_checker()
+    assert checker.installer_asset_findings(REPO_ROOT / "src-tauri") == []
+
+
+def test_installer_asset_checker_catches_bad_bmp_and_missing_icon_size(tmp_path: Path):
+    import struct
+
+    checker = load_checker()
+    nsis_dir = tmp_path / "nsis"
+    icons_dir = tmp_path / "icons"
+    nsis_dir.mkdir()
+    icons_dir.mkdir()
+    # Write a 1x1 32-bit BMP (wrong depth and wrong aspect ratio)
+    pixel_data = b"\x00\x00\x00\xff"
+    dib = struct.pack("<IIIHHIIIIII", 40, 1, 1, 1, 32, 0, len(pixel_data), 0, 0, 0, 0)
+    hdr = struct.pack("<2sIHHI", b"BM", 14 + len(dib) + len(pixel_data), 0, 0, 14 + len(dib))
+    (nsis_dir / "header.bmp").write_bytes(hdr + dib + pixel_data)
+    (nsis_dir / "sidebar.bmp").write_bytes(b"not a bmp")
+    # Write a minimal ICO holding only 16x16
+    ico_hdr = struct.pack("<HHH", 0, 1, 1)
+    ico_entry = struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, 4, 22)
+    (icons_dir / "icon.ico").write_bytes(ico_hdr + ico_entry + b"\x89PNG")
+    (tmp_path / "tauri.windows.conf.json").write_text(
+        json.dumps(
+            {
+                "bundle": {
+                    "windows": {
+                        "nsis": {
+                            "installerIcon": "icons/icon.ico",
+                            "uninstallerIcon": "icons/icon.ico",
+                            "headerImage": "nsis/header.bmp",
+                            "uninstallerHeaderImage": "nsis/header.bmp",
+                            "sidebarImage": "nsis/sidebar.bmp",
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    findings = checker.installer_asset_findings(tmp_path)
+    assert any("icon.ico" in item and "256" in item for item in findings)
+    assert any("header.bmp" in item and "24-bit" in item for item in findings)
+    assert any("header.bmp" in item and "aspect" in item for item in findings)
+    assert any("sidebar.bmp" in item and "BMP" in item for item in findings)
+
+
+def test_uninstall_hooks_set_matching_modern_ui_colors():
+    lines = hook_code_lines()
+    assert '!define MUI_BGCOLOR "F4F1EC"' in lines
+    assert '!define MUI_TEXTCOLOR "1C1A17"' in lines
+    assert "!define MUI_HEADERIMAGE_RIGHT" in lines
