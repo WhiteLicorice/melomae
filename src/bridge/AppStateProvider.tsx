@@ -2097,7 +2097,19 @@ export function AppStateProvider({
       // One chain runs the consent commands in issue order. The
       // server can then not land an older choice after a newer one.
       return enqueueChain(cudaConsentChainRef, async (): Promise<CudaView> => {
-        const updated = await commands.setCudaConsent(accepted);
+        let updated: CudaView;
+        try {
+          updated = await commands.setCudaConsent(accepted);
+        } catch (caught) {
+          if (aliveRef.current && cudaConsentRequest.isCurrent(request)) {
+            // An older call may have landed on the server. Its answer
+            // did not reach the page. Reload quietly once, so the page
+            // shows the stored choice. The error still goes to the
+            // caller of this call.
+            await reloadAppStateSnapshot(false, true).catch(() => {});
+          }
+          throw caught;
+        }
         if (aliveRef.current && cudaConsentRequest.isCurrent(request)) {
           cudaWriteSeqRef.current += 1;
           setAppState((prev) => {
@@ -2130,7 +2142,19 @@ export function AppStateProvider({
       // One chain runs the step commands in issue order. An older
       // answer can then not land on the page after a newer one.
       return enqueueChain(setupStepChainRef, async (): Promise<SetupView> => {
-        const updated = await getSetupClient().completeSetupStep(step);
+        let updated: SetupView;
+        try {
+          updated = await getSetupClient().completeSetupStep(step);
+        } catch (caught) {
+          if (aliveRef.current && setupStepRequest.isCurrent(request)) {
+            // An older call may have landed on the server. Its answer
+            // did not reach the page. Reload the stored steps once,
+            // so the page shows them. The error still goes to the
+            // caller of this call.
+            await loadSetup();
+          }
+          throw caught;
+        }
         if (aliveRef.current && setupStepRequest.isCurrent(request)) {
           setupWriteSeqRef.current += 1;
           setSetup(updated);
@@ -2139,7 +2163,7 @@ export function AppStateProvider({
         return updated;
       });
     },
-    [getSetupClient, setupStepRequest],
+    [getSetupClient, loadSetup, setupStepRequest],
   );
 
   const runBenchmark = useCallback(
