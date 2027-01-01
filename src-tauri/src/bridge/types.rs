@@ -64,6 +64,8 @@ pub enum ErrorCode {
     ModelHashMismatch,
     /// The setup speed benchmark already runs.
     BenchmarkRunning,
+    /// Melomae is restarting now.
+    RestartRunning,
     /// The link or the notice file is not available.
     LinkUnavailable,
     /// No NVIDIA GPU reports a CUDA device on this computer.
@@ -174,6 +176,7 @@ fn message_for(code: ErrorCode) -> &'static str {
         ErrorCode::BenchmarkRunning => {
             "The speed benchmark is already running. Wait for it to finish or cancel it first."
         }
+        ErrorCode::RestartRunning => "Melomae is restarting. Wait a moment.",
         ErrorCode::ModelHashMismatch => {
             "The model file does not match the pinned version. Download the model again, or reinstall Melomae."
         }
@@ -320,6 +323,8 @@ pub enum RunKind {
     Batch,
     /// A CUDA download.
     Cuda,
+    /// The setup speed test.
+    Benchmark,
 }
 
 /// The stage word of one event. Pipeline stages and run endings share

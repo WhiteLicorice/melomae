@@ -156,7 +156,7 @@ describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {
         cuda={{ ...sampleCuda, restartNeeded: true }}
         onSave={vi.fn()}
         onOpenNvidiaSetup={vi.fn()}
-        onRestartApp={vi.fn(async () => null)}
+        onRestartApp={vi.fn(async () => {})}
       />,
     );
     checkText("Settings:restartNeeded", settingsRestart.container.textContent ?? "");

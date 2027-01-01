@@ -1471,7 +1471,7 @@ describe("SettingsForm", () => {
       ...patch,
     } as SettingsView));
     const onOpenNvidiaSetup = vi.fn();
-    const onRestartApp = vi.fn(async () => null);
+    const onRestartApp = vi.fn(async () => {});
     const cuda = {
       consent: "accepted" as const,
       agreements: [
@@ -1543,7 +1543,7 @@ describe("SettingsForm", () => {
         device={baseDevice}
         model={baseModel}
         cuda={cuda}
-        batchRunning={true}
+        anyRunRunning={true}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onRestartApp={onRestartApp}
@@ -1564,7 +1564,7 @@ describe("SettingsForm", () => {
         device={baseDevice}
         model={baseModel}
         cuda={cuda}
-        batchRunning={false}
+        anyRunRunning={false}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onRestartApp={onRestartApp}
@@ -1583,7 +1583,7 @@ describe("SettingsForm", () => {
         device={baseDevice}
         model={baseModel}
         cuda={{ ...cuda, restartNeeded: false }}
-        batchRunning={false}
+        anyRunRunning={false}
         onSave={onSave}
         onOpenNvidiaSetup={onOpenNvidiaSetup}
         onRestartApp={onRestartApp}
@@ -1593,5 +1593,68 @@ describe("SettingsForm", () => {
       expect(screen.queryByRole("button", { name: "Restart Melomae" })).not.toBeInTheDocument();
       expect(document.activeElement).not.toBe(document.body);
     });
+  });
+
+  it("guards Restart Melomae while any run runs and shows the true busy text for a bare busy code", async () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    const onOpenNvidiaSetup = vi.fn();
+    const onRestartApp = vi.fn().mockRejectedValue({ code: "benchmark_running" });
+    const cuda = {
+      consent: "accepted" as const,
+      agreements: [
+        {
+          component: "CUDA Runtime 12.9.79 (cudart)",
+          agreement: "NVIDIA Software License Agreement and CUDA Supplement",
+          url: "https://docs.nvidia.com/cuda/archive/12.9.1/eula/index.html",
+        },
+      ],
+      otherComponents: [],
+      installed: true,
+      libDir: "C:\\cuda",
+      restartNeeded: true,
+    };
+
+    const { rerender } = render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={cuda}
+        anyRunRunning={true}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+
+    const restartBtn = screen.getByRole("button", { name: "Restart Melomae" });
+    expect(restartBtn).toHaveAttribute("aria-disabled", "true");
+    expect(restartBtn).not.toBeDisabled();
+    restartBtn.focus();
+    fireEvent.click(restartBtn);
+    expect(onRestartApp).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(restartBtn);
+
+    rerender(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        cuda={cuda}
+        anyRunRunning={false}
+        onSave={onSave}
+        onOpenNvidiaSetup={onOpenNvidiaSetup}
+        onRestartApp={onRestartApp}
+      />,
+    );
+    fireEvent.click(restartBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "The speed test is already running. Wait for it to finish or cancel it first.",
+    );
+    expect(screen.queryByText(/could not restart/i)).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
   });
 });

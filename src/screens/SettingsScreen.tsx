@@ -15,6 +15,7 @@ import type {
   CudaView,
   DeviceSetting,
   DeviceView,
+  ErrorCode,
   ModelState,
   ModelView,
   OutputFolderView,
@@ -53,10 +54,10 @@ interface SettingsFormProps {
   device: DeviceView;
   model: ModelView;
   cuda?: CudaView;
-  batchRunning?: boolean;
+  anyRunRunning?: boolean;
   onSave: (patch: SettingsPatch) => Promise<SettingsView>;
   onOpenNvidiaSetup?: () => void;
-  onRestartApp?: () => Promise<null>;
+  onRestartApp?: () => Promise<void>;
   onOpenAbout?: () => void;
   outputFolderStatusError?: CommandError | null;
   outputFolderCheckVisible?: boolean;
@@ -108,6 +109,40 @@ const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
 const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = (
   ["flac", "mp3", "ogg", "opus", "wav"] as const
 ).map((value) => ({ value, label: FORMAT_LABEL[value] }));
+
+const RESTART_BUSY_MESSAGES: Partial<Record<ErrorCode, string>> = {
+  batch_already_running:
+    "A batch is already running. Wait for it to finish or cancel it first.",
+  scan_already_running:
+    "A scan is already running. Wait for it to finish or cancel it first.",
+  cuda_already_running:
+    "The CUDA setup is already running. Wait for it to finish or cancel it first.",
+  benchmark_running:
+    "The speed test is already running. Wait for it to finish or cancel it first.",
+  restart_running: "Melomae is restarting. Wait a moment.",
+};
+
+function restartFailure(caught: unknown): CommandError {
+  if (isSaveError(caught)) {
+    const busy = RESTART_BUSY_MESSAGES[caught.code];
+    return busy ? { ...caught, message: busy } : caught;
+  }
+  if (typeof caught === "object" && caught !== null && "code" in caught) {
+    const code = (caught as { code: unknown }).code;
+    if (typeof code === "string" && code in RESTART_BUSY_MESSAGES) {
+      return {
+        code: code as ErrorCode,
+        message: RESTART_BUSY_MESSAGES[code as ErrorCode] ?? "",
+        detail: "",
+      };
+    }
+  }
+  return {
+    code: "internal",
+    message: "Melomae could not restart. Close and open Melomae again.",
+    detail: String(caught),
+  };
+}
 
 function isSaveError(value: unknown): value is CommandError {
   return (
@@ -210,7 +245,7 @@ export function SettingsForm({
   device,
   model,
   cuda,
-  batchRunning = false,
+  anyRunRunning = false,
   onSave,
   onOpenNvidiaSetup,
   onRestartApp,
@@ -658,7 +693,7 @@ export function SettingsForm({
   };
 
   const handleRestart = async () => {
-    if (restarting || batchRunning || !onRestartApp) {
+    if (restarting || anyRunRunning || !onRestartApp) {
       return;
     }
     setRestarting(true);
@@ -666,14 +701,7 @@ export function SettingsForm({
     try {
       await onRestartApp();
     } catch (caught: unknown) {
-      const error: CommandError = isSaveError(caught)
-        ? caught
-        : {
-            code: "internal",
-            message: "Melomae could not restart. Close and open Melomae again.",
-            detail: String(caught),
-          };
-      setRestartError(error);
+      setRestartError(restartFailure(caught));
     } finally {
       setRestarting(false);
       restoreFocusIfLost(restartBtnRef.current, "#heading-settings");
@@ -989,7 +1017,7 @@ export function SettingsForm({
                         ref={restartBtnRef}
                         type="button"
                         className="btn btn-primary"
-                        aria-disabled={batchRunning || restarting ? "true" : undefined}
+                        aria-disabled={anyRunRunning || restarting ? "true" : undefined}
                         onClick={() => void handleRestart()}
                       >
                         Restart Melomae
@@ -1081,6 +1109,7 @@ export function SettingsScreen() {
     outputFolderError,
     outputFolderCheckVisible,
     clearOutputFolderError,
+    restartApp,
   } = useApp();
   if (appState === null) {
     return (
@@ -1100,10 +1129,10 @@ export function SettingsScreen() {
       device={appState.device}
       model={appState.model}
       cuda={appState.cuda}
-      batchRunning={appState.running.some((entry) => entry.kind === "batch")}
+      anyRunRunning={appState.running.length > 0}
       onSave={saveSettings}
       onOpenNvidiaSetup={() => navigate("nvidia-setup")}
-      onRestartApp={() => commands.restartApp()}
+      onRestartApp={restartApp}
       onOpenAbout={() => navigate("about")}
       outputFolderStatusError={outputFolderError}
       outputFolderCheckVisible={outputFolderCheckVisible}

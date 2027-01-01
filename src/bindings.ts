@@ -743,6 +743,8 @@ export type ErrorCode =
 "model_hash_mismatch" | 
 /**  The setup speed benchmark already runs. */
 "benchmark_running" | 
+/**  Melomae is restarting now. */
+"restart_running" | 
 /**  The link or the notice file is not available. */
 "link_unavailable" | 
 /**  No NVIDIA GPU reports a CUDA device on this computer. */
@@ -1193,7 +1195,9 @@ export type RunKind =
 /**  A job batch. */
 "batch" | 
 /**  A CUDA download. */
-"cuda";
+"cuda" | 
+/**  The setup speed test. */
+"benchmark";
 
 /**  A running worker the page can reattach to after a reload. */
 export type RunningView = {

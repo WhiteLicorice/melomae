@@ -41,6 +41,8 @@ function streamKey(event: Envelope): string {
       return "cuda";
     case "batch":
       return `batch:${event.jobId ?? "null"}`;
+    case "benchmark":
+      return "benchmark";
   }
 }
 
