@@ -49,6 +49,8 @@ const FILTER_CHIPS: ReadonlyArray<FilterChipSpec> = [
 
 const QUEUE_TWO_LINE_QUERY = "(max-width: 1249px)";
 const ENDING_REFRESH_INTERVAL_MS = 1000;
+const ENDING_REFRESH_RETRY_LIMIT = 2;
+const ENDING_REFRESH_RETRY_GROWTH = 2;
 const QUEUE_ROW_HEIGHT_ONE_LINE = 52;
 const QUEUE_FAILED_HEIGHT_ONE_LINE = 96;
 const QUEUE_ROW_HEIGHT_TWO_LINE = 75;
@@ -117,6 +119,10 @@ export function QueueScreen() {
   const continueAttemptIdRef = useRef<number | null>(null);
   const endingRefreshTimerRef = useRef<number | null>(null);
   const lastEndingRefreshAtRef = useRef(0);
+  const endingRefreshSeqRef = useRef(0);
+  const endingRefreshCoveredSeqRef = useRef(0);
+  const endingRefreshRetryCountRef = useRef(0);
+  const runEndingRefreshRef = useRef<() => void>(() => {});
 
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const emptyActionRef = useRef<HTMLButtonElement | null>(null);
@@ -163,33 +169,76 @@ export function QueueScreen() {
 
   // A song that ends can update its reason and output from the event itself.
   // Coalesce the row read so many endings cause at most one read each second,
-  // with one trailing read after the last ending.
+  // with one trailing read after the last ending. A failed read retries on its
+  // own with a growing wait and a small limit of tries.
+  const runEndingRefresh = useCallback(() => {
+    endingRefreshTimerRef.current = null;
+    lastEndingRefreshAtRef.current = Date.now();
+    const seqAtStart = endingRefreshSeqRef.current;
+    void refreshJobs()
+      .then(() => {
+        endingRefreshRetryCountRef.current = 0;
+        if (seqAtStart > endingRefreshCoveredSeqRef.current) {
+          endingRefreshCoveredSeqRef.current = seqAtStart;
+        }
+        if (
+          endingRefreshCoveredSeqRef.current >= endingRefreshSeqRef.current &&
+          endingRefreshTimerRef.current !== null
+        ) {
+          window.clearTimeout(endingRefreshTimerRef.current);
+          endingRefreshTimerRef.current = null;
+        }
+      })
+      .catch(() => {
+        if (endingRefreshCoveredSeqRef.current >= endingRefreshSeqRef.current) {
+          return;
+        }
+        if (endingRefreshRetryCountRef.current >= ENDING_REFRESH_RETRY_LIMIT) {
+          return;
+        }
+        if (endingRefreshTimerRef.current !== null) {
+          return;
+        }
+        endingRefreshRetryCountRef.current += 1;
+        const delay =
+          ENDING_REFRESH_INTERVAL_MS *
+          ENDING_REFRESH_RETRY_GROWTH ** (endingRefreshRetryCountRef.current - 1);
+        endingRefreshTimerRef.current = window.setTimeout(() => {
+          runEndingRefreshRef.current();
+        }, delay);
+      });
+  }, [refreshJobs]);
+
+  useEffect(() => {
+    runEndingRefreshRef.current = runEndingRefresh;
+  }, [runEndingRefresh]);
+
   const requestEndingRefresh = useCallback(() => {
+    endingRefreshSeqRef.current += 1;
     if (endingRefreshTimerRef.current !== null) {
       return;
     }
+    endingRefreshRetryCountRef.current = 0;
     const now = Date.now();
     const elapsed = now - lastEndingRefreshAtRef.current;
     if (elapsed >= ENDING_REFRESH_INTERVAL_MS) {
-      lastEndingRefreshAtRef.current = now;
-      void refreshJobs().catch(() => {});
+      runEndingRefreshRef.current();
       return;
     }
     endingRefreshTimerRef.current = window.setTimeout(() => {
-      endingRefreshTimerRef.current = null;
-      lastEndingRefreshAtRef.current = Date.now();
-      void refreshJobs().catch(() => {});
+      runEndingRefreshRef.current();
     }, ENDING_REFRESH_INTERVAL_MS - elapsed);
-  }, [refreshJobs]);
+  }, []);
 
   useEffect(
     () => () => {
       if (endingRefreshTimerRef.current !== null) {
         window.clearTimeout(endingRefreshTimerRef.current);
         endingRefreshTimerRef.current = null;
+        void refreshJobs().catch(() => {});
       }
     },
-    [],
+    [refreshJobs],
   );
 
   useEffect(() => {

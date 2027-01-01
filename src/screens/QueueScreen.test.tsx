@@ -3457,6 +3457,211 @@ describe("QueueScreen", () => {
     expect(screen.getByRole("button", { name: /Waiting\s*1/i })).toBeInTheDocument();
   });
 
+  it("retries a failed ending read on its own and clears the message after a good read", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+    ];
+    const final = [{ ...initial[0], state: "done" as const, clamped: 9 }];
+    let failNext = false;
+    let serveFinal = false;
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 62, lastSeq: 0 }],
+      }),
+      jobs: initial,
+      listJobs: () => {
+        if (failNext) {
+          failNext = false;
+          return Promise.reject(new Error("disk busy"));
+        }
+        return Promise.resolve(serveFinal ? final : initial);
+      },
+    });
+    const raf = spyAnimationFrames();
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    serveFinal = true;
+    failNext = true;
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 62, 1, "done"));
+      raf.flush();
+    });
+    expect(
+      await screen.findByText("Melomae could not read the queue. Try again."),
+    ).toBeInTheDocument();
+    expect(listJobsCalls()).toBe(baseline + 1);
+    await waitFor(() => expect(screen.getByText("9 clamped")).toBeInTheDocument(), {
+      timeout: 3000,
+    });
+    expect(listJobsCalls()).toBe(baseline + 2);
+    expect(
+      screen.queryByText("Melomae could not read the queue. Try again."),
+    ).not.toBeInTheDocument();
+    raf.restore();
+  });
+
+  it("stops retrying a failed ending read after a small limit with a growing wait", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+    ];
+    let failAll = false;
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 63, lastSeq: 0 }],
+      }),
+      jobs: initial,
+      listJobs: () => {
+        if (failAll) {
+          return Promise.reject(new Error("disk busy"));
+        }
+        return Promise.resolve(initial);
+      },
+    });
+    const raf = spyAnimationFrames();
+    render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    failAll = true;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const settle = async () => {
+      await act(async () => {
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+    };
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 63, 1, "done"));
+      raf.flush();
+    });
+    await settle();
+    expect(
+      screen.getByText("Melomae could not read the queue. Try again."),
+    ).toBeInTheDocument();
+    expect(listJobsCalls()).toBe(baseline + 1);
+
+    // The first retry waits one second.
+    await act(async () => {
+      vi.advanceTimersByTime(999);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls()).toBe(baseline + 1);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls()).toBe(baseline + 2);
+
+    // The second retry waits two seconds.
+    await act(async () => {
+      vi.advanceTimersByTime(1999);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls()).toBe(baseline + 2);
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls()).toBe(baseline + 3);
+
+    // The small limit stops further retries even after a long wait.
+    await act(async () => {
+      vi.advanceTimersByTime(60_000);
+      await Promise.resolve();
+    });
+    await settle();
+    expect(listJobsCalls()).toBe(baseline + 3);
+    vi.useRealTimers();
+    raf.restore();
+  });
+
+  it("keeps the pending trailing ending read at unmount", async () => {
+    const initial = [
+      makeJob({
+        id: 1,
+        inputPath: "D:\\Music\\a.mp3",
+        outputPath: "D:\\Out\\a.flac",
+        state: "restoring",
+      }),
+      makeJob({
+        id: 2,
+        inputPath: "D:\\Music\\b.mp3",
+        outputPath: "D:\\Out\\b.flac",
+        state: "restoring",
+      }),
+    ];
+    const final = [
+      { ...initial[0], state: "done" as const },
+      { ...initial[1], state: "done" as const, clamped: 7 },
+    ];
+    let serveFinal = false;
+    setupInvoke({
+      appState: makeAppState({
+        running: [{ kind: "batch", attemptId: 64, lastSeq: 0 }],
+      }),
+      jobs: initial,
+      listJobs: () => Promise.resolve(serveFinal ? final : initial),
+    });
+    const raf = spyAnimationFrames();
+    const view = render(
+      <AppStateProvider>
+        <QueueScreen />
+      </AppStateProvider>,
+    );
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    await screen.findByRole("article", { name: "a.mp3" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const listJobsCalls = () =>
+      invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
+    const baseline = listJobsCalls();
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(1, 64, 1, "done"));
+      raf.flush();
+    });
+    await waitFor(() => expect(listJobsCalls()).toBe(baseline + 1));
+    serveFinal = true;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    act(() => {
+      createdChannels[0].onmessage?.(progressEvent(2, 64, 2, "done"));
+      raf.flush();
+    });
+    view.unmount();
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    expect(listJobsCalls()).toBe(baseline + 2);
+    raf.restore();
+  });
+
   it("reads at most about once a second for 2000 ended songs and keeps the last state", async () => {
     const n = 2000;
     const initialJobs = Array.from({ length: n }, (_, index) =>
@@ -3464,7 +3669,7 @@ describe("QueueScreen", () => {
         id: index + 1,
         inputPath: `D:\\Music\\batch-${index + 1}.mp3`,
         outputPath: `D:\\Out\\batch-${index + 1}.flac`,
-        state: "restoring",
+        state: "queued",
       }),
     );
     const finalJobs = initialJobs.map((job, index) => ({
@@ -3492,13 +3697,13 @@ describe("QueueScreen", () => {
     const listJobsCalls = () =>
       invokeMock.mock.calls.filter((call) => call[0] === "list_jobs").length;
     const baseline = listJobsCalls();
-    act(() => {
-      for (let index = 0; index < n - 1; index += 1) {
+    for (let index = 0; index < n - 1; index += 1) {
+      act(() => {
         createdChannels[0].onmessage?.(progressEvent(index + 1, 42, index + 1, "done"));
-      }
-      raf.flush();
-    });
-    await waitFor(() => expect(listJobsCalls()).toBe(baseline + 1));
+        raf.flush();
+      });
+    }
+    expect(listJobsCalls()).toBe(baseline + 1);
     serveFinal = true;
     act(() => {
       createdChannels[0].onmessage?.(progressEvent(n, 42, n, "done"));
@@ -3509,5 +3714,5 @@ describe("QueueScreen", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(listJobsCalls() - baseline).toBeLessThanOrEqual(2);
     raf.restore();
-  });
+  }, 60000);
 });
