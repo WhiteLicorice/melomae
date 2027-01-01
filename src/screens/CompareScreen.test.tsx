@@ -99,6 +99,7 @@ function makeAppState(overrides?: Partial<AppStateView>): AppStateView {
       otherComponents: [],
       installed: true,
       libDir: "C:\\cuda",
+      restartNeeded: false,
     },
     ...overrides,
   };

@@ -53,6 +53,7 @@ const readyState = {
     otherComponents: [],
     installed: false,
     libDir: null,
+    restartNeeded: false,
   },
 };
 

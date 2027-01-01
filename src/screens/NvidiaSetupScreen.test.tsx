@@ -33,6 +33,7 @@ const baseCuda: CudaView = {
   otherComponents: [],
   installed: false,
   libDir: null,
+  restartNeeded: false,
 };
 
 function makeProps(overrides: Partial<Parameters<typeof NvidiaSetupView>[0]> = {}) {
@@ -85,6 +86,7 @@ describe("NvidiaSetupView", () => {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     };
     const props = makeProps({ cuda: groupedCuda });
     render(<NvidiaSetupView {...props} />);
@@ -408,7 +410,7 @@ describe("NvidiaSetupView", () => {
     rerender(
       <NvidiaSetupView
         {...props}
-        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" }}
+        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib", restartNeeded: false }}
         latestEvent={{
           jobId: null,
           runKind: "cuda",
@@ -519,6 +521,7 @@ describe("NvidiaSetupView", () => {
         consent: "accepted",
         installed: true,
         libDir: "C:\\cuda\\lib",
+        restartNeeded: false,
         downloadBytes: 0,
         freeDiskBytes: 42.3 * 1024 * 1024 * 1024,
       },

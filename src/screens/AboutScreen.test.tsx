@@ -24,6 +24,7 @@ const baseCuda: CudaView = {
   otherComponents: [],
   installed: false,
   libDir: null,
+  restartNeeded: false,
 };
 
 function makeProps(overrides: Partial<Parameters<typeof AboutView>[0]> = {}) {
@@ -104,7 +105,7 @@ describe("AboutView", () => {
     rerender(
       <AboutView
         {...props}
-        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib" }}
+        cuda={{ ...baseCuda, consent: "accepted", installed: true, libDir: "C:\\cuda\\lib", restartNeeded: false }}
       />,
     );
     expect(screen.getByRole("heading", { name: "NVIDIA" })).toBeInTheDocument();

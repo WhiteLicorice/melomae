@@ -274,6 +274,7 @@ export interface AppContextValue {
   cancelCudaDownload: () => Promise<void>;
   attachCudaDownload: () => Promise<number | null>;
   setCudaConsent: (accepted: boolean) => Promise<CudaView>;
+  restartApp: () => Promise<void>;
   setup: SetupView | null;
   setupLoaded: boolean;
   setupError: CommandError | null;
@@ -1988,6 +1989,10 @@ export function AppStateProvider({
     [cudaConsentRequest],
   );
 
+  const restartApp = useCallback(async (): Promise<void> => {
+    await commands.restartApp();
+  }, []);
+
   const completeSetupStep = useCallback(
     async (step: SetupStep): Promise<SetupView> => {
       const request = setupStepRequest.begin();
@@ -2226,6 +2231,7 @@ export function AppStateProvider({
       cancelCudaDownload,
       attachCudaDownload,
       setCudaConsent,
+      restartApp,
       setup,
       setupLoaded,
       setupError,
@@ -2300,6 +2306,7 @@ export function AppStateProvider({
       cancelCudaDownload,
       attachCudaDownload,
       setCudaConsent,
+      restartApp,
       setup,
       setupLoaded,
       setupError,

@@ -21,8 +21,8 @@ use super::types::{
     EventStage, OtherComponentView, RunKind, UseCpuReasonView,
 };
 use super::{
-    display_path, runtime_library_name, spawn_named, worker_failed_error, BridgeService, ClaimKind,
-    EventSink, RunningCuda,
+    display_path, runtime_library_name, same_library_path, spawn_named, worker_failed_error,
+    BridgeService, ClaimKind, EventSink, RunningCuda,
 };
 
 /// The agreements of the platform's pinned download. An agreement is listed
@@ -231,6 +231,13 @@ impl BridgeService {
         } else {
             remaining_download_bytes(&plan, &self.cache_dir)
         };
+        let restart_needed = matches!(consent, CudaConsent::Accepted)
+            && installed
+            && lib_dir.as_ref().is_some_and(|dir| {
+                let gpu_runtime = dir.join(runtime_library_name());
+                self.loaded_runtime_path()
+                    .is_some_and(|loaded| !same_library_path(&loaded, &gpu_runtime))
+            });
         Ok(CudaView {
             consent: match consent {
                 CudaConsent::NotAsked => ConsentView::NotAsked,
@@ -243,6 +250,7 @@ impl BridgeService {
             lib_dir: lib_dir.as_deref().map(display_path),
             download_bytes: Some(download_bytes),
             free_disk_bytes: free_space(&self.cache_dir),
+            restart_needed,
         })
     }
 

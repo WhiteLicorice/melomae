@@ -91,6 +91,7 @@ const readyCuda: CudaView = {
   ],
   installed: false,
   libDir: null,
+  restartNeeded: false,
   downloadBytes: 512 * 1024 * 1024,
   freeDiskBytes: 20 * 1024 * 1024 * 1024,
 };
@@ -786,7 +787,7 @@ describe("accessibility scans of all screens and states", () => {
       <AppShell route="about" onNavigate={() => {}}>
         <AboutView
           {...baseAbout}
-          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda" }}
+          cuda={{ ...readyCuda, consent: "accepted", installed: true, libDir: "C:\\cuda", restartNeeded: false }}
         />
       </AppShell>,
     );

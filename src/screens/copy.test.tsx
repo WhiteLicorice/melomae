@@ -64,6 +64,7 @@ const sampleCuda: CudaView = {
   ],
   installed: true,
   libDir: "C:\\cuda\\lib",
+  restartNeeded: false,
 };
 
 describe("visible copy policy (SRS §1.4, §1.5, STE)", () => {

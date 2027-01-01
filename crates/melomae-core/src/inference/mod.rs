@@ -846,6 +846,35 @@ enum RuntimeState {
     },
 }
 
+/// The one-time ONNX Runtime state of this process.
+static RUNTIME_STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::NotTried);
+
+/// The resolved library path this process holds, when a load succeeded.
+///
+/// A process loads ONNX Runtime once. Callers that pick a runtime library
+/// for the next load read this path first. While it holds a path, each
+/// load must use that path. A later load from another path fails.
+pub fn loaded_runtime_path() -> Option<PathBuf> {
+    let state = RUNTIME_STATE.lock().ok()?;
+    match &*state {
+        RuntimeState::Loaded { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
+/// The resolved library path whose load failed, when a failure stands.
+///
+/// The path names the build that failed to load. No runtime holds the
+/// process in that state, so a later load from another path may still run.
+/// A load from the failed path itself returns the remembered error.
+pub fn failed_runtime_path() -> Option<PathBuf> {
+    let state = RUNTIME_STATE.lock().ok()?;
+    match &*state {
+        RuntimeState::Failed { path, .. } => Some(path.clone()),
+        _ => None,
+    }
+}
+
 /// Initialize the ONNX Runtime once per process from an explicit library path.
 ///
 /// The engine loads ONNX Runtime at run time, so it never links the runtime. The
@@ -874,8 +903,7 @@ pub fn init_runtime(library: &Path) -> Result<(), InferenceError> {
 
 /// Load the runtime as [`init_runtime`] does, and return the process's environment.
 fn runtime_environment(library: &Path) -> Result<ort::environment::Environment, InferenceError> {
-    static STATE: Mutex<RuntimeState> = Mutex::new(RuntimeState::NotTried);
-    let mut state = STATE
+    let mut state = RUNTIME_STATE
         .lock()
         .map_err(|_| InferenceError::Runtime("the runtime lock was poisoned".to_string()))?;
     match &*state {

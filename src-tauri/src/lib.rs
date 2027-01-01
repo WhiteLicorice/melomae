@@ -447,6 +447,15 @@ async fn set_cuda_consent(
     blocking(move || service.set_cuda_consent(accepted)).await
 }
 
+/// Restart the app so a finished GPU setup or a consent change takes
+/// effect. A running batch, scan, download, or speed test refuses with
+/// its busy error. Stopped restores stay resumable after the restart.
+#[tauri::command]
+async fn restart_app(state: State<'_, AppBridge>) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.restart_app()).await
+}
+
 /// Start the CUDA download on a worker thread. No download starts before
 /// the stored acceptance.
 #[tauri::command]
@@ -568,6 +577,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             attach_batch,
             get_cuda_state,
             set_cuda_consent,
+            restart_app,
             start_cuda_download,
             cancel_cuda_download,
             attach_cuda_download,
@@ -648,6 +658,12 @@ pub fn run() {
             service.set_link_opener(Arc::new(TauriLinkOpener {
                 app: app.handle().clone(),
             }));
+            {
+                let handle = app.handle().clone();
+                service.set_restart_hook(Arc::new(move || {
+                    handle.restart();
+                }));
+            }
             app.manage(AppBridge(service.clone()));
             {
                 use tauri_plugin_opener::OpenerExt;

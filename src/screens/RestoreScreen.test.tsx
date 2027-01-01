@@ -92,6 +92,7 @@ function makeAppState(overrides: Partial<AppStateView> = {}): AppStateView {
       otherComponents: [],
       installed: false,
       libDir: null,
+      restartNeeded: false,
     },
     ...overrides,
   };

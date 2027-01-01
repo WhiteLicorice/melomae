@@ -911,6 +911,10 @@ pub struct CudaView {
     pub download_bytes: Option<u64>,
     /// Free bytes on the drive that holds the CUDA cache folder.
     pub free_disk_bytes: Option<u64>,
+    /// True when the consent is accepted, the install is complete, and
+    /// this process holds another runtime build than the installed GPU
+    /// build. The GPU works after a restart. Otherwise false.
+    pub restart_needed: bool,
 }
 
 /// What startup recovery did. The page shows counts, never temp paths as actions.

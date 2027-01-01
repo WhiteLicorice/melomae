@@ -294,6 +294,15 @@ fn env_override(name: &str) -> Option<PathBuf> {
 /// Pick the runtime library for a new batch. A finished CUDA install in
 /// `cuda_lib_dir` wins when it holds the runtime library. A running batch
 /// never re-picks: it keeps the opener it started with.
+/// Whether two library paths name the same file. Canonical paths decide
+/// when both resolve. A path that does not resolve falls back to text.
+pub(crate) fn same_library_path(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 pub fn pick_runtime_path(exe_runtime: &Path, cuda_lib_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = cuda_lib_dir {
         let candidate = dir.join(runtime_library_name());
@@ -506,6 +515,9 @@ pub struct BridgeService {
     model_cache: Mutex<Option<LastLoadedModel>>,
     gpu_cache: Mutex<Option<GpuCacheEntry>>,
     reveal_opener: Mutex<Arc<RevealOpener>>,
+    restart_hook: Mutex<Option<Arc<RestartHook>>>,
+    #[cfg(test)]
+    loaded_runtime_seam: Mutex<Option<Option<PathBuf>>>,
     benchmark_slot: Mutex<Option<setup::RunningBenchmark>>,
     link_opener: Mutex<Option<Arc<dyn setup::LinkOpener + Send + Sync>>>,
     compare: Arc<compare::CompareShared>,
@@ -529,6 +541,10 @@ pub struct BridgeService {
 /// plugin. Tests install a recording seam.
 type RevealOpener = dyn Fn(&Path) -> Result<(), CommandError> + Send + Sync;
 
+/// The process restart hook. Production wires the Tauri app restart.
+/// Tests install a recording hook. The hook never returns in production.
+type RestartHook = dyn Fn() + Send + Sync;
+
 /// The output folder check seam for tests.
 #[cfg(test)]
 type FolderCheckSeam = Arc<dyn Fn(&Path) + Send + Sync>;
@@ -544,6 +560,19 @@ pub(crate) enum ClaimKind {
     Scan,
     Cuda,
     Benchmark,
+}
+
+/// The busy error of the run that holds the claim. The code and the
+/// message name the holding kind, so the user waits for or cancels the
+/// run that really is active.
+fn run_busy_error(holder: i64, kind: ClaimKind) -> CommandError {
+    let code = match kind {
+        ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
+        ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
+        ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
+        ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
+    };
+    CommandError::new(code, format!("run attempt {holder} is running"))
 }
 
 /// The model state cache entry: the fingerprint (mtime, size) it was
@@ -627,6 +656,9 @@ impl BridgeService {
             model_cache: Mutex::new(None),
             gpu_cache: Mutex::new(None),
             reveal_opener: Mutex::new(default_reveal_opener()),
+            restart_hook: Mutex::new(None),
+            #[cfg(test)]
+            loaded_runtime_seam: Mutex::new(None),
             benchmark_slot: Mutex::new(None),
             link_opener: Mutex::new(None),
             compare: Arc::new(compare::CompareShared::new(batch_slot)),
@@ -745,20 +777,7 @@ impl BridgeService {
     fn claim_run(&self, attempt_id: i64, kind: ClaimKind) -> Result<(), CommandError> {
         let mut held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((holder, holder_kind)) = *held {
-            // The refusal names the run that holds the claim, never the
-            // asking kind: the code and its message describe the holder,
-            // so the user can wait for or cancel the run that really is
-            // active.
-            let code = match holder_kind {
-                ClaimKind::Batch => ErrorCode::BatchAlreadyRunning,
-                ClaimKind::Benchmark => ErrorCode::BenchmarkRunning,
-                ClaimKind::Scan => ErrorCode::ScanAlreadyRunning,
-                ClaimKind::Cuda => ErrorCode::CudaAlreadyRunning,
-            };
-            return Err(CommandError::new(
-                code,
-                format!("run attempt {holder} is running"),
-            ));
+            return Err(run_busy_error(holder, holder_kind));
         }
         *held = Some((attempt_id, kind));
         Ok(())
@@ -916,6 +935,76 @@ impl BridgeService {
     /// The runtime path beside the executable for this service.
     pub fn resolve_runtime_path(&self) -> PathBuf {
         resolve_runtime_path(&self.exe_dir)
+    }
+
+    /// The runtime build this process holds, when a load succeeded.
+    /// The core tells the bridge. Tests install the seam instead.
+    pub(crate) fn loaded_runtime_path(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        {
+            if let Some(loaded) = self
+                .loaded_runtime_seam
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return loaded;
+            }
+            // Unit tests never load a real runtime through fakes. An
+            // unset seam reads as no load, so picks stay hermetic when
+            // one test process runs many cases.
+            return None;
+        }
+        #[cfg(not(test))]
+        melomae_core::inference::loaded_runtime_path()
+    }
+
+    /// Install the loaded runtime seam for tests. Production reads the
+    /// core state. `Some(None)` in the seam storage means no seam.
+    #[cfg(test)]
+    pub fn set_loaded_runtime_for_test(&self, loaded: Option<PathBuf>) {
+        *self
+            .loaded_runtime_seam
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(loaded);
+    }
+
+    /// Install the process restart hook. Production wires the Tauri
+    /// app restart. Tests install a recording hook.
+    pub fn set_restart_hook(&self, hook: Arc<RestartHook>) {
+        *self.restart_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
+    }
+
+    /// Refuse a restart while a batch, a scan, a CUDA download, or a
+    /// speed test runs. The refusal is the busy error of the run that
+    /// holds the claim. An idle process passes.
+    pub fn check_restart_allowed(&self) -> Result<(), CommandError> {
+        let held = self.run_claim.lock().unwrap_or_else(|p| p.into_inner());
+        match *held {
+            Some((holder, kind)) => Err(run_busy_error(holder, kind)),
+            None => Ok(()),
+        }
+    }
+
+    /// Restart the app through the installed hook. Stopped restores
+    /// stay resumable. The hook never returns in production.
+    pub fn restart_app(&self) -> Result<(), CommandError> {
+        self.check_restart_allowed()?;
+        let hook = self
+            .restart_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match hook {
+            Some(hook) => {
+                hook();
+                Ok(())
+            }
+            None => Err(CommandError::new(
+                ErrorCode::Internal,
+                "the restart hook is not set",
+            )),
+        }
     }
 
     /// The runtime library a new batch opener loads. A finished CUDA
