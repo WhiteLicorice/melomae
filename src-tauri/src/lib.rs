@@ -170,6 +170,9 @@ enum StartupFailureKind {
     NewerDatabase,
     DamagedDatabase,
     DatabaseInUse,
+    DatabaseReadOnly,
+    DatabaseDiskFull,
+    DatabaseMigration,
     DatabaseOther,
 }
 
@@ -178,8 +181,15 @@ fn startup_failure_kind(error: &StoreError) -> StartupFailureKind {
         StoreOpenFailure::NewerSchema => StartupFailureKind::NewerDatabase,
         StoreOpenFailure::DamagedFile => StartupFailureKind::DamagedDatabase,
         StoreOpenFailure::InUseOrPermission => StartupFailureKind::DatabaseInUse,
+        StoreOpenFailure::ReadOnly => StartupFailureKind::DatabaseReadOnly,
+        StoreOpenFailure::DiskFull => StartupFailureKind::DatabaseDiskFull,
+        StoreOpenFailure::Migration => StartupFailureKind::DatabaseMigration,
         StoreOpenFailure::Other => StartupFailureKind::DatabaseOther,
     }
+}
+
+fn startup_run_failure_message() -> &'static str {
+    "Melomae could not start. Try again."
 }
 
 fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> String {
@@ -199,10 +209,19 @@ fn startup_failure_message(kind: StartupFailureKind, path: &std::path::Path) -> 
             "Melomae could not open the database at {path} because the file is damaged. Restore it from a backup, or move the damaged file aside and start again."
         ),
         StartupFailureKind::DatabaseInUse => format!(
-            "Melomae could not open the database at {path} because another program is using it or Melomae has no permission. Close other copies of Melomae and check the folder permission, then start again."
+            "Melomae could not open the database at {path} because another program is using it or Melomae has no permission. Close other copies of Melomae and check the file and folder permissions, then start again."
+        ),
+        StartupFailureKind::DatabaseReadOnly => format!(
+            "Melomae could not open the database at {path} because the file is read-only. Check that the database file is not read-only and that the folder can be written, then start again."
+        ),
+        StartupFailureKind::DatabaseDiskFull => format!(
+            "Melomae could not open the database at {path} because the disk is full. Free some disk space and start again."
+        ),
+        StartupFailureKind::DatabaseMigration => format!(
+            "Melomae could not update the database at {path}. Keep the file, and report the problem on the Melomae GitHub page."
         ),
         StartupFailureKind::DatabaseOther => format!(
-            "Melomae could not open the database at {path}. Close other copies of Melomae and try again."
+            "Melomae could not open the database at {path}. Check the file and try again."
         ),
     }
 }
@@ -235,10 +254,22 @@ fn show_startup_dialog(message: &str) {
 }
 
 #[cfg(target_os = "linux")]
+fn gtk_is_running() -> bool {
+    unsafe {
+        let context = glib_sys::g_main_context_default();
+        !context.is_null() && glib_sys::g_main_context_is_owner(context) != 0
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn show_startup_dialog(message: &str) {
     use std::ffi::CString;
     use std::os::raw::c_char;
 
+    if !gtk_is_running() {
+        eprintln!("Melomae: {message}");
+        return;
+    }
     let title = CString::new("Melomae").expect("title has no NUL");
     let format = CString::new("%s").expect("format has no NUL");
     let text = CString::new(message).expect("message has no NUL");
@@ -263,6 +294,11 @@ fn show_startup_dialog(message: &str) {
 fn fail_startup(kind: StartupFailureKind, path: &std::path::Path) -> ! {
     let message = startup_failure_message(kind, path);
     show_startup_dialog(&message);
+    std::process::exit(1);
+}
+
+fn fail_run_startup() -> ! {
+    show_startup_dialog(startup_run_failure_message());
     std::process::exit(1);
 }
 
@@ -907,10 +943,12 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = specta_builder::<tauri::Wry>();
-    tauri::Builder::default()
+    std::panic::set_hook(Box::new(|_| fail_run_startup()));
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            let _ = std::panic::take_hook();
             let data_dir = match app.path().app_data_dir() {
                 Ok(path) => path,
                 Err(_) => fail_startup(
@@ -990,8 +1028,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(builder.invoke_handler())
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+    if result.is_err() {
+        fail_run_startup();
+    }
 }
 
 #[cfg(test)]
@@ -1176,6 +1216,12 @@ mod tests {
             (StartupFailureKind::NewerDatabase, "newer version"),
             (StartupFailureKind::DamagedDatabase, "damaged"),
             (StartupFailureKind::DatabaseInUse, "another program"),
+            (StartupFailureKind::DatabaseReadOnly, "read-only"),
+            (StartupFailureKind::DatabaseDiskFull, "disk is full"),
+            (
+                StartupFailureKind::DatabaseMigration,
+                "could not update the database",
+            ),
             (StartupFailureKind::DatabaseOther, "could not open"),
         ];
         for (kind, phrase) in cases {
@@ -1193,6 +1239,28 @@ mod tests {
                 "{kind:?} must use two short sentences at most: {message}"
             );
         }
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DatabaseMigration, path),
+            "Melomae could not update the database at D:/Users/Ada/AppData/Roaming/Melomae/melomae.db. Keep the file, and report the problem on the Melomae GitHub page."
+        );
+        let migration = startup_failure_message(StartupFailureKind::DatabaseMigration, path);
+        assert!(!migration.contains("move"));
+        assert!(!migration.contains("Restore"));
+        let read_only = startup_failure_message(StartupFailureKind::DatabaseReadOnly, path);
+        assert!(read_only.contains("file is read-only"));
+        assert!(read_only.contains("folder can be written"));
+        assert_eq!(
+            startup_failure_message(StartupFailureKind::DatabaseDiskFull, path),
+            "Melomae could not open the database at D:/Users/Ada/AppData/Roaming/Melomae/melomae.db because the disk is full. Free some disk space and start again."
+        );
+    }
+
+    #[test]
+    fn startup_run_failure_message_is_short() {
+        assert_eq!(
+            startup_run_failure_message(),
+            "Melomae could not start. Try again."
+        );
     }
 
     #[test]
@@ -1218,20 +1286,84 @@ mod tests {
             startup_failure_kind(&damaged(26)),
             StartupFailureKind::DamagedDatabase
         );
-        for code in [5, 6, 3, 8, 14] {
+        for code in [5, 6, 3, 14] {
             assert_eq!(
                 startup_failure_kind(&damaged(code)),
                 StartupFailureKind::DatabaseInUse
             );
         }
         assert_eq!(
+            startup_failure_kind(&damaged(8)),
+            StartupFailureKind::DatabaseReadOnly
+        );
+        assert_eq!(
             startup_failure_kind(&damaged(13)),
-            StartupFailureKind::DatabaseOther
+            StartupFailureKind::DatabaseDiskFull
+        );
+        assert_eq!(
+            startup_failure_kind(&melomae_core::store::StoreError::Migration),
+            StartupFailureKind::DatabaseMigration
         );
         assert_eq!(
             startup_failure_kind(&melomae_core::store::StoreError::JobNotFound(1)),
             StartupFailureKind::DatabaseOther
         );
+    }
+
+    #[test]
+    fn startup_failure_classifies_failed_migration_and_read_only_file() {
+        let root = temp_root("startup-f2");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+
+        let migration_data = root.join("migration-data");
+        std::fs::create_dir_all(&migration_data).expect("migration data dir");
+        let migration_db = migration_data.join("melomae.db");
+        drop(melomae_core::store::Store::open(&migration_db).expect("store opens"));
+        {
+            let connection = rusqlite::Connection::open(&migration_db).expect("raw opens");
+            connection
+                .execute_batch("PRAGMA user_version = 1;")
+                .expect("old version writes");
+        }
+        let before = std::fs::read(&migration_db).expect("migration db reads");
+        let result = open_startup_service(
+            &migration_data,
+            &root.join("migration-cache"),
+            exe_dir.clone(),
+        );
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::DatabaseMigration, ref path)) if path == &migration_db
+        ));
+        assert_eq!(
+            std::fs::read(&migration_db).expect("migration db reads after"),
+            before
+        );
+
+        let read_only_data = root.join("readonly-data");
+        std::fs::create_dir_all(&read_only_data).expect("readonly data dir");
+        let read_only_db = read_only_data.join("melomae.db");
+        drop(melomae_core::store::Store::open(&read_only_db).expect("store opens"));
+        {
+            let connection = rusqlite::Connection::open(&read_only_db).expect("raw opens");
+            connection
+                .execute_batch("PRAGMA user_version = 1;")
+                .expect("old version writes");
+        }
+        let original = std::fs::metadata(&read_only_db)
+            .expect("metadata reads")
+            .permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&read_only_db, read_only).expect("readonly set");
+        let result = open_startup_service(&read_only_data, &root.join("readonly-cache"), exe_dir);
+        std::fs::set_permissions(&read_only_db, original).expect("readonly cleared");
+        assert!(matches!(
+            result,
+            Err((StartupFailureKind::DatabaseReadOnly, ref path)) if path == &read_only_db
+        ));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

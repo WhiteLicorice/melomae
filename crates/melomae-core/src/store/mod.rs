@@ -586,6 +586,8 @@ pub enum StoreError {
     },
     /// The database schema is newer than this build supports.
     UnsupportedSchema { found: i64, supported: i64 },
+    /// A schema migration failed.
+    Migration,
 }
 
 /// The startup class of a database open error.
@@ -597,6 +599,12 @@ pub enum StoreOpenFailure {
     DamagedFile,
     /// The database file is in use or the process has no permission.
     InUseOrPermission,
+    /// The database file is read-only.
+    ReadOnly,
+    /// The disk is full.
+    DiskFull,
+    /// A schema migration failed.
+    Migration,
     /// Any other database open error.
     Other,
 }
@@ -606,14 +614,16 @@ impl StoreError {
     pub fn open_failure(&self) -> StoreOpenFailure {
         match self {
             StoreError::UnsupportedSchema { .. } => StoreOpenFailure::NewerSchema,
+            StoreError::Migration => StoreOpenFailure::Migration,
             StoreError::Database(rusqlite::Error::SqliteFailure(error, _)) => match error.code {
                 rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
                     StoreOpenFailure::DamagedFile
                 }
+                rusqlite::ErrorCode::ReadOnly => StoreOpenFailure::ReadOnly,
+                rusqlite::ErrorCode::DiskFull => StoreOpenFailure::DiskFull,
                 rusqlite::ErrorCode::DatabaseBusy
                 | rusqlite::ErrorCode::DatabaseLocked
                 | rusqlite::ErrorCode::PermissionDenied
-                | rusqlite::ErrorCode::ReadOnly
                 | rusqlite::ErrorCode::CannotOpen => StoreOpenFailure::InUseOrPermission,
                 _ => StoreOpenFailure::Other,
             },
@@ -653,6 +663,7 @@ impl fmt::Display for StoreError {
                 formatter,
                 "the database schema is version {found}, but this build supports version {supported}"
             ),
+            StoreError::Migration => write!(formatter, "database migration failed"),
         }
     }
 }
@@ -696,7 +707,28 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        migrate(&mut connection, found)?;
+        match migrate(&mut connection, found) {
+            Ok(()) => {}
+            Err(StoreError::Database(error)) => {
+                let keep = matches!(
+                    &error,
+                    rusqlite::Error::SqliteFailure(ffi, _)
+                        if matches!(
+                            ffi.code,
+                            rusqlite::ErrorCode::ReadOnly
+                                | rusqlite::ErrorCode::DiskFull
+                                | rusqlite::ErrorCode::DatabaseBusy
+                                | rusqlite::ErrorCode::DatabaseLocked
+                                | rusqlite::ErrorCode::PermissionDenied
+                        )
+                );
+                if keep {
+                    return Err(StoreError::Database(error));
+                }
+                return Err(StoreError::Migration);
+            }
+            Err(_) => return Err(StoreError::Migration),
+        }
         Ok(Self {
             connection,
             path: owned,
