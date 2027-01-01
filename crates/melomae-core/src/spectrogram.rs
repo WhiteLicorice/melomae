@@ -54,11 +54,19 @@ pub struct SpectrogramGrid {
 
 /// Build the grid of one decoded buffer.
 pub fn spectrogram_grid(audio: &AudioBuffer) -> SpectrogramGrid {
-    spectrogram_grid_planes(audio.sample_rate(), audio.channels())
+    spectrogram_grid_planes(audio.sample_rate(), audio.channels(), audio.frames())
 }
 
 /// Build the grid from planar channels at one sample rate, without copying the audio.
-pub fn spectrogram_grid_planes(sample_rate: u32, channels: &[Vec<f32>]) -> SpectrogramGrid {
+///
+/// `total_frames` is the shared timeline length: the longer of the two files in a
+/// compare pair. Every column maps time over that length. Samples past the end of a
+/// shorter file read as zero, so time past its end stays empty.
+pub fn spectrogram_grid_planes(
+    sample_rate: u32,
+    channels: &[Vec<f32>],
+    total_frames: usize,
+) -> SpectrogramGrid {
     let mut bytes = vec![0u8; COLUMNS * ROWS];
     if sample_rate == 0 || channels.is_empty() {
         return empty_grid();
@@ -67,6 +75,7 @@ pub fn spectrogram_grid_planes(sample_rate: u32, channels: &[Vec<f32>]) -> Spect
     if frames == 0 {
         return empty_grid();
     }
+    let total_frames = total_frames.max(frames);
 
     let window = window_for_rate(sample_rate);
     let bins = window / 2 + 1;
@@ -108,21 +117,26 @@ pub fn spectrogram_grid_planes(sample_rate: u32, channels: &[Vec<f32>]) -> Spect
     let mut starts = Vec::new();
 
     for column in 0..COLUMNS {
-        let slice_start = (column as u128 * frames as u128 / COLUMNS as u128) as usize;
-        let slice_end = ((column + 1) as u128 * frames as u128 / COLUMNS as u128) as usize;
+        let slice_start = (column as u128 * total_frames as u128 / COLUMNS as u128) as usize;
+        let slice_end = ((column + 1) as u128 * total_frames as u128 / COLUMNS as u128) as usize;
         let slice_len = slice_end.saturating_sub(slice_start);
-        if slice_len == 0 {
+        if slice_len == 0 || slice_start >= frames {
             continue;
         }
-        window_starts(slice_start, slice_len, frames, window, &mut starts);
+        window_starts(slice_start, slice_len, total_frames, window, &mut starts);
         accum.fill(0.0);
         let mut turns = 0usize;
         for &start in &starts {
             let start = start as i64;
             for channel in channels {
                 for (offset, slot) in input.iter_mut().enumerate() {
-                    let sample_index = mirror_index(start + offset as i64, frames);
-                    *slot = channel[sample_index] * hann[offset];
+                    let index = start + offset as i64;
+                    let value = if index >= frames as i64 {
+                        0.0
+                    } else {
+                        channel[mirror_index(index, frames)]
+                    };
+                    *slot = value * hann[offset];
                 }
                 fft.process(&mut input, &mut spectrum)
                     .expect("the real FFT of a fixed-size window cannot fail");
@@ -198,12 +212,13 @@ fn mirror_index(index: i64, frames: usize) -> usize {
 /// The window start positions, in samples relative to the song start, for one slice.
 ///
 /// A slice that fits one window gets a window centered on the slice, clamped inside the
-/// song so the frame stays full. A longer slice gets enough evenly spaced windows to cover
-/// the whole slice with no gap.
+/// shared timeline so the frame stays full. A longer slice gets enough evenly spaced
+/// windows to cover the whole slice with no gap. Samples past a shorter file's end read
+/// as zero in the caller.
 fn window_starts(
     slice_start: usize,
     slice_len: usize,
-    frames: usize,
+    timeline_frames: usize,
     window: usize,
     out: &mut Vec<isize>,
 ) {
@@ -211,8 +226,8 @@ fn window_starts(
     if slice_len <= window {
         let center = slice_start + slice_len / 2;
         let raw = center as i64 - (window / 2) as i64;
-        let start = if frames >= window {
-            let max_start = (frames - window) as i64;
+        let start = if timeline_frames >= window {
+            let max_start = (timeline_frames - window) as i64;
             raw.clamp(0, max_start)
         } else {
             raw
@@ -488,6 +503,97 @@ mod tests {
         }
     }
 
+    fn burst(rate: u32, frames: usize, hz: f64, start_s: f64, duration_s: f64) -> Vec<f32> {
+        let start = (f64::from(rate) * start_s) as usize;
+        let end = ((f64::from(rate) * (start_s + duration_s)) as usize).min(frames);
+        (0..frames)
+            .map(|index| {
+                if index >= start && index < end {
+                    (2.0 * PI * hz * index as f64 / f64::from(rate)).sin() as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
+    fn peak_column_in_row(grid: &SpectrogramGrid, row: usize) -> (usize, u8) {
+        let mut best_column = 0;
+        let mut best = 0;
+        for column in 0..grid.columns {
+            let value = byte_at(grid, column, row);
+            if value > best {
+                best = value;
+                best_column = column;
+            }
+        }
+        (best_column, best)
+    }
+
+    #[test]
+    fn unlike_lengths_share_one_time_axis_and_the_shorter_file_ends_empty() {
+        let rate = 44_100;
+        let short_frames = rate as usize * 2;
+        let long_frames = rate as usize * 4;
+        let total_frames = long_frames;
+        let short = burst(rate, short_frames, 1000.0, 0.95, 0.1);
+        let long = burst(rate, long_frames, 1000.0, 0.95, 0.1);
+        let row = row_for(1000.0);
+        let expected_column = COLUMNS / 4;
+
+        let short_grid = spectrogram_grid_planes(rate, &[short.clone()], total_frames);
+        let long_grid = spectrogram_grid_planes(rate, &[long.clone()], total_frames);
+        let (short_column, short_byte) = peak_column_in_row(&short_grid, row);
+        let (long_column, long_byte) = peak_column_in_row(&long_grid, row);
+        assert!(
+            short_byte > 100 && long_byte > 100,
+            "both bursts must be visible: short {short_byte}, long {long_byte}"
+        );
+        assert_eq!(
+            short_column, long_column,
+            "a burst at 1.0 s must land on the same column in a 2 s and a 4 s picture"
+        );
+        assert!(
+            (short_column as isize - expected_column as isize).abs() <= 10,
+            "the 1.0 s burst must sit at the playhead column {expected_column}, got {short_column}"
+        );
+        for column in 300..COLUMNS {
+            for check_row in 0..ROWS {
+                assert_eq!(
+                    byte_at(&short_grid, column, check_row),
+                    0,
+                    "time past the end of the 2 s file must be empty at column {column} row {check_row}"
+                );
+            }
+        }
+
+        let reverse_source = spectrogram_grid_planes(rate, &[long], total_frames);
+        let reverse_output = spectrogram_grid_planes(rate, &[short], total_frames);
+        let (source_column, source_byte) = peak_column_in_row(&reverse_source, row);
+        let (output_column, output_byte) = peak_column_in_row(&reverse_output, row);
+        assert!(
+            source_byte > 100 && output_byte > 100,
+            "both bursts must be visible in reverse: source {source_byte}, output {output_byte}"
+        );
+        assert_eq!(
+            source_column, output_column,
+            "a burst at 1.0 s must land on the same column with a 4 s source and a 2 s output"
+        );
+        assert!(
+            (output_column as isize - expected_column as isize).abs() <= 10,
+            "the 1.0 s burst must sit at the playhead column {expected_column}, got {output_column}"
+        );
+        for column in 300..COLUMNS {
+            for check_row in 0..ROWS {
+                assert_eq!(
+                    byte_at(&reverse_output, column, check_row),
+                    0,
+                    "time past the end of the 2 s output must be empty at column {column} row {check_row}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_empty_buffer_is_all_zero() {
         let grid = spectrogram_grid(&AudioBuffer::new(44_100, vec![Vec::new()]));
@@ -551,8 +657,8 @@ mod tests {
         let left = sine(rate, frames, 440.0, 0.5);
         let right = sine(rate, frames, 1000.0, 0.5);
         let start = std::time::Instant::now();
-        let source = spectrogram_grid_planes(rate, &[left.clone(), right.clone()]);
-        let restored = spectrogram_grid_planes(rate, &[left, right]);
+        let source = spectrogram_grid_planes(rate, &[left.clone(), right.clone()], frames);
+        let restored = spectrogram_grid_planes(rate, &[left, right], frames);
         let elapsed = start.elapsed();
         eprintln!("both pictures took {:.3} s", elapsed.as_secs_f64());
         assert_eq!(source.bytes.len(), 600 * 160);

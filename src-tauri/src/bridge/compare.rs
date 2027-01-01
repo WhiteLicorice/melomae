@@ -1714,7 +1714,7 @@ impl BridgeService {
     /// and no data. No state lock stands while the compute runs.
     pub fn get_compare_spectrogram(&self) -> Result<CompareSpectrogram, CommandError> {
         let generation = self.compare.wait_ready()?;
-        let (source_planes, restored_planes) = {
+        let (source_planes, restored_planes, total_frames) = {
             let state = self.compare.lock_state();
             if state.generation != generation
                 || state.phase != ComparePhase::Ready
@@ -1730,15 +1730,15 @@ impl BridgeService {
                 drop(state);
                 return Ok(kept.as_ref().clone());
             }
-            state
-                .session
-                .as_ref()
-                .expect("ready holds a session")
-                .spectrogram_planes()
+            let session = state.session.as_ref().expect("ready holds a session");
+            let (frames_a, frames_b) = session.lengths();
+            let total_frames = usize::try_from(frames_a.max(frames_b)).unwrap_or(usize::MAX);
+            let (source_planes, restored_planes) = session.spectrogram_planes();
+            (source_planes, restored_planes, total_frames)
         };
         self.compare.run_spectrogram_start_hook();
-        let source = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &source_planes);
-        let restored = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &restored_planes);
+        let source = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &source_planes, total_frames);
+        let restored = spectrogram_grid_planes(TARGET_SAMPLE_RATE, &restored_planes, total_frames);
         let result = CompareSpectrogram {
             columns: COLUMNS,
             rows: ROWS,
@@ -5635,6 +5635,76 @@ mod tests {
             .expect("the kept result returns after the blind test");
         assert_eq!(after, normal);
         service.close_compare().expect("close");
+    }
+
+    #[test]
+    fn get_compare_spectrogram_maps_both_pictures_over_the_longer_length() {
+        use base64::Engine as _;
+
+        let work = TestWorkspace::new("spectrogram-unlike");
+        let service = test_service(&work);
+        service.set_compare_attach_seam(Some(null_attach_seam()));
+        let row = (440.0 * ROWS as f64 / f64::from(MAX_HZ)).floor() as usize;
+        let decode = |text: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .expect("base64 grid")
+        };
+
+        for (name, source_seconds, output_seconds) in
+            [("short-source", 2.0, 4.0), ("short-output", 4.0, 2.0)]
+        {
+            let dir = work.dir(name);
+            let input = dir.join("song.wav");
+            let output = dir.join("song_restored.wav");
+            write_stereo_wav(&input, source_seconds, 0.5);
+            write_stereo_wav(&output, output_seconds, 0.5);
+            let (job_id, _history_id) =
+                seed_finished_job(&service, &input, &output, true, Some(CPU_LINE));
+            let sink = Arc::new(CollectCompareSink::default());
+            let ack = service
+                .open_compare(CompareSource::Job { job_id }, sink.clone())
+                .expect("open");
+            let state = wait_for_state(&sink, ack.session_id);
+            assert!(
+                (3900..=4100).contains(&state.length_ms),
+                "{name}: the session length must follow the longer file, got {}",
+                state.length_ms
+            );
+
+            let grid = service
+                .get_compare_spectrogram()
+                .expect("the pair computes");
+            let source = decode(&grid.source);
+            let restored = decode(&grid.restored);
+            let short_is_source = source_seconds < output_seconds;
+            let short = if short_is_source { &source } else { &restored };
+            let long = if short_is_source { &restored } else { &source };
+
+            let half_second_column = COLUMNS / 8;
+            assert!(
+                source[half_second_column * ROWS + row] > 100,
+                "{name}: the source must show the tone at 0.5 s"
+            );
+            assert!(
+                restored[half_second_column * ROWS + row] > 100,
+                "{name}: the restored picture must show the tone at 0.5 s"
+            );
+            assert!(
+                long[COLUMNS * 3 / 4 * ROWS + row] > 100,
+                "{name}: the longer file must keep its tone at 3 s"
+            );
+            for column in COLUMNS / 2..COLUMNS {
+                for check_row in 0..ROWS {
+                    assert_eq!(
+                        short[column * ROWS + check_row],
+                        0,
+                        "{name}: time past the shorter file's end must be empty at column {column} row {check_row}"
+                    );
+                }
+            }
+            service.close_compare().expect("close");
+        }
     }
 
     #[test]
