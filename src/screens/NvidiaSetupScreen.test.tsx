@@ -989,4 +989,337 @@ describe("NvidiaSetupView", () => {
     expect(screen.queryByText(/could not restart/i)).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
   });
+
+  const cancelledEvent = (attemptId = 2, seq = 9): Envelope => ({
+    jobId: null,
+    runKind: "cuda",
+    attemptId,
+    seq,
+    stage: "failed",
+    payload: {
+      kind: "failed",
+      error: {
+        code: "cancelled",
+        message: "The operation was cancelled.",
+        detail: "the CUDA download was cancelled",
+      },
+    },
+  });
+
+  it("shows muted Cancelled chip and no error box when the download is cancelled", () => {
+    const props = makeProps({ cuda: { ...baseCuda, consent: "accepted" } });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 1,
+          stage: "downloading",
+          payload: {
+            kind: "cudaProgress",
+            progress: {
+              stage: "downloading",
+              archiveIndex: 2,
+              archiveCount: 6,
+              bytesDone: 1024,
+              bytesTotal: 4096,
+            },
+          },
+        }}
+      />,
+    );
+
+    rerender(<NvidiaSetupView {...props} latestEvent={cancelledEvent(2, 2)} />);
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("The operation was cancelled.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Details")).not.toBeInTheDocument();
+
+    const chip = screen.getByText("Cancelled", { selector: ".status-chip" });
+    expect(chip).toHaveClass("status-chip-muted");
+    expect(screen.getByRole("status")).toHaveTextContent("Cancelled");
+    expect(screen.getByRole("button", { name: "Accept and download" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Use CPU" })).toBeEnabled();
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Accept and download" }),
+    );
+  });
+
+  it("clears the Cancelled chip on next start and on Use CPU", async () => {
+    let resolveStart!: (ack: { attemptId: number }) => void;
+    const onStartDownload = vi.fn(
+      () =>
+        new Promise<{ attemptId: number }>((resolve) => {
+          resolveStart = resolve;
+        }),
+    );
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      latestEvent: cancelledEvent(2, 9),
+      onStartDownload,
+    });
+    const { unmount } = render(<NvidiaSetupView {...props} />);
+    expect(
+      screen.getByText("Cancelled", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+
+    // Next start clears the chip before the first progress event arrives.
+    fireEvent.click(screen.getByRole("button", { name: "Accept and download" }));
+    await waitFor(() => expect(onStartDownload).toHaveBeenCalledTimes(1));
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      resolveStart({ attemptId: 3 });
+    });
+    unmount();
+
+    // Use CPU clears the chip even while latestEvent still holds the old cancel.
+    const declineProps = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      latestEvent: cancelledEvent(2, 9),
+    });
+    const declineView = render(<NvidiaSetupView {...declineProps} />);
+    expect(
+      screen.getByText("Cancelled", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Use CPU" }));
+    await waitFor(() => expect(declineProps.onSetConsent).toHaveBeenCalledWith(false));
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+    declineView.rerender(
+      <NvidiaSetupView
+        {...declineProps}
+        cuda={{ ...baseCuda, consent: "declined" }}
+      />,
+    );
+    expect(
+      screen.getByText("Declined", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    declineView.unmount();
+  });
+
+  it("hides error box when an action rejects with cancelled and keeps it for real failures", async () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      onStartDownload: vi.fn().mockRejectedValue({
+        code: "cancelled",
+        message: "The operation was cancelled.",
+        detail: "cancelled",
+      }),
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Accept and download" }));
+    await waitFor(() => expect(props.onStartDownload).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 4,
+          seq: 2,
+          stage: "failed",
+          payload: {
+            kind: "failed",
+            error: {
+              code: "cuda_failed",
+              message: "The download failed. Try again.",
+              detail: "HTTP 503",
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The download failed. Try again.",
+    );
+    expect(screen.getByText("HTTP 503")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears the Cancelled chip when leaving and returning to NvidiaSetupScreen", async () => {
+    invokeMock.mockReset();
+    createdChannels.length = 0;
+    window.location.hash = "";
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") {
+        return Promise.resolve({
+          processStartId: 1,
+          recovery: null,
+          recoveryPending: false,
+          pendingJobs: [],
+          running: [],
+          settings: {
+            outputFolder: null,
+            outputFormat: "flac",
+            restoreDefault: true,
+            device: "auto",
+            volumeMatching: true,
+            invalidKeys: [],
+          },
+          device: { configured: "auto", gpuAvailable: true, nvidiaGpu: true },
+          model: {
+            state: "ready",
+            path: "apollo.onnx",
+            expectedSha256: "pin",
+            actualSha256: "pin",
+          },
+          cuda: {
+            consent: "accepted",
+            agreements: baseAgreements,
+            otherComponents: [],
+            installed: false,
+            libDir: null,
+            restartNeeded: false,
+          },
+        });
+      }
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "attach_scan") return Promise.resolve(null);
+      if (command === "attach_cuda_download") return Promise.resolve(2);
+      if (command === "set_cuda_consent") {
+        return Promise.resolve({
+          consent: "accepted",
+          agreements: baseAgreements,
+          otherComponents: [],
+          installed: false,
+          libDir: null,
+          restartNeeded: false,
+        });
+      }
+      if (command === "start_cuda_download") {
+        return Promise.resolve({ attemptId: 2 });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    const Wrapper = ({ show }: { show: boolean }) => (
+      <AppStateProvider>
+        {show ? <NvidiaSetupScreen /> : <div data-testid="other-page" />}
+      </AppStateProvider>
+    );
+    const mounted = render(<Wrapper show={true} />);
+
+    const acceptBtn = await screen.findByRole("button", {
+      name: "Accept and download",
+    });
+    fireEvent.click(acceptBtn);
+    await waitFor(() => expect(createdChannels).toHaveLength(1));
+    const cudaChannel = createdChannels[createdChannels.length - 1];
+    await act(async () => {
+      cudaChannel?.onmessage?.({
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 1,
+        stage: "downloading",
+        payload: {
+          kind: "cudaProgress",
+          progress: {
+            stage: "downloading",
+            archiveIndex: 1,
+            archiveCount: 6,
+            bytesDone: 1024,
+            bytesTotal: 4096,
+          },
+        },
+      });
+    });
+    await act(async () => {
+      cudaChannel?.onmessage?.(cancelledEvent(2, 2));
+    });
+    expect(
+      screen.getByText("Cancelled", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    mounted.rerender(<Wrapper show={false} />);
+    expect(screen.getByTestId("other-page")).toBeInTheDocument();
+
+    mounted.rerender(<Wrapper show={true} />);
+    await screen.findByRole("button", { name: "Accept and download" });
+    expect(
+      screen.queryByText("Cancelled", { selector: ".status-chip" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText("Accepted", { selector: ".status-chip" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows unknown-value progress bar without percent or bytes during Extracting and Verifying", () => {
+    const props = makeProps({
+      cuda: { ...baseCuda, consent: "accepted" },
+      latestEvent: {
+        jobId: null,
+        runKind: "cuda",
+        attemptId: 2,
+        seq: 10,
+        stage: "downloading",
+        payload: {
+          kind: "cudaProgress",
+          progress: {
+            stage: "extracting",
+            archiveIndex: 6,
+            archiveCount: 6,
+            bytesDone: 0,
+            bytesTotal: 1.8 * 1024 * 1024 * 1024,
+          },
+        },
+      },
+    });
+    const { rerender } = render(<NvidiaSetupView {...props} />);
+
+    let bar = screen.getByRole("progressbar", { name: "GPU library download" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    expect(bar).toHaveAttribute("aria-valuetext", "Extracting");
+    expect(bar.querySelector(".progress-fill")).not.toHaveClass(
+      "progress-fill-indeterminate",
+    );
+    expect(screen.queryByText("0%")).not.toBeInTheDocument();
+    expect(screen.queryByText(/0 B \/ 1\.8 GB/)).not.toBeInTheDocument();
+    expect(screen.getByText("Archive 6 of 6")).toBeInTheDocument();
+
+    rerender(
+      <NvidiaSetupView
+        {...props}
+        latestEvent={{
+          jobId: null,
+          runKind: "cuda",
+          attemptId: 2,
+          seq: 11,
+          stage: "downloading",
+          payload: {
+            kind: "cudaProgress",
+            progress: {
+              stage: "verifying",
+              archiveIndex: 3,
+              archiveCount: 6,
+              bytesDone: 100 * 1024 * 1024,
+              bytesTotal: 100 * 1024 * 1024,
+            },
+          },
+        }}
+      />,
+    );
+
+    bar = screen.getByRole("progressbar", { name: "GPU library download" });
+    expect(bar).not.toHaveAttribute("aria-valuenow");
+    expect(bar).toHaveAttribute("aria-valuetext", "Verifying");
+    expect(screen.queryByText("100%")).not.toBeInTheDocument();
+    expect(screen.queryByText(/100\.0 MB \/ 100\.0 MB/)).not.toBeInTheDocument();
+    expect(screen.getByText("Archive 3 of 6")).toBeInTheDocument();
+  });
 });
