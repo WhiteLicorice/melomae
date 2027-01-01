@@ -56,6 +56,11 @@ Measured on a machine with 8 cores, 32 GB of RAM, and an RTX 3060 Laptop GPU wit
 - One process loads one ONNX Runtime. The first load wins until the app restarts. Code that only asks a question, such as "is there a GPU", must not load a runtime before a GPU setup can finish.
 - A test that needs a broken GPU file deletes its own link first and stops if the delete fails. The link shares its data with `.cache`, so a write through it breaks the original.
 
+## E2E
+
+- WebKitGTK enforces the 800x600 minimum window from `tauri.conf.json`. tao 0.38.1 sets GTK `MIN_SIZE` geometry hints (`src/platform_impl/linux/util.rs:40-75`), so `setWindowSize(400, 300)` stays at 800x600 on Linux. Measured in run `53209231275`: `innerWidth` 800, `innerHeight` 600, `devicePixelRatio` 1, `(max-width: 639px)` false, rail column. Windows `SetWindowPos` bypasses the minimum, so the same call gives 400x300 there. Do not expect the narrow row rail from an under-minimum window on Linux.
+- WebKitGTK WebDriver has no CDP endpoint. The full E2E run must not use `ms/cdp/execute` or `goog/cdp/execute` for `prefers-color-scheme: dark` on Linux. Select `Theme` Dark in Settings for the dark checks, then return to System.
+
 ## Tests
 
 - A restore test passes its own `--chunk-seconds`. A test that sizes its chunk from free memory gives a result that depends on the machine load (task 46).
