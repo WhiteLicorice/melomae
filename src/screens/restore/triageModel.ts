@@ -245,20 +245,6 @@ export function normalizePathKey(filePath: string): string {
   return pathParts(filePath).join("/");
 }
 
-function isRootPrefix(root: string, filePath: string): boolean {
-  const rootParts = pathParts(root);
-  const fileParts = pathParts(filePath);
-  if (rootParts.length === 0 || fileParts.length < rootParts.length) {
-    return false;
-  }
-  for (let i = 0; i < rootParts.length; i++) {
-    if (rootParts[i] !== fileParts[i]) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function rawPathParts(filePath: string): string[] {
   const windows = isWindowsPath(filePath);
   return filePath
@@ -266,40 +252,21 @@ function rawPathParts(filePath: string): string[] {
     .filter((part, idx) => part.length > 0 || (idx === 0 && !windows));
 }
 
-function findMatchingRoot(
-  filePath: string,
-  knownRoots: readonly string[],
-): string | null {
-  let best: string | null = null;
-  let bestDepth = Number.POSITIVE_INFINITY;
-  for (const root of knownRoots) {
-    if (!root) {
-      continue;
-    }
-    if (isRootPrefix(root, filePath)) {
-      const depth = pathParts(root).length;
-      if (depth < bestDepth) {
-        best = root;
-        bestDepth = depth;
-      }
-    }
-  }
-  return best;
-}
-
 /**
  * Compute muted second-line folder labels for rows so subfolders are visible,
  * files directly inside a single root have no second line, multiple added roots
- * prepend the root name, and same-name rows without known roots still differ.
+ * prepend the root name, and same-name rows with no scan root still differ.
  */
 export function buildFolderLabels(
-  rows: readonly Pick<TriageView, "path">[],
-  knownRoots: readonly string[],
+  rows: readonly Pick<TriageView, "path" | "scanRoot">[],
 ): Map<string, string> {
   const labels = new Map<string, string>();
-  const nonEmptyRoots = new Set(
-    knownRoots.filter((r) => r.trim().length > 0).map(normalizePathKey),
-  );
+  const scanRoots = rows
+    .map((row) =>
+      row.scanRoot && row.scanRoot.trim().length > 0 ? row.scanRoot : null,
+    )
+    .filter((root): root is string => root !== null);
+  const nonEmptyRoots = new Set(scanRoots.map(normalizePathKey));
   const multiRoot = nonEmptyRoots.size > 1;
   const byName = new Map<
     string,
@@ -307,7 +274,8 @@ export function buildFolderLabels(
   >();
 
   for (const row of rows) {
-    const matchedRoot = findMatchingRoot(row.path, knownRoots);
+    const matchedRoot =
+      row.scanRoot && row.scanRoot.trim().length > 0 ? row.scanRoot : null;
     const matched = matchedRoot !== null;
     if (matchedRoot !== null) {
       const sep = isWindowsPath(row.path) ? "\\" : "/";
@@ -400,15 +368,21 @@ export function buildFolderLabels(
 }
 
 /**
- * Resolve the mirroring input root for a file. Prefers the shortest matching
- * recorded root so nested subfolders preserve their full relative path.
- * Falls back to the file's parent folder when no recorded root matches.
+ * Resolve the mirroring input root for a row. The scan root stored on the
+ * row is the one root, so nested subfolders keep their full relative path
+ * after a route change and after a restart. A row with no stored root
+ * fails here. The bridge refuses such a row again from the store. No
+ * parent folder fallback stands.
  */
 export function resolveInputRoot(
-  filePath: string,
-  knownRoots: readonly string[],
+  row: Pick<TriageView, "path" | "scanRoot">,
 ): string {
-  return findMatchingRoot(filePath, knownRoots) ?? parentDirOf(filePath);
+  if (row.scanRoot && row.scanRoot.trim().length > 0) {
+    return row.scanRoot;
+  }
+  throw new Error(
+    `No scan folder is stored for ${row.path}. Scan the folder again.`,
+  );
 }
 
 /**
@@ -418,7 +392,6 @@ export function resolveInputRoot(
 export function buildBatchItems(
   rows: readonly TriageView[],
   selectedPaths: ReadonlySet<string>,
-  knownRoots: readonly string[],
   restoreEnabled: boolean,
 ): BatchItemInput[] {
   const items: BatchItemInput[] = [];
@@ -427,7 +400,7 @@ export function buildBatchItems(
       continue;
     }
     items.push({
-      inputRoot: resolveInputRoot(row.path, knownRoots),
+      inputRoot: resolveInputRoot(row),
       inputPath: row.path,
       restoreEnabled,
     });

@@ -250,6 +250,11 @@ export interface AppContextValue {
   saveOutputFormat: (format: OutputFormatView) => Promise<CommandError | null>;
   restoreStartPending: boolean;
   pendingStartItems: BatchItemInput[] | null;
+  restoreSelectedPaths: Set<string>;
+  restoreTouchedPaths: Set<string>;
+  setRestoreSelection: (selected: Set<string>, touched: Set<string>) => void;
+  restoreEnabledChoice: boolean | null;
+  setRestoreEnabledChoice: (enabled: boolean) => void;
   startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
   queueTracking: QueueTrackingState;
   outputFolderStatus: OutputFolderView | null;
@@ -344,6 +349,25 @@ export function AppStateProvider({
   const [restoreStartPending, setRestoreStartPending] = useState(false);
   const [pendingStartItems, setPendingStartItems] =
     useState<BatchItemInput[] | null>(null);
+  // The Restore screen choices. This holder outlives route changes, so a
+  // cleared song and the restore switch stay as the user left them for
+  // the whole run of the app. A restart starts from the defaults again.
+  const [restoreSelectedPaths, setRestoreSelectedPaths] =
+    useState<Set<string>>(() => new Set());
+  const [restoreTouchedPaths, setRestoreTouchedPaths] =
+    useState<Set<string>>(() => new Set());
+  const [restoreEnabledChoice, setRestoreEnabledChoice] =
+    useState<boolean | null>(null);
+  const setRestoreSelection = useCallback(
+    (selected: Set<string>, touched: Set<string>) => {
+      setRestoreSelectedPaths(selected);
+      setRestoreTouchedPaths(touched);
+    },
+    [],
+  );
+  const setRestoreEnabledChoiceValue = useCallback((enabled: boolean) => {
+    setRestoreEnabledChoice(enabled);
+  }, []);
   const [queueTracking] = useState<QueueTrackingState>(
     createQueueTrackingState,
   );
@@ -2202,6 +2226,11 @@ export function AppStateProvider({
       saveOutputFormat,
       restoreStartPending,
       pendingStartItems,
+      restoreSelectedPaths,
+      restoreTouchedPaths,
+      setRestoreSelection,
+      restoreEnabledChoice,
+      setRestoreEnabledChoice: setRestoreEnabledChoiceValue,
       startBatchAfterSave,
       queueTracking,
       outputFolderStatus,
@@ -2276,6 +2305,11 @@ export function AppStateProvider({
       saveOutputFormat,
       restoreStartPending,
       pendingStartItems,
+      restoreSelectedPaths,
+      restoreTouchedPaths,
+      setRestoreSelection,
+      restoreEnabledChoice,
+      setRestoreEnabledChoiceValue,
       startBatchAfterSave,
       queueTracking,
       outputFolderStatus,

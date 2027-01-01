@@ -9,6 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useCallback, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
@@ -37,7 +38,10 @@ import { FirstRunScreen } from "./FirstRunScreen";
 import { HistoryScreen, HistoryScreenView } from "./HistoryScreen";
 import { NvidiaSetupView } from "./NvidiaSetupScreen";
 import { QueueScreen } from "./QueueScreen";
-import { RestoreScreenView } from "./RestoreScreen";
+import {
+  RestoreScreenView as RestoreScreenViewBase,
+  type RestoreScreenViewProps,
+} from "./RestoreScreen";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const mockOpenDialog = vi.hoisted(() => vi.fn());
@@ -147,9 +151,43 @@ function makeSetupClient(overrides?: Partial<SetupClient>): SetupClient {
   };
 }
 
+type RestoreScreenViewOwnProps = Omit<
+  RestoreScreenViewProps,
+  | "selectedPaths"
+  | "touchedPaths"
+  | "onSelectionChange"
+  | "restoreEnabledChoice"
+  | "onRestoreEnabledChoiceChange"
+>;
+
+function RestoreScreenView(props: RestoreScreenViewOwnProps) {
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [touchedPaths, setTouchedPaths] = useState<Set<string>>(new Set());
+  const [restoreEnabledChoice, setRestoreEnabledChoice] =
+    useState<boolean | null>(null);
+  const handleSelectionChange = useCallback(
+    (selected: Set<string>, touched: Set<string>) => {
+      setSelectedPaths(selected);
+      setTouchedPaths(touched);
+    },
+    [],
+  );
+  return (
+    <RestoreScreenViewBase
+      {...props}
+      selectedPaths={selectedPaths}
+      touchedPaths={touchedPaths}
+      onSelectionChange={handleSelectionChange}
+      restoreEnabledChoice={restoreEnabledChoice}
+      onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
+    />
+  );
+}
+
 const FIVE_VERDICT_ROWS: TriageView[] = [
   {
     path: "D:\\Music\\a-restore.mp3",
+    scanRoot: "D:\\Music",
     sizeBytes: 4_000_000,
     modifiedAt: 1_700_000_000,
     container: "mp3",
@@ -165,6 +203,7 @@ const FIVE_VERDICT_ROWS: TriageView[] = [
   },
   {
     path: "D:\\Music\\b-high.mp3",
+    scanRoot: "D:\\Music",
     sizeBytes: 5_000_000,
     modifiedAt: 1_700_000_000,
     container: "mp3",
@@ -180,6 +219,7 @@ const FIVE_VERDICT_ROWS: TriageView[] = [
   },
   {
     path: "D:\\Music\\c-converted.flac",
+    scanRoot: "D:\\Music",
     sizeBytes: 18_000_000,
     modifiedAt: 1_700_000_000,
     container: "flac",
@@ -195,6 +235,7 @@ const FIVE_VERDICT_ROWS: TriageView[] = [
   },
   {
     path: "D:\\Music\\d-full.flac",
+    scanRoot: "D:\\Music",
     sizeBytes: 22_000_000,
     modifiedAt: 1_700_000_000,
     container: "flac",
@@ -210,6 +251,7 @@ const FIVE_VERDICT_ROWS: TriageView[] = [
   },
   {
     path: "D:\\Music\\e-corrupt.mp3",
+    scanRoot: "D:\\Music",
     sizeBytes: 1_000_000,
     modifiedAt: 1_700_000_000,
     container: "mp3",
@@ -375,7 +417,6 @@ describe("accessibility scans of all screens and states", () => {
       onNavigateQueue: vi.fn(),
       onNavigateSettings: vi.fn(),
       onRefreshTriage: vi.fn().mockResolvedValue([]),
-      initialRoots: ["D:\\Music"],
     };
 
     // Empty
@@ -1128,7 +1169,6 @@ describe("accessibility scans of all screens and states", () => {
           onNavigateQueue={vi.fn()}
           onNavigateSettings={vi.fn()}
           onRefreshTriage={vi.fn().mockResolvedValue([])}
-          initialRoots={["D:\\Music"]}
         />
       </AppShell>,
     );
@@ -1275,7 +1315,6 @@ describe("accessibility scans of all screens and states", () => {
           onNavigateQueue={vi.fn()}
           onNavigateSettings={vi.fn()}
           onRefreshTriage={vi.fn().mockResolvedValue([])}
-          initialRoots={["D:\\Music"]}
         />
       </AppShell>,
     );
@@ -1458,7 +1497,6 @@ describe("accessibility scans of all screens and states", () => {
           onNavigateQueue={vi.fn()}
           onNavigateSettings={vi.fn()}
           onRefreshTriage={vi.fn().mockResolvedValue([])}
-          initialRoots={["D:\\Music"]}
         />
       </AppShell>,
     );
