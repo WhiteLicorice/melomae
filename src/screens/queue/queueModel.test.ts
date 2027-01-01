@@ -2,6 +2,7 @@
 // Additional permission under GPLv3 section 7: see LICENSE-EXCEPTIONS
 import { describe, expect, it } from "vitest";
 
+import type { DeviceSetting } from "../../bindings";
 import { VERDICT_META, VERDICT_ORDER } from "../restore/triageModel";
 import {
   MIN_ETA_STEP_SECONDS,
@@ -372,6 +373,89 @@ describe("queueModel", () => {
     const endCh1 = deriveQueueItems({ ...base, streams: { "batch:1": makeStream(4, 1, 11, 12, 2) } }).items[0];
     expect(endCh1.chunkLabel).toBe("24 / 24");
     expect(endCh1.percent).toBe(100);
+  });
+
+  it("keeps the opened device chip when the setting changes during a batch", () => {
+    const makeStream = (device: DeviceSetting | undefined, fallbackMessage: string | null = null) => ({
+      key: "batch:1",
+      jobId: 1,
+      attemptId: 1,
+      lastSeq: 1,
+      latest: {
+        jobId: 1,
+        runKind: "batch" as const,
+        attemptId: 1,
+        seq: 1,
+        stage: "restoring" as const,
+        payload: {
+          kind: "batchProgress" as const,
+          event: {
+            jobId: 1,
+            stage: "restoring" as const,
+            channel: 0,
+            chunk: 2,
+            chunks: 12,
+            channels: 2,
+            ...(device === undefined ? {} : { device }),
+          },
+        },
+      },
+      latestByStage: {},
+      fallbackMessage,
+    });
+    const activeBase = {
+      jobs: [{ id: 1, inputPath: "D:\\a.mp3", restoreEnabled: true, state: "restoring" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
+      triageByPath: new Map(),
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      stalledJobIds: new Set<number>(),
+    };
+    const cpuSetting = { configured: "cpu" as const, gpuAvailable: false, nvidiaGpu: true };
+    const gpuSetting = { configured: "gpu" as const, gpuAvailable: true, nvidiaGpu: true };
+
+    // Opened on GPU. The setting now says CPU. The chip stays GPU.
+    const openedGpu = deriveQueueItems({
+      ...activeBase,
+      streams: { "batch:1": makeStream("gpu") },
+      appDevice: cpuSetting,
+    }).items[0];
+    expect(openedGpu.deviceChip?.label).toBe("GPU");
+
+    // Opened on CPU. The setting now says GPU. The chip stays CPU.
+    const openedCpu = deriveQueueItems({
+      ...activeBase,
+      streams: { "batch:1": makeStream("cpu") },
+      appDevice: gpuSetting,
+    }).items[0];
+    expect(openedCpu.deviceChip?.label).toBe("CPU");
+
+    // Not opened yet. No device chip shows even with a GPU setting.
+    const unknown = deriveQueueItems({
+      ...activeBase,
+      streams: { "batch:1": makeStream(undefined) },
+      appDevice: gpuSetting,
+    }).items[0];
+    expect(unknown.deviceChip).toBeNull();
+
+    // After a fallback the warn chip shows.
+    const fellBack = deriveQueueItems({
+      ...activeBase,
+      streams: { "batch:1": makeStream("cpu", "the GPU restore failed: boom. Falling back to the CPU.") },
+      appDevice: gpuSetting,
+    }).items[0];
+    expect(fellBack.deviceChip?.label).toBe("CPU instead of GPU");
+
+    // A waiting row keeps the setting chip.
+    const waiting = deriveQueueItems({
+      jobs: [{ id: 2, inputPath: "D:\\b.mp3", restoreEnabled: true, state: "queued" as const, createdAt: 1, unsupportedFields: [], clamped: 0 }],
+      triageByPath: new Map(),
+      etaByJob: new Map(),
+      outcomesByJob: new Map(),
+      streams: {},
+      appDevice: gpuSetting,
+      stalledJobIds: new Set<number>(),
+    }).items[0];
+    expect(waiting.deviceChip?.label).toBe("GPU");
   });
 
   it("shows no stale restoring ETA during Writing or Tagging", () => {

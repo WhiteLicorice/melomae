@@ -4441,6 +4441,7 @@ mod tests {
                 channels: None,
                 eta_seconds: None,
                 message: None,
+                device: None,
             },
         }
     }

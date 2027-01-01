@@ -369,6 +369,7 @@ function resolveDeviceChip(params: {
   outcomeDevice: DeviceSetting | null | undefined;
   provenanceDevice: "cpu" | "gpu" | null;
   appDevice: DeviceView | null;
+  openedDevice: DeviceSetting | null | undefined;
   bucket: QueueBucket;
 }): QueueJobItem["deviceChip"] {
   if (!params.restoreEnabled) {
@@ -397,15 +398,23 @@ function resolveDeviceChip(params: {
   if (explicit === "cpu") {
     return { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
   }
-  if (params.bucket === "active" || params.bucket === "waiting") {
-    if (params.appDevice) {
-      const useGpu =
-        params.appDevice.configured === "gpu" ||
-        (params.appDevice.configured === "auto" && params.appDevice.gpuAvailable);
-      return useGpu
+  if (params.bucket === "active") {
+    // The job shows the device it opened. A setting change during
+    // the batch does not move this chip. Null until a backend opens.
+    if (params.openedDevice === "gpu" || params.openedDevice === "cpu") {
+      return params.openedDevice === "gpu"
         ? { label: "GPU", tone: "muted", shape: "dot", fallbackDetail: null }
         : { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
     }
+    return null;
+  }
+  if (params.bucket === "waiting" && params.appDevice) {
+    const useGpu =
+      params.appDevice.configured === "gpu" ||
+      (params.appDevice.configured === "auto" && params.appDevice.gpuAvailable);
+    return useGpu
+      ? { label: "GPU", tone: "muted", shape: "dot", fallbackDetail: null }
+      : { label: "CPU", tone: "muted", shape: "ring", fallbackDetail: null };
   }
   return null;
 }
@@ -540,6 +549,7 @@ export function deriveQueueItems(params: {
         outcomeDevice: outcome?.device,
         provenanceDevice: parseProvenanceDevice(job.provenance),
         appDevice: params.appDevice,
+        openedDevice: progress?.device,
         bucket: meta.bucket,
       }),
       clamped: outcome?.clamped ?? 0,
