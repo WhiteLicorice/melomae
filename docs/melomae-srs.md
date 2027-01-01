@@ -129,7 +129,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 6. The app ships a third-party notice file for every bundled component.
 7. **The model is a separate work.** `apollo.onnx` ships beside the app under CC BY-SA 4.0. The app is GPL-3.0-only (§11.1).
    - The app loads the model at runtime from a path that the caller gives (`crates/melomae-core/src/inference/onnx.rs:5-7`). The installer adds the model as a resource (Stack §J). The model is not compiled into the app.
-   - GPLv3 §5 calls separate works on one medium an "aggregate" (`LICENSE:246-251`). The GPL does not apply to the model.
+   - GPLv3 §5 calls separate works on one medium an "aggregate" (`LICENSE:246-252`). The GPL does not apply to the model.
    - The model keeps its own license. It needs no BY-SA Compatible License.
    - CC BY-SA 4.0 §2(a)(4) can make the ONNX conversion a technical modification and not Adapted Material. The decision holds under both readings.
    - The installer and the app terms must not restrict the copying of `apollo.onnx`. They must not encrypt the model (CC BY-SA 4.0 §2(a)(5)(c) and §3(b)(3)).
