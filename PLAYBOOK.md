@@ -86,3 +86,9 @@ No blurbs. The owner set this rule on 2026-12-31: people prefer visual language 
 - When one person or agent does one task, steps 10 and 15 of the executor protocol in `tasks/README.md` hold. When several lanes run at the same time, a lane leaves `**Status:** TODO` and `tasks/README.md` alone, and the person who integrates changes both after the full gate. Parallel lanes then do not conflict on the board.
 - A question that blocks a release becomes an owner task on the MVP board. It does not stay in an `Outcome` or in the backlog.
 - Commits are short Conventional Commits with no trailer.
+
+## Installer assets
+
+1. Render `web/icon.svg` at 512x512 in headless Edge onto `#F4F1EC` (for the header) and `#FBF9F6` (for the sidebar).
+2. With Pillow and `C:\Windows\Fonts\seguisb.ttf`, build `src-tauri/nsis/header.bmp` (300x114: 64px icon, 16px gap, 34px `Melomae` in `#1C1A17`, 28px right margin on `#F4F1EC`) and `src-tauri/nsis/sidebar.bmp` (328x628: 152px icon, 28px gap, 42px `Melomae` in `#1C1A17`, optical top 44%, 2px `#D8D2C8` right edge on `#FBF9F6`).
+3. Save both with Pillow `format="BMP"` (24-bit `BI_RGB`, 40-byte header, no alpha, no color profile), then run `tools/tests/test_check_installer.py`.

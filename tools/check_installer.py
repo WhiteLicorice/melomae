@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import struct
@@ -53,6 +54,15 @@ from pathlib import Path
 # The size budget of SRS section 3 and Stack section J. The value
 # counts binary megabytes.
 MAX_INSTALLER_BYTES = 150 * 1024 * 1024
+
+# Installer UI icon and bitmap requirements (NSIS Modern UI 2).
+REQUIRED_ICON_SIZES = (16, 24, 32, 48, 256)
+MAX_INSTALLER_BMP_BYTES = 1_000_000
+EXPECTED_BMP_ASPECTS = {
+    "headerImage": (150, 57),
+    "uninstallerHeaderImage": (150, 57),
+    "sidebarImage": (164, 314),
+}
 
 # The pin of `models/apollo.onnx`. The file
 # `models/apollo.onnx.sha256` holds the same value.
@@ -447,6 +457,115 @@ def installer_findings(
             f"{installer}: requestedExecutionLevel is {levels[0]!r}, not user"
         )
     findings.extend(payload_findings(payload))
+    return findings
+
+
+def ico_sizes(data: bytes) -> set[int] | None:
+    """Return the set of square icon widths in an ICO file, or None when invalid."""
+    if len(data) < 6:
+        return None
+    reserved, img_type, count = struct.unpack_from("<HHH", data, 0)
+    if reserved != 0 or img_type != 1 or count == 0 or len(data) < 6 + count * 16:
+        return None
+    sizes: set[int] = set()
+    for index in range(count):
+        width, height = struct.unpack_from("<BB", data, 6 + index * 16)
+        width = 256 if width == 0 else width
+        height = 256 if height == 0 else height
+        if width == height:
+            sizes.add(width)
+    return sizes
+
+
+def bmp_info(data: bytes) -> dict[str, int] | None:
+    """Parse a BMP header and return format fields, or None when invalid."""
+    if len(data) < 54 or data[:2] != b"BM":
+        return None
+    file_size, _r1, _r2, pixel_offset = struct.unpack_from("<IHHI", data, 2)
+    dib_size = struct.unpack_from("<I", data, 14)[0]
+    if dib_size < 40 or len(data) < 14 + dib_size:
+        return None
+    width, height, planes, bpp, compression = struct.unpack_from("<iiHHI", data, 18)
+    return {
+        "file_size": file_size,
+        "pixel_offset": pixel_offset,
+        "dib_size": dib_size,
+        "width": width,
+        "height": height,
+        "planes": planes,
+        "bpp": bpp,
+        "compression": compression,
+    }
+
+
+def installer_asset_findings(src_tauri: Path) -> list[str]:
+    """Validate the Windows NSIS installer icon and bitmap settings."""
+    conf_path = src_tauri / "tauri.windows.conf.json"
+    if not conf_path.is_file():
+        return [f"{conf_path}: Windows bundle config does not exist"]
+    try:
+        conf = json.loads(conf_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as err:
+        return [f"{conf_path}: cannot read Windows bundle config: {err}"]
+    nsis = conf.get("bundle", {}).get("windows", {}).get("nsis", {})
+    if not isinstance(nsis, dict):
+        return [f"{conf_path}: bundle.windows.nsis is missing"]
+
+    findings: list[str] = []
+    for key in ("installerIcon", "uninstallerIcon"):
+        rel = nsis.get(key)
+        if not rel:
+            findings.append(f"{key}: not configured in tauri.windows.conf.json")
+            continue
+        icon_path = src_tauri / rel
+        if not icon_path.is_file():
+            findings.append(f"{key}: file {rel} does not exist")
+            continue
+        sizes = ico_sizes(icon_path.read_bytes())
+        if sizes is None:
+            findings.append(f"{key}: {rel} is not a valid ICO file")
+            continue
+        missing = [size for size in REQUIRED_ICON_SIZES if size not in sizes]
+        if missing:
+            findings.append(f"{key}: {rel} is missing icon size(s): {missing}")
+
+    for key, (rec_w, rec_h) in EXPECTED_BMP_ASPECTS.items():
+        rel = nsis.get(key)
+        if not rel:
+            findings.append(f"{key}: not configured in tauri.windows.conf.json")
+            continue
+        bmp_path = src_tauri / rel
+        if not bmp_path.is_file():
+            findings.append(f"{key}: file {rel} does not exist")
+            continue
+        data = bmp_path.read_bytes()
+        if len(data) >= MAX_INSTALLER_BMP_BYTES:
+            findings.append(
+                f"{key}: {rel} is {len(data)} bytes (limit {MAX_INSTALLER_BMP_BYTES})"
+            )
+        info = bmp_info(data)
+        if info is None:
+            findings.append(f"{key}: {rel} is not a valid BMP file")
+            continue
+        if info["bpp"] != 24 or info["planes"] != 1:
+            findings.append(
+                f"{key}: {rel} must be 24-bit RGB, found {info['bpp']}-bit"
+            )
+        if info["compression"] != 0:
+            findings.append(
+                f"{key}: {rel} must be uncompressed BI_RGB, found {info['compression']}"
+            )
+        if info["dib_size"] != 40:
+            findings.append(
+                f"{key}: {rel} must use a 40-byte BITMAPINFOHEADER without color profile,"
+                f" found {info['dib_size']} bytes"
+            )
+        w, h = info["width"], info["height"]
+        if w <= 0 or h <= 0 or w * rec_h != h * rec_w or w < rec_w:
+            findings.append(
+                f"{key}: {rel} dimensions {w}x{h} do not match aspect ratio"
+                f" {rec_w}:{rec_h}"
+            )
     return findings
 
 
