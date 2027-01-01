@@ -1414,7 +1414,73 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use sha2::{Digest, Sha256};
+
     use super::*;
+
+    const PINNED_MIGRATION_HASHES: [(i64, &str, &str); 9] = [
+        (
+            1,
+            MIGRATION_1,
+            "a7f220e1ac76dc21e7c4f0fabe81ebcf9b18c1ee181560aa4ed3db9b3aae5805",
+        ),
+        (
+            2,
+            MIGRATION_2,
+            "a424913a9a53e7f92c6cb3f3e41dce3d4b54845f43099333280e6b283a18393f",
+        ),
+        (
+            3,
+            MIGRATION_3,
+            "ded164b08167ee8cc31b4ec695f11bb8545cc1f4b49aa6f0148651b3cddca8fe",
+        ),
+        (
+            4,
+            MIGRATION_4,
+            "cec1d6c42c305eeff51683577c1bd61587a710c048c4af2bd181c525d5902873",
+        ),
+        (
+            5,
+            MIGRATION_5,
+            "fe185046bd1a9b07f6fd625ff2d43d539d94d379523b624578703ef688728307",
+        ),
+        (
+            6,
+            MIGRATION_6,
+            "da99f31df78fa5243e6b6afab0fd3eabae410ce132d576af4402b508c562226c",
+        ),
+        (
+            7,
+            MIGRATION_7,
+            "aea4d82fc2df06aa87857d4fb4fc9d89becacfa50e58d6dcb4439ecd1b73cae6",
+        ),
+        (
+            8,
+            MIGRATION_8,
+            "96a4ea9fc83901fc5a6e2d28a71ed2a000705ef540b34b1f3fe4bc14d5de69b6",
+        ),
+        (
+            9,
+            MIGRATION_9,
+            "225776ebbf0b3a13aaca8cb02517d13b83a383ff2ed4fa11abc787a9b56906ac",
+        ),
+    ];
+
+    fn migration_sha256(text: &str) -> String {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        format!("{:x}", Sha256::digest(normalized.as_bytes()))
+    }
+
+    #[test]
+    fn migrations_1_to_9_keep_their_exact_text() {
+        for (number, text, expected) in PINNED_MIGRATION_HASHES {
+            let actual = migration_sha256(text);
+            assert_eq!(
+                actual, expected,
+                "Migration {number} changed. Add a new migration with a higher number. Do not edit an old migration. A database that already ran the old text does not run the changed text again. Restore the old text of migration {number} and put the change in the new migration. Expected SHA-256 {expected}, got {actual}."
+            );
+        }
+    }
 
     /// A temporary database file that is deleted when it drops.
     struct TempDb {
