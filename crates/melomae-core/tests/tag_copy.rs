@@ -3852,3 +3852,87 @@ fn txxx_lyrics_writes_a_lyric_frame_in_mp3_and_wav() {
         }
     }
 }
+
+/// Blocking 2: a `TXXX` name in another ASCII letter case from a Vorbis key is stored and
+/// must not produce a loss note in FLAC or Opus. Two values under names that differ only in
+/// case keep both values.
+#[test]
+fn vorbis_names_ignore_ascii_case_in_the_loss_note() {
+    let dir = setup::TempDir::new("melomae-vorbis-case");
+
+    let lower = dir.join("lower.mp3");
+    write_id3(&lower, |tag| {
+        tag.insert_user_text(
+            "description".to_string(),
+            "only lower description".to_string(),
+        );
+        tag.insert_user_text("title".to_string(), "only lower title".to_string());
+    });
+    let tags = read_tags(&lower).expect("read the lower-case source");
+    let audio = decode_file(&lower).expect("decode the lower-case source");
+    for (format, kind, extension) in [
+        (OutputFormat::Flac, NativeKind::Flac, "flac"),
+        (OutputFormat::Opus, NativeKind::Opus, "opus"),
+    ] {
+        let target = dir.join(&format!("lower.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: a name in another letter case is not lost, got {report:?}"
+        );
+        let written = read_tags(&target).expect("read the output");
+        assert!(
+            written.standard().iter().any(|item| {
+                item.key() == lofty::tag::ItemKey::Description
+                    && item.value().text() == Some("only lower description")
+            }),
+            "{extension}: the lower-case description must be stored"
+        );
+        assert!(
+            written.standard().iter().any(|item| {
+                item.key() == lofty::tag::ItemKey::TrackTitle
+                    && item.value().text() == Some("only lower title")
+            }),
+            "{extension}: the lower-case title must be stored"
+        );
+        let pairs = native_pairs(&target, kind);
+        assert!(
+            pairs.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("DESCRIPTION") && value == "only lower description"
+            }),
+            "{extension}: native DESCRIPTION must hold the value, got {pairs:?}"
+        );
+    }
+
+    let two_case = dir.join("two-case.mp3");
+    write_id3(&two_case, |tag| {
+        tag.insert_user_text("DESCRIPTION".to_string(), "upper value".to_string());
+        tag.insert_user_text("description".to_string(), "lower value".to_string());
+    });
+    let tags = read_tags(&two_case).expect("read the two-case source");
+    let audio = decode_file(&two_case).expect("decode the two-case source");
+    for (format, kind, extension) in OUTPUTS {
+        let target = dir.join(&format!("two-case.{extension}"));
+        let (_, report) = encode(&audio, &target, format, Some(&tags), None)
+            .unwrap_or_else(|error| panic!("-> {extension}: {error}"));
+        assert!(
+            report.is_empty(),
+            "{extension}: both values survive, got {report:?}"
+        );
+        let pairs = native_pairs(&target, kind);
+        let values: Vec<&str> = pairs
+            .iter()
+            .filter(|(key, _)| {
+                key.rsplit(':')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("DESCRIPTION"))
+            })
+            .flat_map(|(_, value)| value.split('\0'))
+            .collect();
+        assert!(
+            values.contains(&"upper value") && values.contains(&"lower value"),
+            "{extension}: both values must survive, got {pairs:?}"
+        );
+    }
+}

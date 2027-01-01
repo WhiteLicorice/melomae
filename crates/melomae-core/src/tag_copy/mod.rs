@@ -70,6 +70,30 @@ struct CarriedFrame {
     frame: Frame<'static>,
 }
 
+/// The tag family of a file, for the name and value rules of its format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TagFamily {
+    /// ID3v2: names are case sensitive, and a numeric genre is a genre name.
+    Id3,
+    /// Vorbis comments: names ignore the case of ASCII letters.
+    Vorbis,
+    /// MP4 atoms.
+    Mp4,
+    /// A tag set built without a source format.
+    #[default]
+    Other,
+}
+
+/// The tag family of a container type.
+fn tag_family(file_type: FileType) -> TagFamily {
+    match file_type {
+        FileType::Mpeg | FileType::Wav | FileType::Aiff | FileType::Aac => TagFamily::Id3,
+        FileType::Flac | FileType::Opus | FileType::Vorbis | FileType::Speex => TagFamily::Vorbis,
+        FileType::Mp4 => TagFamily::Mp4,
+        _ => TagFamily::Other,
+    }
+}
+
 /// Every tag and picture read from one file.
 #[derive(Debug, Clone, Default)]
 pub struct TagSet {
@@ -81,6 +105,8 @@ pub struct TagSet {
     /// longer holds a value to compare. `lofty` can collapse several valid frames with the same id
     /// into one; the id is recorded here.
     lost: Vec<String>,
+    /// The tag family of the file this set came from.
+    family: TagFamily,
 }
 
 impl TagSet {
@@ -729,7 +755,10 @@ fn read_tags_inner(path: &Path, forced: Option<FileType>) -> Result<TagSet, TagE
     };
     let file_type = tagged.file_type();
 
-    let mut set = TagSet::default();
+    let mut set = TagSet {
+        family: tag_family(file_type),
+        ..TagSet::default()
+    };
     if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
         set.standard = tag.items().cloned().collect();
         set.pictures = tag.pictures().to_vec();
@@ -1140,14 +1169,21 @@ fn read_vorbis_customs(path: &Path, file_type: FileType) -> Result<Vec<CustomFie
 
     let mut fields: Vec<CustomField> = Vec::new();
     for (key, value) in items {
-        // `RATING:email` is the generic layer's popularimeter field, not a custom field.
-        if key.starts_with("RATING:") {
+        // `RATING:email` is the generic layer's popularimeter field, not a custom field. Vorbis
+        // keys ignore the case of ASCII letters.
+        if key
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("RATING:"))
+        {
             continue;
         }
         if ItemKey::from_key(TagType::VorbisComments, &key).is_some() {
             continue;
         }
-        match fields.iter_mut().find(|field| field.name == key) {
+        match fields
+            .iter_mut()
+            .find(|field| field.name.eq_ignore_ascii_case(&key))
+        {
             Some(field) => field.values.push(value),
             None => fields.push(CustomField {
                 name: key,
@@ -1184,26 +1220,27 @@ pub fn write_into(path: &Path, format: OutputFormat, tags: &TagSet) -> Result<()
 /// transform (the movement pair into one `MVIN`, a license URL into `WCOP`, a date) is compared in
 /// its canonical form, so a deliberate transform counts as preserved.
 pub fn write_losses(source: &TagSet, output: &TagSet) -> Vec<String> {
-    let expected = canonical_values(source);
-    let produced = canonical_values(output);
+    let case_insensitive = output.family == TagFamily::Vorbis;
+    let expected = canonical_values(source, case_insensitive);
+    let produced = canonical_values(output, case_insensitive);
     let mut lost = Vec::new();
-    for (name, values) in &expected {
+    for (name, (display, values)) in &expected {
         let holds = produced
             .get(name)
-            .is_some_and(|written| multiset_holds(written, values));
+            .is_some_and(|(_, written)| multiset_holds(written, values));
         // A Vorbis `ENCODER` comment and an ID3 `TSSE` frame carry the same encoder text. The
         // copier writes the Vorbis source through `TSSE`, which reads back as `ENCODERSETTINGS`.
         let holds_under_alias = match name.as_str() {
             "ENCODER" => produced
                 .get("ENCODERSETTINGS")
-                .is_some_and(|written| multiset_holds(written, values)),
+                .is_some_and(|(_, written)| multiset_holds(written, values)),
             "ENCODERSETTINGS" => produced
                 .get("ENCODER")
-                .is_some_and(|written| multiset_holds(written, values)),
+                .is_some_and(|(_, written)| multiset_holds(written, values)),
             _ => false,
         };
-        if !holds && !holds_under_alias && !lost.contains(name) {
-            lost.push(name.clone());
+        if !holds && !holds_under_alias && !lost.contains(display) {
+            lost.push(display.clone());
         }
     }
     lost
@@ -1236,27 +1273,40 @@ fn portable_values(tags: &TagSet) -> Vec<(String, String)> {
 /// multi-value separator, so one null-separated frame counts as its separate values. Equivalent
 /// forms of one name or one value share a canonical form, so a writer transform that keeps the
 /// value does not count as a loss.
-fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
+fn canonical_values(
+    tags: &TagSet,
+    case_insensitive: bool,
+) -> BTreeMap<String, (String, Vec<String>)> {
     let mut numbers = Vec::new();
     let mut totals = Vec::new();
-    let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fields: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
     for (name, value) in portable_values(tags) {
+        let key = if case_insensitive {
+            name.to_ascii_uppercase()
+        } else {
+            name.clone()
+        };
         for part in value.split('\0') {
-            let part = canonical_field_value(&name, part);
-            match name.as_str() {
+            let part = canonical_field_value(&key, part, tags.family);
+            match key.as_str() {
                 "MOVEMENT" => numbers.push(part),
                 "MOVEMENTTOTAL" => totals.push(part),
-                _ => fields.entry(name.clone()).or_default().push(part),
+                _ => {
+                    let entry = fields
+                        .entry(key.clone())
+                        .or_insert_with(|| (name.clone(), Vec::new()));
+                    entry.1.push(part);
+                }
             }
         }
     }
     for token in movement_tokens(&numbers, &totals) {
-        fields
+        let entry = fields
             .entry("MOVEMENT".to_string())
-            .or_default()
-            .push(token);
+            .or_insert_with(|| ("MOVEMENT".to_string(), Vec::new()));
+        entry.1.push(token);
     }
-    for values in fields.values_mut() {
+    for (_, values) in fields.values_mut() {
         values.sort();
     }
     fields
@@ -1265,7 +1315,7 @@ fn canonical_values(tags: &TagSet) -> BTreeMap<String, Vec<String>> {
 /// One value in the canonical form for its field. Only transforms that keep the same information
 /// are folded: a date keeps its precision, a number keeps its value, and a genre index names the
 /// same genre as its name.
-fn canonical_field_value(name: &str, value: &str) -> String {
+fn canonical_field_value(name: &str, value: &str, _family: TagFamily) -> String {
     match name {
         "DATE" | "ORIGINALDATE" | "RELEASEDATE" | "ORIGINALYEAR" | "YEAR" => {
             if let Some(date) = canonical_date(value) {
@@ -1838,6 +1888,7 @@ mod tests {
             pictures: Vec::new(),
             carried: Vec::new(),
             lost: Vec::new(),
+            family: TagFamily::Other,
         }
     }
 
