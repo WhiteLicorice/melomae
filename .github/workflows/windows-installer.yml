@@ -124,16 +124,120 @@ jobs:
           name: melomae-windows-installer
           path: installer
 
+      - name: Write install lock helper
+        timeout-minutes: 1
+        shell: pwsh
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP 'install-lock-helpers.ps1'
+          @'
+          function Test-InstallFileBusy {
+            param([Parameter(Mandatory)][string]$Path)
+            try {
+              $stream = [System.IO.File]::Open(
+                $Path,
+                [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+              )
+              $stream.Dispose()
+              return $null
+            } catch [System.IO.FileNotFoundException] {
+              return $null
+            } catch [System.IO.DirectoryNotFoundException] {
+              return $null
+            } catch {
+              return $_.Exception.Message
+            }
+          }
+
+          function Wait-InstallFilesUnlocked {
+            param(
+              [Parameter(Mandatory)][string]$InstallDir,
+              [int]$TimeoutSeconds = 60
+            )
+            if (-not (Test-Path -LiteralPath $InstallDir)) {
+              Write-Host "lock wait: install folder not present: $InstallDir"
+              return
+            }
+            $root = (Resolve-Path -LiteralPath $InstallDir).Path
+            $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+            $busySince = @{}
+            $lastError = @{}
+            while ($true) {
+              $files = Get-ChildItem -LiteralPath $root -File -Recurse -ErrorAction SilentlyContinue
+              $busyNow = @{}
+              foreach ($file in $files) {
+                $err = Test-InstallFileBusy -Path $file.FullName
+                if ($null -ne $err) {
+                  $rel = [System.IO.Path]::GetRelativePath($root, $file.FullName)
+                  $busyNow[$rel] = $err
+                  if (-not $busySince.ContainsKey($rel)) {
+                    $busySince[$rel] = Get-Date
+                  }
+                  $lastError[$rel] = $err
+                }
+              }
+              foreach ($rel in @($busySince.Keys)) {
+                if (-not $busyNow.ContainsKey($rel)) {
+                  $elapsed = ((Get-Date) - $busySince[$rel]).TotalSeconds
+                  Write-Host ("file unlocked: {0} after {1:N2} s" -f $rel, $elapsed)
+                  $busySince.Remove($rel)
+                  $lastError.Remove($rel)
+                }
+              }
+              if ($busyNow.Count -eq 0) {
+                return
+              }
+              if ((Get-Date) -ge $deadline) {
+                foreach ($rel in ($busyNow.Keys | Sort-Object)) {
+                  $elapsed = ((Get-Date) - $busySince[$rel]).TotalSeconds
+                  Write-Host ("file still busy: {0} after {1:N2} s ({2})" -f $rel, $elapsed, $lastError[$rel])
+                }
+                return
+              }
+              Start-Sleep -Milliseconds 250
+            }
+          }
+
+          function Show-BusyInstallFiles {
+            param([Parameter(Mandatory)][string]$InstallDir)
+            if (-not (Test-Path -LiteralPath $InstallDir)) {
+              Write-Host "busy check: install folder not present: $InstallDir"
+              return
+            }
+            $root = (Resolve-Path -LiteralPath $InstallDir).Path
+            $files = Get-ChildItem -LiteralPath $root -File -Recurse -ErrorAction SilentlyContinue
+            $found = 0
+            foreach ($file in $files) {
+              $err = Test-InstallFileBusy -Path $file.FullName
+              if ($null -ne $err) {
+                $rel = [System.IO.Path]::GetRelativePath($root, $file.FullName)
+                Write-Host "busy file at failure: $rel ($err)"
+                $found++
+              }
+            }
+            if ($found -eq 0) {
+              Write-Host "busy check: no busy files found in $InstallDir"
+            }
+          }
+          '@ | Set-Content -LiteralPath $helper -Encoding utf8
+          "INSTALL_LOCK_HELPERS=$helper" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "wrote $helper"
+
       - name: Silent install, file list, registry entry
         timeout-minutes: 10
         shell: pwsh
         run: |
+          . $env:INSTALL_LOCK_HELPERS
+          $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $exe = (Get-ChildItem installer/*.exe | Select-Object -First 1).FullName
           Write-Host "installer: $exe"
           $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
           Write-Host "installer exit: $($p.ExitCode)"
-          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
-          $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
+          if ($p.ExitCode -ne 0) {
+            Show-BusyInstallFiles -InstallDir $installDir
+            throw "installer exit code $($p.ExitCode)"
+          }
           Get-ChildItem $installDir | ForEach-Object { Write-Host "file: $($_.Name) $($_.Length)" }
           $expected = @('melomae.exe','uninstall.exe','apollo.onnx','onnxruntime.dll','onnxruntime_providers_shared.dll','LICENSE','LICENSE-EXCEPTIONS','THIRD_PARTY_NOTICES.md')
           foreach ($name in $expected) {
@@ -333,6 +437,7 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
+          . $env:INSTALL_LOCK_HELPERS
           $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
           $flippedInstallDir = $installDir.ToUpper()
@@ -340,10 +445,14 @@ jobs:
           Write-Host "update uninstall exit: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { throw "update uninstall exit code $($p.ExitCode)" }
           if (Test-Path (Join-Path $installDir 'melomae.exe')) { throw 'update uninstall left the exe in place' }
+          Wait-InstallFilesUnlocked -InstallDir $installDir -TimeoutSeconds 60
           $exe = (Get-ChildItem installer/*.exe | Select-Object -First 1).FullName
           $q = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
           Write-Host "reinstall exit: $($q.ExitCode)"
-          if ($q.ExitCode -ne 0) { throw "reinstall exit code $($q.ExitCode)" }
+          if ($q.ExitCode -ne 0) {
+            Show-BusyInstallFiles -InstallDir $installDir
+            throw "reinstall exit code $($q.ExitCode)"
+          }
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
           $downloadsMarker = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
@@ -357,11 +466,17 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
+          . $env:INSTALL_LOCK_HELPERS
+          $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $appId = 'io.github.whitelicorice.melomae'
+          Wait-InstallFilesUnlocked -InstallDir $installDir -TimeoutSeconds 60
           $exe = (Get-ChildItem installer/*.exe | Select-Object -First 1).FullName
           $q = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
           Write-Host "self install exit: $($q.ExitCode)"
-          if ($q.ExitCode -ne 0) { throw "self install exit code $($q.ExitCode)" }
+          if ($q.ExitCode -ne 0) {
+            Show-BusyInstallFiles -InstallDir $installDir
+            throw "self install exit code $($q.ExitCode)"
+          }
           $gpuMarker = Join-Path $env:LOCALAPPDATA "$appId\v1.31.1-cuda12\lib\marker.txt"
           $downloadsMarker = Join-Path $env:LOCALAPPDATA "$appId\downloads\v1.31.1-cuda12\marker.txt"
           $resumeMarker = Join-Path $env:APPDATA "$appId\resume\marker.txt"
@@ -414,9 +529,14 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
+          . $env:INSTALL_LOCK_HELPERS
+          $installDir = Join-Path $env:LOCALAPPDATA 'Melomae'
           $exe = (Get-ChildItem installer/*.exe | Select-Object -First 1).FullName
           $q = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
-          if ($q.ExitCode -ne 0) { throw "reinstall exit code $($q.ExitCode)" }
+          if ($q.ExitCode -ne 0) {
+            Show-BusyInstallFiles -InstallDir $installDir
+            throw "reinstall exit code $($q.ExitCode)"
+          }
           Write-Host 'reinstalled'
 
       - name: Uninstall with the application data switch
