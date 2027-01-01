@@ -162,11 +162,9 @@ fn e2e_restore_keeps_tags_and_cover_in_every_format() {
     }
 }
 
-/// Ticket 43 item 2: a CLI restore to WAV names the field that WAV cannot hold
-/// on stderr. The FLAC fixture holds the original year, and ID3 has no frame
-/// for it.
+/// A CLI restore to WAV keeps the original year in a TXXX frame and names no loss on stderr.
 #[test]
-fn e2e_restore_reports_the_field_wav_cannot_hold() {
+fn e2e_restore_keeps_the_field_wav_has_no_native_frame_for() {
     require_lfs(&model_path());
     let _engine = engine_lock();
     let fixtures = TagFixtures::build();
@@ -178,8 +176,20 @@ fn e2e_restore_reports_the_field_wav_cannot_hold() {
     assert_success(&result);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(
-        stderr.contains("ORIGINALYEAR"),
-        "the run must name the field WAV cannot hold: {stderr}"
+        !stderr.contains("ORIGINALYEAR"),
+        "the original year fits a WAV TXXX frame and must not be named as lost: {stderr}"
+    );
+    let tags = read_tags(&output).expect("read the WAV output tags");
+    let original_year: Vec<&str> = tags
+        .custom()
+        .iter()
+        .filter(|field| field.name() == tag_fixtures::ORIGINAL_YEAR_NAME)
+        .flat_map(|field| field.values().iter().map(String::as_str))
+        .collect();
+    assert_eq!(
+        original_year,
+        vec![tag_fixtures::ORIGINAL_YEAR],
+        "the original year must survive in the WAV TXXX frame"
     );
 }
 

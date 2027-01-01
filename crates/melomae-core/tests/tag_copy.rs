@@ -413,8 +413,13 @@ fn original_year_and_date_stay_separate() {
     let (_, unsupported) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        unsupported.contains(&"ORIGINALYEAR".to_string()),
-        "the WAV output must report the original year, got {unsupported:?}"
+        unsupported.is_empty(),
+        "the original year fits a WAV TXXX frame, got {unsupported:?}"
+    );
+    assert!(
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:ORIGINALYEAR".to_string(), ORIGINAL_YEAR.to_string())),
+        "the original year must survive in a WAV TXXX frame"
     );
     assert!(
         native_manifest(&target, NativeKind::Wav)
@@ -536,19 +541,18 @@ fn e2e_tag_copy_reports_a_field_the_target_cannot_hold() {
     let tags = read_tags(&path).expect("read the source tags");
     let audio = decode_file(&path).expect("decode the source");
 
-    // ID3v2 has no frame for the original year, so a WAV output reports it.
+    // ID3v2 has no frame for the original year, so a WAV output keeps it in a TXXX frame.
     let target = outputs.join("unsupported.wav");
     let (_, unsupported) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        unsupported.contains(&"ORIGINALYEAR".to_string()),
-        "the original year must be reported for WAV, got {unsupported:?}"
+        unsupported.is_empty(),
+        "the original year fits a WAV TXXX frame, got {unsupported:?}"
     );
     assert!(
-        !native_manifest(&target, NativeKind::Wav)
-            .iter()
-            .any(|(name, _)| name == "ORIGINALYEAR"),
-        "a field the target cannot hold must not appear"
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:ORIGINALYEAR".to_string(), ORIGINAL_YEAR.to_string())),
+        "the original year must appear in a WAV TXXX frame"
     );
 
     // The same field survives in FLAC and Opus, which do hold it.
@@ -1657,8 +1661,13 @@ fn picard_bpm_and_composer_sort_fit_the_vorbis_outputs() {
     let (_, report) =
         encode(&audio, &target, OutputFormat::Wav, Some(&tags), None).expect("encode WAV");
     assert!(
-        report.contains(&"BPM".to_string()),
-        "a fractional BPM that ID3 cannot hold must be reported, got {report:?}"
+        report.is_empty(),
+        "a fractional BPM fits a WAV TXXX frame, got {report:?}"
+    );
+    assert!(
+        native_pairs(&target, NativeKind::Wav)
+            .contains(&("TXXX:BPM".to_string(), BPM_FRACTIONAL.to_string())),
+        "a fractional BPM must keep its exact text in a WAV TXXX frame"
     );
 
     // A Vorbis COMPOSERSORT source writes the ID3 TSOC frame.

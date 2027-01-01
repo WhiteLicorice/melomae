@@ -500,16 +500,35 @@ fn standard_name(key: ItemKey) -> String {
 /// format that stores text only, cannot be carried. A Picard override decides the mapped fields,
 /// so lofty's own mapping cannot hide a field that Picard names differently. The override is keyed
 /// by [`ItemKey`], so two Picard names that share a Vorbis key, such as integer and fractional BPM,
-/// are not conflated.
+/// are not conflated. An ID3v2 target can store any text field in a `TXXX` frame under its portable
+/// name, so only an empty name is unsupported there.
 fn standard_is_supported(item: &TagItem, tag_type: TagType) -> bool {
     let text = matches!(item.value(), ItemValue::Text(_) | ItemValue::Locator(_));
     if !text {
         return false;
     }
     if let Some(mapping) = picard_mapping_for_key(item.key()) {
-        return mapped_native(mapping, tag_type).is_some();
+        if mapped_native(mapping, tag_type).is_some() {
+            return true;
+        }
+        return tag_type == TagType::Id3v2 && !mapping.portable.is_empty();
     }
-    item.key().map_key(tag_type).is_some()
+    if item.key().map_key(tag_type).is_some() {
+        return true;
+    }
+    tag_type == TagType::Id3v2 && !standard_name(item.key()).is_empty()
+}
+
+/// Whether the ID3v2 writer carries a standard item in its own native frame. A text field with no
+/// native frame is written in a `TXXX` frame under its portable name instead.
+fn standard_has_native_id3(item: &TagItem) -> bool {
+    if !matches!(item.value(), ItemValue::Text(_) | ItemValue::Locator(_)) {
+        return false;
+    }
+    if let Some(mapping) = picard_mapping_for_key(item.key()) {
+        return mapping.id3.is_some();
+    }
+    item.key().map_key(TagType::Id3v2).is_some()
 }
 
 /// Whether the target format holds a custom field.
@@ -519,11 +538,8 @@ fn custom_is_supported(field: &CustomField, format: OutputFormat) -> bool {
         return false;
     }
     match format {
-        // A TXXX frame needs a non-empty description. A mapped field needs an ID3 name at all.
-        OutputFormat::Wav | OutputFormat::Mp3 => match picard_mapping(&field.name) {
-            Some(mapping) => mapping.id3.is_some(),
-            None => !field.name.is_empty(),
-        },
+        // A TXXX frame needs a non-empty description. Any field with a name fits one.
+        OutputFormat::Wav | OutputFormat::Mp3 => !field.name.is_empty(),
         // A Vorbis key holds ASCII 0x20 through 0x7D, and no `=`. A Picard field whose Vorbis key is
         // parameterized or two-part has no plain key the copier can write, so it is named instead.
         OutputFormat::Flac | OutputFormat::Vorbis | OutputFormat::Opus => {
@@ -1534,8 +1550,13 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
                 continue;
             }
         }
-        if standard_is_supported(item, TagType::Id3v2) {
+        if standard_has_native_id3(item) {
             tag.push(item.clone());
+        } else if let Some(value) = item.value().text().or_else(|| item.value().locator()) {
+            let portable = standard_name(item.key());
+            if !portable.is_empty() {
+                push_user_text(&mut user_text, &portable, value.to_string());
+            }
         }
     }
     for field in &tags.custom {
@@ -1554,18 +1575,27 @@ fn write_id3(path: &Path, tags: &TagSet) -> Result<(), TagError> {
             continue;
         }
         // A mapped custom field uses its native ID3 name: a user-text frame is identified by its
-        // description, and any other frame by its id.
+        // description, and any other frame by its id. A field with no ID3 frame of its own uses a
+        // `TXXX` frame under its portable name.
         match picard_mapping(&field.name) {
             Some(mapping) if mapping.id3_user_text => {
                 if let Some(native) = mapping.id3 {
                     for value in &field.values {
                         push_user_text(&mut user_text, native, value.clone());
                     }
+                } else {
+                    for value in &field.values {
+                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                    }
                 }
             }
             Some(mapping) => {
                 if let Some(native) = mapping.id3 {
                     other.push((native.to_string(), field.values.join("\0")));
+                } else {
+                    for value in &field.values {
+                        push_user_text(&mut user_text, mapping.portable, value.clone());
+                    }
                 }
             }
             None => {
@@ -1781,13 +1811,12 @@ mod tests {
     }
 
     #[test]
-    fn a_standard_field_with_no_target_mapping_is_reported() {
-        // EBU R128 gain exists as a Vorbis key, but ID3v2 has no frame for it.
+    fn a_standard_text_field_with_no_native_id3_frame_fits_a_txxx_frame() {
+        // EBU R128 gain exists as a Vorbis key, and ID3v2 has no frame for it, so MP3 and WAV
+        // carry it in TXXX under the portable name.
         let tags = set(vec![item(ItemKey::R128TrackGain, "-3.0 dB")], Vec::new());
-        assert_eq!(
-            tags.unsupported_for(OutputFormat::Wav),
-            vec!["R128_TRACK_GAIN".to_string()]
-        );
+        assert!(tags.unsupported_for(OutputFormat::Wav).is_empty());
+        assert!(tags.unsupported_for(OutputFormat::Mp3).is_empty());
         assert!(tags.unsupported_for(OutputFormat::Flac).is_empty());
     }
 
