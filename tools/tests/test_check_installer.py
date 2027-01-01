@@ -122,8 +122,7 @@ def run_uninstall_hook(tmp_path: Path, delete_app_data: bool) -> None:
         pytest.skip("NSIS of the Tauri bundler is not on this computer")
     hook = repo_text("src-tauri/nsis/uninstall-hooks.nsh")
     hook = hook.replace("Function un.", "Function ").replace("Call un.", "Call ")
-    hook = hook.replace("$LOCALAPPDATA", str(tmp_path / "local"))
-    hook = hook.replace("$APPDATA", str(tmp_path / "roaming"))
+    hook = hook.replace("$LOCALAPPDATA", "$TestLocal").replace("$APPDATA", "$TestRoaming")
     assert "APPDATA\\" not in hook
     (tmp_path / "hook.nsh").write_text(hook, encoding="utf-8")
     (tmp_path / "probe.nsi").write_text(
@@ -137,10 +136,14 @@ def run_uninstall_hook(tmp_path: Path, delete_app_data: bool) -> None:
                 "!include LogicLib.nsh",
                 '!define MANUKEY "Software\\melomae-hook-test"',
                 '!define MANUPRODUCTKEY "Software\\melomae-hook-test\\app"',
+                "Var TestLocal",
+                "Var TestRoaming",
                 "Var UpdateMode",
                 "Var DeleteAppDataCheckboxState",
                 '!include "hook.nsh"',
                 "Section",
+                f'  StrCpy $TestLocal "{tmp_path / "local"}"',
+                f'  StrCpy $TestRoaming "{tmp_path / "roaming"}"',
                 '  StrCpy $UpdateMode "0"',
                 f'  StrCpy $DeleteAppDataCheckboxState "{int(delete_app_data)}"',
                 "  !insertmacro NSIS_HOOK_PREUNINSTALL",
