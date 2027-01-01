@@ -12,8 +12,6 @@ on:
           - startup
         default: theme
 
-# Full mode still hits the old harness mismatches (run 53159157713).
-
 permissions:
   contents: read
 
