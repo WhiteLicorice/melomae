@@ -90,6 +90,7 @@ function makeSettings(overrides: Partial<SettingsView> = {}): SettingsView {
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
+    theme: "system",
     invalidKeys: [],
     ...overrides,
   };
@@ -531,5 +532,73 @@ describe("settings bitrate through AppStateProvider", () => {
       "320",
     );
     expect(backend.settings.oggBitrate).toBe(320);
+  });
+
+  it("Settings keeps the chosen theme after save and after another screen", async () => {
+    const backend = new FakeBackend();
+    backend.install();
+    openScreen("settings");
+
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    const group = await screen.findByRole("radiogroup", { name: "Theme" });
+    expect(within(group).getByRole("radio", { name: "System" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    fireEvent.click(within(group).getByRole("radio", { name: "Dark" }));
+    await waitFor(() => expect(backend.calls.length).toBe(1));
+    expect(backend.calls[0]).toEqual({ theme: "dark" });
+    await waitFor(() => {
+      expect(
+        within(screen.getByRole("radiogroup", { name: "Theme" })).getByRole(
+          "radio",
+          { name: "Dark" },
+        ),
+      ).toHaveAttribute("aria-checked", "true");
+    });
+    const row = group.closest(".setting-row-block") as HTMLElement;
+    expect(await within(row).findByText("Saved")).toBeInTheDocument();
+
+    await visitAndReturn("Settings");
+    expect(
+      within(
+        await screen.findByRole("radiogroup", { name: "Theme" }),
+      ).getByRole("radio", { name: "Dark" }),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(backend.settings.theme).toBe("dark");
+  });
+
+  it("Settings returns to the old theme choice and old theme when the save is refused", async () => {
+    const backend = new FakeBackend();
+    backend.refuse = {
+      code: "invalid_settings",
+      message: "That setting value is not valid. Choose another value and try again.",
+      detail: "",
+    };
+    backend.install();
+    openScreen("settings");
+
+    await screen.findByRole("heading", { level: 1, name: "Settings" });
+    const group = await screen.findByRole("radiogroup", { name: "Theme" });
+    fireEvent.click(within(group).getByRole("radio", { name: "Dark" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "That setting value is not valid. Choose another value and try again.",
+    );
+    expect(
+      within(screen.getByRole("radiogroup", { name: "Theme" })).getByRole(
+        "radio",
+        { name: "System" },
+      ),
+    ).toHaveAttribute("aria-checked", "true");
+    expect(
+      within(screen.getByRole("radiogroup", { name: "Theme" })).getByRole(
+        "radio",
+        { name: "Dark" },
+      ),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(backend.settings.theme).toBe("system");
+    expect(backend.calls).toEqual([{ theme: "dark" }]);
   });
 });

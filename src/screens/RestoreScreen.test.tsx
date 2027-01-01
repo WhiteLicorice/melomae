@@ -107,6 +107,7 @@ function makeSettings(overrides: Partial<SettingsView> = {}): SettingsView {
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
+    theme: "system",
     invalidKeys: [],
     ...overrides,
   };

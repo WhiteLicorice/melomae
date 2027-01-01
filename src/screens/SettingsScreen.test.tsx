@@ -50,6 +50,7 @@ const baseSettings: SettingsView = {
   restoreDefault: true,
   device: "auto",
   volumeMatching: true,
+  theme: "system",
   invalidKeys: [],
 };
 
@@ -121,7 +122,7 @@ describe("SettingsForm", () => {
     expect(
       screen.getByRole("switch", { name: "Equal loudness when comparing" }),
     ).toBeChecked();
-    expect(screen.queryByLabelText(/theme/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Theme" })).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Help: Default output folder" }),
     ).toBeInTheDocument();
@@ -1721,5 +1722,167 @@ describe("SettingsForm", () => {
     );
     expect(screen.queryByText(/could not restart/i)).not.toBeInTheDocument();
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("shows Theme in the first Appearance panel with System selected and no help tip", () => {
+    const onSave = vi.fn(async (patch: SettingsPatch) => ({
+      ...baseSettings,
+      ...patch,
+    } as SettingsView));
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const appearanceHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Appearance",
+    });
+    const outputHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Output",
+    });
+    expect(
+      appearanceHeading.compareDocumentPosition(outputHeading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    expect(
+      within(group)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["System", "Light", "Dark"]);
+    expect(within(group).getByRole("radio", { name: "System" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    const appearancePanel = appearanceHeading.closest(".settings-panel") as HTMLElement;
+    expect(
+      within(appearancePanel).queryByRole("button", { name: /^Help:/ }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("chooses a theme by mouse and shows Saved in the Theme row", async () => {
+    let current: SettingsView = { ...baseSettings, theme: "system" };
+    const onSave = vi.fn(async (patch: SettingsPatch) => {
+      current = { ...current, ...patch } as SettingsView;
+      return current;
+    });
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    fireEvent.click(within(group).getByRole("radio", { name: "Dark" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "dark" }));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("radiogroup", { name: "Theme" })).getByRole(
+          "radio",
+          { name: "Dark" },
+        ),
+      ).toHaveAttribute("aria-checked", "true"),
+    );
+    const row = group.closest(".setting-row-block") as HTMLElement;
+    expect(await within(row).findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("moves the theme choice with arrow keys, Home, and End", async () => {
+    let current: SettingsView = { ...baseSettings, theme: "system" };
+    const onSave = vi.fn(async (patch: SettingsPatch) => {
+      current = { ...current, ...patch } as SettingsView;
+      return current;
+    });
+    render(
+      <SettingsForm
+        settings={baseSettings}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    const radio = (name: string) => within(group).getByRole("radio", { name });
+    const press = (key: string) => {
+      fireEvent.keyDown(document.activeElement!, { key });
+    };
+
+    radio("System").focus();
+    press("ArrowRight");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "light" }));
+    await waitFor(() =>
+      expect(radio("Light")).toHaveAttribute("aria-checked", "true"),
+    );
+    expect(document.activeElement).toBe(radio("Light"));
+
+    press("ArrowRight");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "dark" }));
+    await waitFor(() =>
+      expect(radio("Dark")).toHaveAttribute("aria-checked", "true"),
+    );
+
+    press("ArrowLeft");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "light" }));
+    await waitFor(() =>
+      expect(radio("Light")).toHaveAttribute("aria-checked", "true"),
+    );
+
+    press("Home");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "system" }));
+    await waitFor(() =>
+      expect(radio("System")).toHaveAttribute("aria-checked", "true"),
+    );
+
+    press("End");
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ theme: "dark" }));
+    await waitFor(() =>
+      expect(radio("Dark")).toHaveAttribute("aria-checked", "true"),
+    );
+  });
+
+  it("returns to the old theme choice and shows the error when the theme save fails", async () => {
+    const onSave = vi.fn(async () => {
+      throw {
+        code: "store_error",
+        message: "Melomae could not save your settings. Try again.",
+        detail: "",
+      };
+    });
+    render(
+      <SettingsForm
+        settings={{ ...baseSettings, theme: "system" }}
+        device={baseDevice}
+        model={baseModel}
+        onSave={onSave}
+      />,
+    );
+
+    const group = screen.getByRole("radiogroup", { name: "Theme" });
+    fireEvent.click(within(group).getByRole("radio", { name: "Dark" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Melomae could not save your settings. Try again.",
+    );
+    expect(within(group).getByRole("radio", { name: "System" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(group).getByRole("radio", { name: "Dark" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    const row = group.closest(".setting-row-block") as HTMLElement;
+    expect(within(row).getByText("Failed")).toBeInTheDocument();
+    expect(within(row).queryByText("Saved")).not.toBeInTheDocument();
   });
 });

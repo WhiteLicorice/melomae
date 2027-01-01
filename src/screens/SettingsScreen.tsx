@@ -22,6 +22,7 @@ import type {
   OutputFormatView,
   SettingsPatch,
   SettingsView,
+  ThemeSetting,
 } from "../bindings";
 import { useApp } from "../bridge/AppStateProvider";
 import { hasRestartBlockingRun } from "../bridge/reducer";
@@ -67,6 +68,7 @@ interface SettingsFormProps {
 }
 
 type SettingsFieldKey =
+  | "theme"
   | "outputFolder"
   | "outputFormat"
   | "bitrate"
@@ -88,6 +90,7 @@ interface ApplyPatchOptions {
 type PickerErrorState = CommandError | null;
 
 const INVALID_KEY_LABELS: Record<string, string> = {
+  theme: "Theme",
   output_folder: "Default output folder",
   output_format: "Output format",
   mp3_bitrate: "MP3 bitrate",
@@ -99,6 +102,7 @@ const INVALID_KEY_LABELS: Record<string, string> = {
 };
 
 const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
+  theme: "error-theme",
   outputFolder: "error-output-folder",
   outputFormat: "error-output-format",
   bitrate: "error-bitrate",
@@ -106,6 +110,12 @@ const FIELD_ERROR_IDS: Record<SettingsFieldKey, string> = {
   device: "error-device",
   volumeMatching: "error-volume-matching",
 };
+
+const THEME_OPTIONS: ReadonlyArray<SegmentedOption<ThemeSetting>> = [
+  { value: "system", label: "System" },
+  { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
+];
 
 const FORMAT_OPTIONS: ReadonlyArray<SegmentedOption<OutputFormatView>> = (
   ["flac", "mp3", "ogg", "opus", "wav"] as const
@@ -338,6 +348,10 @@ export function SettingsForm({
 
   const getRowControl = (key: SettingsFieldKey): HTMLElement | null => {
     switch (key) {
+      case "theme":
+        return document.querySelector<HTMLElement>(
+          "#setting-theme [tabindex='0']",
+        );
       case "outputFolder":
         return folderInputRef.current;
       case "outputFormat":
@@ -488,6 +502,7 @@ export function SettingsForm({
     "opusBitrate" in patch;
 
   const patchFieldKey = (patch: SettingsPatch): SettingsFieldKey => {
+    if ("theme" in patch) return "theme";
     if ("outputFolder" in patch) return "outputFolder";
     if ("outputFormat" in patch) return "outputFormat";
     if (isBitratePatch(patch)) return "bitrate";
@@ -514,6 +529,7 @@ export function SettingsForm({
       const baseVal =
         prev !== null && prev.base === settings ? prev.value : settings;
       const nextVal: SettingsView = { ...baseVal };
+      if ("theme" in patch) nextVal.theme = updated.theme;
       if ("outputFolder" in patch) nextVal.outputFolder = updated.outputFolder;
       if ("outputFormat" in patch) nextVal.outputFormat = updated.outputFormat;
       if (isBitratePatch(patch)) {
@@ -756,6 +772,33 @@ export function SettingsForm({
       {restartError !== null ? (
         <ErrorAlert error={restartError} />
       ) : null}
+
+      <section className="panel settings-panel" aria-labelledby="sec-appearance">
+        <h2 id="sec-appearance" className="section-title settings-panel-title">
+          Appearance
+        </h2>
+        <div className="settings-rows">
+          <div className="setting-row-block">
+            <div className="setting-row">
+              <span id="label-theme" className="setting-label field-label">
+                Theme
+              </span>
+              <div className="setting-control setting-control-theme">
+                <SegmentedControl
+                  id="setting-theme"
+                  ariaLabelledBy="label-theme"
+                  options={THEME_OPTIONS}
+                  value={current.theme}
+                  busy={isFieldSaving("theme")}
+                  onChange={(next) => void applyPatch({ theme: next })}
+                />
+                <span aria-live="polite">{renderFieldChip("theme")}</span>
+              </div>
+            </div>
+            {renderFieldError("theme")}
+          </div>
+        </div>
+      </section>
 
       <section className="panel settings-panel" aria-labelledby="sec-output">
         <h2 id="sec-output" className="section-title settings-panel-title">

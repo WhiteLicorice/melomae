@@ -41,6 +41,7 @@ const readyState = {
     restoreDefault: true,
     device: "auto",
     volumeMatching: true,
+    theme: "system",
     invalidKeys: [],
   },
   device: { configured: "auto", gpuAvailable: false, nvidiaGpu: true },

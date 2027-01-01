@@ -128,6 +128,7 @@ type SettingsPatchField = keyof {
 };
 
 const SETTINGS_STORED_KEY_BY_FIELD: Record<SettingsPatchField, string> = {
+  theme: "theme",
   outputFolder: "output_folder",
   outputFormat: "output_format",
   mp3Bitrate: "mp3_bitrate",

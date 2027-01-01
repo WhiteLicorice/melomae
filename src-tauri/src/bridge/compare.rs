@@ -1897,6 +1897,7 @@ impl BridgeService {
             restore_default: None,
             device: None,
             volume_matching: Some(on),
+            theme: None,
             extra: serde_json::Map::new(),
         };
         self.set_settings_patch(&patch)?;

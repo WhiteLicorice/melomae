@@ -4,7 +4,7 @@
 
 use super::types::{
     CommandError, DeviceSetting, ErrorCode, OutputFolderReason, OutputFolderView, OutputFormatView,
-    SettingsPatch, SettingsView,
+    SettingsPatch, SettingsView, ThemeSetting,
 };
 use super::{parse_bridge_path, BridgeService};
 
@@ -16,6 +16,7 @@ const SETTING_BITRATE_OPUS: &str = "opus_bitrate";
 const SETTING_RESTORE_DEFAULT: &str = "restore_default";
 const SETTING_DEVICE: &str = "device";
 const SETTING_VOLUME_MATCHING: &str = "volume_matching";
+const SETTING_THEME: &str = "theme";
 
 const DEFAULT_MP3_BITRATE: u32 = 320;
 const DEFAULT_OGG_BITRATE: u32 = 320;
@@ -128,6 +129,7 @@ impl BridgeService {
             SETTING_RESTORE_DEFAULT,
             SETTING_DEVICE,
             SETTING_VOLUME_MATCHING,
+            SETTING_THEME,
         ];
         self.store_read_retry(|store| {
             let mut values = Vec::with_capacity(keys.len());
@@ -192,6 +194,16 @@ impl BridgeService {
         };
         let volume_matching =
             parse_stored_flag(&values[7], SETTING_VOLUME_MATCHING, true, &mut invalid_keys);
+        let theme = match values[8].as_deref() {
+            None => ThemeSetting::System,
+            Some("system") => ThemeSetting::System,
+            Some("light") => ThemeSetting::Light,
+            Some("dark") => ThemeSetting::Dark,
+            Some(_) => {
+                invalid_keys.push(SETTING_THEME.to_string());
+                ThemeSetting::System
+            }
+        };
         Ok(SettingsView {
             output_folder,
             output_format,
@@ -201,6 +213,7 @@ impl BridgeService {
             restore_default,
             device,
             volume_matching,
+            theme,
             invalid_keys,
         })
     }
@@ -247,6 +260,12 @@ impl BridgeService {
             map.insert(
                 SETTING_VOLUME_MATCHING.to_string(),
                 serde_json::Value::Bool(value),
+            );
+        }
+        if let Some(value) = &patch.theme {
+            map.insert(
+                SETTING_THEME.to_string(),
+                serde_json::Value::String(value.as_str().to_string()),
             );
         }
         for (key, value) in &patch.extra {
@@ -353,6 +372,21 @@ impl BridgeService {
                         )
                     })?;
                     writes.push((SETTING_VOLUME_MATCHING, flag.to_string()));
+                }
+                SETTING_THEME => {
+                    let word = value.as_str().ok_or_else(|| {
+                        CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            "theme must be system, light, or dark",
+                        )
+                    })?;
+                    if !matches!(word, "system" | "light" | "dark") {
+                        return Err(CommandError::new(
+                            ErrorCode::InvalidSettings,
+                            format!("theme `{word}` is not system, light, or dark"),
+                        ));
+                    }
+                    writes.push((SETTING_THEME, word.to_string()));
                 }
                 other => {
                     return Err(CommandError::new(

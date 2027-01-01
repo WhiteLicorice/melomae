@@ -688,6 +688,38 @@ async function readContrastSample(browser) {
   };
 }
 
+async function readThemeState(browser) {
+  return browser.execute(() => {
+    const body = window.getComputedStyle(document.body);
+    const html = window.getComputedStyle(document.documentElement);
+    return {
+      prefersDark: window.matchMedia("(prefers-color-scheme: dark)").matches,
+      bodyBg: body.backgroundColor,
+      htmlBg: html.backgroundColor,
+    };
+  });
+}
+
+function assertThemeState(label, state, { prefersDark, background }) {
+  if (state.prefersDark !== prefersDark) {
+    throw new Error(
+      `${label}: prefers-color-scheme dark expected ${prefersDark}, got ${state.prefersDark} (${JSON.stringify(state)})`,
+    );
+  }
+  const expected = parseRgb(background);
+  for (const [name, value] of [
+    ["body", state.bodyBg],
+    ["html", state.htmlBg],
+  ]) {
+    const rgb = parseRgb(value);
+    if (!rgb || !expected || rgb.some((channel, index) => channel !== expected[index])) {
+      throw new Error(
+        `${label}: ${name} background expected ${background}, got ${value} (${JSON.stringify(state)})`,
+      );
+    }
+  }
+}
+
 async function tabUntil(browser, predicateFn, maxTabs = 30) {
   for (let i = 0; i < maxTabs; i++) {
     await browser.keys(["Tab"]);
@@ -787,6 +819,7 @@ async function run() {
     screenshots: [],
     darkThemeProbe: null,
     settingsPersistence: null,
+    themeCheck: null,
   };
 
   let driver = spawnDriver();
@@ -1134,6 +1167,142 @@ async function run() {
       }
     }
     measurements.settingsFormatScroll = settingsFormatScroll;
+
+    // 10. Theme choice in Settings: Dark, Light, System, then a restart that keeps Dark.
+    await browser.setWindowSize(1100, 720);
+    await sleep(150);
+    await (await navButton(browser, "Settings")).click();
+    await browser.waitUntil(
+      async () => (await browser.$$("#setting-theme")).length > 0,
+      { timeout: 15000, timeoutMsg: "Theme control did not render in Settings" },
+    );
+    const themeRadio = (label) =>
+      browser.$(
+        `//div[@id='setting-theme']//button[@role='radio' and normalize-space(.)='${label}']`,
+      );
+    const themeRow =
+      "//div[@id='setting-theme']/ancestor::div[contains(@class,'setting-row')][1]";
+    const waitForThemeSaved = async (label) => {
+      await browser.waitUntil(
+        async () => {
+          const radio = await themeRadio(label);
+          const checked = (await radio.getAttribute("aria-checked")) === "true";
+          const saved =
+            (
+              await browser.$$(
+                `${themeRow}//span[contains(@class,'status-chip') and contains(normalize-space(.),'Saved')]`,
+              )
+            ).length > 0;
+          return checked && saved;
+        },
+        { timeout: 10000, timeoutMsg: `Theme ${label} did not save` },
+      );
+    };
+    const waitForThemeState = async (label, expected) => {
+      await browser.waitUntil(
+        async () => {
+          const state = await readThemeState(browser);
+          const expectedRgb = parseRgb(expected.background);
+          return (
+            state.prefersDark === expected.prefersDark &&
+            [state.bodyBg, state.htmlBg].every((value) => {
+              const rgb = parseRgb(value);
+              return (
+                rgb &&
+                expectedRgb &&
+                rgb.every((channel, index) => channel === expectedRgb[index])
+              );
+            })
+          );
+        },
+        { timeout: 10000, timeoutMsg: `Theme ${label} did not apply` },
+      );
+    };
+    const initialTheme = await readThemeState(browser);
+    const systemRadio = await themeRadio("System");
+    if ((await systemRadio.getAttribute("aria-checked")) !== "true") {
+      throw new Error("Theme must default to System");
+    }
+
+    await (await themeRadio("Dark")).click();
+    await waitForThemeSaved("Dark");
+    await waitForThemeState("Dark", {
+      prefersDark: true,
+      background: "rgb(23, 22, 20)",
+    });
+    const darkTheme = await readThemeState(browser);
+    assertThemeState("Dark", darkTheme, {
+      prefersDark: true,
+      background: "rgb(23, 22, 20)",
+    });
+
+    await (await themeRadio("Light")).click();
+    await waitForThemeSaved("Light");
+    await waitForThemeState("Light", {
+      prefersDark: false,
+      background: "rgb(244, 241, 236)",
+    });
+    const lightTheme = await readThemeState(browser);
+    assertThemeState("Light", lightTheme, {
+      prefersDark: false,
+      background: "rgb(244, 241, 236)",
+    });
+
+    await (await themeRadio("System")).click();
+    await waitForThemeSaved("System");
+    await waitForThemeState("System", {
+      prefersDark: initialTheme.prefersDark,
+      background: initialTheme.bodyBg,
+    });
+    const systemTheme = await readThemeState(browser);
+    assertThemeState("System", systemTheme, {
+      prefersDark: initialTheme.prefersDark,
+      background: initialTheme.bodyBg,
+    });
+
+    await (await themeRadio("Dark")).click();
+    await waitForThemeSaved("Dark");
+    await waitForThemeState("Dark", {
+      prefersDark: true,
+      background: "rgb(23, 22, 20)",
+    });
+
+    await browser.deleteSession();
+    browser = null;
+    await stopProcessTree(driver);
+    driver = null;
+    driver = spawnDriver();
+    driver.stderr.on("data", (chunk) => {
+      driverStderr += chunk.toString();
+    });
+    await waitForDriver(`http://${HOST}:${DRIVER_PORT}`);
+    browser = await startSession();
+    await browser.waitUntil(
+      async () => (await browser.$$("nav[aria-label='Primary'] button")).length === 4,
+      { timeout: 15000, timeoutMsg: "Primary nav did not render after theme restart" },
+    );
+    await (await navButton(browser, "Settings")).click();
+    await browser.waitUntil(
+      async () => (await browser.$$("#setting-theme")).length > 0,
+      { timeout: 15000, timeoutMsg: "Theme control did not render after theme restart" },
+    );
+    const firstThemeAfterRestart = await readThemeState(browser);
+    assertThemeState("Dark restart first read", firstThemeAfterRestart, {
+      prefersDark: true,
+      background: "rgb(23, 22, 20)",
+    });
+    const darkAfterRestart = await themeRadio("Dark");
+    if ((await darkAfterRestart.getAttribute("aria-checked")) !== "true") {
+      throw new Error("Theme Dark radio was not checked after restart");
+    }
+    measurements.themeCheck = {
+      initial: initialTheme,
+      dark: darkTheme,
+      light: lightTheme,
+      system: systemTheme,
+      restartFirstRead: firstThemeAfterRestart,
+      keptAfterRestart: "dark",
+    };
 
     writeFileSync(REPORT_FILE, `${JSON.stringify(measurements, null, 2)}\n`, "utf8");
   } finally {

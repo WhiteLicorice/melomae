@@ -12,7 +12,8 @@ pub mod bridge;
 use std::sync::Arc;
 
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::window::Color;
+use tauri::{Manager, Runtime, State};
 
 use bridge::{
     AppStateView, BatchAck, BatchItemInput, BatchPreviewView, BenchmarkStage, BenchmarkView,
@@ -20,8 +21,81 @@ use bridge::{
     CompareEvent, CompareOpenAck, CompareSink, CompareSource, CompareStateView, CompareVersion,
     CudaAck, CudaView, Envelope, ErrorCode, EventSink, HistoryListView, HistoryPageView,
     HistoryRowView, JobView, LinkId, OutputFolderView, RetryAck, ScanAck, SettingsPatch,
-    SettingsView, SetupStep, SetupView, TriageView,
+    SettingsView, SetupStep, SetupView, ThemeSetting, TriageView,
 };
+
+/// The light and dark canvas colors of DESIGN.md.
+const LIGHT_CANVAS: Color = Color(0xF4, 0xF1, 0xEC, 0xFF);
+const DARK_CANVAS: Color = Color(0x17, 0x16, 0x14, 0xFF);
+
+/// The Tauri theme of one saved theme choice. `None` follows the computer.
+fn theme_to_tauri(theme: ThemeSetting) -> Option<tauri::Theme> {
+    match theme {
+        ThemeSetting::System => None,
+        ThemeSetting::Light => Some(tauri::Theme::Light),
+        ThemeSetting::Dark => Some(tauri::Theme::Dark),
+    }
+}
+
+fn canvas_color(dark: bool) -> Color {
+    if dark {
+        DARK_CANVAS
+    } else {
+        LIGHT_CANVAS
+    }
+}
+
+/// Apply one saved theme choice to the app and its window. The page reads
+/// `prefers-color-scheme` from the native theme, so the CSS tokens follow
+/// without a second definition of the dark colors. The window background
+/// follows the same choice so a change shows no other canvas first.
+fn apply_theme<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
+    let window = app.get_webview_window("main");
+    app.set_theme(theme_to_tauri(theme));
+    let dark = match theme {
+        ThemeSetting::Dark => true,
+        ThemeSetting::Light => false,
+        ThemeSetting::System => window
+            .as_ref()
+            .and_then(|window| window.theme().ok())
+            .map(|theme| theme == tauri::Theme::Dark)
+            .unwrap_or(false),
+    };
+    if let Some(window) = window {
+        let _ = window.set_background_color(Some(canvas_color(dark)));
+    }
+}
+
+/// Apply the saved theme at startup, then show the main window. The window
+/// starts hidden in `tauri.conf.json`, so the first frame already uses the
+/// chosen theme and its canvas color. The System query runs on another thread
+/// because the window getter waits for the event loop.
+fn show_main_window<R: Runtime>(app: &tauri::AppHandle<R>, theme: ThemeSetting) {
+    app.set_theme(theme_to_tauri(theme));
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    match theme {
+        ThemeSetting::Dark => {
+            let _ = window.set_background_color(Some(DARK_CANVAS));
+            let _ = window.show();
+        }
+        ThemeSetting::Light => {
+            let _ = window.set_background_color(Some(LIGHT_CANVAS));
+            let _ = window.show();
+        }
+        ThemeSetting::System => {
+            std::thread::spawn(move || {
+                let dark = window
+                    .theme()
+                    .map(|theme| theme == tauri::Theme::Dark)
+                    .unwrap_or(false);
+                let _ = window.set_background_color(Some(canvas_color(dark)));
+                let _ = window.show();
+            });
+        }
+    }
+}
 
 /// The managed bridge service. One instance serves every window.
 pub struct AppBridge(pub Arc<BridgeService>);
@@ -136,12 +210,15 @@ async fn get_settings(state: State<'_, AppBridge>) -> Result<SettingsView, Comma
 /// Write settings from the typed patch. Unknown keys and bad values fail
 /// with a typed `invalid_settings` error in the bridge.
 #[tauri::command]
-async fn set_settings(
+async fn set_settings<R: Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppBridge>,
     patch: SettingsPatch,
 ) -> Result<SettingsView, CommandError> {
     let service = state.0.clone();
-    blocking(move || service.set_settings_patch(&patch)).await
+    let view = blocking(move || service.set_settings_patch(&patch)).await?;
+    apply_theme(&app, view.theme);
+    Ok(view)
 }
 
 /// Check one output folder without saving it.
@@ -561,7 +638,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             list_triage_items,
             list_history,
             get_settings,
-            set_settings,
+            set_settings::<R>,
             validate_output_folder,
             get_output_folder_status,
             start_scan,
@@ -621,7 +698,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            use tauri::Manager;
             let data_dir = app
                 .path()
                 .app_data_dir()
@@ -675,6 +751,11 @@ pub fn run() {
                         .map_err(|error| CommandError::new(ErrorCode::Internal, error.to_string()))
                 }));
             }
+            let theme = service
+                .get_settings()
+                .map(|settings| settings.theme)
+                .unwrap_or(ThemeSetting::System);
+            show_main_window(app.handle(), theme);
             std::thread::spawn(move || {
                 let _ = service.ensure_recovery();
             });
@@ -759,6 +840,7 @@ mod tests {
                 restore_default: true,
                 device: bridge::DeviceSetting::Auto,
                 volume_matching: true,
+                theme: bridge::ThemeSetting::System,
                 invalid_keys: Vec::new(),
             }),
         );
@@ -778,6 +860,16 @@ mod tests {
         drop(webview);
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theme_to_tauri_maps_system_light_and_dark() {
+        assert_eq!(theme_to_tauri(ThemeSetting::System), None);
+        assert_eq!(
+            theme_to_tauri(ThemeSetting::Light),
+            Some(tauri::Theme::Light)
+        );
+        assert_eq!(theme_to_tauri(ThemeSetting::Dark), Some(tauri::Theme::Dark));
     }
 
     #[test]

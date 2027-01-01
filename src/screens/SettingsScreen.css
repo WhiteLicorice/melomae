@@ -89,21 +89,24 @@ form.setting-row {
 }
 
 .setting-control-format,
-.setting-control-bitrate {
+.setting-control-bitrate,
+.setting-control-theme {
   flex: 1 1 0;
 }
 
 @media (max-width: 639px) {
   /* Both controls end at the same right edge, the row right edge. */
   .setting-control-format,
-  .setting-control-bitrate {
+  .setting-control-bitrate,
+  .setting-control-theme {
     justify-content: flex-end;
   }
 }
 
 /* Reserve the Saved chip and format detail slots so changing format does not move the controls. */
 .setting-control-format > [aria-live="polite"],
-.setting-control-bitrate > [aria-live="polite"] {
+.setting-control-bitrate > [aria-live="polite"],
+.setting-control-theme > [aria-live="polite"] {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -112,7 +115,8 @@ form.setting-row {
 }
 
 .setting-control-format > [aria-live="polite"]:empty,
-.setting-control-bitrate > [aria-live="polite"]:empty {
+.setting-control-bitrate > [aria-live="polite"]:empty,
+.setting-control-theme > [aria-live="polite"]:empty {
   display: inline-flex;
 }
 
@@ -127,7 +131,8 @@ form.setting-row {
   }
 
   .setting-control-format > [aria-live="polite"],
-  .setting-control-bitrate > [aria-live="polite"] {
+  .setting-control-bitrate > [aria-live="polite"],
+  .setting-control-theme > [aria-live="polite"] {
     flex-basis: 100%;
   }
 }

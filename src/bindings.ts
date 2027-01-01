@@ -1283,6 +1283,8 @@ export type SettingsPatch = {
 	device?: DeviceSetting | null,
 	/**  Whether the compare player matches volume by default. */
 	volumeMatching?: boolean | null,
+	/**  One of system, light, or dark. */
+	theme?: ThemeSetting | null,
 } & { [key in string]: Value };
 
 /**  The saved settings as the page reads them. Numbers and words only. */
@@ -1303,6 +1305,8 @@ export type SettingsView = {
 	device: DeviceSetting,
 	/**  Whether the compare player matches volume by default. The default is true. */
 	volumeMatching: boolean,
+	/**  One of system, light, or dark. The default is system. */
+	theme: ThemeSetting,
 	/**
 	 *  Stored keys whose saved word was not valid. The view falls back to
 	 *  the default for each. The settings screen shows a repair hint.
@@ -1326,6 +1330,15 @@ export type SetupView = {
 	/**  The last stored benchmark, or null before one finishes. */
 	benchmark?: BenchmarkView | null,
 };
+
+/**  The configured theme word. System follows the computer theme. */
+export type ThemeSetting = 
+/**  Follow the computer theme. */
+"system" | 
+/**  Always use the light theme. */
+"light" | 
+/**  Always use the dark theme. */
+"dark";
 
 /**  One triage row as the restore screen reads it. */
 export type TriageView = {

@@ -2047,6 +2047,103 @@ mod tests {
     }
 
     #[test]
+    fn theme_defaults_to_system_on_a_fresh_database() {
+        let work = TempWorkspace::new("theme-default");
+        let service = service_in(&work);
+        let view = serde_json::to_value(service.get_settings().expect("settings read"))
+            .expect("serialize the settings view");
+        assert_eq!(view["theme"], "system", "{view}");
+        assert_eq!(view["invalidKeys"], serde_json::json!([]), "{view}");
+    }
+
+    #[test]
+    fn theme_reads_and_writes_each_word_across_restart() {
+        let work = TempWorkspace::new("theme-round-trip");
+        let service = service_in(&work);
+        for word in ["light", "dark", "system"] {
+            let patch = serde_json::json!({ "theme": word });
+            let view = service
+                .set_settings(patch.as_object().expect("object"))
+                .unwrap_or_else(|error| panic!("theme {word} must be accepted: {error:?}"));
+            let value = serde_json::to_value(&view).expect("serialize the view");
+            assert_eq!(value["theme"], word, "{value}");
+            let stored = {
+                let store = service.store.lock().expect("store lock");
+                store.setting("theme").expect("read the stored setting")
+            };
+            assert_eq!(stored.as_deref(), Some(word));
+            let restarted = service_in(&work);
+            let restarted_view =
+                serde_json::to_value(restarted.get_settings().expect("settings read"))
+                    .expect("serialize the restarted view");
+            assert_eq!(restarted_view["theme"], word, "{restarted_view}");
+        }
+    }
+
+    #[test]
+    fn theme_refuses_an_unknown_word_and_writes_nothing() {
+        let work = TempWorkspace::new("theme-refused");
+        let service = service_in(&work);
+        let dark = serde_json::json!({ "theme": "dark" });
+        service
+            .set_settings(dark.as_object().expect("object"))
+            .expect("dark must be accepted first");
+        let bad_word = serde_json::json!({ "theme": "midnight" });
+        let error = service
+            .set_settings(bad_word.as_object().expect("object"))
+            .expect_err("a word outside the set must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+        assert!(
+            error.detail.contains("theme") && error.detail.contains("midnight"),
+            "detail must name the key and value: {}",
+            error.detail
+        );
+        let bad_type = serde_json::json!({ "theme": true });
+        let error = service
+            .set_settings(bad_type.as_object().expect("object"))
+            .expect_err("a non-string theme must fail");
+        assert_eq!(error.code, ErrorCode::InvalidSettings);
+        assert!(
+            error.detail.contains("theme"),
+            "detail must name the key: {}",
+            error.detail
+        );
+        let view = serde_json::to_value(service.get_settings().expect("settings read"))
+            .expect("serialize the settings view");
+        assert_eq!(view["theme"], "dark", "{view}");
+    }
+
+    #[test]
+    fn theme_falls_back_to_system_and_names_the_key() {
+        let work = TempWorkspace::new("theme-fallback");
+        let service = service_in(&work);
+        {
+            let store = service.store.lock().expect("store lock");
+            store.set_setting("theme", "sepia").expect("seed bad theme");
+        }
+        let view = serde_json::to_value(service.get_settings().expect("settings read"))
+            .expect("serialize the settings view");
+        assert_eq!(view["theme"], "system", "{view}");
+        assert_eq!(view["invalidKeys"], serde_json::json!(["theme"]), "{view}");
+    }
+
+    #[test]
+    fn theme_typed_settings_patch_carries_the_theme_field() {
+        let work = TempWorkspace::new("theme-typed");
+        let service = service_in(&work);
+        let patch: SettingsPatch = serde_json::from_value(serde_json::json!({ "theme": "dark" }))
+            .expect("the typed patch carries theme");
+        let view = service
+            .set_settings_patch(&patch)
+            .expect("the theme patch applies");
+        let value = serde_json::to_value(&view).expect("serialize the view");
+        assert_eq!(value["theme"], "dark", "{value}");
+        let bad: Result<SettingsPatch, _> =
+            serde_json::from_value(serde_json::json!({ "theme": "sepia" }));
+        assert!(bad.is_err(), "a word outside the set must not parse");
+    }
+
+    #[test]
     fn output_folder_check_passes_a_usable_folder_and_leaves_no_file() {
         let work = TempWorkspace::new("outfolder");
         let folder = work.dir("out");
