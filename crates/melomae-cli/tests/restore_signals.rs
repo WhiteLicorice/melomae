@@ -372,7 +372,7 @@ fn e2e_restore_early_cancel_exits_130_and_leaves_no_output() {
 /// The input is one 6 s tile, not the 18 s of the other cancel tests. The restore must finish
 /// before the encode starts, so a shorter input is the shorter test: 4 model calls at the 4 s
 /// chunk instead of 12, which took about 70 s on the Ubuntu runner against 206 s for 18 s. The
-/// FLAC encode of 6 s still takes long enough for the 5 ms poll to see the temporary file.
+/// FLAC encode of 6 s still takes long enough for the 1 ms poll to see the temporary file.
 #[test]
 fn e2e_restore_encode_cancel_exits_130_and_leaves_no_output() {
     require_lfs(&model_path());
