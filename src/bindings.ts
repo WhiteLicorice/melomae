@@ -1035,6 +1035,8 @@ export type LinkId =
 "melomaeSource" | 
 /**  The Melomae website. */
 "melomaeWebsite" | 
+/**  The WhiteLicorice GitHub profile. */
+"whiteLicoriceProfile" | 
 /**  The GNU GPL version 3 license text. */
 "gpl3" | 
 /**  The Microsoft Visual C++ Redistributable x64 download. */

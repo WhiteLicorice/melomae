@@ -54,6 +54,8 @@ pub const CC_BY_SA_4_URL: &str = "https://creativecommons.org/licenses/by-sa/4.0
 pub const MELOMAE_SOURCE_URL: &str = "https://github.com/WhiteLicorice/melomae";
 /// The Melomae website URL.
 pub const MELOMAE_WEBSITE_URL: &str = "https://whitelicorice.github.io/melomae/";
+/// The WhiteLicorice GitHub profile URL.
+pub const WHITE_LICORICE_PROFILE_URL: &str = "https://github.com/WhiteLicorice";
 /// The GNU GPL version 3 license text URL.
 pub const GPL3_URL: &str = "https://www.gnu.org/licenses/gpl-3.0.html";
 /// The Microsoft x64 Visual C++ Redistributable download URL.
@@ -733,6 +735,7 @@ impl super::BridgeService {
             LinkId::CcBySa4 => Some(CC_BY_SA_4_URL),
             LinkId::MelomaeSource => Some(MELOMAE_SOURCE_URL),
             LinkId::MelomaeWebsite => Some(MELOMAE_WEBSITE_URL),
+            LinkId::WhiteLicoriceProfile => Some(WHITE_LICORICE_PROFILE_URL),
             LinkId::Gpl3 => Some(GPL3_URL),
             LinkId::VcRedist => Some(VC_REDIST_URL),
             LinkId::ThirdPartyNotices | LinkId::ModelNotice | LinkId::LicenseExceptions => None,
@@ -1941,13 +1944,22 @@ mod tests {
             MELOMAE_WEBSITE_URL,
             "https://whitelicorice.github.io/melomae/"
         );
+        assert_eq!(
+            WHITE_LICORICE_PROFILE_URL,
+            "https://github.com/WhiteLicorice"
+        );
         assert_eq!(VC_REDIST_URL, "https://aka.ms/vc14/vc_redist.x64.exe");
+        assert!(
+            serde_json::from_str::<LinkId>("\"https://example.com\"").is_err(),
+            "a raw address is not a link id"
+        );
         let cases = [
             (LinkId::ApolloSource, APOLLO_SOURCE_URL),
             (LinkId::ApolloModel, APOLLO_MODEL_URL),
             (LinkId::CcBySa4, CC_BY_SA_4_URL),
             (LinkId::MelomaeSource, MELOMAE_SOURCE_URL),
             (LinkId::MelomaeWebsite, MELOMAE_WEBSITE_URL),
+            (LinkId::WhiteLicoriceProfile, WHITE_LICORICE_PROFILE_URL),
             (LinkId::Gpl3, GPL3_URL),
             (LinkId::VcRedist, VC_REDIST_URL),
         ];

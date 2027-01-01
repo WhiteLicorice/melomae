@@ -283,6 +283,17 @@ export function AppShell({
           >
             <GitHubIcon />
           </ShellIconLink>
+          <a
+            className="rail-profile-link"
+            href="https://github.com/WhiteLicorice"
+            aria-label="Open the GitHub profile by WhiteLicorice"
+            onClick={(event) => {
+              event.preventDefault();
+              void handleOpenLink("whiteLicoriceProfile");
+            }}
+          >
+            by WhiteLicorice
+          </a>
         </div>
       </aside>
       <main id="main-content" className="app-main" tabIndex={-1}>

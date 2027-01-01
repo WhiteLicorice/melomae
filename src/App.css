@@ -147,7 +147,8 @@ textarea {
 .rail-links {
   margin-top: auto;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
+  gap: var(--space-2xs);
   padding-left: var(--space-sm);
 }
 
@@ -191,6 +192,27 @@ textarea {
   width: 24px;
   height: 24px;
   flex: 0 0 auto;
+}
+
+.rail-profile-link {
+  position: relative;
+  z-index: 1;
+  display: inline-block;
+  color: var(--color-ink-muted);
+  font-size: var(--text-label-size);
+  font-weight: var(--text-label-weight);
+  line-height: var(--text-label-line);
+  letter-spacing: var(--text-label-tracking);
+  text-decoration: none;
+  white-space: nowrap;
+  border-radius: var(--radius-sm);
+  transition: color var(--motion-fast) var(--ease-out);
+}
+
+.rail-profile-link:hover {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* Main work area */
@@ -352,6 +374,10 @@ textarea {
   .rail-icon-link:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
+  }
+
+  .rail-profile-link:hover {
+    color: Highlight;
   }
 
   .rail-icon-github,

@@ -65,6 +65,14 @@ describe("createTauriSetupClient", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("open_link", { link: "apolloSource" }, undefined);
 
     invokeMock.mockResolvedValueOnce(null);
+    await client.openLink("whiteLicoriceProfile");
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "open_link",
+      { link: "whiteLicoriceProfile" },
+      undefined,
+    );
+
+    invokeMock.mockResolvedValueOnce(null);
     await client.openCudaAgreement(2);
     expect(invokeMock).toHaveBeenLastCalledWith("open_cuda_agreement", { index: 2 }, undefined);
 
