@@ -12,15 +12,32 @@ Nobody has reported this by ear. The owner restored songs with Melomae and with 
 
 ## Evidence
 
-- Found on 2027-01-02 in the research for live restore. The test correlated output and input below 5 kHz in steps of 0.1 s, at an offset of 0 and of 1105 samples.
-- The early part appeared near the end of a model window. In some songs it also appeared in the middle of a window.
-- The researcher saw it in the stock torch model too. So the cause is probably the weights and not the ONNX export. The numbers of that comparison are not in this record yet.
-- Inferred, not confirmed: 1105 samples is the usual delay of an MP3 encoder plus decoder (576 + 529). The training pairs could have been out of line by that delay.
-- Not measured yet: whether a file that Melomae writes holds such a move. The chunks of the app have padding and a crossfade, and these can remove the end of each window.
+Measured on 2027-01-02 with the `restore` command built from `ab9a006`, 6 s chunks, and four openly licensed songs in 52 files. The test correlated output and input below 5 kHz in steps of 0.1 s, for each channel alone. The scripts are `tools/live-research/file_shift.py`, `shift_events.py`, and `shift_repair.py` on `lane/live-research`.
+
+| Input | Files | Result |
+|---|---|---|
+| MP3, AAC, and lossless files | 24 | No change inside a song |
+| Vorbis files | 4 | One file is early from 0.2 to 0.6 s |
+| Real song ends with a fade or silence | 12 | No clear case |
+| The same 28 lossy and lossless files, cut so that they stop while the music plays | 28 | The last 0.3 to 0.5 s is early in 51 of 56 channels |
+| MP3 with no delay tag and a loud start | 4 | The first 0.4 to 0.5 s is early in all four |
+| MP3 that was stored again as lossless, with a cut of 2 or 7 samples | 8 | Three files change inside the song, in one channel, for up to 10.5% of the time |
+
+- A change takes 30 to 60 ms. It makes no click. One channel moves alone for about half a second, so the stereo image moves.
+- The model causes it. The official checkpoint in torch and the exported file show the same move at the same place. They differ by about -58 dB to -61 dB.
+- Read in the official training code: each training segment goes through an MP3 encode and decode with no alignment step. Inferred: the training pairs are out of line by 1105 samples (576 + 529), the usual MP3 delay.
+- Measured: the start of a window modulo 9 samples decides the state for MP3 material. A normal MP3 starts on that grid, and each chunk start is a multiple of 9. This is why normal files are safe.
+
+## Repair
+
+1. Put 1 s of mirrored audio at both ends of the file before the model, and drop it after. This repairs the start and the end.
+2. Check each chunk against its input. Run a bad chunk again 3 or 6 samples earlier. This repairs a change inside a song.
+
+A Python copy of the chunk logic with both steps left no early part in the 12 files of its test. A normal song costs less than 1% more time. A delay correction before the crossfade is a worse choice, because it cannot repair a change inside a chunk.
 
 ## Why this does not block MVP
 
-No listener has heard it. A measurement with the restore path of 0.1.0 is under way. If it finds a move inside a written song, the owner decides again.
+Normal MP3, AAC, and lossless files keep their timing inside the song. The owner heard no skip. No person has listened to the three changed files yet.
 
 ## Expected behavior
 
@@ -32,6 +49,6 @@ Promote this record when the measurement finds a move inside a file that Melomae
 
 ## Acceptance criteria
 
-- [ ] A map of the offset in steps of 0.1 s exists for lossy inputs in MP3, AAC, and Vorbis and for a lossless input, made with the real chunk settings of the app.
-- [ ] The record says whether the original model and the exported model differ on the same window.
+- [x] A map of the offset in steps of 0.1 s exists for lossy inputs in MP3, AAC, and Vorbis and for a lossless input, made with the real chunk settings of the app.
+- [x] The record says whether the original model and the exported model differ on the same window.
 - [ ] No output of that set changes its offset inside a song, and the two channels never differ.
