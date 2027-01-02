@@ -207,28 +207,158 @@ function measurePcm(samples) {
 // stereo s16. The distance reads in float units. The app
 // restores in one 10 s chunk. The golden used 6 s chunks
 // with 1 s overlap on an 18 s tiled input. The settings
-// differ at the five second boundary. The measured correct
-// distance over the first five seconds reads max 0.00036
-// and RMSE 0.000021. An input copy reads RMSE 0.0395.
-// White noise and a pure tone read RMSE 0.20. A shifted
-// output reads RMSE 0.0467. The limits sit between the
-// correct case and every bad case with a wide margin on
-// both sides. No output hash is pinned. Runtime code paths
-// differ across processors. The last bits may differ.
+// differ at the five second boundary. The stock golden
+// holds the degraded edges in the first half second, and
+// the mirror repair changes that half second on purpose.
+// The measured distance there reads max 0.180 over the
+// first quarter second and max 0.0157 over the second
+// quarter second. Each later quarter second up to 5.5 s
+// reads at most 0.00037. The compare therefore runs from
+// 0.5 s to 5 s. The measured correct distance over the
+// first five seconds reads max 0.00036 and RMSE 0.000021.
+// An input copy reads RMSE 0.0395. White noise and a pure
+// tone read RMSE 0.20. A shifted output reads RMSE
+// 0.0467. The limits sit between the correct case and
+// every bad case with a wide margin on both sides. No
+// output hash is pinned. Runtime code paths differ across
+// processors. The last bits may differ.
 export const GOLDEN_LIMITS = { maxAbs: 0.002, rmse: 0.0002 };
+export const GOLDEN_COMPARE_START_FRAMES = 44100 / 2;
 export const GOLDEN_COMPARE_FRAMES = 44100 * 5;
 
-export function comparePcm(actual, expected, frames) {
+export function comparePcm(actual, expected, frames, startFrames = 0) {
   const count = frames * 2;
+  const offset = startFrames * 2;
   let maxAbs = 0;
   let sumSq = 0;
   for (let i = 0; i < count; i++) {
-    const diff = (actual[i] - expected[i]) / 32768;
+    const diff = (actual[offset + i] - expected[offset + i]) / 32768;
     const abs = Math.abs(diff);
     if (abs > maxAbs) maxAbs = abs;
     sumSq += diff * diff;
   }
   return { maxAbs, rmse: Math.sqrt(sumSq / count) };
+}
+
+// The early ends check. The golden compare cannot see the
+// last samples. A tenth there can sit 1105 samples (25 ms)
+// early against the input and still pass every compare
+// that ends at five seconds. This check reads the first
+// three tenths and the last three tenths of one channel.
+// It compares the output with the input below 5 kHz, as
+// the engine check does. Three moving average passes of
+// width nine samples give the lowpass. A tenth counts as
+// early only when the early correlation reaches 0.8 and
+// beats the aligned correlation by at least 0.15. Silence
+// and parts below an RMS of 1e-4 decide nothing. The last
+// tenth reads a short window, because the input holds no
+// samples past the file end for a full early window.
+export const EARLY_SHIFT_SAMPLES = 1105;
+export const EARLY_TENTH_SAMPLES = 4410;
+export const EARLY_END_TENTHS = 3;
+
+function reflectedIndex(position, length) {
+  if (length === 1) return 0;
+  const period = 2 * (length - 1);
+  let folded = ((position % period) + period) % period;
+  if (folded > length - 1) folded = period - folded;
+  return folded;
+}
+
+function boxPass(samples) {
+  const length = samples.length;
+  const output = new Float64Array(length);
+  if (length === 0) return output;
+  let sum = 0;
+  for (let position = -4; position <= 4; position++) {
+    sum += samples[reflectedIndex(position, length)];
+  }
+  for (let index = 0; index < length; index++) {
+    output[index] = sum / 9;
+    const remove = index - 4;
+    const add = index + 5;
+    const removeIndex = remove < 0 ? reflectedIndex(remove, length) : remove;
+    const addIndex = add >= length ? reflectedIndex(add, length) : add;
+    sum -= samples[removeIndex];
+    sum += samples[addIndex];
+  }
+  return output;
+}
+
+function lowpassSamples(samples) {
+  const scaled = new Float64Array(samples.length);
+  for (let i = 0; i < samples.length; i++) scaled[i] = samples[i] / 32768;
+  return boxPass(boxPass(boxPass(scaled)));
+}
+
+function pearsonAt(left, leftStart, right, rightStart, count) {
+  let meanLeft = 0;
+  let meanRight = 0;
+  for (let i = 0; i < count; i++) {
+    meanLeft += left[leftStart + i];
+    meanRight += right[rightStart + i];
+  }
+  meanLeft /= count;
+  meanRight /= count;
+  let numerator = 0;
+  let spreadLeft = 0;
+  let spreadRight = 0;
+  for (let i = 0; i < count; i++) {
+    const da = left[leftStart + i] - meanLeft;
+    const db = right[rightStart + i] - meanRight;
+    numerator += da * db;
+    spreadLeft += da * da;
+    spreadRight += db * db;
+  }
+  if (spreadLeft <= 0 || spreadRight <= 0) return null;
+  return numerator / Math.sqrt(spreadLeft * spreadRight);
+}
+
+export function earlyEndTenths(inputSamples, outputSamples) {
+  const length = Math.min(inputSamples.length, outputSamples.length);
+  const tenths = Math.floor(length / EARLY_TENTH_SAMPLES);
+  if (tenths === 0) return 0;
+  const lowInput = lowpassSamples(inputSamples.subarray(0, length));
+  const lowOutput = lowpassSamples(outputSamples.subarray(0, length));
+  const ends = new Set();
+  for (let tenth = 0; tenth < EARLY_END_TENTHS && tenth < tenths; tenth++) {
+    ends.add(tenth);
+    ends.add(tenths - 1 - tenth);
+  }
+  let count = 0;
+  for (const tenth of ends) {
+    const start = tenth * EARLY_TENTH_SAMPLES;
+    const width = Math.min(
+      EARLY_TENTH_SAMPLES,
+      length - start,
+      length - start - EARLY_SHIFT_SAMPLES,
+    );
+    if (width <= 0) continue;
+    let energy = 0;
+    for (let i = 0; i < width; i++) {
+      const value = lowOutput[start + i];
+      energy += value * value;
+    }
+    if (Math.sqrt(energy / width) < 1e-4) continue;
+    const aligned = pearsonAt(lowOutput, start, lowInput, start, width);
+    const early = pearsonAt(
+      lowOutput,
+      start,
+      lowInput,
+      start + EARLY_SHIFT_SAMPLES,
+      width,
+    );
+    if (aligned === null || early === null) continue;
+    if (early >= 0.8 && early - aligned >= 0.15) count++;
+  }
+  return count;
+}
+
+function channelSamples(interleaved, channel) {
+  const frames = Math.floor(interleaved.length / 2);
+  const samples = new Int16Array(frames);
+  for (let i = 0; i < frames; i++) samples[i] = interleaved[i * 2 + channel];
+  return samples;
 }
 
 export function goldenComparePasses(result) {
@@ -620,9 +750,9 @@ async function runRestore() {
     );
   }
   // Compare every channel of the decoded output with the
-  // first five seconds of the stock golden. Noise, a tone,
-  // a copy of the input, and a shifted output all miss the
-  // limits by a wide margin. See comparePcm.
+  // stock golden from 0.5 s to 5 s. Noise, a tone, a copy
+  // of the input, and a shifted output all miss the limits
+  // by a wide margin. See comparePcm.
   const goldenPath = process.env.E2E_GOLDEN_WAV
     ? resolve(process.env.E2E_GOLDEN_WAV)
     : join(repoRoot, "tools", "parity", "golden.wav");
@@ -639,15 +769,39 @@ async function runRestore() {
   const goldenCompare = comparePcm(
     outputInterleaved,
     goldenSamples,
-    GOLDEN_COMPARE_FRAMES,
+    GOLDEN_COMPARE_FRAMES - GOLDEN_COMPARE_START_FRAMES,
+    GOLDEN_COMPARE_START_FRAMES,
   );
   measurements.steps.restore.goldenCompare = {
-    frames: GOLDEN_COMPARE_FRAMES,
+    frames: GOLDEN_COMPARE_FRAMES - GOLDEN_COMPARE_START_FRAMES,
+    startFrames: GOLDEN_COMPARE_START_FRAMES,
     ...goldenCompare,
   };
   if (!goldenComparePasses(goldenCompare)) {
     throw new Error(
       `Output differs from the golden: max ${goldenCompare.maxAbs} rmse ${goldenCompare.rmse}`,
+    );
+  }
+  // No end tenth may sit 1105 samples early against the
+  // input, in either channel. See earlyEndTenths.
+  const inputInterleaved = decodePcm(FIXTURE, "input-stereo.raw");
+  const earlyEnds = [];
+  for (let channel = 0; channel < 2; channel++) {
+    earlyEnds.push(
+      earlyEndTenths(
+        channelSamples(inputInterleaved, channel),
+        channelSamples(outputInterleaved, channel),
+      ),
+    );
+  }
+  measurements.steps.restore.earlyEnds = {
+    shiftSamples: EARLY_SHIFT_SAMPLES,
+    perChannel: earlyEnds,
+  };
+  const earlyTotal = earlyEnds[0] + earlyEnds[1];
+  if (earlyTotal > 0) {
+    throw new Error(
+      `Output sits ${EARLY_SHIFT_SAMPLES} samples early in ${earlyTotal} end tenth(s): ${earlyEnds.join(", ")}`,
     );
   }
   await shot("04-queue-done");

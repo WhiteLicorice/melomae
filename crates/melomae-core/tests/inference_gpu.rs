@@ -432,8 +432,9 @@ fn gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1() {
 
     assert_within_srs_12_1(&gpu_output, &cpu_output, "GPU vs CPU");
     // The stock golden holds the degraded edges at the file ends. The
-    // mirror repair changes those seconds on purpose. Compare interiors.
-    let end = SAMPLE_RATE as usize;
+    // mirror repair changes the first and last half second on purpose.
+    // Compare interiors.
+    let end = SAMPLE_RATE as usize / 2;
     let gpu_interior: Vec<Vec<f32>> = gpu_output
         .iter()
         .map(|channel| channel[end..channel.len() - end].to_vec())

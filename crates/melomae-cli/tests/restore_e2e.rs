@@ -357,8 +357,9 @@ fn e2e_restore_wav_matches_golden() {
         {
             assert_eq!(got.len(), want.len(), "channel {channel} length");
             // The stock golden holds the degraded edges at the file ends.
-            // The mirror repair changes those seconds on purpose.
-            let end = SAMPLE_RATE as usize;
+            // The mirror repair changes the first and last half second on
+            // purpose.
+            let end = SAMPLE_RATE as usize / 2;
             let got = &got[end..got.len() - end];
             let want = &want[end..want.len() - end];
             let max_abs = max_abs_diff(got, want);

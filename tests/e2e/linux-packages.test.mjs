@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  EARLY_SHIFT_SAMPLES,
+  EARLY_TENTH_SAMPLES,
   GOLDEN_LIMITS,
   comparePcm,
+  earlyEndTenths,
   goldenComparePasses,
 } from "./linux-packages.mjs";
 
@@ -63,6 +66,46 @@ test("a copy of the input misses the golden compare by a wide margin", () => {
   const result = comparePcm(pattern(FRAMES, "input"), golden, FRAMES);
   assert.equal(goldenComparePasses(result), false, JSON.stringify(result));
   assert.ok(result.rmse > 10 * GOLDEN_LIMITS.rmse, JSON.stringify(result));
+});
+
+function noiseSignal(frames) {
+  let seed = 123456789;
+  const white = new Float64Array(frames);
+  for (let i = 0; i < frames; i++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    white[i] = ((seed % 20001) - 10000) * 1.6;
+  }
+  const smooth = (samples) => {
+    const out = new Float64Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      let sum = 0;
+      for (let step = -4; step <= 4; step++) {
+        const at = Math.min(Math.max(i + step, 0), samples.length - 1);
+        sum += samples[at];
+      }
+      out[i] = sum / 9;
+    }
+    return out;
+  };
+  return smooth(smooth(white));
+}
+
+test("an aligned output holds no early end tenth", () => {
+  const input = noiseSignal(44100 * 6);
+  assert.equal(earlyEndTenths(input, input.slice()), 0);
+});
+
+test("an output whose last three tenths sit early fails the ends check", () => {
+  const input = noiseSignal(44100 * 6);
+  const output = input.slice();
+  const start = input.length - 3 * EARLY_TENTH_SAMPLES;
+  for (let i = start; i < input.length; i++) {
+    output[i] =
+      i + EARLY_SHIFT_SAMPLES < input.length
+        ? input[i + EARLY_SHIFT_SAMPLES]
+        : input[i];
+  }
+  assert.equal(earlyEndTenths(input, output), 3);
 });
 
 test("an output shifted by one frame misses the golden compare", () => {

@@ -21,10 +21,13 @@ The blend is linear.
 Restore divides each output sample by the sum of its blend weights.
 The division removes level changes at the joins.
 Restore mirrors one second of audio at both channel ends before the model runs.
+The source channel holds six more mirrored samples at the left end than a first run segment uses.
 Restore drops the mirror parts after the blend.
 Restore checks each chunk against its input below 5 kHz.
+The check covers the first chunk, a short input, and a whole file run.
 An early chunk runs again with its start three and then six samples earlier.
 The run with the fewest early tenths wins.
+A chunk that stays early in every run keeps its best run.
 
 Definitions:
 
@@ -49,6 +52,7 @@ Reasons:
 8. The mirror moves the degraded model edges past the file ends.
 9. The check finds a chunk that sits 1105 samples early.
 10. The reruns move the segment start to a grid position.
+11. The room at the left end lets a segment at the mirrored start move earlier.
 
 ## 2. Symbols
 
@@ -60,7 +64,14 @@ Reasons:
 `E` equals 44100 samples.
 The mirrored channel length is `N + 2 * E` for `N > 0`.
 The mirrored channel length is `0` for `N = 0`.
-Chunk starts and segments read mirrored coordinates.
+`W` is the rerun room in samples.
+`W` equals `6` for `N > 0` and `0` for `N = 0`.
+The source channel length is `N + 2 * E + W` for `N > 0`.
+The source channel length is `0` for `N = 0`.
+A first run segment reads the same samples as the segment in the mirrored channel without room.
+A rerun reads up to `W` samples more at the left end of the source channel.
+Chunk starts read mirrored coordinates without room.
+Segment starts, segment ends, and checked ranges read source coordinates with room added.
 Output accumulators and the result read input coordinates.
 `C` is the chunk length in samples.
 `O` is the overlap in samples.
@@ -283,14 +294,20 @@ The whole file path follows this observable order per channel:
 1. Restore checks the cancel flag.
 2. A true flag returns Cancelled with no progress and no model call.
 3. Restore reports progress chunk `0` of `1` for the channel.
-4. Restore makes one model call with the full mirrored channel.
+4. Restore makes the first model call with the full mirrored channel.
+   The call starts after the `W` room samples in the source channel.
 5. Restore checks the cancel flag again.
 6. A true flag returns Cancelled and discards the model output.
 7. A short model output fails with the short error.
-8. A non finite sample in the retained input part fails.
-9. Restore returns the retained input part as the channel.
+8. Restore counts early tenths in the retained input part.
+9. An early retained part runs again under section 7.5.
+10. A non finite sample in the retained input part fails.
+11. Restore returns the retained input part as the channel.
 
-Step 9 drops extra samples past the mirrored end with the mirror parts.
+Step 4 reads the same samples as a whole file call with no room.
+Step 9 keeps the segment end at the source channel end.
+
+Step 11 drops extra samples past the mirrored end with the mirror parts.
 `chunk_tests.rs` pins steps 2, 3, 8, and 9.
 An empty channel takes this path and calls the model once with length `0`.
 
@@ -316,6 +333,11 @@ Left crop is `a_k - u_k` samples.
 Right crop is `v_k - e_k` samples.
 Restore discards both crops from the model output.
 Restore keeps model positions that align with `a_k` to `e_k`.
+The rules above read mirrored coordinates.
+Source coordinates add `W` to `u_k`, `v_k`, `a_k`, and `e_k`.
+A first run segment in source coordinates reads the same samples as the segment above.
+A rerun segment starts `3` and then `6` samples earlier in source coordinates.
+A rerun segment keeps its end at `v_k`.
 
 Reading of the rules in audio terms:
 
@@ -394,6 +416,27 @@ The step is `17640`.
 The pad exceeds the step.
 An identity model reproduces the input within `1e-6`.
 
+### 7.5 Checked segment run
+
+Both paths run each segment through one shared checked run.
+The first run starts at the segment start in source coordinates.
+The caller checks the cancel flag and reports progress before the first run.
+The checked run makes the first model call without a new cancel check.
+The checked part is the part of the kept chunk that lies in the input.
+The mirror parts never enter the count.
+Every chunk enters the count, the first chunk included.
+A short input enters the count in every window.
+A whole file run enters the count over its retained input part.
+After each model call the checked run checks the cancel flag.
+Cancel wins over the short output check.
+A model error wins over cancel.
+A rerun moves the segment start three and then six samples earlier.
+A rerun keeps the segment end fixed.
+A rerun reports no progress.
+The run with the fewest early tenths wins.
+A tie keeps the earlier run.
+A chunk that stays early in every run keeps its best run.
+
 ## 8. Progress
 
 Progress reports happen per chunk per channel on the chunked path.
@@ -410,6 +453,7 @@ The `chunks` field is `10` in every report for that case.
 
 The whole file path reports once per channel.
 The report is chunk `0`, chunks `1`, and the channel index.
+A rerun reports nothing on either path.
 `chunk_tests.rs` pins this count.
 Channels with different lengths report different counts per channel.
 `chunk_tests.rs` pins that case.
@@ -426,6 +470,7 @@ It does not fix a different count at the library surface.
 
 Restore checks the cancel flag before each chunk progress report.
 Restore checks the cancel flag after each model call.
+The shared checked run checks the flag after each rerun call too.
 A true flag returns the Cancelled outcome.
 Cancel returns no channels.
 Cancel stops the model calls within one chunk.
@@ -529,6 +574,7 @@ Non finite text states the channel and the index.
 Each item below states a case and its expected result.
 Items 1 to 36 are tests in `chunk_tests.rs`.
 Item 37 is the `chunk_offsets_zero_step_panics` test.
+Items 38 to 40 are unit tests in the inference module.
 Settings error tests assert the variant, the fields, and a key phrase.
 The exact sentence text of settings and short output errors is not behavior.
 Settings written as sample counts mean seconds equal to count divided by `R`.
@@ -716,6 +762,21 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
     The panic message contains `step must be positive`.
     Case: `chunk_offsets(10000, 1000, 1000)` with a should panic test.
     Restore never gives that input through the conversion in section 4.
+38. Early whole file run runs again.
+    Case: a fake model moves its output 1105 samples early on the whole file path.
+    Expected output: the input within `1e-5` per sample.
+    Expected model calls: `3`.
+    Expected progress: one report with chunk `0`, chunks `1`, and channel `0`.
+39. Early first chunk of a long input runs again.
+    Case: chunk `60000`, overlap `15000`, and pad `9000` over `200000` input samples.
+    The first segment starts at the mirrored start and its kept part holds input samples.
+    Expected output: the input within `1e-5` per sample.
+    Expected model calls: more than the window count.
+40. Short input with every segment at the start runs again.
+    Case: `30000` input samples at chunk `100000`, overlap `20000`, and pad `30000`.
+    Every segment starts at the mirrored start.
+    Expected output: the input within `1e-5` per sample.
+    Expected model calls: `2`.
 
 ## 11. Tests that fix sections 1 to 9
 
@@ -774,26 +835,36 @@ Unit tests in the inference module:
     Fixes non finite failure and error text substrings.
 22. `a_non_finite_sample_outside_the_crop_is_not_an_error`
     Fixes acceptance of NaN in a discarded pad region.
+23. `a_shifted_whole_file_run_runs_again_and_the_aligned_run_wins`
+    Fixes the early check and the reruns on the whole file path.
+    Fixes three model calls and one progress report.
+    Fixes section 7.5 and item 38 in section 10.
+24. `an_early_first_chunk_of_a_long_input_runs_again`
+    Fixes the early check on a first chunk whose segment starts at the mirrored start.
+    Fixes section 7.5 and item 39 in section 10.
+25. `a_short_input_with_every_segment_at_the_start_runs_again`
+    Fixes the early check when every segment starts at the mirrored start.
+    Fixes section 7.5 and item 40 in section 10.
 
 End to end tests through the public restore entry:
 
-23. `e2e_inference_restore_backend_restores_a_decoded_file_channel_by_channel`
+26. `e2e_inference_restore_backend_restores_a_decoded_file_channel_by_channel`
     Fixes stereo identity output within `1e-6`.
     Fixes progress on every channel with `K > 1`.
-24. `e2e_inference_cancel_returns_no_channels`
+27. `e2e_inference_cancel_returns_no_channels`
     Fixes cancel at chunk `1` with `2` model calls.
 
 Parity tests against the stock golden:
 
-25. `inference_parity_with_stock_apollo_on_the_18s_input`
+28. `inference_parity_with_stock_apollo_on_the_18s_input`
     Fixes golden agreement at chunk `6` seconds, overlap `1` second, and pad `1` second.
-    The comparison skips the first and last second of the file.
+    The comparison skips the first and last half second of the file.
     The stock golden holds the degraded edges there.
     Max absolute difference must not exceed `1e-3`.
     RMSE must not exceed `1e-4` per channel.
-26. `inference_parity_holds_across_chunk_lengths`
+29. `inference_parity_holds_across_chunk_lengths`
     Fixes golden agreement at chunk lengths `16`, `16.5`, `17`, and `19` seconds.
-    The comparison skips the first and last second as in test 25.
+    The comparison skips the first and last half second as in test 28.
     Overlap is `1` second and pad is `1` second.
     The tolerances are the same as test 25.
     Lengths `16.5` and `17` reach the clamp path.
@@ -802,24 +873,24 @@ Parity tests against the stock golden:
 
 Command line golden and progress tests:
 
-27. `e2e_restore_wav_matches_golden`
+30. `e2e_restore_wav_matches_golden`
     Fixes golden agreement at fixed chunks `6` and `17` seconds.
-    The tolerances and the skipped end seconds are the same as test 25.
-28. `e2e_restore_reports_one_progress_line_per_chunk`
+    The tolerances and the skipped end half seconds are the same as test 28.
+31. `e2e_restore_reports_one_progress_line_per_chunk`
     Fixes one stderr progress line per temporal chunk.
     Fixes indices `1` to `K` in order.
     The expected `K` comes from the starts helper.
     The overlap in the expectation is `44100` samples.
-29. `e2e_restore_each_task03_fixture_decodes`
+32. `e2e_restore_each_task03_fixture_decodes`
     Fixes output presence, rate, and channel count through the full pipeline.
     This test does not fix chunk mathematics.
 
 GPU tests:
 
-30. `gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1`
+33. `gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1`
     Fixes golden agreement on the GPU path at `6`, `1`, and `1` seconds.
     The GPU against CPU comparison covers the full file.
-31. `gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it`
+34. `gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it`
     Fixes at least two CPU chunks after fallback.
     Fixes cancel at the third CPU chunk.
     This test does not fix segment mathematics.
@@ -930,5 +1001,8 @@ No test covers those sums.
 The relative order of the short check and the finite check has no test.
 A model output that is short and non finite can give either error.
 A model error in the same call that sets cancel has no test.
+Stored chunks replay with no check.
+The resume format separates checked runs from unchecked runs by version.
+Version 4 is the first checked version.
 
 End of document.

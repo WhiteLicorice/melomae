@@ -7,8 +7,9 @@
 //! It pads each chunk, discards the pad, and blends overlaps.
 //! It mirrors one second of audio at both channel ends before the model
 //! runs. It drops the mirror parts after the blend. It checks each chunk
-//! against its input below 5 kHz. An early chunk runs again with its start
-//! three and then six samples earlier. The best run wins.
+//! against its input below 5 kHz, the first chunk and a whole file run
+//! included. An early chunk runs again with its start three and then six
+//! samples earlier. The best run wins.
 //! [`RestoreBackend`] is the file level entry the pipeline calls.
 //! The exported model graph holds the STFT and the iSTFT.
 //! This module therefore holds no DSP code.
@@ -75,6 +76,15 @@ const MP3_SHIFT_SAMPLES: usize = 1105;
 /// The first entry keeps the first run. The other entries move the segment
 /// start earlier by three and six samples.
 const SHIFT_RERUN_MOVES: [usize; 3] = [0, 3, 6];
+
+/// Samples of mirrored audio before the first run segment at the left end.
+///
+/// The source channel mirrors this many samples more at the left end
+/// than a first run segment uses. A segment at the old mirrored start
+/// can then move earlier by the largest rerun move. A first run reads
+/// the same samples as a channel with no room, so a chunk with no
+/// rerun keeps the same model output.
+const SHIFT_ROOM_SAMPLES: usize = SHIFT_RERUN_MOVES[SHIFT_RERUN_MOVES.len() - 1];
 
 /// The check window length, one tenth of a second at the model rate.
 const TENTH_SAMPLES: usize = (SAMPLE_RATE / 10) as usize;
@@ -685,21 +695,23 @@ fn reflected_index(position: i64, length: usize) -> usize {
     folded as usize
 }
 
-/// Mirror `edge` samples at both ends of one channel.
+/// Mirror `left_edge` samples at the left end and `right_edge` at the
+/// right end of one channel.
 ///
-/// For a channel longer than the mirror, the left part reads the channel
-/// backwards from index `edge` down to index `1`. The right part reads it
-/// backwards from index `length - 2` down. For a shorter channel the
-/// reflection repeats. A one sample channel becomes a constant channel.
-/// An empty channel stays empty. The output keeps the input order and
-/// timing in its middle part.
-fn mirror_channel(input: &[f32], edge: usize) -> Vec<f32> {
-    if input.is_empty() || edge == 0 {
+/// For a channel longer than the mirrors, the left part reads the
+/// channel backwards from index `left_edge` down to index `1`. The
+/// right part reads it backwards from index `length - 2` down. For a
+/// shorter channel the reflection repeats. A one sample channel
+/// becomes a constant channel. An empty channel stays empty. The
+/// output keeps the input order and timing in its middle part.
+fn mirror_channel(input: &[f32], left_edge: usize, right_edge: usize) -> Vec<f32> {
+    if input.is_empty() || (left_edge == 0 && right_edge == 0) {
         return input.to_vec();
     }
     let length = input.len() as i64;
-    let edge = edge as i64;
-    (-edge..length + edge)
+    let left_edge = left_edge as i64;
+    let right_edge = right_edge as i64;
+    (-left_edge..length + right_edge)
         .map(|position| input[reflected_index(position, input.len())])
         .collect()
 }
@@ -823,11 +835,13 @@ fn early_tenths(
 
 /// Restore one channel on the path that chunk sizes select for its length.
 ///
-/// The channel first gains one second of mirrored audio at both ends. An
-/// empty channel gains nothing. The path choice then reads the mirrored
-/// length. Only a mirrored channel longer than one chunk needs windows.
-/// Everything else takes the whole file path. Both paths return exactly
-/// the input length. `None` signals a cancel to the caller.
+/// The channel first gains one second of mirrored audio at both ends,
+/// plus room for a rerun at the left end. An empty channel gains
+/// nothing and takes no room. The path choice reads the mirrored
+/// length without the room. Only a mirrored channel longer than one
+/// chunk needs windows. Everything else takes the whole file path.
+/// Both paths return exactly the input length. `None` signals a cancel
+/// to the caller.
 fn restore_channel<M: Model>(
     model: &mut M,
     input: &[f32],
@@ -838,13 +852,20 @@ fn restore_channel<M: Model>(
     state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     let edge = if input.is_empty() { 0 } else { MIRROR_SAMPLES };
-    let mirrored = mirror_channel(input, edge);
+    let room = if input.is_empty() {
+        0
+    } else {
+        SHIFT_ROOM_SAMPLES
+    };
+    let source = mirror_channel(input, edge + room, edge);
+    let input_start = edge + room;
     match sizes {
-        Some(sizes) if mirrored.len() > sizes.chunk => restore_chunked(
+        Some(sizes) if source.len() - room > sizes.chunk => restore_chunked(
             model,
-            &mirrored,
+            &source,
+            room,
             input.len(),
-            edge,
+            input_start,
             channel,
             sizes,
             progress,
@@ -853,9 +874,10 @@ fn restore_channel<M: Model>(
         ),
         _ => restore_whole_file(
             model,
-            &mirrored,
+            &source,
+            room,
             input.len(),
-            edge,
+            input_start,
             channel,
             progress,
             cancel,
@@ -889,17 +911,115 @@ fn blend_kept(
     Ok(())
 }
 
-/// Restore one channel with one model call on the full mirrored channel.
+/// Run one segment with the early check and the reruns. Both restore
+/// paths share this loop.
 ///
-/// The model may return extra samples past the mirrored end. This path
-/// drops them with the mirror parts. The result holds exactly the input
-/// samples. Finiteness covers the retained part only. A non-finite index
-/// names the input position.
+/// The caller holds the source channel with room before the first run
+/// segment. The first run starts at `segment_start` and reads the same
+/// samples as the segment without room. A rerun moves the segment
+/// start earlier and keeps the segment end fixed, so the segment grows
+/// by the move. The kept part holds samples from `keep_start` to
+/// `keep_end` in source coordinates. The checked part holds the part
+/// of the kept part that lies in the input. `None` signals a cancel.
+///
+/// The first run is unconditional. The caller checks the cancel flag
+/// and reports progress before the call, as both paths did before this
+/// loop existed. The cancel check after each call wins over the short
+/// output check. A rerun replaces the best run only when it counts
+/// fewer early tenths. A tie keeps the earlier run. When every run
+/// stays early, the best run stays.
+#[allow(clippy::too_many_arguments)]
+fn infer_checked<M: Model>(
+    model: &mut M,
+    source: &[f32],
+    segment_start: usize,
+    segment_end: usize,
+    keep_start: usize,
+    keep_end: usize,
+    checked_start: usize,
+    checked_end: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<f32>>, InferenceError> {
+    let kept = keep_end - keep_start;
+    let crop = keep_start - segment_start;
+    let checked_len = checked_end.saturating_sub(checked_start);
+    let mut checked: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if checked_len > 0 {
+        let reference_end = (checked_end + MP3_SHIFT_SAMPLES).min(source.len());
+        let reference = &source[checked_start..reference_end];
+        let mut low_source = vec![0.0f32; reference.len()];
+        let mut low_scratch = vec![0.0f32; reference.len()];
+        lowpass_into(reference, &mut low_source, &mut low_scratch);
+        Some((
+            low_source,
+            vec![0.0f32; checked_len],
+            vec![0.0f32; checked_len],
+        ))
+    } else {
+        None
+    };
+    let mut best: Option<Vec<f32>> = None;
+    let mut best_bad = usize::MAX;
+    let mut tried_move: Option<usize> = None;
+    for move_samples in SHIFT_RERUN_MOVES {
+        let actual = move_samples.min(segment_start);
+        if tried_move == Some(actual) {
+            continue;
+        }
+        tried_move = Some(actual);
+        let run_start = segment_start - actual;
+        let segment = &source[run_start..segment_end];
+        let rendered = model.infer(segment)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if rendered.len() < segment.len() {
+            return Err(InferenceError::ShortOutput {
+                expected: segment.len(),
+                got: rendered.len(),
+            });
+        }
+        let candidate_start = crop + actual;
+        let candidate = &rendered[candidate_start..candidate_start + kept];
+        let bad = match &mut checked {
+            Some((low_source, low_candidate, scratch)) => {
+                let offset = checked_start - keep_start;
+                early_tenths(
+                    &candidate[offset..offset + checked_len],
+                    low_source,
+                    low_candidate,
+                    scratch,
+                )
+            }
+            None => 0,
+        };
+        if bad < best_bad {
+            best = Some(candidate.to_vec());
+            best_bad = bad;
+        }
+        if bad == 0 {
+            break;
+        }
+    }
+    Ok(Some(
+        best.expect("the first run always fills the best slot"),
+    ))
+}
+
+/// Restore one channel with model calls on the full source channel.
+///
+/// The first run segment starts after the room samples and reads the
+/// full mirrored channel, as a whole file run did with no room. The
+/// model may return extra samples past the source end. This path drops
+/// them with the mirror parts. The result holds exactly the input
+/// samples. Finiteness covers the retained part only. A non-finite
+/// index names the input position.
+#[allow(clippy::too_many_arguments)]
 fn restore_whole_file<M: Model>(
     model: &mut M,
-    mirrored: &[f32],
+    source: &[f32],
+    room: usize,
     original_len: usize,
-    edge: usize,
+    input_start: usize,
     channel: usize,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
@@ -912,62 +1032,74 @@ fn restore_whole_file<M: Model>(
         chunks: 1,
         channel,
     });
-    let output = model.infer(mirrored)?;
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
-    if output.len() < mirrored.len() {
-        return Err(InferenceError::ShortOutput {
-            expected: mirrored.len(),
-            got: output.len(),
-        });
-    }
-    let retained = &output[edge..edge + original_len];
+    let retained = match infer_checked(
+        model,
+        source,
+        room,
+        source.len(),
+        input_start,
+        input_start + original_len,
+        input_start,
+        input_start + original_len,
+        cancel,
+    )? {
+        Some(retained) => retained,
+        None => return Ok(None),
+    };
     for (index, sample) in retained.iter().enumerate() {
         if !sample.is_finite() {
             return Err(InferenceError::NonFinite { channel, index });
         }
     }
-    Ok(Some(retained.to_vec()))
+    Ok(Some(retained))
 }
 
-/// Restore one mirrored channel window by window.
+/// Restore one source channel window by window.
 ///
-/// Windows and segments read mirrored coordinates. The accumulators read
-/// input coordinates. Only the part of a kept chunk that lies in the
-/// input range enters the blend and the store. The mirror parts fall
-/// away sample by sample. Windows add weight times sample into shared
-/// accumulators. Dividing each output sample by its weight sum makes
-/// the level continuous at the joins. Without that division a sample
-/// whose fades sum below one would come out quieter than its neighbors.
-/// A sample no window covers has weight sum zero and fails instead of
-/// passing out as silence.
+/// Windows are planned over the mirrored length without the room, so
+/// chunk starts and first run segments keep their samples. The room
+/// then shifts every window coordinate into source coordinates. The
+/// accumulators read input coordinates. Only the part of a kept chunk
+/// that lies in the input range enters the blend and the store. The
+/// mirror parts fall away sample by sample. Windows add weight times
+/// sample into shared accumulators. Dividing each output sample by its
+/// weight sum makes the level continuous at the joins. Without that
+/// division a sample whose fades sum below one would come out quieter
+/// than its neighbors. A sample no window covers has weight sum zero
+/// and fails instead of passing out as silence.
 ///
 /// Each window reports progress once, before its first run. A rerun
 /// reports nothing. The chunk index therefore never jumps back. A
-/// cancel lands after every model call, a rerun call included. A second
-/// run replaces the first only when it counts fewer early tenths.
+/// cancel lands after every model call, a rerun call included. A
+/// rerun replaces the best run only when it counts fewer early tenths.
 #[allow(clippy::too_many_arguments)]
 fn restore_chunked<M: Model>(
     model: &mut M,
-    mirrored: &[f32],
+    source: &[f32],
+    room: usize,
     original_len: usize,
-    edge: usize,
+    input_start: usize,
     channel: usize,
     sizes: ChunkSizes,
     progress: &mut dyn FnMut(RestoreProgress),
     cancel: &AtomicBool,
     state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
-    let mut windows = windows_for(mirrored.len(), sizes);
+    let mut windows = windows_for(source.len() - room, sizes);
+    for window in &mut windows {
+        window.segment_start += room;
+        window.segment_end += room;
+        window.keep_start += room;
+        window.keep_end += room;
+    }
     // The shift-left rule can give the last window the same segment as
     // the window before it. When the last input part also sits inside
     // the previous input part, one call on that segment serves both.
     // The blend division keeps the samples unchanged.
     if windows.len() >= 2 {
         let last = windows.len() - 1;
-        let blend_start = |window: &Window| window.keep_start.max(edge);
-        let blend_end = |window: &Window| window.keep_end.min(edge + original_len);
+        let blend_start = |window: &Window| window.keep_start.max(input_start);
+        let blend_end = |window: &Window| window.keep_end.min(input_start + original_len);
         if windows[last].segment_start == windows[last - 1].segment_start
             && windows[last].segment_end == windows[last - 1].segment_end
             && blend_start(&windows[last]) >= blend_start(&windows[last - 1])
@@ -993,11 +1125,10 @@ fn restore_chunked<M: Model>(
         }
         let kept = window.keep_end - window.keep_start;
         let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
-        let crop = window.keep_start - window.segment_start;
-        // The blend range in mirrored coordinates, clipped to the input.
+        // The blend range in source coordinates, clipped to the input.
         // `blend_offset` counts from the kept chunk start to that range.
-        let blend_start = window.keep_start.max(edge);
-        let blend_end = window.keep_end.min(edge + original_len);
+        let blend_start = window.keep_start.max(input_start);
+        let blend_end = window.keep_end.min(input_start + original_len);
         let blend_len = blend_end.saturating_sub(blend_start);
         let blend_offset = if blend_len > 0 {
             blend_start - window.keep_start
@@ -1017,7 +1148,7 @@ fn restore_chunked<M: Model>(
                 blend_kept(
                     &mut output,
                     &mut weight_sum,
-                    blend_start - edge,
+                    blend_start - input_start,
                     &weights[blend_offset..blend_offset + blend_len],
                     &stored,
                     0,
@@ -1041,76 +1172,30 @@ fn restore_chunked<M: Model>(
             channel,
         });
         // The checked range holds the part of this chunk that lies in the
-        // input. The mirror parts never enter the count. A segment at the
-        // mirrored start cannot move earlier. It skips the count too.
-        let checked_start = window.keep_start.max(edge);
-        let checked_end = window.keep_end.min(mirrored.len().saturating_sub(edge));
-        let checked_len = checked_end.saturating_sub(checked_start);
-        let mut checked: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> =
-            if checked_len > 0 && window.segment_start > 0 {
-                let reference_end = (checked_end + MP3_SHIFT_SAMPLES).min(mirrored.len());
-                let source = &mirrored[checked_start..reference_end];
-                let mut low_source = vec![0.0f32; source.len()];
-                let mut low_scratch = vec![0.0f32; source.len()];
-                lowpass_into(source, &mut low_source, &mut low_scratch);
-                Some((
-                    low_source,
-                    vec![0.0f32; checked_len],
-                    vec![0.0f32; checked_len],
-                ))
-            } else {
-                None
-            };
-        let mut best: Option<Vec<f32>> = None;
-        let mut best_bad = usize::MAX;
-        let mut tried_move: Option<usize> = None;
-        for move_samples in SHIFT_RERUN_MOVES {
-            let actual = move_samples.min(window.segment_start);
-            if tried_move == Some(actual) {
-                continue;
-            }
-            tried_move = Some(actual);
-            let segment_start = window.segment_start - actual;
-            // The segment end stays fixed. A rerun segment grows by the
-            // move. The kept part then stays inside the segment even at
-            // the mirrored end.
-            let segment = &mirrored[segment_start..window.segment_end];
-            let rendered = model.infer(segment)?;
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            if rendered.len() < segment.len() {
-                return Err(InferenceError::ShortOutput {
-                    expected: segment.len(),
-                    got: rendered.len(),
-                });
-            }
-            let kept_start = crop + actual;
-            let candidate = &rendered[kept_start..kept_start + kept];
-            let bad = match &mut checked {
-                Some((low_source, low_candidate, scratch)) => early_tenths(
-                    &candidate[checked_start - window.keep_start
-                        ..checked_start - window.keep_start + checked_len],
-                    low_source,
-                    low_candidate,
-                    scratch,
-                ),
-                None => 0,
-            };
-            if bad < best_bad {
-                best = Some(candidate.to_vec());
-                best_bad = bad;
-            }
-            if bad == 0 {
-                break;
-            }
-        }
-        let best = best.expect("the first run always fills the best slot");
+        // input. The mirror parts never enter the count. Every chunk
+        // enters the count, the first chunk included. The room before
+        // its segment lets a rerun move that segment earlier.
+        let checked_start = window.keep_start.max(input_start);
+        let checked_end = window.keep_end.min(input_start + original_len);
+        let best = match infer_checked(
+            model,
+            source,
+            window.segment_start,
+            window.segment_end,
+            window.keep_start,
+            window.keep_end,
+            checked_start,
+            checked_end,
+            cancel,
+        )? {
+            Some(best) => best,
+            None => return Ok(None),
+        };
         if blend_len > 0 {
             blend_kept(
                 &mut output,
                 &mut weight_sum,
-                blend_start - edge,
+                blend_start - input_start,
                 &weights[blend_offset..blend_offset + blend_len],
                 &best,
                 blend_offset,
@@ -2367,6 +2452,117 @@ mod tests {
             }
             RestoreOutcome::Cancelled => panic!("the run must not cancel"),
         }
+    }
+
+    #[test]
+    fn a_shifted_whole_file_run_runs_again_and_the_aligned_run_wins() {
+        // The whole file path takes no window. Its one segment starts at
+        // the mirrored start, so the early check must cover it too. The
+        // pattern offset makes the first two runs early. The mirrored
+        // samples run backwards, so each move steps the residue the
+        // other way and the run six samples earlier aligns.
+        let samples = pattern_signal(70_000, 3);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ChunkedInference::new(ShiftModel {
+            calls: std::sync::Arc::clone(&calls),
+            cancel: None,
+            cancel_at_call: None,
+        });
+        let mut seen = Vec::new();
+        let outcome = backend
+            .restore(
+                std::slice::from_ref(&samples),
+                &RestoreSettings::default(),
+                &mut |progress| seen.push(progress),
+                &AtomicBool::new(false),
+            )
+            .expect("the restore must succeed");
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-5),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            3,
+            "the early whole file run must run again until the aligned run"
+        );
+        assert_eq!(
+            seen,
+            vec![RestoreProgress {
+                chunk: 0,
+                chunks: 1,
+                channel: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_early_first_chunk_of_a_long_input_runs_again() {
+        // The first chunk is wider than the one second mirror, so its
+        // kept part holds song samples while its segment still starts
+        // at the mirrored start. The step and the pad keep every
+        // segment start a multiple of nine samples. The pattern offset
+        // makes each first run sit three residues early, and the run
+        // three samples earlier aligns.
+        let samples = pattern_signal(200_000, 3);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ChunkedInference::new(ShiftModel {
+            calls: std::sync::Arc::clone(&calls),
+            cancel: None,
+            cancel_at_call: None,
+        });
+        let mut seen = Vec::new();
+        let outcome = backend
+            .restore(
+                std::slice::from_ref(&samples),
+                &settings(60_000, 15_000, 9_000),
+                &mut |progress| seen.push(progress),
+                &AtomicBool::new(false),
+            )
+            .expect("the restore must succeed");
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-5),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
+        let windows = super::chunk_offsets(200_000 + 2 * 44_100, 60_000, 15_000).len();
+        assert!(
+            calls.load(Ordering::Relaxed) > windows,
+            "an early first chunk must run again"
+        );
+        let reported: Vec<usize> = seen.iter().map(|progress| progress.chunk).collect();
+        assert_eq!(reported, (0..windows).collect::<Vec<_>>());
+        assert!(seen.iter().all(|progress| progress.chunks == windows));
+    }
+
+    #[test]
+    fn a_short_input_with_every_segment_at_the_start_runs_again() {
+        // The padded segment covers the whole mirrored channel, so
+        // every window starts its segment at the mirrored start. The
+        // duplicate final segment runs once. The pattern offset makes
+        // that run early and the run three samples earlier aligned.
+        let samples = pattern_signal(30_000, 8);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ChunkedInference::new(ShiftModel {
+            calls: std::sync::Arc::clone(&calls),
+            cancel: None,
+            cancel_at_call: None,
+        });
+        let outcome = restore_one(
+            &backend,
+            &samples,
+            &settings(100_000, 20_000, 30_000),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-5),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the early short input run must run again three samples earlier"
+        );
     }
 
     #[test]

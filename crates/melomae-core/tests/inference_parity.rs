@@ -46,7 +46,7 @@ const RMSE_LIMIT: f64 = 1e-4;
 /// The stock golden holds the degraded segment edges at the file ends.
 /// The mirror repair moves those edges into the dropped mirror parts.
 /// The interior still compares against the stock golden.
-const GOLDEN_END_SAMPLES: usize = SAMPLE_RATE as usize;
+const GOLDEN_END_SAMPLES: usize = SAMPLE_RATE as usize / 2;
 
 /// The chunk settings of the golden run (task 04 scope 10).
 const CHUNK_SECONDS: f64 = 6.0;
