@@ -1056,7 +1056,6 @@ fn restore_chunked<M: Model>(
             } else {
                 None
             };
-        let segment_len = window.segment_end - window.segment_start;
         let mut best: Option<Vec<f32>> = None;
         let mut best_bad = usize::MAX;
         let mut tried_move: Option<usize> = None;
@@ -1067,7 +1066,10 @@ fn restore_chunked<M: Model>(
             }
             tried_move = Some(actual);
             let segment_start = window.segment_start - actual;
-            let segment = &mirrored[segment_start..segment_start + segment_len];
+            // The segment end stays fixed. A rerun segment grows by the
+            // move. The kept part then stays inside the segment even at
+            // the mirrored end.
+            let segment = &mirrored[segment_start..window.segment_end];
             let rendered = model.infer(segment)?;
             if cancel.load(Ordering::Relaxed) {
                 return Ok(None);
@@ -2333,6 +2335,33 @@ mod tests {
         let reported: Vec<usize> = seen.iter().map(|progress| progress.chunk).collect();
         assert_eq!(reported, vec![0, 1, 2, 3]);
         assert!(seen.iter().all(|progress| progress.chunks == 11));
+    }
+
+    #[test]
+    fn a_rerun_of_the_last_window_stays_inside_the_segment() {
+        // The last mirrored window ends at the mirrored end. Its segment
+        // start residue makes every run early, so the chunk reruns twice.
+        // The segment end stays fixed and the kept part stays inside.
+        let samples = pattern_signal(120_000, 0);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = ChunkedInference::new(ShiftModel {
+            calls,
+            cancel: None,
+            cancel_at_call: None,
+        });
+        let outcome = restore_one(
+            &backend,
+            &samples,
+            &settings(60_000, 30_000, 10_000),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        match outcome {
+            RestoreOutcome::Complete(channels) => {
+                assert_eq!(channels[0].len(), samples.len());
+            }
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
