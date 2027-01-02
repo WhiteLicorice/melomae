@@ -246,6 +246,11 @@ def test_linux_build_fixes_deb_version_after_tauri_build():
     step = step.split("\n      - name:", 1)[0]
     assert "src-tauri/target" not in step
     assert "find ." in step
+    # find-to-head dies on SIGPIPE under pipefail. -quit stops clean.
+    assert "-print -quit" in step
+    checksum = body.split("Write the checksum files", 1)[1]
+    checksum = checksum.split("\n      - name:", 1)[0]
+    assert "-print -quit" in checksum
 
 
 def test_tauri_driver_cache_key_names_the_ubuntu_version():
