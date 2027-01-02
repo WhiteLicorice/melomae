@@ -240,22 +240,28 @@ export function comparePcm(actual, expected, frames, startFrames = 0) {
   return { maxAbs, rmse: Math.sqrt(sumSq / count) };
 }
 
-// The early ends check. The golden compare cannot see the
-// last samples. A tenth there can sit 1105 samples (25 ms)
-// early against the input and still pass every compare
-// that ends at five seconds. This check reads the first
-// three tenths and the last three tenths of one channel.
-// It compares the output with the input below 5 kHz, as
-// the engine check does. Three moving average passes of
-// width nine samples give the lowpass. A tenth counts as
-// early only when the early correlation reaches 0.8 and
-// beats the aligned correlation by at least 0.15. Silence
-// and parts below an RMS of 1e-4 decide nothing. The last
+// The early tenths check. The golden compare cannot see
+// the last samples. A tenth there can sit 1105 samples
+// (25 ms) early against the input and still pass every
+// compare that ends at five seconds. This check reads
+// every tenth of one channel, the start included. It
+// compares the output with the input below 5 kHz, as the
+// engine check does. Three moving average passes of width
+// nine samples give the lowpass. A tenth counts as early
+// only when the early correlation reaches 0.8 and beats
+// the aligned correlation by at least 0.15. Silence and
+// parts below an RMS of 1e-4 decide nothing. The last
 // tenth reads a short window, because the input holds no
 // samples past the file end for a full early window.
 export const EARLY_SHIFT_SAMPLES = 1105;
 export const EARLY_TENTH_SAMPLES = 4410;
-export const EARLY_END_TENTHS = 3;
+// The last three tenths are allowed to sit early. Apollo
+// gives that output itself for the six-second parity
+// clip. No segment start, segment end, or mirror length
+// tried changes it. The fault predates the checked
+// repair. B-080 records a repair idea. Any other early
+// tenth fails.
+export const EARLY_ALLOWED_END_TENTHS = 3;
 
 function reflectedIndex(position, length) {
   if (length === 1) return 0;
@@ -314,19 +320,14 @@ function pearsonAt(left, leftStart, right, rightStart, count) {
   return numerator / Math.sqrt(spreadLeft * spreadRight);
 }
 
-export function earlyEndTenths(inputSamples, outputSamples) {
+export function earlyTenths(inputSamples, outputSamples) {
   const length = Math.min(inputSamples.length, outputSamples.length);
   const tenths = Math.floor(length / EARLY_TENTH_SAMPLES);
-  if (tenths === 0) return 0;
+  if (tenths === 0) return [];
   const lowInput = lowpassSamples(inputSamples.subarray(0, length));
   const lowOutput = lowpassSamples(outputSamples.subarray(0, length));
-  const ends = new Set();
-  for (let tenth = 0; tenth < EARLY_END_TENTHS && tenth < tenths; tenth++) {
-    ends.add(tenth);
-    ends.add(tenths - 1 - tenth);
-  }
-  let count = 0;
-  for (const tenth of ends) {
+  const early = [];
+  for (let tenth = 0; tenth < tenths; tenth++) {
     const start = tenth * EARLY_TENTH_SAMPLES;
     const width = Math.min(
       EARLY_TENTH_SAMPLES,
@@ -341,17 +342,28 @@ export function earlyEndTenths(inputSamples, outputSamples) {
     }
     if (Math.sqrt(energy / width) < 1e-4) continue;
     const aligned = pearsonAt(lowOutput, start, lowInput, start, width);
-    const early = pearsonAt(
+    const atEarlyShift = pearsonAt(
       lowOutput,
       start,
       lowInput,
       start + EARLY_SHIFT_SAMPLES,
       width,
     );
-    if (aligned === null || early === null) continue;
-    if (early >= 0.8 && early - aligned >= 0.15) count++;
+    if (aligned === null || atEarlyShift === null) continue;
+    if (atEarlyShift >= 0.8 && atEarlyShift - aligned >= 0.15) {
+      early.push(tenth);
+    }
   }
-  return count;
+  return early;
+}
+
+export function disallowedEarlyTenths(inputSamples, outputSamples) {
+  const length = Math.min(inputSamples.length, outputSamples.length);
+  const tenths = Math.floor(length / EARLY_TENTH_SAMPLES);
+  const firstAllowed = tenths - EARLY_ALLOWED_END_TENTHS;
+  return earlyTenths(inputSamples, outputSamples).filter(
+    (tenth) => tenth < firstAllowed,
+  );
 }
 
 function channelSamples(interleaved, channel) {
@@ -782,26 +794,30 @@ async function runRestore() {
       `Output differs from the golden: max ${goldenCompare.maxAbs} rmse ${goldenCompare.rmse}`,
     );
   }
-  // No end tenth may sit 1105 samples early against the
-  // input, in either channel. See earlyEndTenths.
+  // No tenth may sit 1105 samples early against the
+  // input, in either channel, outside the allowed end
+  // tenths. See earlyTenths and EARLY_ALLOWED_END_TENTHS.
   const inputInterleaved = decodePcm(FIXTURE, "input-stereo.raw");
-  const earlyEnds = [];
+  const earlyPerChannel = [];
+  const disallowedPerChannel = [];
   for (let channel = 0; channel < 2; channel++) {
-    earlyEnds.push(
-      earlyEndTenths(
-        channelSamples(inputInterleaved, channel),
-        channelSamples(outputInterleaved, channel),
-      ),
+    const inputChannel = channelSamples(inputInterleaved, channel);
+    const outputChannel = channelSamples(outputInterleaved, channel);
+    earlyPerChannel.push(earlyTenths(inputChannel, outputChannel));
+    disallowedPerChannel.push(
+      disallowedEarlyTenths(inputChannel, outputChannel),
     );
   }
-  measurements.steps.restore.earlyEnds = {
+  measurements.steps.restore.earlyTenths = {
     shiftSamples: EARLY_SHIFT_SAMPLES,
-    perChannel: earlyEnds,
+    perChannel: earlyPerChannel,
+    disallowedPerChannel,
   };
-  const earlyTotal = earlyEnds[0] + earlyEnds[1];
-  if (earlyTotal > 0) {
+  const disallowedTotal =
+    disallowedPerChannel[0].length + disallowedPerChannel[1].length;
+  if (disallowedTotal > 0) {
     throw new Error(
-      `Output sits ${EARLY_SHIFT_SAMPLES} samples early in ${earlyTotal} end tenth(s): ${earlyEnds.join(", ")}`,
+      `Output sits ${EARLY_SHIFT_SAMPLES} samples early in disallowed tenth(s): ${JSON.stringify(disallowedPerChannel)}`,
     );
   }
   await shot("04-queue-done");

@@ -1004,5 +1004,7 @@ A model error in the same call that sets cancel has no test.
 Stored chunks replay with no check.
 The resume format separates checked runs from unchecked runs by version.
 Version 4 is the first checked version.
+The check covers the first chunk and the whole file path.
+The last three tenths of the six-second parity clip stay early in every run tried. B-080 records that limit.
 
 End of document.

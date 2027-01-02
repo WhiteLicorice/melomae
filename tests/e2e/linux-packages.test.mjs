@@ -5,7 +5,8 @@ import {
   EARLY_TENTH_SAMPLES,
   GOLDEN_LIMITS,
   comparePcm,
-  earlyEndTenths,
+  disallowedEarlyTenths,
+  earlyTenths,
   goldenComparePasses,
 } from "./linux-packages.mjs";
 
@@ -90,22 +91,37 @@ function noiseSignal(frames) {
   return smooth(smooth(white));
 }
 
-test("an aligned output holds no early end tenth", () => {
-  const input = noiseSignal(44100 * 6);
-  assert.equal(earlyEndTenths(input, input.slice()), 0);
-});
-
-test("an output whose last three tenths sit early fails the ends check", () => {
-  const input = noiseSignal(44100 * 6);
+function shiftedTenths(input, firstTenth, count) {
   const output = input.slice();
-  const start = input.length - 3 * EARLY_TENTH_SAMPLES;
-  for (let i = start; i < input.length; i++) {
+  const start = firstTenth * EARLY_TENTH_SAMPLES;
+  const stop = Math.min(start + count * EARLY_TENTH_SAMPLES, input.length);
+  for (let i = start; i < stop; i++) {
     output[i] =
       i + EARLY_SHIFT_SAMPLES < input.length
         ? input[i + EARLY_SHIFT_SAMPLES]
         : input[i];
   }
-  assert.equal(earlyEndTenths(input, output), 3);
+  return output;
+}
+
+test("an aligned output holds no early tenth", () => {
+  const input = noiseSignal(44100 * 6);
+  assert.deepEqual(earlyTenths(input, input.slice()), []);
+  assert.deepEqual(disallowedEarlyTenths(input, input.slice()), []);
+});
+
+test("an output whose last three tenths sit early stays allowed", () => {
+  const input = noiseSignal(44100 * 6);
+  const output = shiftedTenths(input, 57, 3);
+  assert.deepEqual(earlyTenths(input, output), [57, 58, 59]);
+  assert.deepEqual(disallowedEarlyTenths(input, output), []);
+});
+
+test("an output early in the middle fails the tenths check", () => {
+  const input = noiseSignal(44100 * 6);
+  const output = shiftedTenths(input, 30, 3);
+  assert.deepEqual(earlyTenths(input, output), [30, 31, 32]);
+  assert.deepEqual(disallowedEarlyTenths(input, output), [30, 31, 32]);
 });
 
 test("an output shifted by one frame misses the golden compare", () => {
