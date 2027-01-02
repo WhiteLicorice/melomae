@@ -588,13 +588,14 @@ fn e2e_restore_reports_the_flac_clamp_count() {
     require_lfs(&model_path());
     let _engine = engine_lock();
     let dir = TempDir::new("melomae-cli-clamp");
-    // A finite tone at amplitude 3.0, so the model output exceeds +/-1.0 after restoration.
+    // A finite tone at amplitude 10.0, so the model output exceeds +/-1.0
+    // after restoration.
     let frames = SAMPLE_RATE as usize;
     let input = dir.join("loud.wav");
     write_wav_f32(
         &input,
         SAMPLE_RATE,
-        &[sine(SAMPLE_RATE, 220.0, 3.0, frames)],
+        &[sine(SAMPLE_RATE, 220.0, 10.0, frames)],
     );
 
     // The WAV output keeps the floats, so count the restored samples outside +/-1.0.
