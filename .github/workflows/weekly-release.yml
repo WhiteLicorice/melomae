@@ -1,0 +1,90 @@
+name: weekly-release
+
+# Stable channel. It runs on Friday at 00:00 Philippine time
+# (UTC+8), which is Thursday at 16:00 UTC. Philippine time has no
+# daylight saving change. GitHub cron fields are UTC.
+#
+# The plan stops with one line until a first stable release stands
+# published. The first stable release is a manual start of the
+# release workflow with publish on, or a tag the owner pushes.
+# A manual start here has publish off by default.
+#
+# The version is the last stable version plus one patch. A manual
+# start takes the part that goes up: patch, minor, or major. A
+# plain tag is a full release for v0.x too. It becomes latest,
+# because the download links point at releases/latest and that
+# address skips pre-releases.
+
+on:
+  schedule:
+    - cron: '0 16 * * 4' # Friday 00:00 Philippine time, Thursday 16:00 UTC
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Part that goes up. The weekly run uses patch.
+        required: false
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      publish:
+        description: Publish the stable. Off builds and checks only.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: melomae-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Plan the weekly stable release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP: ${{ inputs.bump }}
+        run: |
+          bump_args=()
+          if [ -n "$BUMP" ]; then
+            bump_args+=(--bump "$BUMP")
+          fi
+          python3 tools/release_plan.py --channel stable "${bump_args[@]}"
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.action == 'build'
+    # The called workflow can only downgrade these. Its publish
+    # job makes the tag and the release. Its gate reads CI runs.
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      commit: ${{ github.sha }}
+      channel: stable
+      publish: ${{ github.event_name == 'schedule' || inputs.publish }}

@@ -1,11 +1,11 @@
 # Install Melomae
 
-No release is published yet. To build from source, follow [CONTRIBUTING.md](CONTRIBUTING.md).
+Download the files from the [latest stable release](https://github.com/WhiteLicorice/melomae/releases/latest). To build from source, follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Windows
 
-1. Download the `setup.exe` file and its `.sha256` file from the release page.
-2. Optional: check the download. Open a command window in the download folder. Run `certutil -hashfile <name of the setup.exe file> SHA256`. Open the `.sha256` file in a text editor. Both values must match. Delete the download if they differ.
+1. Download the `setup.exe` file and `SHA256SUMS.txt` from the release page.
+2. Optional: check the download. Open a command window in the download folder. Run `certutil -hashfile <name of the setup.exe file> SHA256`. Open `SHA256SUMS.txt` in a text editor. Find the line for the setup file. Both values must match. Delete the download if they differ.
 3. Double-click the `setup.exe` file. Windows may show a blue window, because the installer has no code signature yet. Click "More info", then "Run anyway".
 4. Click Install. Click Finish.
 5. Start Melomae from the Start menu.
@@ -35,7 +35,7 @@ Two files exist. Use the `.deb` file for a normal install. Use the AppImage file
 
 ### The .deb file
 
-1. Download the `.deb` file and its `.sha256` file.
+1. Download the `.deb` file and `SHA256SUMS.txt`.
 2. Check the download. The steps stand below.
 3. Run `sudo apt install ./<name of the .deb file>`. Apt installs the libraries that Melomae needs. You install no library by hand. On Ubuntu 24.04 apt takes the t64 library names. The package lists both names.
 4. Start Melomae from the applications menu. Or run `melomae` in a terminal.
@@ -46,7 +46,7 @@ To remove Melomae, run `sudo apt remove melomae`.
 
 The AppImage file needs FUSE. FUSE mounts the file at run time. Most desktop installs have FUSE. A server install may not have it.
 
-1. Download the AppImage file and its `.sha256` file.
+1. Download the AppImage file and `SHA256SUMS.txt`.
 2. Check the download. The steps stand below.
 3. Install FUSE if your system has no FUSE. On Ubuntu 22.04 run `sudo apt install libfuse2`. On Ubuntu 24.04 run `sudo apt install libfuse2t64`.
 4. Run `chmod +x <name of the AppImage file>`.
@@ -61,8 +61,8 @@ To remove Melomae, delete the AppImage file.
 Do this before you install or run a file.
 
 1. Open a terminal in the download folder.
-2. Run `sha256sum -c <name of the .sha256 file>`.
-3. The command must print `OK` for the file. Delete the download if it prints a different result.
+2. Run `sha256sum -c SHA256SUMS.txt`.
+3. The command must print `OK` for each file that stands in the folder. Delete the download if it prints a different result.
 
 ### What an uninstall leaves
 

@@ -1,6 +1,18 @@
 name: windows-installer
 
 on:
+  workflow_call:
+    inputs:
+      version:
+        description: Build version set at run time. Empty keeps the file version.
+        required: false
+        default: ""
+        type: string
+      commit:
+        description: Commit to check out. Empty keeps the caller commit.
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
   push:
     branches: ["build/windows-**"]
@@ -14,6 +26,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set the build version
+        if: inputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: python tools/set_version.py $env:RELEASE_VERSION
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
@@ -83,6 +103,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt

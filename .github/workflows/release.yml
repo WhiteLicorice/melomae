@@ -1,0 +1,262 @@
+name: release
+
+# One release pipeline, two channels.
+#
+# - A pushed tag v* builds, checks, and publishes. A plain tag is a
+#   full release and becomes latest, also for v0.x. A tag with a
+#   pre-release part publishes as a pre-release.
+# - The nightly and weekly workflows call this file with the
+#   version, the commit, and the channel. The publish step makes
+#   the tag with the draft, so a job-made tag starts no second run.
+# - A manual start builds and checks only. It publishes only when
+#   the owner sets publish on. That is the first stable release.
+# - A push to build/release-** is a proof run. It builds and
+#   checks only, and it never publishes.
+#
+# The order is resolve, gate, builds, publish. The gate runs only
+# on a publish run. A proof commit has no verify run, by design.
+#
+# The builds are the long workflows, called as reusable workflows.
+# This file copies none of their steps. It uses their artifacts
+# and builds nothing a second time.
+#
+# Every input reaches a shell step through env. No step writes a
+# workflow value into a shell line by text replacement.
+#
+# Only the publish job writes to the repository. A failed run
+# leaves no published release. A second run of the same tag fills
+# the draft and repairs it.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: The version without the leading v.
+        required: true
+        type: string
+      commit:
+        description: The commit the tag is placed on.
+        required: true
+        type: string
+      channel:
+        description: stable or nightly.
+        required: true
+        type: string
+      publish:
+        description: Publish the release. Off builds and checks only.
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - "build/release-**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build. Empty bumps the last stable.
+        required: false
+        default: ""
+        type: string
+      bump:
+        description: Part that goes up when version is empty.
+        required: false
+        default: patch
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      publish:
+        description: Publish. Off is a dry run and is the default.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+# No workflow concurrency group stands in this file. The channel
+# workflows hold one shared group and call this file. A called run
+# that asks for its caller's group deadlocks, and GitHub cancels
+# it. The publish job below holds one group for each tag instead.
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      deb_version: ${{ steps.resolve.outputs.deb_version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      prev_stable_tag: ${{ steps.resolve.outputs.prev_stable_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Fetch master
+        run: git fetch origin '+refs/heads/master:refs/remotes/origin/master'
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Resolve the release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: python3 .github/scripts/release_resolve.py
+
+  gate:
+    needs: resolve
+    if: needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # A documentation-only commit skips the long verify job. Its
+      # run ends through the docs job with a success conclusion.
+      # The gate reads the run, so that case goes on. See
+      # docs/releasing.md and PLAYBOOK.md.
+      - name: Check the verify result of the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          GATE_MAX_SECONDS: "1800"
+        run: python3 .github/scripts/ci_gate.py "$COMMIT"
+
+  windows:
+    needs: [resolve, gate]
+    if: >-
+      ${{ always() && needs.resolve.result == 'success'
+      && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/windows-installer.yml
+    with:
+      version: ${{ needs.resolve.outputs.version }}
+      commit: ${{ needs.resolve.outputs.commit }}
+
+  linux:
+    needs: [resolve, gate]
+    if: >-
+      ${{ always() && needs.resolve.result == 'success'
+      && (needs.gate.result == 'success' || needs.gate.result == 'skipped') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      version: ${{ needs.resolve.outputs.version }}
+      commit: ${{ needs.resolve.outputs.commit }}
+
+  publish:
+    needs: [resolve, windows, linux]
+    if: needs.resolve.outputs.publish == 'true'
+    concurrency:
+      group: melomae-release-publish-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      # The publish job runs scripts of this repository. It checks
+      # out the workflow commit, so an old release commit with no
+      # script cannot break the publish step. Downloads come after
+      # the checkout, because a checkout cleans the workspace.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Download the Windows installer artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: melomae-windows-installer
+          path: downloads/windows
+
+      - name: Download the Linux packages artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-packages
+          path: downloads/linux
+
+      - name: Prepare the release assets and checksums
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: >-
+          python3 .github/scripts/publish_release.py --prepare-assets
+          --downloads downloads --asset-dir release-assets
+          --version "$VERSION"
+
+      - name: Read the commits since the last stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV_TAG: ${{ needs.resolve.outputs.prev_stable_tag }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          if [ -n "$PREV_TAG" ]; then
+            gh api "repos/$GH_REPO/compare/$PREV_TAG...$COMMIT" > compare.json
+          else
+            echo '{}' > compare.json
+          fi
+
+      - name: Write the release notes
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          CHANNEL: ${{ needs.resolve.outputs.channel }}
+          PREV_TAG: ${{ needs.resolve.outputs.prev_stable_tag }}
+        run: >-
+          python3 .github/scripts/publish_release.py --write-notes
+          --tag "$TAG" --channel "$CHANNEL" --prev-tag "$PREV_TAG"
+          --compare-json compare.json --out release-notes.md
+
+      # The script makes the draft, or fills the draft of an
+      # earlier run and deletes each old file it does not carry.
+      # It never publishes. The next step publishes the draft.
+      - name: Create or fill the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          COMMIT: ${{ needs.resolve.outputs.commit }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+        run: python3 .github/scripts/publish_release.py
+
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: gh release edit "$TAG" --draft=false
