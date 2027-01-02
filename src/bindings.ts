@@ -15,6 +15,8 @@ export const commands = {
 	listJobs: (options?: InvokeOptions) => __TAURI_INVOKE<JobView[]>("list_jobs", undefined, options),
 	/** Every triage row in insertion order. */
 	listTriageItems: (options?: InvokeOptions) => __TAURI_INVOKE<TriageView[]>("list_triage_items", undefined, options),
+	/** Remove the stored triage rows for these paths. No file changes. */
+	removeTriageItems: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<null>("remove_triage_items", { paths }, options),
 	/** One newest-first history page. */
 	listHistory: (limit: number, offset: number, options?: InvokeOptions) => __TAURI_INVOKE<HistoryPageView>("list_history", { limit, offset }, options),
 	/** Read the saved settings with defaults. */

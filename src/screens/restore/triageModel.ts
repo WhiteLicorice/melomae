@@ -7,6 +7,7 @@ import type {
   BatchItemInput,
   JobOutcomeView,
   JobResultView,
+  JobView,
   TriageView,
   VerdictView,
 } from "../../bindings";
@@ -145,6 +146,36 @@ export function humanizeRowReason(raw: string): {
 /** Default selection follows SRS §4.5. */
 export function defaultSelectedForVerdict(verdict: VerdictView): boolean {
   return VERDICT_META[verdict].defaultSelected;
+}
+
+/**
+ * Paths whose current triage row belongs to a job that ended well.
+ *
+ * A done job row is the source. A job counts for a row only when the job
+ * row is at least as new as the row's scan time, so a song that is removed
+ * and added again starts as a new row with the default tick.
+ */
+export function finishedRestorePaths(
+  rows: readonly TriageView[],
+  jobs: readonly JobView[],
+): ReadonlySet<string> {
+  const finished = new Set<string>();
+  if (rows.length === 0 || jobs.length === 0) {
+    return finished;
+  }
+  for (const row of rows) {
+    if (
+      jobs.some(
+        (job) =>
+          job.state === "done" &&
+          job.inputPath === row.path &&
+          job.createdAt >= row.scannedAt,
+      )
+    ) {
+      finished.add(row.path);
+    }
+  }
+  return finished;
 }
 
 export function isSelectable(item: Pick<TriageView, "verdict">): boolean {

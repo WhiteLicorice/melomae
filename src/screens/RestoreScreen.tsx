@@ -33,6 +33,7 @@ import { useApp } from "../bridge/AppStateProvider";
 import { commands } from "../bridge/client";
 import type { BridgeState } from "../bridge/reducer";
 import { ErrorAlert } from "../components/ErrorAlert";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   isOutputFolderError,
   isOutputFolderView,
@@ -63,6 +64,7 @@ import {
   computeVerdictCounts,
   defaultSelectedForVerdict,
   fileNameOf,
+  finishedRestorePaths,
   formatAudioFormat,
   formatCount,
   formatDuration,
@@ -79,6 +81,11 @@ import { BatchResultShape, VerdictShape } from "./restore/VerdictShape";
 import "./RestoreScreen.css";
 
 const ROW_HEIGHT = 36;
+const EMPTY_FINISHED_PATHS: ReadonlySet<string> = new Set();
+
+type PendingRemoveFocus =
+  | { kind: "row"; removedPath: string; targetPath: string | null }
+  | { kind: "all" };
 
 function isCommandError(value: unknown): value is CommandError {
   return (
@@ -307,6 +314,8 @@ export interface RestoreScreenViewProps {
   selectedPaths: ReadonlySet<string>;
   touchedPaths: ReadonlySet<string>;
   onSelectionChange: (selected: Set<string>, touched: Set<string>) => void;
+  onRemoveTriageItems?: (paths: string[]) => Promise<void>;
+  finishedPaths?: ReadonlySet<string>;
   restoreEnabledChoice: boolean | null;
   onRestoreEnabledChoiceChange: (enabled: boolean) => void;
   startError?: CommandError | null;
@@ -341,6 +350,8 @@ export function RestoreScreenView({
   selectedPaths,
   touchedPaths,
   onSelectionChange,
+  onRemoveTriageItems,
+  finishedPaths = EMPTY_FINISHED_PATHS,
   restoreEnabledChoice,
   onRestoreEnabledChoiceChange,
   startError = null,
@@ -396,6 +407,11 @@ export function RestoreScreenView({
   const [cancellingScan, setCancellingScan] = useState(false);
   const [focusedPath, setFocusedPath] = useState<string | null>(null);
   const [fallbackFocusIndex, setFallbackFocusIndex] = useState<number>(0);
+  const [confirmRemoveAll, setConfirmRemoveAll] = useState(false);
+  const [pendingRemoveFocus, setPendingRemoveFocus] =
+    useState<PendingRemoveFocus | null>(null);
+
+  const addFilesBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const pickerOpenRef = useRef<boolean>(false);
   const cancellingScanRef = useRef<boolean>(false);
@@ -448,7 +464,9 @@ export function RestoreScreenView({
         }
         continue;
       }
-      const shouldSelect = defaultSelectedForVerdict(row.verdict);
+      const shouldSelect =
+        !finishedPaths.has(row.path) &&
+        defaultSelectedForVerdict(row.verdict);
       if (shouldSelect && !nextSelected.has(row.path)) {
         nextSelected.add(row.path);
         changed = true;
@@ -460,7 +478,7 @@ export function RestoreScreenView({
     if (changed) {
       onSelectionChange(nextSelected, new Set(touchedPaths));
     }
-  }, [triageItems, selectedPaths, touchedPaths, onSelectionChange]);
+  }, [triageItems, selectedPaths, touchedPaths, onSelectionChange, finishedPaths]);
 
   // Refresh stored triage items on mount.
   useEffect(() => {
@@ -746,6 +764,60 @@ export function RestoreScreenView({
     [virtualizer, visibleRows, setFocusedRow],
   );
 
+  const removeDisabled =
+    scanState.active || startPending || onRemoveTriageItems === undefined;
+
+  const handleRemoveRows = useCallback(
+    async (
+      paths: string[],
+      focus: PendingRemoveFocus,
+      fallbackMessage = "Melomae could not remove the song. Try again.",
+    ) => {
+      if (!onRemoveTriageItems || paths.length === 0) {
+        return;
+      }
+      setActionError(null);
+      try {
+        await onRemoveTriageItems(paths);
+        setPendingRemoveFocus(focus);
+      } catch (caught: unknown) {
+        setActionError(toCommandError(caught, fallbackMessage));
+      }
+    },
+    [onRemoveTriageItems],
+  );
+
+  const handleRemoveRow = useCallback(
+    (index: number) => {
+      if (removeDisabled) {
+        return;
+      }
+      const row = visibleRows[index];
+      if (!row) {
+        return;
+      }
+      const targetPath =
+        visibleRows[index + 1]?.path ?? visibleRows[index - 1]?.path ?? null;
+      void handleRemoveRows([row.path], {
+        kind: "row",
+        removedPath: row.path,
+        targetPath,
+      });
+    },
+    [removeDisabled, visibleRows, handleRemoveRows],
+  );
+
+  const handleRemoveAll = useCallback(() => {
+    if (removeDisabled || triageItems.length === 0) {
+      return;
+    }
+    void handleRemoveRows(
+      triageItems.map((row) => row.path),
+      { kind: "all" },
+      "Melomae could not remove the songs. Try again.",
+    );
+  }, [removeDisabled, triageItems, handleRemoveRows]);
+
   const toggleSingleRow = useCallback(
     (row: TriageView) => {
       if (selectionLocked || !isSelectable(row)) {
@@ -947,6 +1019,11 @@ export function RestoreScreenView({
         if (row) {
           toggleSingleRow(row);
         }
+      } else if (event.key === "Delete") {
+        if (!removeDisabled) {
+          event.preventDefault();
+          handleRemoveRow(current);
+        }
       } else if (event.key === "Enter") {
         const row = visibleRows[current];
         if (!row) {
@@ -971,6 +1048,8 @@ export function RestoreScreenView({
       selectedPaths,
       touchedPaths,
       onSelectionChange,
+      removeDisabled,
+      handleRemoveRow,
     ],
   );
 
@@ -1430,6 +1509,42 @@ export function RestoreScreenView({
     pendingFocusPath,
   ]);
 
+  useEffect(() => {
+    if (pendingRemoveFocus === null) {
+      return;
+    }
+    if (pendingRemoveFocus.kind === "all") {
+      if (triageItems.length > 0) {
+        return;
+      }
+      setPendingRemoveFocus(null);
+      addFilesBtnRef.current?.focus();
+      return;
+    }
+    if (
+      visibleRows.some((row) => row.path === pendingRemoveFocus.removedPath)
+    ) {
+      return;
+    }
+    const targetPath = pendingRemoveFocus.targetPath;
+    setPendingRemoveFocus(null);
+    if (targetPath !== null) {
+      const targetIndex = visibleRows.findIndex(
+        (row) => row.path === targetPath,
+      );
+      if (targetIndex !== -1) {
+        focusRowElement(targetIndex);
+        return;
+      }
+    }
+    addFilesBtnRef.current?.focus();
+  }, [
+    pendingRemoveFocus,
+    visibleRows,
+    triageItems.length,
+    focusRowElement,
+  ]);
+
   const isModelError =
     disabledReason === "Model missing" || disabledReason === "Model damaged";
 
@@ -1498,6 +1613,7 @@ export function RestoreScreenView({
               Add folder
             </button>
             <button
+              ref={addFilesBtnRef}
               type="button"
               className="btn"
               aria-disabled={
@@ -1636,6 +1752,7 @@ export function RestoreScreenView({
               Add folder
             </button>
             <button
+              ref={addFilesBtnRef}
               type="button"
               className="btn"
               aria-disabled={pickerOpen ? "true" : undefined}
@@ -1791,6 +1908,12 @@ export function RestoreScreenView({
                   >
                     Duration
                   </div>
+                  <div
+                    role="columnheader"
+                    className="restore-col-header restore-col-header-actions"
+                  >
+                    <span className="sr-only">Actions</span>
+                  </div>
                 </div>
 
                 <div role="rowgroup" className="restore-grid-body">
@@ -1932,7 +2055,9 @@ export function RestoreScreenView({
                               const target = event.target as HTMLElement | null;
                               if (
                                 target?.tagName === "INPUT" ||
-                                target?.closest(".restore-row-details-btn, .restore-row-detail-popup")
+                                target?.closest(
+                                  ".restore-row-details-btn, .restore-row-detail-popup, .restore-row-remove",
+                                )
                               ) {
                                 return;
                               }
@@ -2037,6 +2162,39 @@ export function RestoreScreenView({
                               className="restore-cell restore-cell-duration"
                             >
                               {formatDuration(row.durationSeconds)}
+                            </div>
+                            <div
+                              role="gridcell"
+                              className="restore-cell restore-cell-remove"
+                            >
+                              <button
+                                type="button"
+                                tabIndex={-1}
+                                className="btn restore-row-remove"
+                                aria-label={`Remove ${name}`}
+                                disabled={removeDisabled}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleRemoveRow(index);
+                                }}
+                              >
+                                <svg
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 16 16"
+                                  fill="none"
+                                  aria-hidden="true"
+                                  focusable="false"
+                                >
+                                  <path
+                                    d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4 4.5l.6 8a1 1 0 0 0 1 .9h4.8a1 1 0 0 0 1-.9l.6-8M6.5 7v4M9.5 7v4"
+                                    stroke="currentColor"
+                                    strokeWidth="1.25"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              </button>
                             </div>
                           </div>
                         );
@@ -2177,6 +2335,16 @@ export function RestoreScreenView({
                   </span>
                 )
               ) : null}
+              {triageItems.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-danger restore-remove-all"
+                  disabled={removeDisabled}
+                  onClick={() => setConfirmRemoveAll(true)}
+                >
+                  Remove all
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-primary"
@@ -2192,6 +2360,21 @@ export function RestoreScreenView({
           </footer>
         </>
       )}
+      <ConfirmDialog
+        open={confirmRemoveAll}
+        title={`Remove all ${formatCount(triageItems.length)} ${
+          triageItems.length === 1 ? "song" : "songs"
+        }?`}
+        description="Your files stay on your disk."
+        confirmLabel="Remove all"
+        cancelLabel="Cancel"
+        tone="danger"
+        onConfirm={() => {
+          setConfirmRemoveAll(false);
+          handleRemoveAll();
+        }}
+        onCancel={() => setConfirmRemoveAll(false)}
+      />
     </section>
   );
 }
@@ -2218,6 +2401,7 @@ export function RestoreScreen() {
     restoreSelectedPaths,
     restoreTouchedPaths,
     setRestoreSelection,
+    removeTriageItems,
     restoreEnabledChoice,
     setRestoreEnabledChoice,
     startBatchAfterSave,
@@ -2226,7 +2410,13 @@ export function RestoreScreen() {
     navigate,
     refreshTriage,
     openLink,
+    jobs,
   } = useApp();
+
+  const finishedPaths = useMemo(
+    () => finishedRestorePaths(triageItems, jobs),
+    [triageItems, jobs],
+  );
 
   const handleCancelScan = useCallback(() => commands.cancelScan(), []);
   const handleValidateOutputFolder = useCallback(
@@ -2258,6 +2448,8 @@ export function RestoreScreen() {
       selectedPaths={restoreSelectedPaths}
       touchedPaths={restoreTouchedPaths}
       onSelectionChange={setRestoreSelection}
+      onRemoveTriageItems={removeTriageItems}
+      finishedPaths={finishedPaths}
       restoreEnabledChoice={restoreEnabledChoice}
       onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
       onValidateOutputFolder={handleValidateOutputFolder}

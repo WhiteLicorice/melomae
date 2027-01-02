@@ -1035,6 +1035,26 @@ impl BridgeService {
         Ok(items.iter().map(triage_view).collect())
     }
 
+    /// Removes the stored triage rows for `paths` in one transaction.
+    ///
+    /// Only the triage table changes. No file on disk, job row, or
+    /// history row is touched. A running scan reads and writes triage
+    /// rows from its own snapshot, so a removal during a scan is refused
+    /// and the page disables the buttons there.
+    pub fn remove_triage_items(&self, paths: &[String]) -> Result<(), CommandError> {
+        {
+            let slot = self.scan_slot.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(running) = slot.as_ref() {
+                let holder = running.attempt_id;
+                return Err(CommandError::new(
+                    ErrorCode::ScanAlreadyRunning,
+                    format!("scan attempt {holder} is running"),
+                ));
+            }
+        }
+        self.store_retry(|store| store.delete_triage_items(paths))
+    }
+
     /// One newest-first history page. Paging is by offset because
     /// `HistoryRow` exposes no row ID for a cursor. Ticket 42 adds the
     /// store page query. The limit clamps to 1 to 500 rows.
@@ -8092,5 +8112,266 @@ mod tests {
             .start_batch(vec![], Arc::new(CollectSink::default()))
             .expect_err("empty start refused");
         assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+
+    fn seed_triage_row(service: &BridgeService, input_dir: &Path, input_path: &Path) {
+        let path_text = input_path.to_string_lossy().into_owned();
+        service
+            .store_retry(|store| {
+                store.upsert_triage_item(&TriageItem {
+                    path: path_text.clone(),
+                    scan_root: Some(input_dir.to_string_lossy().into_owned()),
+                    size_bytes: 4,
+                    modified_at: 1,
+                    analysis_version: 1,
+                    container: None,
+                    codec: None,
+                    bitrate_kbps: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                    duration_seconds: None,
+                    spectral_cutoff_hz: None,
+                    verdict: Verdict::Restore,
+                    reason: None,
+                    scanned_at: 1,
+                })
+            })
+            .expect("triage row seeds");
+    }
+
+    #[test]
+    fn remove_triage_items_deletes_only_the_chosen_rows_and_keeps_every_file() {
+        let (work, input_dir, _output_dir) = setup_batch_workspace("remove-rows");
+        let service = service_in(&work);
+        let keep = input_dir.join("keep.wav");
+        let drop_path = input_dir.join("drop.wav");
+        fs::copy(fixture_wav(), &keep).expect("keep fixture copies");
+        fs::copy(fixture_wav(), &drop_path).expect("drop fixture copies");
+        let keep_bytes = fs::read(&keep).expect("keep bytes");
+        let drop_bytes = fs::read(&drop_path).expect("drop bytes");
+        let keep_time = fs::metadata(&keep)
+            .and_then(|meta| meta.modified())
+            .expect("keep mtime");
+        let drop_time = fs::metadata(&drop_path)
+            .and_then(|meta| meta.modified())
+            .expect("drop mtime");
+        seed_triage_row(&service, &input_dir, &keep);
+        seed_triage_row(&service, &input_dir, &drop_path);
+
+        let drop_text = drop_path.to_string_lossy().into_owned();
+        service
+            .remove_triage_items(std::slice::from_ref(&drop_text))
+            .expect("one row removes");
+        let rows = service.list_triage_items().expect("rows list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, keep.to_string_lossy());
+        assert_eq!(fs::read(&keep).expect("keep bytes after"), keep_bytes);
+        assert_eq!(fs::read(&drop_path).expect("drop bytes after"), drop_bytes);
+        assert_eq!(
+            fs::metadata(&keep)
+                .and_then(|meta| meta.modified())
+                .expect("keep mtime after"),
+            keep_time
+        );
+        assert_eq!(
+            fs::metadata(&drop_path)
+                .and_then(|meta| meta.modified())
+                .expect("drop mtime after"),
+            drop_time
+        );
+
+        // A new service on the same database still has the row gone.
+        drop(service);
+        let reopened = Arc::new(
+            BridgeService::new(work.db_path(), work.dir("exe"), work.dir("cache"))
+                .expect("reopened service"),
+        );
+        let rows = reopened.list_triage_items().expect("reopened rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, keep.to_string_lossy());
+
+        // Removing every remaining row leaves no triage row and no file change.
+        reopened
+            .remove_triage_items(&[rows[0].path.clone()])
+            .expect("all rows remove");
+        assert!(reopened
+            .list_triage_items()
+            .expect("rows after all")
+            .is_empty());
+        assert_eq!(fs::read(&keep).expect("keep bytes final"), keep_bytes);
+        assert_eq!(fs::read(&drop_path).expect("drop bytes final"), drop_bytes);
+    }
+
+    #[test]
+    fn remove_triage_items_refuses_while_a_scan_holds_the_slot() {
+        let (work, input_dir, _output_dir) = setup_batch_workspace("remove-scan");
+        let service = service_in(&work);
+        let song = input_dir.join("song.wav");
+        seed_triage_row(&service, &input_dir, &song);
+        {
+            let mut slot = service.scan_slot.lock().expect("scan slot");
+            *slot = Some(RunningScan {
+                hub: Arc::new(EventHub::new(97, RunKind::Scan)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                attempt_id: 97,
+            });
+        }
+        let error = service
+            .remove_triage_items(&[song.to_string_lossy().into_owned()])
+            .expect_err("remove while scanning must be refused");
+        assert_eq!(error.code, ErrorCode::ScanAlreadyRunning);
+        assert_eq!(service.list_triage_items().expect("rows").len(), 1);
+    }
+
+    #[test]
+    fn remove_triage_row_keeps_a_running_job_and_it_finishes() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("remove-running");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let song = input_dir.join("song.wav");
+        let song_bytes = fs::read(&song).expect("song bytes before");
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let sink = Arc::new(CollectSink::default());
+        service
+            .start_batch_with_opener(
+                vec![batch_item(&service, &input_dir, &song)],
+                Arc::new(BlockingOpener {
+                    entered: entered.clone(),
+                    release: release.clone(),
+                }),
+                sink.clone(),
+            )
+            .expect("batch starts");
+        wait_for("job held in restore", || entered.load(Ordering::SeqCst));
+        let before = service.list_jobs().expect("jobs before");
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].state, JobStateView::Restoring);
+
+        service
+            .remove_triage_items(&[song.to_string_lossy().into_owned()])
+            .expect("row removes during a running job");
+        assert!(service
+            .list_triage_items()
+            .expect("rows after remove")
+            .is_empty());
+        let during = service.list_jobs().expect("jobs during");
+        assert_eq!(during.len(), 1);
+        assert_eq!(during[0].id, before[0].id);
+        assert_eq!(during[0].state, JobStateView::Restoring);
+
+        release.store(true, Ordering::SeqCst);
+        wait_for("batch finished event", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].job_id, before[0].id);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+        let after = service.list_jobs().expect("jobs after");
+        assert_eq!(after[0].state, JobStateView::Done);
+        assert!(output_dir.join("song.flac").is_file());
+        assert_eq!(fs::read(&song).expect("song bytes after"), song_bytes);
+    }
+
+    #[test]
+    fn remove_triage_row_keeps_a_queued_job_and_resume_finishes_it() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("remove-queued");
+        let service = service_in(&work);
+        set_output_folder(&service, &output_dir);
+        let song = input_dir.join("song.wav");
+        let job_id = insert_queued_job(&service, &input_dir, &song, &output_dir, false);
+        seed_triage_row(&service, &input_dir, &song);
+        service
+            .remove_triage_items(&[song.to_string_lossy().into_owned()])
+            .expect("row removes with a queued job");
+        assert!(service
+            .list_triage_items()
+            .expect("rows after remove")
+            .is_empty());
+        let queued = service.list_jobs().expect("jobs after remove");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, job_id);
+        assert_eq!(queued[0].state, JobStateView::Queued);
+
+        let sink = Arc::new(CollectSink::default());
+        service
+            .resume_batch(sink.clone())
+            .expect("resume starts without the triage row");
+        wait_for("resumed batch finished", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].job_id, job_id);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+        let after = service.list_jobs().expect("jobs after resume");
+        assert_eq!(after[0].state, JobStateView::Done);
+        assert!(output_dir.join("song.flac").is_file());
+    }
+
+    #[test]
+    fn retry_after_remove_keeps_the_job_settings_and_tags() {
+        let (work, input_dir, output_dir) = setup_batch_workspace("remove-retry");
+        let service = service_in(&work);
+        let patch = serde_json::json!({
+            "output_folder": output_dir.to_string_lossy().into_owned(),
+            "output_format": "mp3",
+            "mp3_bitrate": 192,
+        });
+        service
+            .set_settings(patch.as_object().expect("object"))
+            .expect("settings save");
+        let song = input_dir.join("song.wav");
+        let song_bytes = fs::read(&song).expect("song bytes before");
+        let output = output_dir.join("song.mp3");
+        let job_id = {
+            let store = service.store.lock().expect("store lock");
+            let ids = store
+                .insert_jobs(&[melomae_core::store::NewJobRow {
+                    input_path: song.to_string_lossy().into_owned(),
+                    restore_enabled: false,
+                    output_path: Some(output.to_string_lossy().into_owned()),
+                    verdict: Some(Verdict::Restore),
+                    bitrate_kbps: Some(192),
+                }])
+                .expect("failed job inserts");
+            store
+                .transition_job(ids[0], JobState::Failed)
+                .expect("job fails");
+            ids[0]
+        };
+        seed_triage_row(&service, &input_dir, &song);
+        service
+            .remove_triage_items(&[song.to_string_lossy().into_owned()])
+            .expect("row removes before retry");
+        assert!(service
+            .list_triage_items()
+            .expect("rows after remove")
+            .is_empty());
+
+        let sink = Arc::new(CollectSink::default());
+        let ack = service
+            .retry_job(job_id, sink.clone())
+            .expect("retry starts after remove");
+        assert_eq!(ack.old_job_id, job_id);
+        wait_for("retry batch finished", || finished_batch(&sink).is_some());
+        let report = finished_batch(&sink).expect("finished report");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].result, JobResultView::Restored);
+        let jobs = service.list_jobs().expect("jobs after retry");
+        assert_eq!(jobs.len(), 2);
+        let retried = jobs
+            .iter()
+            .find(|job| job.id == report.outcomes[0].job_id)
+            .expect("retried job row");
+        assert_eq!(retried.input_path, song.to_string_lossy());
+        assert_eq!(
+            retried.output_path,
+            Some(output.to_string_lossy().into_owned())
+        );
+        assert!(!retried.restore_enabled);
+        assert_eq!(retried.bitrate_kbps, Some(192));
+        assert_eq!(retried.verdict, Some(VerdictView::Restore));
+        assert_eq!(retried.state, JobStateView::Done);
+        assert!(output.is_file());
+        assert!(melomae_core::decode::decode_file(&output).is_ok());
+        assert_eq!(fs::read(&song).expect("song bytes after"), song_bytes);
     }
 }

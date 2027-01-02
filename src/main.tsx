@@ -6,7 +6,10 @@ import "./styles/tokens.css";
 import "./styles/shared.css";
 import "./App.css";
 import App from "./App";
+import { installBrowserMenuGuard } from "./browserMenuGuard";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+
+installBrowserMenuGuard();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

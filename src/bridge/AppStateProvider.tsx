@@ -300,6 +300,7 @@ export interface AppContextValue {
   restoreSelectedPaths: Set<string>;
   restoreTouchedPaths: Set<string>;
   setRestoreSelection: (selected: Set<string>, touched: Set<string>) => void;
+  removeTriageItems: (paths: string[]) => Promise<void>;
   restoreEnabledChoice: boolean | null;
   setRestoreEnabledChoice: (enabled: boolean) => void;
   startBatchAfterSave: (items: BatchItemInput[]) => Promise<BatchAck>;
@@ -416,6 +417,68 @@ export function AppStateProvider({
   const setRestoreEnabledChoiceValue = useCallback((enabled: boolean) => {
     setRestoreEnabledChoice(enabled);
   }, []);
+  const triageItemsRef = useRef<TriageView[]>(triageItems);
+  const finishedJobIdsRef = useRef<Set<number>>(new Set());
+  const pendingFinishedJobIdsRef = useRef<Set<number>>(new Set());
+  const untickFinishedPaths = useCallback((paths: string[]) => {
+    if (paths.length === 0) {
+      return;
+    }
+    const present = new Set(triageItemsRef.current.map((row) => row.path));
+    const toUntick = paths.filter((path) => present.has(path));
+    if (toUntick.length === 0) {
+      return;
+    }
+    setRestoreSelectedPaths((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const path of toUntick) {
+        if (next.delete(path)) {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+    setRestoreTouchedPaths((prev) => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const path of toUntick) {
+        if (!next.has(path)) {
+          next.add(path);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+  const removeTriageItems = useCallback(async (paths: string[]): Promise<void> => {
+    const unique = Array.from(new Set(paths));
+    if (unique.length === 0) {
+      return;
+    }
+    await commands.removeTriageItems(unique);
+    if (!aliveRef.current) {
+      return;
+    }
+    const removed = new Set(unique);
+    // A list read that started before this remove must not bring a row back.
+    triageSeqRef.current += 1;
+    setTriageItems((prev) => prev.filter((row) => !removed.has(row.path)));
+    setRestoreSelectedPaths((prev) => {
+      const next = new Set(prev);
+      for (const path of unique) {
+        next.delete(path);
+      }
+      return next;
+    });
+    setRestoreTouchedPaths((prev) => {
+      const next = new Set(prev);
+      for (const path of unique) {
+        next.delete(path);
+      }
+      return next;
+    });
+  }, []);
   const [queueTracking] = useState<QueueTrackingState>(
     createQueueTrackingState,
   );
@@ -505,6 +568,10 @@ export function AppStateProvider({
   useLayoutEffect(() => {
     jobsRef.current = jobs;
   }, [jobs]);
+
+  useLayoutEffect(() => {
+    triageItemsRef.current = triageItems;
+  }, [triageItems]);
 
   useLayoutEffect(() => {
     compareRef.current = compare;
@@ -1671,6 +1738,45 @@ export function AppStateProvider({
     }
   }, []);
 
+  const markFinishedJob = useCallback(
+    (jobId: number, inputPath?: string) => {
+      if (finishedJobIdsRef.current.has(jobId)) {
+        return;
+      }
+      if (inputPath !== undefined) {
+        finishedJobIdsRef.current.add(jobId);
+        untickFinishedPaths([inputPath]);
+        return;
+      }
+      const job = jobsRef.current.find((entry) => entry.id === jobId);
+      if (job) {
+        finishedJobIdsRef.current.add(jobId);
+        untickFinishedPaths([job.inputPath]);
+        return;
+      }
+      if (pendingFinishedJobIdsRef.current.has(jobId)) {
+        return;
+      }
+      pendingFinishedJobIdsRef.current.add(jobId);
+      void refreshJobs()
+        .then((list) => {
+          pendingFinishedJobIdsRef.current.delete(jobId);
+          if (!aliveRef.current || finishedJobIdsRef.current.has(jobId)) {
+            return;
+          }
+          const found = list.find((entry) => entry.id === jobId);
+          if (found) {
+            finishedJobIdsRef.current.add(jobId);
+            untickFinishedPaths([found.inputPath]);
+          }
+        })
+        .catch(() => {
+          pendingFinishedJobIdsRef.current.delete(jobId);
+        });
+    },
+    [refreshJobs, untickFinishedPaths],
+  );
+
   const reloadAppStateSnapshot = useCallback(
     async (
       reportLoadError = false,
@@ -1821,6 +1927,15 @@ export function AppStateProvider({
         return;
       }
 
+      if (
+        event.payload.kind === "batchProgress" &&
+        (event.payload.event.stage === "done" ||
+          event.payload.event.stage === "skipped") &&
+        event.jobId != null
+      ) {
+        markFinishedJob(event.jobId);
+      }
+
       pendingEnvelopesRef.current.push({
         event,
         receivedAtMs: Date.now(),
@@ -1839,6 +1954,13 @@ export function AppStateProvider({
         void refreshTriage().catch(() => {});
         void reloadAppStateSnapshot().catch(() => {});
       } else if (payloadKind === "batchFinished") {
+        if (event.payload.kind === "batchFinished") {
+          for (const outcome of event.payload.report.outcomes) {
+            if (outcome.result === "restored" || outcome.result === "skipped") {
+              markFinishedJob(outcome.jobId, outcome.inputPath);
+            }
+          }
+        }
         setHistoryVersion((v) => v + 1);
         void refreshJobs().catch(() => {});
         void reloadAppStateSnapshot().catch(() => {});
@@ -1866,6 +1988,7 @@ export function AppStateProvider({
     [
       clearRun,
       flushPendingEnvelopes,
+      markFinishedJob,
       refreshJobs,
       refreshTriage,
       reloadAppStateSnapshot,
@@ -2130,8 +2253,13 @@ export function AppStateProvider({
 
   const startBatch = useCallback(
     (items: BatchItemInput[]): Promise<BatchAck> =>
-      startRun("batch", (channel) => commands.startBatch(items, channel)),
-    [startRun],
+      startRun("batch", (channel) => commands.startBatch(items, channel)).then(
+        (ack) => {
+          void refreshJobs().catch(() => {});
+          return ack;
+        },
+      ),
+    [refreshJobs, startRun],
   );
 
   const startBatchAfterSave = useCallback(
@@ -2168,14 +2296,24 @@ export function AppStateProvider({
 
   const resumeBatch = useCallback(
     (): Promise<BatchAck> =>
-      startRun("batch", (channel) => commands.resumeBatch(channel)),
-    [startRun],
+      startRun("batch", (channel) => commands.resumeBatch(channel)).then(
+        (ack) => {
+          void refreshJobs().catch(() => {});
+          return ack;
+        },
+      ),
+    [refreshJobs, startRun],
   );
 
   const retryJob = useCallback(
     (jobId: number): Promise<RetryAck> =>
-      startRun("batch", (channel) => commands.retryJob(jobId, channel)),
-    [startRun],
+      startRun("batch", (channel) => commands.retryJob(jobId, channel)).then(
+        (ack) => {
+          void refreshJobs().catch(() => {});
+          return ack;
+        },
+      ),
+    [refreshJobs, startRun],
   );
 
   const startCudaDownload = useCallback(
@@ -2492,6 +2630,7 @@ export function AppStateProvider({
       restoreSelectedPaths,
       restoreTouchedPaths,
       setRestoreSelection,
+      removeTriageItems,
       restoreEnabledChoice,
       setRestoreEnabledChoice: setRestoreEnabledChoiceValue,
       startBatchAfterSave,
@@ -2572,6 +2711,7 @@ export function AppStateProvider({
       restoreSelectedPaths,
       restoreTouchedPaths,
       setRestoreSelection,
+      removeTriageItems,
       restoreEnabledChoice,
       setRestoreEnabledChoiceValue,
       startBatchAfterSave,

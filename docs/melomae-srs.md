@@ -20,6 +20,7 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 2. macOS is a stretch target. It stays in the backlog until a feasibility record promotes it.
 3. Android is exploratory. A time-boxed spike must return GO before any Android app work starts.
 4. The app is a desktop app. There is no server mode. Restore runs on the user's CPU or GPU.
+5. The app window shows no webview browser menu and no browser shortcut keys. A text field keeps copy and paste.
 
 ## §3 — Install and first run
 
@@ -48,6 +49,9 @@ Melomae is a free, open-source desktop app. It restores a music collection that 
 6. Triage runs offline. A rescan skips a file only when nothing that decides its stored row changed: its size, its modification time, and the version of the analysis that produced the row. A rescan also reads a file again when the version of the analysis that produced its stored row differs from the current version, even when its size and modification time did not change. A rescan always reads a file again when its stored verdict is `unreadable`.
 7. Triage never changes an input file.
 8. A file or folder with a name that is not valid Unicode gets no row. The scan records a skip for the path, shows the reason, and scans the other files.
+9. The user can remove one row or all rows from the triage list. Removal deletes only the stored triage row and never changes a file on disk. A removed song that is added again comes back as a new row with the default selection.
+10. A song whose job ends well loses its tick as the job ends, one by one while the batch runs, also while another screen is open. A failed or cancelled song keeps its tick. A finished song starts cleared after a restart. The user can tick it again by hand.
+11. The remove buttons are disabled while a scan runs or a batch start waits. Removing a row does not cancel or change a queued or running job, and Resume and Retry keep working after a remove.
 
 ## §5 — Metadata preservation
 

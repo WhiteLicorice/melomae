@@ -278,6 +278,7 @@ marker.
 - **Shape:** 4 px radius (`sm`), 1 px outline, 32 px drawn height.
 - **Primary:** `accent` fill, `accent-ink` label, no outline.
 - **Secondary:** `surface` fill, `control-edge` outline, `ink` label.
+- **Danger:** `surface` fill, `danger` outline and label. It marks `Remove all` and a destructive confirm.
 - **Hover and press:** an 80 ms color change. No transform and no shadow.
 - **Focus:** a 2 px `focus` ring with a 2 px offset.
 
@@ -303,6 +304,16 @@ marker.
   leading edge.
 - **Unreadable:** the row is not selectable, shows `Can't read` in
   `danger`, and keeps the decoder reason on the row.
+- **Remove action:** the Restore row ends with a 24 px icon button in a
+  32 px column. It keeps the 1 px `control-edge` outline, `surface` fill,
+  `ink-muted` icon, and a 44 px hit area. It is always visible for touch
+  and keyboard use. Its accessible name is `Remove` and the file name.
+  It is disabled at 0.6 opacity while a scan runs or a start waits. The
+  Duration column keeps a gap of at least 8 px from the button at every
+  width.
+- **Restore footer:** `Remove all` uses the danger button and sits to the
+  left of the primary Restore button with at least 16 px between them.
+  With no rows, neither button shows.
 
 ### Progress bars
 

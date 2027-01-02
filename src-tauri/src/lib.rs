@@ -724,6 +724,16 @@ async fn list_triage_items(state: State<'_, AppBridge>) -> Result<Vec<TriageView
     blocking(move || service.list_triage_items()).await
 }
 
+/// Remove the stored triage rows for these paths. No file changes.
+#[tauri::command]
+async fn remove_triage_items(
+    state: State<'_, AppBridge>,
+    paths: Vec<String>,
+) -> Result<(), CommandError> {
+    let service = state.0.clone();
+    blocking(move || service.remove_triage_items(&paths)).await
+}
+
 /// One newest-first history page.
 #[tauri::command]
 async fn list_history(
@@ -1179,6 +1189,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
             get_app_state,
             list_jobs,
             list_triage_items,
+            remove_triage_items,
             list_history,
             get_settings,
             set_settings::<R>,
@@ -1484,6 +1495,52 @@ mod tests {
             ),
             Err(expected),
         );
+        drop(webview);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mock_runtime_removes_triage_rows_through_the_command() {
+        let (app, root) = mock_app_with_service("remove-ipc");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let db = root.join("melomae.db");
+        let path = "D:/Music/Your Bed.mp3".to_string();
+        {
+            let store = melomae_core::store::Store::open(&db).expect("store opens");
+            store
+                .upsert_triage_item(&melomae_core::store::TriageItem {
+                    path: path.clone(),
+                    scan_root: Some("D:/Music".to_string()),
+                    size_bytes: 4,
+                    modified_at: 1,
+                    analysis_version: 1,
+                    container: Some("mp3".to_string()),
+                    codec: Some("mp3".to_string()),
+                    bitrate_kbps: Some(128),
+                    sample_rate_hz: Some(44100),
+                    bit_depth: None,
+                    duration_seconds: Some(180.0),
+                    spectral_cutoff_hz: Some(16000.0),
+                    verdict: melomae_core::store::Verdict::Restore,
+                    reason: None,
+                    scanned_at: 1,
+                })
+                .expect("triage row seeds");
+        }
+
+        tauri::test::assert_ipc_response(
+            &webview,
+            invoke_request(
+                "remove_triage_items",
+                serde_json::json!({ "paths": [path.clone()] }),
+            ),
+            Ok(()),
+        );
+        let store = melomae_core::store::Store::open(&db).expect("store reopens");
+        assert!(store.triage_items().expect("rows read").is_empty());
         drop(webview);
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

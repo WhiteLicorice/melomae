@@ -433,6 +433,7 @@ describe("accessibility scans of all screens and states", () => {
       onNavigateQueue: vi.fn(),
       onNavigateSettings: vi.fn(),
       onRefreshTriage: vi.fn().mockResolvedValue([]),
+      onRemoveTriageItems: vi.fn().mockResolvedValue(undefined),
     };
 
     // Empty
@@ -456,6 +457,19 @@ describe("accessibility scans of all screens and states", () => {
     );
     expect(screen.getByText("a-restore.mp3")).toBeInTheDocument();
     await scanScreen(document.body);
+
+    // Remove all confirm dialog open
+    fireEvent.click(screen.getByRole("button", { name: "Remove all" }));
+    expect(
+      screen.getByRole("dialog", { name: "Remove all 5 songs?" }),
+    ).toBeInTheDocument();
+    await scanScreen(document.body);
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
 
     // Row Details open
     fireEvent.click(screen.getByRole("button", { name: "Details for e-corrupt.mp3" }));

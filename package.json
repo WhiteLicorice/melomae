@@ -16,6 +16,7 @@
     "test:e2e:model": "node tests/e2e/restore-walk.mjs",
     "test:e2e:a11y": "node tests/e2e/a11y.mjs",
     "test:e2e:history": "node tests/e2e/history.mjs",
+    "test:e2e:remove": "node tests/e2e/remove.mjs",
     "test:e2e:compare": "node tests/e2e/compare.mjs",
     "bindings:generate": "cargo run --quiet -p melomae --example export-bindings -- src/bindings.ts",
     "release:windows": "python tools/release_windows.py",

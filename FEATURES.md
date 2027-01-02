@@ -14,6 +14,7 @@
 - Melomae selects every song it can read, except those already at full bandwidth. You can change any selection.
 - Pick the output folder, the format, the bitrate, and the device: Auto, CPU, or GPU.
 - Turn restore off to only convert songs to another format.
+- Remove a song from the list, or remove all. Your files stay on disk.
 
 ## Restore
 

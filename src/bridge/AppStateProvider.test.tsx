@@ -92,9 +92,41 @@ function Probe({ onRender }: { onRender?: () => void }) {
       <span data-testid="triage">{app.triageItems.length}</span>
       <span data-testid="triage-loaded">{String(app.triageLoaded)}</span>
       <span data-testid="triage-error">{app.triageError?.message ?? ""}</span>
+      <span data-testid="selected">{[...app.restoreSelectedPaths].join(",")}</span>
+      <span data-testid="touched">{[...app.restoreTouchedPaths].join(",")}</span>
       <span data-testid="history-version">{app.historyVersion}</span>
       <span data-testid="streams">{Object.keys(app.bridge.streams).join(",")}</span>
       <span data-testid="latest-seq">{String(latestSeq)}</span>
+      <button
+        type="button"
+        onClick={() =>
+          app.setRestoreSelection(
+            new Set(["A", "B", "C"]),
+            new Set(["A", "B", "C"]),
+          )
+        }
+      >
+        Select ABC
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          app.setRestoreSelection(
+            new Set([...app.restoreSelectedPaths, "A"]),
+            new Set([...app.restoreTouchedPaths, "A"]),
+          )
+        }
+      >
+        Tick A
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void app.removeTriageItems(["A"]).catch(() => {})
+        }
+      >
+        Remove A
+      </button>
       <button type="button" onClick={() => app.navigate("queue")}>
         Go Queue
       </button>
@@ -2829,5 +2861,194 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("streams")).not.toHaveTextContent("batch:2");
     rafSpy.mockRestore();
     cafSpy.mockRestore();
+  });
+
+  it("removes triage items, clears their ticks, and drops a stale list read that lands later", async () => {
+    const triageRow = (path: string) => ({
+      path,
+      scanRoot: "D:\\Music",
+      sizeBytes: 4,
+      modifiedAt: 1,
+      container: "mp3",
+      codec: "mp3",
+      bitrateKbps: 128,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      durationSeconds: 180,
+      spectralCutoffHz: 16000,
+      verdict: "restore",
+      reason: null,
+      scannedAt: 10,
+    });
+    let resolveStaleList: ((rows: unknown) => void) | null = null;
+    let listCalls = 0;
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") return Promise.resolve([]);
+      if (command === "list_triage_items") {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.resolve([triageRow("A"), triageRow("B")]);
+        }
+        return new Promise((resolve) => {
+          resolveStaleList = resolve;
+        });
+      }
+      if (command === "remove_triage_items") {
+        expect(args).toEqual({ paths: ["A"] });
+        return Promise.resolve(null);
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("triage")).toHaveTextContent("2");
+      expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Select ABC" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("selected")).toHaveTextContent("A,B,C");
+    });
+
+    // Start a list read before the remove. Its late answer must not bring A back.
+    fireEvent.click(screen.getByRole("button", { name: "Refresh Triage" }));
+    await waitFor(() => expect(resolveStaleList).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Remove A" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("triage")).toHaveTextContent("1");
+      expect(screen.getByTestId("selected")).not.toHaveTextContent("A");
+      expect(screen.getByTestId("touched")).not.toHaveTextContent("A");
+    });
+    await act(async () => {
+      resolveStaleList?.([triageRow("A"), triageRow("B")]);
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("triage")).toHaveTextContent("1");
+  });
+
+  it("untick each finished song while a batch runs on any screen, keeps failed and cancelled ticks, and keeps a later hand tick", async () => {
+    const triageRow = (path: string) => ({
+      path,
+      scanRoot: "D:\\Music",
+      sizeBytes: 4,
+      modifiedAt: 1,
+      container: "mp3",
+      codec: "mp3",
+      bitrateKbps: 128,
+      sampleRateHz: 44100,
+      bitDepth: null,
+      durationSeconds: 180,
+      spectralCutoffHz: 16000,
+      verdict: "restore",
+      reason: null,
+      scannedAt: 10,
+    });
+    const jobRow = (id: number, inputPath: string, state: string) => ({
+      id,
+      inputPath,
+      restoreEnabled: true,
+      state,
+      createdAt: 10,
+      unsupportedFields: [],
+      clamped: 0,
+    });
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_triage_items") {
+        return Promise.resolve([triageRow("A"), triageRow("B"), triageRow("C")]);
+      }
+      if (command === "list_jobs") {
+        return Promise.resolve([
+          jobRow(1, "A", "restoring"),
+          jobRow(2, "B", "restoring"),
+          jobRow(3, "C", "restoring"),
+        ]);
+      }
+      if (command === "start_batch") return Promise.resolve({ attemptId: 3 });
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <AppStateProvider>
+        <Probe />
+      </AppStateProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("triage")).toHaveTextContent("3");
+      expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Select ABC" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start Batch" }));
+    await waitFor(() => expect(createdChannels).toHaveLength(1));
+
+    const progress = (
+      jobId: number,
+      stage: "done" | "failed" | "cancelled",
+      seq: number,
+    ) =>
+      createdChannels[0].onmessage?.({
+        jobId,
+        runKind: "batch",
+        attemptId: 3,
+        seq,
+        stage,
+        payload: {
+          kind: "batchProgress",
+          event: { jobId, stage },
+        },
+      } as Envelope);
+
+    act(() => progress(1, "done", 1));
+    await waitFor(() => {
+      expect(screen.getByTestId("selected")).toHaveTextContent("B,C");
+      expect(screen.getByTestId("selected")).not.toHaveTextContent("A");
+      expect(screen.getByTestId("touched")).toHaveTextContent("A");
+    });
+
+    act(() => {
+      progress(2, "failed", 2);
+      progress(3, "cancelled", 3);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("selected")).toHaveTextContent("B,C");
+    });
+    expect(screen.getByTestId("selected")).not.toHaveTextContent("A");
+
+    // The user ticks the finished song again by hand. The batch end must not clear it again.
+    fireEvent.click(screen.getByRole("button", { name: "Tick A" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("selected")).toHaveTextContent("A");
+    });
+    act(() => {
+      createdChannels[0].onmessage?.({
+        jobId: null,
+        runKind: "batch",
+        attemptId: 3,
+        seq: 4,
+        stage: "finished",
+        payload: {
+          kind: "batchFinished",
+          report: {
+            outcomes: [
+              { jobId: 1, inputPath: "A", result: "restored" },
+              { jobId: 2, inputPath: "B", result: "failed" },
+              { jobId: 3, inputPath: "C", result: "cancelled" },
+            ],
+            storeFailure: null,
+          },
+        },
+      } as Envelope);
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("history-version")).toHaveTextContent("1"),
+    );
+    expect(screen.getByTestId("selected")).toHaveTextContent("A");
+    expect(screen.getByTestId("selected")).toHaveTextContent("B");
+    expect(screen.getByTestId("selected")).toHaveTextContent("C");
   });
 });

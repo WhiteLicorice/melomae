@@ -19,6 +19,7 @@ import type {
   CommandError,
   Envelope,
   JobOutcomeView,
+  JobView,
   LinkId,
   OutputFormatView,
   ScanAck,
@@ -38,6 +39,7 @@ import {
   buildBatchItems,
   cutoffFraction,
   defaultSelectedForVerdict,
+  finishedRestorePaths,
   formatAudioFormat,
   formatCutoffKhz,
   formatDuration,
@@ -436,6 +438,37 @@ describe("triageModel helpers", () => {
     expect(defaultSelectedForVerdict("suspect-lossless")).toBe(true);
     expect(defaultSelectedForVerdict("lossless")).toBe(false);
     expect(defaultSelectedForVerdict("unreadable")).toBe(false);
+  });
+
+  it("finds finished songs from done job rows that belong to the current scan row", () => {
+    const row = makeRow({ path: "D:\\Music\\a.mp3", scannedAt: 100 });
+    const makeJob = (overrides: Partial<JobView>): JobView => ({
+      id: 1,
+      inputPath: row.path,
+      restoreEnabled: true,
+      state: "done",
+      createdAt: 100,
+      unsupportedFields: [],
+      clamped: 0,
+      ...overrides,
+    });
+    expect([...finishedRestorePaths([row], [makeJob({})])]).toEqual([row.path]);
+    expect(
+      finishedRestorePaths([row], [makeJob({ state: "failed" })]).size,
+    ).toBe(0);
+    expect(
+      finishedRestorePaths([row], [makeJob({ state: "cancelled" })]).size,
+    ).toBe(0);
+    expect(
+      finishedRestorePaths([row], [makeJob({ state: "restoring" })]).size,
+    ).toBe(0);
+    expect(
+      finishedRestorePaths([row], [makeJob({ createdAt: 99 })]).size,
+    ).toBe(0);
+    expect(
+      finishedRestorePaths([row], [makeJob({ inputPath: "D:\\Music\\b.mp3" })])
+        .size,
+    ).toBe(0);
   });
 
   it("computes cutoff fraction, kHz label, duration, and audio format", () => {
@@ -3331,5 +3364,246 @@ describe("RestoreScreen", () => {
       resolveCancel(null);
     });
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  function RemoveHarness({
+    initialRows,
+    onRemove,
+    bridge,
+    finishedPaths,
+    startPending = false,
+  }: {
+    initialRows: TriageView[];
+    onRemove?: (paths: string[]) => Promise<void>;
+    bridge?: BridgeState;
+    finishedPaths?: ReadonlySet<string>;
+    startPending?: boolean;
+  }) {
+    const [rows, setRows] = useState<TriageView[]>(initialRows);
+    const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+    const [touchedPaths, setTouchedPaths] = useState<Set<string>>(new Set());
+    const [restoreEnabledChoice, setRestoreEnabledChoice] =
+      useState<boolean | null>(null);
+    const handleRemove = useCallback(
+      async (paths: string[]) => {
+        await onRemove?.(paths);
+        setRows((prev) => prev.filter((row) => !paths.includes(row.path)));
+      },
+      [onRemove],
+    );
+    return (
+      <RestoreScreenViewBase
+        appState={makeAppState()}
+        bridge={bridge ?? createBridgeState()}
+        triageItems={rows}
+        onStartScan={vi.fn().mockResolvedValue({ attemptId: 1 })}
+        onCancelScan={vi.fn().mockResolvedValue(null)}
+        onStartBatch={vi.fn().mockResolvedValue({ attemptId: 2 })}
+        onSaveSettings={vi.fn()}
+        onValidateOutputFolder={vi.fn()}
+        onNavigateQueue={vi.fn()}
+        onRefreshTriage={vi.fn().mockResolvedValue(rows)}
+        onRemoveTriageItems={onRemove ? handleRemove : undefined}
+        finishedPaths={finishedPaths}
+        startPending={startPending}
+        selectedPaths={selectedPaths}
+        touchedPaths={touchedPaths}
+        onSelectionChange={(selected, touched) => {
+          setSelectedPaths(selected);
+          setTouchedPaths(touched);
+        }}
+        restoreEnabledChoice={restoreEnabledChoice}
+        onRestoreEnabledChoiceChange={setRestoreEnabledChoice}
+      />
+    );
+  }
+
+  it("removes one row by its named button and moves focus to the next row, then previous, then Add files", async () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\A.mp3", verdict: "restore" }),
+      makeRow({ path: "D:\\Music\\Your Bed.mp3", verdict: "restore" }),
+      makeRow({ path: "D:\\Music\\C.mp3", verdict: "restore" }),
+    ];
+    const onRemove = vi.fn(async () => {});
+    render(<RemoveHarness initialRows={rows} onRemove={onRemove} />);
+
+    const removeB = await screen.findByRole("button", {
+      name: "Remove Your Bed.mp3",
+    });
+    fireEvent.click(removeB);
+    await waitFor(() => {
+      expect(screen.queryByText("Your Bed.mp3")).not.toBeInTheDocument();
+    });
+    expect(onRemove).toHaveBeenCalledWith(["D:\\Music\\Your Bed.mp3"]);
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute("data-row-index")).toBe("1");
+      expect(document.activeElement).toHaveTextContent("C.mp3");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove C.mp3" }));
+    await waitFor(() => {
+      expect(document.activeElement).toHaveTextContent("A.mp3");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove A.mp3" }));
+    await waitFor(() => {
+      expect(
+        document.activeElement,
+      ).toBe(screen.getByRole("button", { name: "Add files" }));
+    });
+    expect(screen.getByText("Drop music here")).toBeInTheDocument();
+    expect(onRemove).toHaveBeenCalledTimes(3);
+  });
+
+  it("removes the focused row with Delete and keeps failed removes visible with their error", async () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\A.mp3", verdict: "restore" }),
+      makeRow({ path: "D:\\Music\\B.mp3", verdict: "restore" }),
+    ];
+    const onRemove = vi.fn(async () => {});
+    const { unmount } = render(
+      <RemoveHarness initialRows={rows} onRemove={onRemove} />,
+    );
+    const rowA = (await screen.findByText("A.mp3")).closest(
+      "[role='row']",
+    ) as HTMLElement;
+    act(() => {
+      rowA.focus();
+    });
+    fireEvent.keyDown(rowA, { key: "Delete" });
+    await waitFor(() => expect(onRemove).toHaveBeenCalledWith(["D:\\Music\\A.mp3"]));
+    await waitFor(() =>
+      expect(screen.queryByText("A.mp3")).not.toBeInTheDocument(),
+    );
+    unmount();
+
+    const error: CommandError = {
+      code: "store_error",
+      message: "Melomae could not save to its database. Close other copies of Melomae and try again.",
+      detail: "database is locked",
+    };
+    const failing = vi.fn(async () => {
+      throw error;
+    });
+    render(<RemoveHarness initialRows={rows} onRemove={failing} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Remove B.mp3" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(error.message);
+    expect(screen.getByText("B.mp3")).toBeInTheDocument();
+  });
+
+  it("removes all rows after the dialog confirms, counts hidden rows, cancels cleanly, and stays out of an empty list", async () => {
+    const rows = FIVE_VERDICT_FIXTURES;
+    const onRemove = vi.fn(async () => {});
+    render(<RemoveHarness initialRows={rows} onRemove={onRemove} />);
+
+    // Filter to one verdict so most rows are hidden. Remove all still counts every row.
+    fireEvent.click(await screen.findByRole("button", { name: /Can restore/ }));
+    expect(screen.queryByText("d-full.flac")).not.toBeInTheDocument();
+
+    const removeAll = screen.getByRole("button", { name: "Remove all" });
+    expect(removeAll).toHaveClass("btn-danger");
+    expect(screen.getByRole("button", { name: "Restore 3" })).toHaveClass(
+      "btn-primary",
+    );
+    fireEvent.click(removeAll);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Remove all 5 songs?",
+    });
+    expect(dialog).toHaveTextContent("Your files stay on your disk.");
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: "Remove all" }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+    );
+    expect(onRemove).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Remove all" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove all" }));
+    const second = await screen.findByRole("dialog", {
+      name: "Remove all 5 songs?",
+    });
+    fireEvent.click(within(second).getByRole("button", { name: "Remove all" }));
+    await waitFor(() => expect(onRemove).toHaveBeenCalledOnce());
+    expect(onRemove).toHaveBeenCalledWith(rows.map((row) => row.path));
+    await waitFor(() =>
+      expect(screen.getByText("Drop music here")).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("button", { name: "Remove all" })).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Add files" }),
+      ),
+    );
+
+    cleanup();
+    render(
+      <RemoveHarness
+        initialRows={[makeRow({ path: "D:\\Music\\One.mp3" })]}
+        onRemove={vi.fn(async () => {})}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Remove all" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Remove all 1 song?" }),
+    ).toBeInTheDocument();
+  });
+
+  it("disables remove while a scan runs or a start is pending", async () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\A.mp3", verdict: "restore" }),
+      makeRow({ path: "D:\\Music\\B.mp3", verdict: "restore" }),
+    ];
+    const onRemove = vi.fn(async () => {});
+    const { unmount } = render(
+      <RemoveHarness
+        initialRows={rows}
+        onRemove={onRemove}
+        bridge={makeScanBridge(1, 2)}
+      />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Remove A.mp3" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove all" })).toBeDisabled();
+    unmount();
+
+    render(
+      <RemoveHarness
+        initialRows={rows}
+        onRemove={onRemove}
+        startPending
+      />,
+    );
+    expect(
+      await screen.findByRole("button", { name: "Remove A.mp3" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove all" })).toBeDisabled();
+  });
+
+  it("starts a finished song unticked and lets the user tick it again by hand", async () => {
+    const rows = [
+      makeRow({ path: "D:\\Music\\Done.mp3", verdict: "restore" }),
+      makeRow({ path: "D:\\Music\\Open.mp3", verdict: "restore" }),
+    ];
+    render(
+      <RemoveHarness
+        initialRows={rows}
+        finishedPaths={new Set(["D:\\Music\\Done.mp3"])}
+      />,
+    );
+    const done = await screen.findByLabelText("Select Done.mp3");
+    const open = screen.getByLabelText("Select Open.mp3");
+    await waitFor(() => expect(done).not.toBeChecked());
+    expect(open).toBeChecked();
+    fireEvent.click(done);
+    await waitFor(() => expect(done).toBeChecked());
   });
 });
