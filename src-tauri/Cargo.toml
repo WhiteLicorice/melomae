@@ -29,6 +29,9 @@ melomae-core = { path = "../crates/melomae-core" }
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "=2.9.0"
+# One app instance per data folder (B-062). The first plugin in the
+# builder brings the running window forward and ends a second start.
+tauri-plugin-single-instance = "2"
 # Already pulled in by tauri-plugin-dialog; used directly for the startup
 # error box before the event loop runs.
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }

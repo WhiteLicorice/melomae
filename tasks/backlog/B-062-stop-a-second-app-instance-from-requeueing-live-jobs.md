@@ -30,6 +30,8 @@ Promote this task when task 17 is DONE and before the first release.
 
 ## Acceptance criteria
 
-- [ ] A second start of the app does not change the state of a running job.
-- [ ] One app instance still recovers its jobs after a crash.
-- [ ] A test fails before the change and passes after it.
+- [x] A second start of the app does not change the state of a running job.
+- [x] One app instance still recovers its jobs after a crash.
+- [x] A test fails before the change and passes after it.
+
+**Outcome:** Fixed on `lane/next-queue`. The single-instance plugin stands first in the builder. It brings the main window forward, unminimizes it, and focuses it for a second start. The plugin ends the second start before the store opens. Startup also holds an `instance.lock` file lock in the data folder. A second start that reaches startup fails with `DatabaseInUse` before the store opens, so it runs no recovery. A crash frees the lock through the operating system, so the next start takes it and recovers its own jobs. The test `second_startup_on_one_data_folder_fails_and_keeps_the_running_job` fails on the base commit and passes here.

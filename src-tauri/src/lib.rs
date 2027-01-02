@@ -294,6 +294,38 @@ fn folder_failure(
     (kind, path.to_path_buf())
 }
 
+/// Take the one-instance lock for the data folder. The lock file is
+/// `instance.lock` beside the database. The caller keeps the returned
+/// file for the life of the service. The operating system frees the
+/// lock at process exit, crash included, so the next start takes it
+/// again and runs recovery on its own jobs.
+///
+/// A held lock answers `WouldBlock`. The wait runs to a 2 second
+/// deadline because an app restart starts the new process before the
+/// old process exits. The new start then waits for the old lock to
+/// free instead of failing on its own restart.
+fn acquire_instance_lock(data_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let lock_path = data_dir.join("instance.lock");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::fs::TryLockError::WouldBlock.into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn open_startup_service(
     data_dir: &std::path::Path,
     cache_dir: &std::path::Path,
@@ -319,9 +351,19 @@ fn open_startup_service(
     if db_path.is_dir() {
         return Err((StartupFailureKind::DatabaseIsFolder, db_path));
     }
-    BridgeService::open_store(db_path.clone(), bundle_dir, cache_dir.to_path_buf())
+    // One app instance holds the data folder. A second start fails
+    // here, before the store opens, so it runs no recovery and leaves
+    // the first window's running jobs alone. The single-instance
+    // plugin normally ends a second start earlier and asks this
+    // window to come forward. The lock covers every start the plugin
+    // cannot catch, such as a Linux desktop with no session bus.
+    let lock_file = acquire_instance_lock(data_dir)
+        .map_err(|_| (StartupFailureKind::DatabaseInUse, db_path.clone()))?;
+    let service = BridgeService::open_store(db_path.clone(), bundle_dir, cache_dir.to_path_buf())
         .map(Arc::new)
-        .map_err(|error| (startup_failure_kind(&error), db_path))
+        .map_err(|error| (startup_failure_kind(&error), db_path))?;
+    service.hold_instance_lock(lock_file);
+    Ok(service)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1029,6 +1071,18 @@ pub fn run() {
         fail_run_startup();
     }));
     let result = tauri::Builder::default()
+        // The single-instance plugin stands first. It ends a second
+        // start before this process opens the store, and it calls
+        // this callback in the first window. The callback shows the
+        // main window and gives it focus. A second start then leaves
+        // the running jobs of the first window alone.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -1500,6 +1554,46 @@ mod tests {
             }
             Ok(_) => panic!("a folder at the database path must fail startup"),
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn second_startup_on_one_data_folder_fails_and_keeps_the_running_job() {
+        let root = temp_root("second-startup");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        let first = open_startup_service(&data_dir, &cache_dir, exe_dir.clone())
+            .expect("the first start opens");
+        // The first window has one job in flight. A second start must
+        // leave that job in its state. It must not run recovery on it.
+        let db_path = data_dir.join("melomae.db");
+        let job_id = {
+            let store = melomae_core::store::Store::open(&db_path).expect("the store opens");
+            let id = store
+                .insert_job("/music/a.wav", true)
+                .expect("the job inserts");
+            store
+                .transition_job(id, melomae_core::store::JobState::Restoring)
+                .expect("the job starts restoring");
+            id
+        };
+        let second = open_startup_service(&data_dir, &cache_dir, exe_dir);
+        match second {
+            Err((kind, path)) => {
+                assert_eq!(kind, StartupFailureKind::DatabaseInUse);
+                assert_eq!(path, db_path);
+            }
+            Ok(_) => panic!("a second start on the same data folder must fail"),
+        }
+        let store = melomae_core::store::Store::open(&db_path).expect("the store opens again");
+        assert_eq!(
+            store.job(job_id).expect("the job reads").state,
+            melomae_core::store::JobState::Restoring,
+            "the second start leaves the running job alone"
+        );
+        drop(first);
         let _ = std::fs::remove_dir_all(&root);
     }
 

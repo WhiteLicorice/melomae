@@ -612,6 +612,11 @@ pub struct BridgeService {
     exe_dir: PathBuf,
     cache_dir: PathBuf,
     store: Mutex<Store>,
+    /// The startup instance lock file. Startup holds it for the life of
+    /// the service. `None` stands outside the app startup path, where
+    /// tests open services freely. The file drops with the service, and
+    /// the operating system frees the lock then, crash included.
+    instance_lock: Mutex<Option<std::fs::File>>,
     process_start_id: i64,
     next_attempt: AtomicI64,
     recovery_gate: RecoveryGate,
@@ -764,6 +769,7 @@ impl BridgeService {
             exe_dir,
             cache_dir,
             store: Mutex::new(store),
+            instance_lock: Mutex::new(None),
             process_start_id: mint_process_start_id(),
             next_attempt: AtomicI64::new(0),
             recovery_gate: RecoveryGate::new(),
@@ -799,6 +805,15 @@ impl BridgeService {
             #[cfg(test)]
             system_runtime_seam: Mutex::new(None),
         })
+    }
+
+    /// Hold the locked instance file startup took. One lock stands at
+    /// a time. A later call replaces the earlier file and frees it.
+    pub(crate) fn hold_instance_lock(&self, file: std::fs::File) {
+        *self
+            .instance_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
     }
 
     /// The ID minted at process start. A change means a restarted core.
@@ -5442,6 +5457,40 @@ mod tests {
             "the panicking call gives the page an error and a waiting call retries recovery"
         );
         assert_eq!(retries.load(Ordering::Relaxed), 1);
+
+        let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
+        assert_eq!(cached.expect("the cached recovery answers"), view);
+    }
+
+    #[test]
+    fn a_failed_recovery_runs_again_on_the_next_ensure() {
+        let gate = RecoveryGate::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failed_calls = calls.clone();
+        let failed = gate.ensure(|| {
+            failed_calls.fetch_add(1, Ordering::Relaxed);
+            Err(CommandError::new(ErrorCode::Internal, "disk gone"))
+        });
+        assert!(failed.is_err(), "the failed recovery answers an error");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let view = RecoveryView {
+            requeued: 1,
+            repaired: 0,
+            removed_temporaries: Vec::new(),
+        };
+        let retry_calls = calls.clone();
+        let retried_view = view.clone();
+        let retried = gate.ensure(|| {
+            retry_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(retried_view)
+        });
+        assert_eq!(
+            retried.expect("the next ensure runs recovery again"),
+            view,
+            "a failed recovery does not cache its error"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
 
         let cached = gate.ensure(|| panic!("a fresh result must not run recovery again"));
         assert_eq!(cached.expect("the cached recovery answers"), view);
