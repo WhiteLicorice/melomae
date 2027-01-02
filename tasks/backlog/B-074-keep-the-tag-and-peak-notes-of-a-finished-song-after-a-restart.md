@@ -22,6 +22,8 @@ Promote this task when another change adds a field to the `jobs` table, or when 
 
 ## Acceptance criteria
 
-- [ ] A song with a dropped tag and limited samples shows both chips before and after a restart.
-- [ ] A database from an older version opens, and its jobs show no chip.
-- [ ] A new run of the same song starts with no old note.
+- [x] A song with a dropped tag and limited samples shows both chips before and after a restart.
+- [x] A database from an older version opens, and its jobs show no chip.
+- [x] A new run of the same song starts with no old note.
+
+**Outcome:** ALREADY FIXED on this base. Commit `1c35c85` added migration 10 (`unsupported_fields`, `clamped`), the same-transaction write in `finish_job`, the stored read in `job_view`, and the bridge types. Proof tests pass here: `finish_job_stores_the_dropped_fields_and_clamp_count` (write, reopen, refused ending writes no note), `pipeline_runs_a_song_whose_source_tags_cannot_be_read_and_names_all_tags` (run stores the note on the row), `job_view_sends_the_stored_skip_reason` and `job_view_carries_the_outcome_fields_after_a_restart` (restart read), `migration_10_keeps_rows_and_old_jobs_read_no_note` (version 9 database opens at version 10, old jobs read no note). A retry inserts a new job row (`pipeline_retry_runs_a_failed_job_as_a_new_job`), so the new run reads empty notes. The schema stays at version 10. No code change in this lane.
