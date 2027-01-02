@@ -491,7 +491,7 @@ def test_readme_hero_puts_the_icon_first() -> None:
         assert line in hero, f"README hero lost: {line}"
     assert "- **Lossless files.**" in readme
     for href in (
-        "https://github.com/WhiteLicorice/melomae/releases",
+        "https://github.com/WhiteLicorice/melomae/releases/latest",
         "https://whitelicorice.github.io/melomae/#hear",
         "FEATURES.md",
         "CONTRIBUTING.md",

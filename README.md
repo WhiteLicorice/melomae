@@ -8,7 +8,7 @@
   <p>Melomae puts them back, in lossless FLAC. It all happens on your own machine. No audio leaves the house.</p>
 
   <p>
-    <a href="https://github.com/WhiteLicorice/melomae/releases">Download</a> ·
+    <a href="https://github.com/WhiteLicorice/melomae/releases/latest">Download</a> ·
     <a href="https://whitelicorice.github.io/melomae/#hear">Hear it</a> ·
     <a href="FEATURES.md">Features</a> ·
     <a href="CONTRIBUTING.md">Contributing</a>
@@ -35,14 +35,14 @@
 
 As available in releases:
 
-1. Download Melomae from [GitHub Releases](https://github.com/WhiteLicorice/melomae/releases), then install it:
+1. Download Melomae from [GitHub Releases](https://github.com/WhiteLicorice/melomae/releases/latest), then install it:
    - **Windows 10 or 11:** run the `setup.exe` file. Windows may warn you because the app isn't signed. Click "More info", then "Run anyway".
      - Melomae also needs the Microsoft Visual C++ runtime, available at https://aka.ms/vc14/vc_redist.x64.exe.
    - **Linux:** run the `.AppImage`, or install the `.deb`. It needs glibc 2.35 or later.
 2. Pick a folder for the new files.
 3. Drop your music in and press **Restore**.
 
-[INSTALLING.md](INSTALLING.md) shows how to check the download.
+[INSTALLING.md](INSTALLING.md) shows how to check the download. Nightly pre-releases stand on the releases page. They are not the latest release.
 
 ## Links
 
