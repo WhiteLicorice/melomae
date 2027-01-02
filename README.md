@@ -42,7 +42,7 @@ As available in releases:
 2. Pick a folder for the new files.
 3. Drop your music in and press **Restore**.
 
-[INSTALLING.md](INSTALLING.md) shows how to check the download. Nightly pre-releases stand on the releases page. They are not the latest release.
+[INSTALLING.md](INSTALLING.md) shows how to check the download. Nightly pre-releases stand on the releases page.
 
 ## Links
 
