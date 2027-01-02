@@ -155,23 +155,33 @@ def default_runner(cmd: list[str]) -> tuple[int, str, str]:
     return result.returncode, result.stdout, result.stderr
 
 
+def _ndjson(out: str) -> list:
+    text = (out or "").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        return json.loads(text)
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
 def gather_state(runner, repo: str, head_sha: str) -> dict:
     # The releases API carries target_commitish. The release list
-    # command has no such field.
+    # command has no such field. With --paginate and --jq '.[] | ...'
+    # gh prints one JSON object per line across all pages.
     rc, out, err = runner([
-        "gh", "api", f"repos/{repo}/releases?per_page=100", "--jq",
-        "[.[] | {tagName: .tag_name, isDraft: .draft, "
+        "gh", "api", "--paginate", f"repos/{repo}/releases", "--jq",
+        ".[] | {tagName: .tag_name, isDraft: .draft, "
         "isPrerelease: .prerelease, targetCommitish: .target_commitish, "
-        "createdAt: .created_at}]"])
+        "createdAt: .created_at}"])
     if rc != 0:
         raise RuntimeError(f"gh api releases failed: {err.strip()}")
-    releases = json.loads(out or "[]")
+    releases = _ndjson(out)
     rc, out, err = runner([
-        "gh", "api", f"repos/{repo}/tags?per_page=100", "--jq",
-        "[.[] | {name: .name, sha: .commit.sha}]"])
+        "gh", "api", "--paginate", f"repos/{repo}/tags", "--jq",
+        ".[] | {name: .name, sha: .commit.sha}"])
     if rc != 0:
         raise RuntimeError(f"gh api tags failed: {err.strip()}")
-    tags = json.loads(out or "[]")
+    tags = _ndjson(out)
     return {"head_sha": head_sha, "releases": releases, "tags": tags}
 
 

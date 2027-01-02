@@ -127,16 +127,17 @@ def test_gather_uses_releases_api_for_target_commit():
 
     def runner(cmd):
         calls.append(cmd)
-        if "releases?" in " ".join(cmd):
-            return 0, '[{"tagName":"v0.1.0","isDraft":false,"isPrerelease":false,' \
-                      '"targetCommitish":"' + HEAD + '","createdAt":"2027-01-02T00:00:00Z"}]', ""
-        return 0, "[]", ""
+        if "releases" in " ".join(cmd):
+            return 0, '{"tagName":"v0.1.0","isDraft":false,"isPrerelease":false,' \
+                      '"targetCommitish":"' + HEAD + '","createdAt":"2027-01-02T00:00:00Z"}', ""
+        return 0, "", ""
 
     state = PLAN.gather_state(runner, "x/y", NEWER)
     assert state["head_sha"] == NEWER
     assert state["releases"][0]["targetCommitish"] == HEAD
     joined = " ".join(calls[0])
     assert "repos/x/y/releases" in joined and "target_commitish" in joined
+    assert "--paginate" in joined and "per_page" not in joined
     assert "release list" not in joined
 
 

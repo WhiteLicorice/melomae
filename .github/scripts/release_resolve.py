@@ -164,16 +164,21 @@ def default_runner(cmd: list[str]) -> tuple[int, str, str]:
 def gather(runner) -> dict:
     env = os.environ
     # The releases API carries target_commitish. The release list
-    # command has no such field.
+    # command has no such field. With --paginate and --jq '.[] | ...'
+    # gh prints one JSON object per line across all pages.
     repo = env.get("GITHUB_REPOSITORY", "")
     rc, out, err = runner([
-        "gh", "api", f"repos/{repo}/releases?per_page=100", "--jq",
-        "[.[] | {tagName: .tag_name, isDraft: .draft, "
+        "gh", "api", "--paginate", f"repos/{repo}/releases", "--jq",
+        ".[] | {tagName: .tag_name, isDraft: .draft, "
         "isPrerelease: .prerelease, targetCommitish: .target_commitish, "
-        "createdAt: .created_at}]"])
+        "createdAt: .created_at}"])
     if rc != 0:
         raise ResolveError(f"gh api releases failed: {err.strip()}")
-    releases = json.loads(out or "[]")
+    text = (out or "").strip()
+    if text.startswith("["):
+        releases = json.loads(text)
+    else:
+        releases = [json.loads(line) for line in text.splitlines() if line.strip()]
     current_tag = env.get("REF_NAME", "") if env.get("REF_TYPE") == "tag" else ""
     stable = [
         r for r in releases

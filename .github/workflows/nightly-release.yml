@@ -102,6 +102,6 @@ jobs:
           cat nightly-delete.txt
           while IFS= read -r tag; do
             if [ -n "$tag" ]; then
-              gh release delete "$tag" --delete-tag --yes
+              gh release delete "$tag" --cleanup-tag --yes
             fi
           done < nightly-delete.txt

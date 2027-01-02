@@ -47,9 +47,9 @@ def test_gather_uses_releases_api_for_target_commit():
 
     def runner(cmd):
         calls.append(cmd)
-        if "releases?" in " ".join(cmd):
-            return 0, '[{"tagName":"v0.1.0","isDraft":false,"isPrerelease":false,' \
-                      '"targetCommitish":"' + "b" * 40 + '","createdAt":"2027-01-02T00:00:00Z"}]', ""
+        if "releases" in " ".join(cmd):
+            return 0, '{"tagName":"v0.1.0","isDraft":false,"isPrerelease":false,' \
+                      '"targetCommitish":"' + "b" * 40 + '","createdAt":"2027-01-02T00:00:00Z"}', ""
         return 0, "", ""
 
     import os
@@ -68,6 +68,7 @@ def test_gather_uses_releases_api_for_target_commit():
                 os.environ[key] = value
     assert state["last_stable"]["version"] == "0.1.0"
     assert "target_commitish" in " ".join(calls[0])
+    assert "--paginate" in " ".join(calls[0])
 
 
 def test_tag_push_requires_files_equal_and_master():

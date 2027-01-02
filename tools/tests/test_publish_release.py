@@ -32,19 +32,52 @@ s = load()
 args = sys.argv[1:]
 def out(x):
     print(x)
+# Real field lists from gh 2.97.0 --help (checked 2027-01-02). The
+# fake refuses a field the real gh refuses, like the proof failure.
+LIST_FIELDS = {"createdAt","isDraft","isImmutable","isLatest","isPrerelease","name","publishedAt","tagName"}
+VIEW_FIELDS = {"apiUrl","assets","author","body","createdAt","databaseId","id","isDraft","isImmutable","isPrerelease","name","publishedAt","tagName","tarballUrl","targetCommitish","uploadUrl","url","zipballUrl"}
+RUN_FIELDS = {"attempt","conclusion","createdAt","databaseId","displayTitle","event","headBranch","headSha","name","number","startedAt","status","updatedAt","url","workflowDatabaseId","workflowName"}
+def check_fields(allowed):
+    fields = []
+    for i, a in enumerate(args):
+        if a == "--json" and i + 1 < len(args):
+            fields = args[i + 1].split(",")
+        elif a.startswith("--json="):
+            fields = a.split("=", 1)[1].split(",")
+    bad = [f for f in fields if f and f not in allowed]
+    if bad:
+        sys.stderr.write(f"Unknown JSON field: {bad[0]}\\nAvailable fields:\\n  {', '.join(sorted(allowed))}\\n")
+        sys.exit(1)
+    return fields
+def check_flags(allowed):
+    for a in args:
+        if a.startswith("--"):
+            if a.split("=", 1)[0] not in allowed:
+                sys.stderr.write(f"unknown flag: {a}\\n"); sys.exit(1)
 if args[:1] == ["api"] and "/commits/" in args[1]:
     tag = args[1].rsplit("/", 1)[-1]
     if tag in s["tags"]:
         out(s["tags"][tag])
     else:
         sys.stderr.write("gh: HTTP 404 Not Found"); sys.exit(1)
+elif args[:2] == ["release", "list"]:
+    fields = check_fields(LIST_FIELDS)
+    rows = []
+    for rel in s["releases"].values():
+        rows.append({k: rel.get(k) for k in fields} if fields else rel)
+    out(json.dumps(rows))
+elif args[:2] == ["run", "list"]:
+    check_fields(RUN_FIELDS)
+    out("[]")
 elif args[:2] == ["release", "view"]:
+    fields = check_fields(VIEW_FIELDS)
     tag = args[2]
     rel = s["releases"].get(tag)
     if rel is None:
         sys.stderr.write("release not found"); sys.exit(1)
-    out(json.dumps(rel))
+    out(json.dumps({k: rel.get(k) for k in fields} if fields else rel))
 elif args[:2] == ["release", "create"]:
+    check_flags({"--title", "--notes-file", "--target", "--draft", "--prerelease"})
     tag = args[2]
     assets = [os.path.basename(a) for a in args if a.endswith((".exe", ".deb", ".AppImage", ".txt"))]
     rel = {"tagName": tag, "isDraft": "--draft" in args,
@@ -58,6 +91,7 @@ elif args[:2] == ["release", "create"]:
         s["tags"].setdefault(tag, rel["targetCommitish"])
     save(s)
 elif args[:2] == ["release", "edit"]:
+    check_flags({"--title", "--notes-file", "--target", "--draft", "--prerelease"})
     rel = s["releases"][args[2]]
     if "--target" in args: rel["targetCommitish"] = args[args.index("--target") + 1]
     if "--notes-file" in args: rel["notes"] = open(args[args.index("--notes-file") + 1]).read()
@@ -67,6 +101,7 @@ elif args[:2] == ["release", "edit"]:
     if "--draft=false" in args: rel["isDraft"] = False
     save(s)
 elif args[:2] == ["release", "upload"]:
+    check_flags({"--clobber"})
     if fail_upload:
         sys.stderr.write("upload failed (fake)"); sys.exit(1)
     rel = s["releases"][args[2]]
@@ -76,8 +111,15 @@ elif args[:2] == ["release", "upload"]:
     rel["assets"] = [{"name": n} for n in sorted(have)]
     save(s)
 elif args[:2] == ["release", "delete-asset"]:
+    check_flags({"--yes"})
     rel = s["releases"][args[2]]
     rel["assets"] = [x for x in rel["assets"] if x["name"] != args[3]]
+    save(s)
+elif args[:2] == ["release", "delete"]:
+    check_flags({"--cleanup-tag", "--yes"})
+    s["releases"].pop(args[2], None)
+    if "--cleanup-tag" in args:
+        s["tags"].pop(args[2], None)
     save(s)
 else:
     sys.stderr.write("fake gh: unhandled " + " ".join(args)); sys.exit(9)
@@ -227,6 +269,34 @@ def test_checksum_mismatch_stops_before_gh(tmp_path, fake_gh):
     code, saved = run_publish(tmp_path, fake_gh, assets)
     assert code != 0
     assert saved["releases"] == {}
+
+
+def run_fake(fake_gh: Path, tmp_path: Path, *args: str):
+    env = {**os.environ, "FAKE_GH_STATE": str(tmp_path / "gh-state.json")}
+    return subprocess.run([sys.executable, str(fake_gh), *args],
+                          capture_output=True, text=True, env=env)
+
+
+def test_fake_gh_refuses_unknown_fields_like_real_gh(tmp_path, fake_gh):
+    # The proof failure: release list has no targetCommitish field.
+    bad = run_fake(fake_gh, tmp_path, "release", "list", "--json", "targetCommitish")
+    assert bad.returncode == 1 and "Unknown JSON field" in bad.stderr
+    bad_view = run_fake(fake_gh, tmp_path, "release", "view", "v0.1.0",
+                        "--json", "bogusField")
+    assert bad_view.returncode == 1 and "Unknown JSON field" in bad_view.stderr
+    good = run_fake(fake_gh, tmp_path, "run", "list", "--json", "status,conclusion")
+    assert good.returncode == 0
+    good_view = run_fake(fake_gh, tmp_path, "release", "view", "v0.1.0",
+                         "--json", "isDraft,isPrerelease,targetCommitish,assets")
+    assert good_view.returncode == 1  # no such release yet, fields are valid
+
+
+def test_fake_gh_refuses_unknown_flags(tmp_path, fake_gh):
+    bad = run_fake(fake_gh, tmp_path, "release", "create", "v0.1.0", "--bogus")
+    assert bad.returncode == 1 and "unknown flag" in bad.stderr
+    bad_delete = run_fake(fake_gh, tmp_path, "release", "delete", "v0.1.0",
+                          "--delete-tag", "--yes")
+    assert bad_delete.returncode == 1 and "unknown flag" in bad_delete.stderr
 
 
 def test_prepare_assets_from_downloads(tmp_path):

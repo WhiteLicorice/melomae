@@ -127,6 +127,7 @@ def test_schedulers_call_release_and_retention_is_nightly_only():
     assert "select_retention_deletions" not in nightly  # the script holds it
     assert "--retention-only" in nightly
     assert "gh release delete" in nightly
+    assert "--cleanup-tag" in nightly and "--delete-tag" not in nightly
     assert "contents: write" in job_block(nightly, "retention")
 
 
