@@ -22,7 +22,7 @@ Measured on 2027-01-02 with the release command line tool on the GPU and on the 
 
 ## Repair idea
 
-The owner's idea, not yet tried: the early part leads by a fixed 1105 samples. The part can move back by that amount with a short crossfade. The early check then confirms the result.
+Not yet tried: the early part leads by a fixed 1105 samples. The part can move back by that amount with a short crossfade. The early check then confirms the result.
 
 ## Why this does not block MVP
 
