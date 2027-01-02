@@ -329,8 +329,6 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--check", nargs="?", const="", help="version to check")
     group.add_argument("--read", action="store_true", help="print the common version")
     group.add_argument("--deb-version", metavar="VERSION", help="print the deb form")
-    parser.add_argument("--write-deb-override", metavar="PATH",
-                        help="with --deb-version, write a Tauri config override")
     args = parser.parse_args(argv)
     root = Path.cwd()
     try:
@@ -339,16 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"set {rel} to {args.set}")
             return 0
         if args.deb_version:
-            value = deb_version(args.deb_version)
-            if args.write_deb_override:
-                import json
-
-                Path(args.write_deb_override).write_text(
-                    json.dumps({"version": value}, indent=2) + "\n",
-                    encoding="utf-8")
-                print(f"deb override written to {args.write_deb_override}: {value}")
-            else:
-                print(value)
+            print(deb_version(args.deb_version))
             return 0
         if args.read:
             print(common_version(root))

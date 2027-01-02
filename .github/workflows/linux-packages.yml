@@ -63,10 +63,7 @@ jobs:
         if: inputs.version != ''
         env:
           RELEASE_VERSION: ${{ inputs.version }}
-        run: |
-          python tools/set_version.py "$RELEASE_VERSION"
-          python tools/set_version.py --deb-version "$RELEASE_VERSION" \
-            --write-deb-override src-tauri/tauri.release-override.json
+        run: python tools/set_version.py "$RELEASE_VERSION"
 
       # The model is in Git LFS. The steps match verify.yml.
       - name: Write the Git LFS object list
@@ -135,14 +132,21 @@ jobs:
       # package. Panic location strings name source files. With
       # the remap they start below the home folder of the runner.
       - name: Build the AppImage and the .deb
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build --config src-tauri/tauri.linux.conf.json
+
+      # Tauri takes only a semantic version in its config. The deb
+      # package takes the tilde form instead. The tool rewrites
+      # the deb control version and renames both files.
+      - name: Give the deb its tilde version
+        if: inputs.version != ''
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          build_args=(--config src-tauri/tauri.linux.conf.json)
-          if [ -n "$RELEASE_VERSION" ]; then
-            build_args+=(--config src-tauri/tauri.release-override.json)
-          fi
-          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build "${build_args[@]}"
+          deb_version="$(python tools/set_version.py --deb-version "$RELEASE_VERSION")"
+          deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -n 1)"
+          appimage="$(find src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -n 1)"
+          python tools/fix_deb_version.py "$deb" "$deb_version" "$appimage"
 
       - name: Write the checksum files and list the packages
         run: |

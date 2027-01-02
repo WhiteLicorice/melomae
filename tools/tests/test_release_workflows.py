@@ -235,6 +235,12 @@ def test_each_job_needs_every_job_whose_output_it_reads():
             assert not missing, f"{path.name} job {name} reads {missing} without needs"
 
 
+def test_linux_build_fixes_deb_version_after_tauri_build():
+    body = text(LINUX)
+    assert "fix_deb_version.py" in body
+    assert "tauri.release-override" not in body
+
+
 def test_tauri_driver_cache_key_names_the_ubuntu_version():
     # A driver built on Ubuntu 24.04 needs GLIBC_2.39. The 22.04 jobs
     # must never restore it. Each cache key names its Ubuntu version.
