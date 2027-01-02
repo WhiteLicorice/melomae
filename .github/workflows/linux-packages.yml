@@ -387,6 +387,8 @@ jobs:
           echo "E2E_FFMPEG=$bin" >> "$GITHUB_ENV"
 
       - name: Prepare the ${{ matrix.form }} binary
+        env:
+          FORM: ${{ matrix.form }}
         run: |
           set -eu
           native=$(command -v WebKitWebDriver || true)
@@ -396,7 +398,7 @@ jobs:
           test -n "$native"
           ls -l "$native"
           echo "E2E_NATIVE_DRIVER=$native" >> "$GITHUB_ENV"
-          if [ "${{ matrix.form }}" = "deb" ]; then
+          if [ "$FORM" = "deb" ]; then
             deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
             sudo apt-get install -y "$PWD/$deb"
             echo "E2E_APP_BINARY=/usr/bin/melomae" >> "$GITHUB_ENV"
@@ -442,20 +444,24 @@ jobs:
 
       - name: Remove the .deb and list what stays
         if: always() && matrix.form == 'deb'
+        env:
+          FORM: ${{ matrix.form }}
         run: |
           deb=$(find dist-packages -name '*.deb' -type f | head -n 1)
           pkg=$(dpkg-deb -f "$deb" Package)
           echo "package: $pkg"
           sudo apt-get remove -y "$pkg" || true
           echo "after apt remove:"
-          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          find "e2e-xdg/$FORM" -type f 2>/dev/null | sort || true
           dpkg -l "$pkg" 2>&1 | tail -n 3 || true
 
       - name: List the files the first run wrote
         if: always()
+        env:
+          FORM: ${{ matrix.form }}
         run: |
-          find "e2e-xdg/${{ matrix.form }}" -type f 2>/dev/null | sort || true
-          find "e2e-work/${{ matrix.form }}" -type f 2>/dev/null | sort || true
+          find "e2e-xdg/$FORM" -type f 2>/dev/null | sort || true
+          find "e2e-work/$FORM" -type f 2>/dev/null | sort || true
 
       - name: Upload the E2E evidence
         if: always()

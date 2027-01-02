@@ -93,14 +93,23 @@ def plan(channel: str, *, head_sha: str, ph_date: date, last_stable: dict | None
         if base is None:
             # Manual first stable: handled by resolve, not by this plan.
             return _skip(channel, "no stable release yet")
-        if head_sha == last_stable["sha"]:
+        # Step over a stable tag with no release at an older commit.
+        # The base is the higher of the newest published stable and
+        # the newest stable git tag. An orphan tag at the head
+        # repairs at its own version.
+        base_version, base_sha, base_kind = base, last_stable["sha"], "published"
+        for tag, sha in (stable_tag_shas or {}).items():
+            try:
+                tag_version = SV.parse_tag(tag)
+            except ValueError:
+                continue
+            if SV.compare_semver(tag_version, base_version) > 0:
+                base_version, base_sha, base_kind = tag_version, sha, "tag"
+        if base_kind == "published" and head_sha == base_sha:
             return _skip(channel, "nothing changed since the last stable release")
-        version = next_stable_version(base, bump)
-        existing = (stable_tag_shas or {}).get("v" + version)
-        if existing is not None and existing != head_sha:
-            return _skip(channel, f"stable tag v{version} already exists at "
-                                  "another commit")
-        return _build(channel, version)
+        if base_kind == "tag" and head_sha == base_sha:
+            return _build(channel, base_version)
+        return _build(channel, next_stable_version(base_version, bump))
     # Nightly.
     if base is None:
         return _skip(channel, "no stable release yet")
@@ -133,17 +142,26 @@ def _entry(release: dict) -> dict:
 
 
 def derive_last_stable(releases: list[dict]) -> dict | None:
+    # The highest stable by semantic version, not the newest by
+    # creation date. A later-created lower release must not move
+    # the base backwards.
     candidates = []
     for release in _published(releases):
         if release.get("isPrerelease"):
             continue
         try:
-            SV.parse_tag(release.get("tagName", ""))
+            version = SV.parse_tag(release.get("tagName", ""))
         except ValueError:
             continue
-        candidates.append(release)
-    newest = _newest(candidates)
-    return _entry(newest) if newest else None
+        candidates.append((version, release))
+    if not candidates:
+        return None
+    import functools
+
+    version, release = max(
+        candidates,
+        key=functools.cmp_to_key(lambda a, b: SV.compare_semver(a[0], b[0])))
+    return _entry(release)
 
 
 def derive_last_nightly(releases: list[dict]) -> dict | None:
@@ -154,7 +172,9 @@ def derive_last_nightly(releases: list[dict]) -> dict | None:
 
 
 def select_retention_deletions(candidates: list[dict], keep: int = 7) -> list[str]:
-    nightly = [c for c in candidates if SV.is_nightly_tag(c.get("tagName", ""))]
+    # Drafts never count toward the keep count and never delete.
+    nightly = [c for c in candidates
+               if not c.get("isDraft") and SV.is_nightly_tag(c.get("tagName", ""))]
     nightly.sort(key=lambda c: (c.get("createdAt", ""), c.get("tagName", "")),
                  reverse=True)
     return [c["tagName"] for c in nightly[keep:]]

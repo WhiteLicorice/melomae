@@ -120,7 +120,7 @@ def compare_semver(left: str, right: str) -> int:
             return -1
         if y_num:
             return 1
-        return _cmp(0, 1) if x < y else -1
+        return -1 if x < y else 1
     return _cmp(len(a.prerelease), len(b.prerelease))
 
 

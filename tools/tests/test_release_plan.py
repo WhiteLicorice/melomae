@@ -78,19 +78,59 @@ def test_nightly_base_is_newest_published_stable_never_a_bare_tag():
 
 
 def test_stable_plan_with_failed_tag_ahead():
-    # The computed stable tag exists at another commit: skip. The
-    # same tag at the head commit: build, and the publish step
-    # repairs the failed run.
-    stable_tags = {"v0.1.1": "d" * 40}
+    # Superseded by M1: the weekly plan steps over the orphan tag.
     out = PLAN.plan("stable", head_sha=NEWER, ph_date=DATE, last_stable=STABLE,
                     last_nightly=None, nightly_tag_shas={},
-                    stable_tag_shas=stable_tags)
-    assert out["action"] == "skip"
-    assert "already exists" in out["reason"]
-    out = PLAN.plan("stable", head_sha="d" * 40, ph_date=DATE, last_stable=STABLE,
-                    last_nightly=None, nightly_tag_shas={},
-                    stable_tag_shas=stable_tags)
+                    stable_tag_shas={"v0.1.1": "d" * 40})
+    assert out["action"] == "build" and out["version"] == "0.1.2"
+
+
+def test_weekly_steps_over_orphan_tag_two_weeks():
+    # Week 1: v0.1.0 published, v0.1.1 orphan tag behind the head.
+    # The weekly plan builds v0.1.2. Week 2: v0.1.2 published, the
+    # orphan still stands. The weekly plan builds v0.1.3.
+    orphan = "d" * 40
+    tags = [{"name": "v0.1.0", "sha": HEAD}, {"name": "v0.1.1", "sha": orphan}]
+    week1 = {"head_sha": NEWER, "date_ph": "20270108",
+             "releases": [{"tagName": "v0.1.0", "isDraft": False,
+                           "isPrerelease": False, "targetCommitish": HEAD,
+                           "createdAt": "2027-01-02T00:00:00Z"}],
+             "tags": tags}
+    out = PLAN.plan_from_state("stable", week1)
+    assert out["action"] == "build" and out["version"] == "0.1.2"
+    week2_tags = tags + [{"name": "v0.1.2", "sha": NEWER}]
+    week2 = {"head_sha": "c" * 40, "date_ph": "20270115",
+             "releases": week1["releases"] + [
+                 {"tagName": "v0.1.2", "isDraft": False, "isPrerelease": False,
+                  "targetCommitish": NEWER, "createdAt": "2027-01-09T00:00:00Z"}],
+             "tags": week2_tags}
+    out = PLAN.plan_from_state("stable", week2)
+    assert out["action"] == "build" and out["version"] == "0.1.3"
+    # The nightly base stays on the published releases throughout.
+    out = PLAN.plan_from_state("nightly", week2)
+    assert out["version"] == "0.1.3-nightly.20270115"
+
+
+def test_weekly_repairs_orphan_tag_at_head():
+    orphan = "d" * 40
+    state = {"head_sha": orphan, "date_ph": "20270108",
+             "releases": [{"tagName": "v0.1.0", "isDraft": False,
+                           "isPrerelease": False, "targetCommitish": HEAD,
+                           "createdAt": "2027-01-02T00:00:00Z"}],
+             "tags": [{"name": "v0.1.0", "sha": HEAD},
+                      {"name": "v0.1.1", "sha": orphan}]}
+    out = PLAN.plan_from_state("stable", state)
     assert out["action"] == "build" and out["version"] == "0.1.1"
+
+
+def test_derive_last_stable_by_semver_not_creation_date():
+    releases = [
+        {"tagName": "v0.2.0", "isDraft": False, "isPrerelease": False,
+         "targetCommitish": "e" * 40, "createdAt": "2027-01-02T00:00:00Z"},
+        {"tagName": "v0.1.1", "isDraft": False, "isPrerelease": False,
+         "targetCommitish": HEAD, "createdAt": "2027-01-09T00:00:00Z"},
+    ]
+    assert PLAN.derive_last_stable(releases)["version"] == "0.2.0"
 
 
 def test_stable_nothing_changed_then_patch():
@@ -194,6 +234,9 @@ def test_retention_deletes_only_exact_nightly_beyond_seven():
     for tag in ["v0.1.1", "v1.0.0-rc.1", "v0.1.1-nightly.20271301",
                 "v0.1.1-nightly.20270108.1", "v0.1.1-Nightly.20270109"]:
         candidates.append({"tagName": tag, "createdAt": "2027-02-01T00:00:00Z"})
+    # A draft nightly never counts toward the keep count.
+    candidates.append({"tagName": "v0.1.1-nightly.20270111", "isDraft": True,
+                       "createdAt": "2027-01-11T18:00:00Z"})
     delete = PLAN.select_retention_deletions(candidates, keep=7)
     assert delete == ["v0.1.1-nightly.20270103", "v0.1.1-nightly.20270102",
                       "v0.1.1-nightly.20270101"]

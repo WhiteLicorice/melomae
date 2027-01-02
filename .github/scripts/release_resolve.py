@@ -143,6 +143,26 @@ def resolve(state: dict) -> dict:
         raise ResolveError(f"unknown event {event!r}")
 
     parsed = SV.parse_semver(version)
+    if parsed.build:
+        raise ResolveError(
+            f"version {version} carries build metadata. "
+            "A release version has no build metadata.")
+    if publish == "true":
+        # One order check for every publish path: the version must
+        # stand above every published release, by semantic version.
+        # Before the first stable release nothing stands in the way.
+        published = state.get("published_versions")
+        if published is None:
+            published = [last_stable["version"]] if last_stable else []
+        for other in published:
+            if SV.compare_semver(version, other) <= 0:
+                raise ResolveError(
+                    f"version {version} must be higher than every published "
+                    f"release. Published version {other} stands higher or equal.")
+        if not state.get("on_master", False):
+            raise ResolveError(
+                f"publish commit {commit} is not on master. "
+                "A publish run builds a master commit only.")
     return {
         "tag": "v" + version,
         "version": version,
@@ -180,22 +200,47 @@ def gather(runner) -> dict:
     else:
         releases = [json.loads(line) for line in text.splitlines() if line.strip()]
     current_tag = env.get("REF_NAME", "") if env.get("REF_TYPE") == "tag" else ""
-    stable = [
-        r for r in releases
-        if not r.get("isDraft") and not r.get("isPrerelease")
-        and r.get("tagName") != current_tag
-    ]
+    # The last stable is the highest stable by semantic version,
+    # not the newest by creation date.
+    published_versions: list[str] = []
     last_stable = None
+    for release in releases:
+        if release.get("isDraft"):
+            continue
+        try:
+            version = SV.parse_tag(release.get("tagName", ""))
+        except ValueError:
+            continue
+        published_versions.append(version)
+    stable = []
+    for r in releases:
+        if r.get("isDraft") or r.get("isPrerelease"):
+            continue
+        if r.get("tagName") == current_tag:
+            continue
+        try:
+            SV.parse_tag(r.get("tagName", ""))
+        except ValueError:
+            continue
+        stable.append(r)
     if stable:
-        newest = max(stable, key=lambda r: r.get("createdAt", ""))
+        import functools
+
+        newest = max(
+            stable,
+            key=functools.cmp_to_key(lambda a, b: SV.compare_semver(
+                SV.parse_tag(a["tagName"]), SV.parse_tag(b["tagName"]))))
         try:
             last_stable = {"tag": newest["tagName"],
                            "version": SV.parse_tag(newest["tagName"]),
                            "sha": newest.get("targetCommitish", "")}
         except ValueError:
             last_stable = None
+    # The ancestry check names the commit this run would publish:
+    # the called commit when present, else the run commit.
+    target_commit = env.get("INPUT_COMMIT") or env.get("SHA", "")
     rc, _, _ = runner(["git", "merge-base", "--is-ancestor",
-                       env.get("SHA", ""), "origin/master"])
+                       target_commit, "origin/master"])
     holders = {}
     try:
         holders = SV.read_holder_versions(ROOT)
@@ -212,6 +257,7 @@ def gather(runner) -> dict:
         "input_publish": env.get("INPUT_PUBLISH", ""),
         "input_bump": env.get("INPUT_BUMP", "patch"),
         "last_stable": last_stable,
+        "published_versions": published_versions,
         "holders": holders,
         "on_master": rc == 0,
     }

@@ -71,6 +71,61 @@ def test_gather_uses_releases_api_for_target_commit():
     assert "--paginate" in " ".join(calls[0])
 
 
+def test_publish_paths_check_version_order_and_master():
+    published = ["0.1.0", "0.1.1-nightly.20270108"]
+    # Manual publish with a backwards version stops in resolve.
+    with pytest.raises(RESOLVE.ResolveError, match="higher"):
+        RESOLVE.resolve(state(
+            event_name="workflow_dispatch", ref_type="branch",
+            ref_name="master", input_version="0.0.1", input_publish="true",
+            holders=holders(), last_stable=LAST,
+            published_versions=published))
+    # A called publish run checks the same order.
+    with pytest.raises(RESOLVE.ResolveError, match="higher"):
+        RESOLVE.resolve(state(
+            event_name="workflow_call", ref_type="branch", ref_name="master",
+            input_version="0.1.0", input_commit=SHA, input_channel="stable",
+            input_publish="true", holders=holders(), last_stable=LAST,
+            published_versions=published))
+    # Build-only runs carry no order check.
+    out = RESOLVE.resolve(state(
+        event_name="workflow_call", ref_type="branch", ref_name="master",
+        input_version="0.0.1", input_commit=SHA, input_channel="stable",
+        input_publish="false", holders=holders(), last_stable=LAST,
+        published_versions=published))
+    assert out["publish"] == "false"
+    # A called publish run off master stops.
+    with pytest.raises(RESOLVE.ResolveError, match="master"):
+        RESOLVE.resolve(state(
+            event_name="workflow_call", ref_type="branch", ref_name="master",
+            input_version="0.1.2", input_commit=SHA, input_channel="stable",
+            input_publish="true", holders=holders(), last_stable=LAST,
+            published_versions=published, on_master=False))
+    # Before the first stable release nothing stands in the way.
+    out = RESOLVE.resolve(state(
+        event_name="workflow_call", ref_type="branch", ref_name="master",
+        input_version="0.1.0", input_commit=SHA, input_channel="stable",
+        input_publish="true", holders=holders(), last_stable=None,
+        published_versions=[]))
+    assert out["publish"] == "true"
+    # A nightly publish after its stable stands published stops.
+    with pytest.raises(RESOLVE.ResolveError, match="higher"):
+        RESOLVE.resolve(state(
+            event_name="workflow_call", ref_type="branch", ref_name="master",
+            input_version="0.1.1-nightly.20270109", input_commit=SHA,
+            input_channel="nightly", input_publish="true",
+            holders=holders(), last_stable=LAST,
+            published_versions=["0.1.1"]))
+
+
+def test_release_version_refuses_build_metadata():
+    with pytest.raises(RESOLVE.ResolveError, match="build metadata"):
+        RESOLVE.resolve(state(
+            event_name="workflow_dispatch", ref_type="branch",
+            ref_name="master", input_version="0.1.0+build.5",
+            holders=holders(), last_stable=LAST, published_versions=[]))
+
+
 def test_tag_push_requires_files_equal_and_master():
     out = RESOLVE.resolve(state(holders=holders(), last_stable=None))
     assert out["version"] == "0.1.0" and out["publish"] == "true"

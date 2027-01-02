@@ -8,7 +8,7 @@ The owner makes the first stable release by hand. No schedule publishes before t
 
 1. Open **Actions**. Open **release**. Select **Run workflow**.
 2. Set **publish** to on. Publish off is the default. Publish off builds and checks only.
-3. Leave **version** empty for the next patch. Or set a version. Or set the **bump** part.
+3. Type `0.1.0` in **version** for the first release. An empty version bumps the file version. The first release then takes the next patch number.
 4. Run the workflow. The job builds all platforms. It makes the tag. It publishes the release.
 
 Or push a tag by hand. The tag command stands in "Make a release by hand" below. A hand tag must stand on a `master` commit. The files must carry that version. The commit must pass the verify run.
@@ -25,6 +25,10 @@ Both schedules stop in the plan until a first stable release stands published. T
 Philippine time is UTC+8. It has no daylight saving change. GitHub starts a schedule late at a full hour. A few minutes past the hour is fine.
 
 A nightly stands below the next stable in version order. `0.1.0` is below `0.1.1-nightly.20270108`. That version is below `0.1.1`. A minor stable does not change the nightly base. The nightly base is the next patch of the newest published stable release. A stable tag with no release does not move the base. Example: `v0.1.0` stands published and `v0.1.1` failed. The nightly is still `v0.1.1-nightly.<date>`. The `v0.1.1` tag can still publish. A nightly stops when the head commit has that published stable release.
+
+A manual nightly start with publish on before the first stable release publishes a pre-release nightly. It never becomes latest. Leave publish off for a manual nightly start until the first stable release stands published.
+
+A stable tag with no release at an older commit does not stop the weekly job. The weekly plan steps over it. It takes the next patch after the newest stable tag. A stable tag at the head commit repairs at its own version.
 
 Nightly pre-releases stand on the releases page. The download links point at the stable channel. One line in the README says where nightlies stand.
 
@@ -79,7 +83,7 @@ Hold on. Wait for the owner's go before a hand tag or a publish start. The owner
 
 The release job runs in this order:
 
-1. **Resolve.** The job reads the tag or the plan inputs. It checks the version form. It checks the files. It checks that the commit stands on `master`.
+1. **Resolve.** The job reads the tag or the plan inputs. It checks the version form. It checks the files. On a publish run it checks that the commit stands on `master`. It also checks that the version stands above every published release.
 2. **Gate.** The job reads the verify result for the exact commit. It waits for a run that still goes. The wait limit is 30 minutes. A red result stops the release.
 3. **Builds.** The job calls `windows-installer.yml` and `linux-packages.yml`. Those workflows build the Windows installer. They build the Linux `.deb` and the AppImage. They run the payload checks. They run the install checks. They run the end-to-end walks.
 4. **Publish.** Only a publish run reaches this step. The job makes the draft of the tag, or fills a draft of an earlier run. It uploads the three packages and `SHA256SUMS.txt`. Then it publishes the draft.

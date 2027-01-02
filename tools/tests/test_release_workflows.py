@@ -76,6 +76,35 @@ def test_every_action_pinned_by_full_sha():
             assert re.search(r"@[0-9a-f]{40}$", ref), f"{path.name}: {ref}"
 
 
+def run_block_lines(body: str) -> list[str]:
+    lines = body.splitlines()
+    collected = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        stripped = line.lstrip()
+        if stripped.startswith("run:") and stripped.rstrip().endswith("|"):
+            indent = len(line) - len(stripped)
+            index += 1
+            while index < len(lines):
+                nxt = lines[index]
+                if nxt.strip() and (len(nxt) - len(nxt.lstrip())) <= indent:
+                    break
+                collected.append(nxt)
+                index += 1
+            continue
+        if stripped.startswith("run:"):
+            collected.append(line)
+        index += 1
+    return collected
+
+
+def test_no_workflow_expression_inside_any_run_block():
+    for path in (RELEASE, NIGHTLY, WEEKLY, WINDOWS, LINUX):
+        for line in run_block_lines(text(path)):
+            assert "${{" not in line, f"{path.name}: {line.strip()}"
+
+
 def test_no_workflow_expression_inside_run_lines():
     for path in (RELEASE, NIGHTLY, WEEKLY):
         for line in text(path).splitlines():
@@ -218,6 +247,8 @@ def test_releasing_doc_and_v010_notes():
     doc = text(REPO_ROOT / "docs" / "releasing.md")
     # The manual first release stands first in the document.
     assert doc.index("First stable release") < doc.index("## The two channels")
+    assert "Type `0.1.0`" in doc
+    assert "publish on before the first stable" in doc
     for needle in ("set_version.py", "git tag", "nightly", "SHA256SUMS.txt",
                    "first stable"):
         assert needle.lower() in doc.lower(), needle

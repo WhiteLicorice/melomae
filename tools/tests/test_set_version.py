@@ -56,6 +56,9 @@ def test_semver_ordering_nightly_between_stables():
     assert TOOL.compare_semver("1.0.0-rc.1", "1.0.0") == -1
     assert TOOL.compare_semver("1.0.0", "1.0.0+build") == 0
     assert TOOL.compare_semver("0.1.1", "0.1.0") == 1
+    # String parts compare lexically: nightly < rc.
+    assert TOOL.compare_semver("1.0.0-nightly.1", "1.0.0-rc.1") == -1
+    assert TOOL.compare_semver("1.0.0-rc.1", "1.0.0-nightly.1") == 1
 
 
 def test_bump():
