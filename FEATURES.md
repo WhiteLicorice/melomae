@@ -1,6 +1,6 @@
 # Melomae features
 
-[Back to README](README.md) · [Landing page](web/index.html) · [Contributing](CONTRIBUTING.md)
+[Back to README](README.md) · [Landing page](https://whitelicorice.github.io/melomae/) · [Contributing](CONTRIBUTING.md)
 
 ## Scan
 
@@ -22,8 +22,8 @@
 - Cancel at any time. No half-finished file stays behind.
 - Stop today and continue later. Melomae resumes from the last finished part of the song.
 - If the GPU fails, Melomae continues on the CPU and tells you.
-- The GPU setup is for Windows. It may need a restart of Melomae to take effect.
-- One failed song does not stop the others.
+- The GPU setup is for Windows with an NVIDIA graphics card. It may need a restart of Melomae to take effect.
+- One failed song does not stop the others. Retry a failed or cancelled song from the queue.
 - The first run measures your computer and shows how long a four-minute song takes.
 
 ## Compare
@@ -40,6 +40,11 @@
 - Melomae never overwrites an existing file.
 - Each output carries a note with the app version, the model, the device, and the date.
 - History lists your past jobs, their settings, and their results.
+
+## Settings
+
+- Save your usual output folder, format, bitrate, and device.
+- Use the light theme, the dark theme, or the one your system uses.
 
 ## Formats
 
