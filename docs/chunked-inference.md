@@ -787,10 +787,13 @@ Parity tests against the stock golden:
 
 25. `inference_parity_with_stock_apollo_on_the_18s_input`
     Fixes golden agreement at chunk `6` seconds, overlap `1` second, and pad `1` second.
+    The comparison skips the first and last second of the file.
+    The stock golden holds the degraded edges there.
     Max absolute difference must not exceed `1e-3`.
     RMSE must not exceed `1e-4` per channel.
 26. `inference_parity_holds_across_chunk_lengths`
     Fixes golden agreement at chunk lengths `16`, `16.5`, `17`, and `19` seconds.
+    The comparison skips the first and last second as in test 25.
     Overlap is `1` second and pad is `1` second.
     The tolerances are the same as test 25.
     Lengths `16.5` and `17` reach the clamp path.
@@ -801,7 +804,7 @@ Command line golden and progress tests:
 
 27. `e2e_restore_wav_matches_golden`
     Fixes golden agreement at fixed chunks `6` and `17` seconds.
-    The tolerances are the same as test 25.
+    The tolerances and the skipped end seconds are the same as test 25.
 28. `e2e_restore_reports_one_progress_line_per_chunk`
     Fixes one stderr progress line per temporal chunk.
     Fixes indices `1` to `K` in order.
@@ -815,6 +818,7 @@ GPU tests:
 
 30. `gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1`
     Fixes golden agreement on the GPU path at `6`, `1`, and `1` seconds.
+    The GPU against CPU comparison covers the full file.
 31. `gpu_out_of_memory_falls_back_to_the_cpu_and_reports_it`
     Fixes at least two CPU chunks after fallback.
     Fixes cancel at the third CPU chunk.
