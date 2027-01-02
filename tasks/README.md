@@ -187,7 +187,7 @@ Tasks 39 to 42 come from the impeccable audit of 2026-11-11 at `master` `0220b19
 | 72 | [Build the Broken Strings landing page](mvp/72-build-the-broken-strings-landing-page.md) | DONE | — |
 | 73 | [Write the voice, features, and README pitch](mvp/73-write-the-voice-features-and-readme-pitch.md) | DONE | 72 |
 | 74 | [Add the live before-and-after demo](mvp/74-add-the-live-before-and-after-demo.md) | DONE | 72 |
-| 75 | [Publish the first release](mvp/75-publish-the-first-release.md) | TODO | 29 |
+| 75 | [Publish the first release](mvp/75-publish-the-first-release.md) | IN PROGRESS | 29 |
 | 76 | [Choose the bitrate of MP3, Ogg, and Opus files](mvp/76-choose-the-bitrate-of-mp3-ogg-and-opus-files.md) | DONE | 06, 07, 08 |
 | 77 | [Settle the GPL terms of the Microsoft runtime files](mvp/77-settle-the-gpl-terms-of-the-microsoft-runtime-files.md) | DONE | 66 |
 
@@ -295,7 +295,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-075 | [Find where the model moves its output 25 ms early](backlog/B-075-find-where-the-model-moves-its-output-25-ms-early.md) | DONE | — |
 | B-079 | [Make the timing check of a restored chunk cheaper](backlog/B-079-make-the-timing-check-of-a-restored-chunk-cheaper.md) | TODO | — |
 | B-080 | [Keep the end of a short clip on time when every run is early](backlog/B-080-keep-the-end-of-a-short-clip-on-time-when-every-run-is-early.md) | TODO | B-075 |
-| B-081 | [Put the release job and its two channels under test](backlog/B-081-put-the-release-job-and-its-two-channels-under-test.md) | TODO | — |
+| B-081 | [Put the release job and its two channels under test](backlog/B-081-put-the-release-job-and-its-two-channels-under-test.md) | DONE | — |
 | B-082 | [Tidy the Restore list and hide the browser menu](backlog/B-082-tidy-the-restore-list-and-hide-the-browser-menu.md) | DONE | — |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.

@@ -1,6 +1,6 @@
 # 75 — Publish the first release
 
-**Status:** TODO
+**Status:** IN PROGRESS
 **Phase:** 5 — Packaging and release
 **Depends on:** 29
 **SRS:** §2, §3
@@ -39,9 +39,9 @@ The checks are manual. Before step 3, run the search of step 4 and record each h
 
 ## Acceptance criteria
 
-- [ ] The release page holds each package and its checksum, and the checksums match after a download.
-- [ ] No document says that the release is not out.
-- [ ] `README.md` and `INSTALLING.md` name only systems and files that the release has.
+- [x] The release page holds each package and its checksum, and the checksums match after a download. (Run `53325379101` on `070cfc9` published `v0.1.0`; `Melomae_0.1.0_amd64.AppImage`, `Melomae_0.1.0_amd64.deb`, and `Melomae_0.1.0_x64-setup.exe` all match `SHA256SUMS.txt`; `releases/latest` redirects to `v0.1.0`.)
+- [x] No document says that the release is not out. (`git grep` returned 0 hits.)
+- [x] `README.md` and `INSTALLING.md` name only systems and files that the release has.
 - [ ] A person followed the README steps from the public page to a restored song.
 
 ## Verify
