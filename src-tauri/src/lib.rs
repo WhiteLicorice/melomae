@@ -294,42 +294,200 @@ fn folder_failure(
     (kind, path.to_path_buf())
 }
 
-/// Take the one-instance lock for the data folder. The lock file is
-/// `instance.lock` beside the database. The caller keeps the returned
-/// file for the life of the service. The operating system frees the
-/// lock at process exit, crash included, so the next start takes it
-/// again and runs recovery on its own jobs.
-///
-/// A held lock answers `WouldBlock`. The wait runs to a 2 second
-/// deadline because an app restart starts the new process before the
-/// old process exits. The new start then waits for the old lock to
-/// free instead of failing on its own restart.
-fn acquire_instance_lock(data_dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// How long a start waits for a held instance lock to free. A close
+/// or a restart starts the new process before the old one ends. The
+/// wait covers that handover. A start that still finds the lock held
+/// after the wait belongs to a running instance.
+const INSTANCE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The result of the one-instance lock decision for one data folder.
+/// The caller keeps each `File` for the life of the service. The
+/// operating system frees the lock at process exit, crash included.
+enum InstanceLockDecision {
+    /// This process took the lock at once.
+    Free(std::fs::File),
+    /// This process took the lock after a wait. The holder before it
+    /// was on its way out.
+    BecameFree(std::fs::File),
+    /// A running instance still holds the lock after the wait.
+    StillHeld,
+    /// The lock file cannot open or lock. The caller logs the fault
+    /// inside the decision and starts with no lock, as the app did
+    /// before the lock existed.
+    Error,
+}
+
+/// Decide the instance lock for `data_dir`. The lock file is
+/// `instance.lock` in that folder. A held lock answers `WouldBlock`.
+/// This function polls for `wait` before it answers `StillHeld`.
+/// Each open or lock fault answers `Error` and writes one log line.
+fn decide_instance_lock(
+    data_dir: &std::path::Path,
+    wait: std::time::Duration,
+) -> InstanceLockDecision {
+    if let Err(error) = std::fs::create_dir_all(data_dir) {
+        eprintln!(
+            "Melomae: could not create the data folder for the instance lock: {error}. Starting without the instance lock."
+        );
+        return InstanceLockDecision::Error;
+    }
     let lock_path = data_dir.join("instance.lock");
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path)?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "Melomae: could not open the instance lock file at {}: {error}. Starting without the instance lock.",
+                lock_path.display()
+            );
+            return InstanceLockDecision::Error;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => InstanceLockDecision::Free(file),
+        Err(std::fs::TryLockError::Error(error)) => {
+            eprintln!(
+                "Melomae: could not lock the instance lock file at {}: {error}. Starting without the instance lock.",
+                lock_path.display()
+            );
+            InstanceLockDecision::Error
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let deadline = std::time::Instant::now() + wait;
+            loop {
                 if std::time::Instant::now() >= deadline {
-                    return Err(std::fs::TryLockError::WouldBlock.into());
+                    return InstanceLockDecision::StillHeld;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
+                match file.try_lock() {
+                    Ok(()) => return InstanceLockDecision::BecameFree(file),
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(error)) => {
+                        eprintln!(
+                            "Melomae: could not lock the instance lock file at {}: {error}. Starting without the instance lock.",
+                            lock_path.display()
+                        );
+                        return InstanceLockDecision::Error;
+                    }
+                }
             }
-            Err(error) => return Err(error.into()),
         }
     }
 }
 
+/// The data folder for the compiled config, resolved before the Tauri
+/// builder exists. This function mirrors the app path resolver. A
+/// config override wins over the platform default. A relative
+/// override resolves against the binary folder. A `$DATA` style
+/// variable resolves against its base folder. An app directory
+/// variable, an unknown variable, or a root-relative path answers
+/// `None`. Startup then resolves the folder in setup, as before.
+fn startup_data_dir(config: &tauri::utils::config::Config) -> Option<std::path::PathBuf> {
+    use tauri::utils::config::AppDirectoriesOverride;
+    match &config.app.app_directories_override {
+        Some(AppDirectoriesOverride::Root(root)) => resolve_startup_override(root),
+        Some(AppDirectoriesOverride::Directories(directories)) => match &directories.data {
+            Some(path) => resolve_startup_override(path),
+            None => default_startup_data_dir(&config.identifier),
+        },
+        None => default_startup_data_dir(&config.identifier),
+    }
+}
+
+fn default_startup_data_dir(identifier: &str) -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|dir| dir.join(identifier))
+}
+
+fn resolve_startup_override(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut components = path.components();
+    if let Some(Component::Normal(first)) = components.next() {
+        if let Some(variable) = first.to_str().filter(|text| text.starts_with('$')) {
+            let base = startup_base_dir(variable)?;
+            return Some(normalize_startup_path(&base.join(components.as_path())));
+        }
+    }
+    if path.is_absolute() {
+        return Some(normalize_startup_path(path));
+    }
+    if path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return None;
+    }
+    Some(normalize_startup_path(&app_binary_dir()?.join(path)))
+}
+
+fn startup_base_dir(variable: &str) -> Option<std::path::PathBuf> {
+    match variable {
+        "$AUDIO" => dirs::audio_dir(),
+        "$CACHE" => dirs::cache_dir(),
+        "$CONFIG" => dirs::config_dir(),
+        "$DATA" => dirs::data_dir(),
+        "$LOCALDATA" => dirs::data_local_dir(),
+        "$DOCUMENT" => dirs::document_dir(),
+        "$DOWNLOAD" => dirs::download_dir(),
+        "$PICTURE" => dirs::picture_dir(),
+        "$PUBLIC" => dirs::public_dir(),
+        "$VIDEO" => dirs::video_dir(),
+        "$HOME" => dirs::home_dir(),
+        "$DESKTOP" => dirs::desktop_dir(),
+        "$FONT" => dirs::font_dir(),
+        "$RUNTIME" => dirs::runtime_dir(),
+        "$TEMPLATE" => dirs::template_dir(),
+        "$EXE" => app_binary_dir(),
+        "$TEMP" => Some(std::env::temp_dir()),
+        // App directory variables and `$RESOURCE` need a running app.
+        // The override that names one fails in setup, as before.
+        _ => None,
+    }
+}
+
+fn app_binary_dir() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    #[cfg(target_os = "macos")]
+    if let Some(parent) = macos_bundle_parent(&dir) {
+        return Some(parent);
+    }
+    Some(dir)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bundle_parent(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.extension()?.to_str()? != "app" {
+        return None;
+    }
+    bundle.parent().map(|parent| parent.to_path_buf())
+}
+
+fn normalize_startup_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.components().collect()
+}
+
+#[cfg(test)]
 fn open_startup_service(
     data_dir: &std::path::Path,
     cache_dir: &std::path::Path,
     bundle_dir: std::path::PathBuf,
+) -> Result<Arc<BridgeService>, (StartupFailureKind, std::path::PathBuf)> {
+    open_startup_service_with_lock(data_dir, cache_dir, bundle_dir, None)
+}
+
+fn open_startup_service_with_lock(
+    data_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
+    bundle_dir: std::path::PathBuf,
+    pre_decision: Option<InstanceLockDecision>,
 ) -> Result<Arc<BridgeService>, (StartupFailureKind, std::path::PathBuf)> {
     if std::fs::create_dir_all(data_dir).is_err() {
         return Err(folder_failure(
@@ -351,18 +509,32 @@ fn open_startup_service(
     if db_path.is_dir() {
         return Err((StartupFailureKind::DatabaseIsFolder, db_path));
     }
-    // One app instance holds the data folder. A second start fails
-    // here, before the store opens, so it runs no recovery and leaves
-    // the first window's running jobs alone. The single-instance
-    // plugin normally ends a second start earlier and asks this
-    // window to come forward. The lock covers every start the plugin
-    // cannot catch, such as a Linux desktop with no session bus.
-    let lock_file = acquire_instance_lock(data_dir)
-        .map_err(|_| (StartupFailureKind::DatabaseInUse, db_path.clone()))?;
+    // One app instance holds the data folder. The app startup path
+    // decides the lock before the builder registers the plugin. A
+    // start that still finds the lock held registers the plugin,
+    // which brings the running window forward and ends the new
+    // process. This path then runs only when the plugin cannot end
+    // the start, such as a Linux desktop with no session bus. It
+    // fails here, before the store opens, so it runs no recovery and
+    // leaves the running jobs alone. A lock fault (`Error`) holds no
+    // lock and the start goes on, as it did before the lock existed.
+    let decision = match pre_decision {
+        Some(decision) => decision,
+        None => decide_instance_lock(data_dir, INSTANCE_LOCK_WAIT),
+    };
+    let lock_file = match decision {
+        InstanceLockDecision::Free(file) | InstanceLockDecision::BecameFree(file) => Some(file),
+        InstanceLockDecision::StillHeld => {
+            return Err((StartupFailureKind::DatabaseInUse, db_path));
+        }
+        InstanceLockDecision::Error => None,
+    };
     let service = BridgeService::open_store(db_path.clone(), bundle_dir, cache_dir.to_path_buf())
         .map(Arc::new)
         .map_err(|error| (startup_failure_kind(&error), db_path))?;
-    service.hold_instance_lock(lock_file);
+    if let Some(file) = lock_file {
+        service.hold_instance_lock(file);
+    }
     Ok(service)
 }
 
@@ -1065,11 +1237,27 @@ pub fn typescript_config() -> specta_typescript::Typescript {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = specta_builder::<tauri::Wry>();
     std::panic::set_hook(Box::new(|info| {
         eprintln!("{info}");
         fail_run_startup();
     }));
+    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    // Decide the instance lock before the builder registers the
+    // plugin. The plugin ends a second process in its setup, before
+    // any app code runs again. A start during the old process exit
+    // must not reach that setup while the old plugin lock still
+    // stands. The wait in the decision covers the exit handover. In
+    // the old process the plugin lock frees before the lock file
+    // closes. A lock that became free therefore has no plugin lock
+    // behind it, and this process registers the plugin as the first
+    // one. A lock still held after the wait means a running instance.
+    // This process then registers the plugin, which brings the other
+    // window forward and ends this process.
+    let startup_dir = startup_data_dir(context.config());
+    let pre_decision = startup_dir
+        .as_deref()
+        .map(|dir| decide_instance_lock(dir, INSTANCE_LOCK_WAIT));
+    let builder = specta_builder::<tauri::Wry>();
     let result = tauri::Builder::default()
         // The single-instance plugin stands first. It ends a second
         // start before this process opens the store, and it calls
@@ -1085,7 +1273,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let _ = std::panic::take_hook();
             let data_dir = match app.path().app_data_dir() {
                 Ok(path) => path,
@@ -1120,7 +1308,23 @@ pub fn run() {
             } else {
                 exe_dir
             };
-            let service = match open_startup_service(&data_dir, &cache_dir, bundle_dir) {
+            // The pre-builder decision counts only for the folder
+            // setup resolved. A mismatch drops it, and the startup
+            // open decides again for the resolved folder.
+            let lock_decision = match (&startup_dir, pre_decision) {
+                (Some(dir), Some(decision))
+                    if normalize_startup_path(dir) == normalize_startup_path(&data_dir) =>
+                {
+                    Some(decision)
+                }
+                _ => None,
+            };
+            let service = match open_startup_service_with_lock(
+                &data_dir,
+                &cache_dir,
+                bundle_dir,
+                lock_decision,
+            ) {
                 Ok(service) => service,
                 Err((kind, path)) => fail_startup(kind, &path),
             };
@@ -1166,7 +1370,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(builder.invoke_handler())
-        .run(tauri::generate_context!());
+        .run(context);
     if result.is_err() {
         fail_run_startup();
     }
@@ -1594,6 +1798,192 @@ mod tests {
             "the second start leaves the running job alone"
         );
         drop(first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_folder_at_the_instance_lock_path_does_not_block_startup() {
+        let root = temp_root("lock-folder");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(data_dir.join("instance.lock")).expect("lock folder");
+        let service = open_startup_service(&data_dir, &root.join("cache"), exe_dir)
+            .expect("a lock file that cannot open must not stop the start");
+        assert!(
+            data_dir.join("melomae.db").is_file(),
+            "the start opens the store as it did before the lock existed"
+        );
+        drop(service);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_read_only_instance_lock_file_does_not_block_startup() {
+        let root = temp_root("lock-readonly");
+        let exe_dir = root.join("exe");
+        std::fs::create_dir_all(&exe_dir).expect("exe dir");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let lock_path = data_dir.join("instance.lock");
+        std::fs::write(&lock_path, b"").expect("lock file");
+        let original = std::fs::metadata(&lock_path)
+            .expect("lock metadata")
+            .permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&lock_path, read_only).expect("lock read-only set");
+        let result = open_startup_service(&data_dir, &root.join("cache"), exe_dir);
+        std::fs::set_permissions(&lock_path, original).expect("lock read-only cleared");
+        let service = result.expect("a read-only lock file must not stop the start");
+        assert!(
+            data_dir.join("melomae.db").is_file(),
+            "the start opens the store as it did before the lock existed"
+        );
+        drop(service);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instance_lock_decision_is_free_on_an_empty_folder() {
+        let root = temp_root("lock-decision-free");
+        let data_dir = root.join("data");
+        let held = match decide_instance_lock(&data_dir, Duration::ZERO) {
+            InstanceLockDecision::Free(file) => file,
+            _ => panic!("an empty data folder must give a free lock"),
+        };
+        // The taken lock then reads as held for a zero wait.
+        match decide_instance_lock(&data_dir, Duration::ZERO) {
+            InstanceLockDecision::StillHeld => {}
+            _ => panic!("a folder whose lock this process holds must read still held"),
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instance_lock_decision_is_still_held_after_the_wait() {
+        let root = temp_root("lock-decision-held");
+        let data_dir = root.join("data");
+        let held = match decide_instance_lock(&data_dir, Duration::ZERO) {
+            InstanceLockDecision::Free(file) => file,
+            _ => panic!("the first decision must take the lock"),
+        };
+        match decide_instance_lock(&data_dir, Duration::from_millis(200)) {
+            InstanceLockDecision::StillHeld => {}
+            _ => panic!("a held lock must stay held after the wait"),
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instance_lock_decision_is_error_for_a_folder_at_the_lock_path() {
+        let root = temp_root("lock-decision-folder");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(data_dir.join("instance.lock")).expect("lock folder");
+        match decide_instance_lock(&data_dir, Duration::ZERO) {
+            InstanceLockDecision::Error => {}
+            _ => panic!("a folder at the lock path must give the error result"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instance_lock_decision_is_error_for_a_read_only_lock_file() {
+        let root = temp_root("lock-decision-readonly");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let lock_path = data_dir.join("instance.lock");
+        std::fs::write(&lock_path, b"").expect("lock file");
+        let original = std::fs::metadata(&lock_path)
+            .expect("lock metadata")
+            .permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&lock_path, read_only).expect("lock read-only set");
+        let decision = decide_instance_lock(&data_dir, Duration::ZERO);
+        std::fs::set_permissions(&lock_path, original).expect("lock read-only cleared");
+        match decision {
+            InstanceLockDecision::Error => {}
+            _ => panic!("a read-only lock file must give the error result"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Holder process for `instance_lock_became_free_when_the_holder_process_ends`.
+    /// A normal test run carries no lock environment and returns at once.
+    /// The parent test runs this test alone in a child process. The child
+    /// takes the lock, writes the ready marker, and waits for the release
+    /// marker. It then drops the lock and ends.
+    #[test]
+    fn instance_lock_holder_child() {
+        let Ok(dir_text) = std::env::var("MELOMAE_TEST_LOCK_DIR") else {
+            return;
+        };
+        let ready = std::env::var("MELOMAE_TEST_LOCK_READY").expect("ready marker path");
+        let release = std::env::var("MELOMAE_TEST_LOCK_RELEASE").expect("release marker path");
+        let dir = PathBuf::from(dir_text);
+        let held = match decide_instance_lock(&dir, Duration::ZERO) {
+            InstanceLockDecision::Free(file) => file,
+            _ => panic!("the holder child must take the lock"),
+        };
+        std::fs::write(&ready, "").expect("ready marker");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !std::path::Path::new(&release).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the parent never released the holder"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn instance_lock_became_free_when_the_holder_process_ends() {
+        let root = temp_root("lock-became-free");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let ready = root.join("ready");
+        let release = root.join("release");
+        let exe = std::env::current_exe().expect("test exe");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::instance_lock_holder_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MELOMAE_TEST_LOCK_DIR", &data_dir)
+            .env("MELOMAE_TEST_LOCK_READY", &ready)
+            .env("MELOMAE_TEST_LOCK_RELEASE", &release)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("the holder child starts");
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < ready_deadline,
+                "the holder child never took the lock"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let release_path = release.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = std::fs::write(&release_path, "");
+        });
+        let decision = decide_instance_lock(&data_dir, Duration::from_secs(10));
+        releaser.join().expect("releaser thread");
+        match decision {
+            InstanceLockDecision::BecameFree(_) => {}
+            _ => panic!("a lock freed by the exiting holder must read became free"),
+        }
+        let status = child.wait().expect("the holder child ends");
+        assert!(status.success(), "the holder child exits clean: {status}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

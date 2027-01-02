@@ -2360,6 +2360,7 @@ name = "melomae"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "dirs",
  "fastrand",
  "glib-sys",
  "gtk-sys",
