@@ -2,6 +2,19 @@
 
 This page tells the owner how to make a release. The job does the build. The owner gives the go.
 
+## First stable release
+
+The owner makes the first stable release by hand. No schedule publishes before that go.
+
+1. Open **Actions**. Open **release**. Select **Run workflow**.
+2. Set **publish** to on. Publish off is the default. Publish off builds and checks only.
+3. Leave **version** empty for the next patch. Or set a version. Or set the **bump** part.
+4. Run the workflow. The job builds all platforms. It makes the tag. It publishes the release.
+
+Or push a tag by hand. The tag command stands in "Make a release by hand" below. A hand tag must stand on a `master` commit. The files must carry that version. The commit must pass the verify run.
+
+Both schedules stop in the plan until a first stable release stands published. The plan prints one line and stops. It builds nothing. It makes no tag.
+
 ## The two channels
 
 | Channel | Start | Version | GitHub release |
@@ -11,11 +24,7 @@ This page tells the owner how to make a release. The job does the build. The own
 
 Philippine time is UTC+8. It has no daylight saving change. GitHub starts a schedule late at a full hour. A few minutes past the hour is fine.
 
-A nightly stands below the next stable in version order. `0.1.0` is below `0.1.1-nightly.20270108`. That version is below `0.1.1`. A minor stable does not change the nightly base. The nightly base stays the next patch of the last stable.
-
-Both schedules stop in the plan until a first stable release stands published. The plan prints one line and stops. It builds nothing. It makes no tag.
-
-The first stable release is a manual start. The owner starts **release** by hand and sets publish on. Or the owner pushes a tag by hand. A manual start has publish off by default. Publish off builds and checks only.
+A nightly stands below the next stable in version order. `0.1.0` is below `0.1.1-nightly.20270108`. That version is below `0.1.1`. A minor stable does not change the nightly base. The nightly base is the next patch of the newest published stable release. A stable tag with no release does not move the base. Example: `v0.1.0` stands published and `v0.1.1` failed. The nightly is still `v0.1.1-nightly.<date>`. The `v0.1.1` tag can still publish. A nightly stops when the head commit has that published stable release.
 
 Nightly pre-releases stand on the releases page. The download links point at the stable channel. One line in the README says where nightlies stand.
 

@@ -75,7 +75,8 @@ def _build(channel: str, version: str) -> dict:
 def plan(channel: str, *, head_sha: str, ph_date: date, last_stable: dict | None,
          last_nightly: dict | None, nightly_tag_shas: dict[str, str],
          bump: str = "patch", scheduled: bool = True,
-         fallback_version: str | None = None) -> dict:
+         fallback_version: str | None = None,
+         stable_tag_shas: dict[str, str] | None = None) -> dict:
     if channel not in ("stable", "nightly"):
         raise ValueError(f"unknown channel {channel!r}")
     if last_stable is None:
@@ -94,7 +95,12 @@ def plan(channel: str, *, head_sha: str, ph_date: date, last_stable: dict | None
             return _skip(channel, "no stable release yet")
         if head_sha == last_stable["sha"]:
             return _skip(channel, "nothing changed since the last stable release")
-        return _build(channel, next_stable_version(base, bump))
+        version = next_stable_version(base, bump)
+        existing = (stable_tag_shas or {}).get("v" + version)
+        if existing is not None and existing != head_sha:
+            return _skip(channel, f"stable tag v{version} already exists at "
+                                  "another commit")
+        return _build(channel, version)
     # Nightly.
     if base is None:
         return _skip(channel, "no stable release yet")
@@ -205,13 +211,22 @@ def plan_from_state(channel: str, state: dict, bump: str = "patch",
         t["name"]: t.get("sha", "") for t in state.get("tags", [])
         if SV.is_nightly_tag(t.get("name", ""))
     }
+    stable_tag_shas = {}
+    for entry in state.get("tags", []):
+        name = entry.get("name", "")
+        try:
+            version_text = SV.parse_tag(name)
+        except ValueError:
+            continue
+        if not SV.is_prerelease_version(version_text):
+            stable_tag_shas[name] = entry.get("sha", "")
     # A published nightly at the head is excluded from the tag collision
     # rule by the nothing-changed rule in plan().
     return plan(channel, head_sha=state.get("head_sha", ""), ph_date=ph_date,
                 last_stable=derive_last_stable(releases),
                 last_nightly=derive_last_nightly(releases),
                 nightly_tag_shas=nightly_tag_shas, bump=bump,
-                scheduled=scheduled,
+                scheduled=scheduled, stable_tag_shas=stable_tag_shas,
                 fallback_version=fallback_version or state.get("file_version"))
 
 

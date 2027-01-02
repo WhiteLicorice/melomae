@@ -176,8 +176,40 @@ def test_download_documents_point_to_stable_latest():
     assert len(nightly_lines) <= 1
 
 
+def job_needs(block: str) -> set[str]:
+    match = re.search(r"^    needs:\s*(.+)$", block, re.MULTILINE)
+    if not match:
+        return set()
+    raw = match.group(1).strip()
+    if raw.startswith("["):
+        # A bracket list can span lines.
+        tail = block[match.end():]
+        while "]" not in raw:
+            nxt = re.match(r"^\s*(.+)$", tail, re.MULTILINE)
+            if not nxt:
+                break
+            raw += " " + nxt.group(1).strip()
+            tail = tail[nxt.end():]
+        raw = raw[: raw.index("]")]
+        return {name.strip(" []") for name in raw.split(",") if name.strip(" []")}
+    return {raw}
+
+
+def test_each_job_needs_every_job_whose_output_it_reads():
+    for path in (RELEASE, NIGHTLY, WEEKLY, WINDOWS, LINUX):
+        body = text(path)
+        jobs_at = body.index("\njobs:\n")
+        for name in re.findall(r"^  ([A-Za-z0-9_-]+):\n", body[jobs_at:], re.MULTILINE):
+            block = job_block(body, name)
+            read = set(re.findall(r"needs\.([A-Za-z0-9_-]+)\.(?:outputs|result)", block))
+            missing = read - job_needs(block)
+            assert not missing, f"{path.name} job {name} reads {missing} without needs"
+
+
 def test_releasing_doc_and_v010_notes():
     doc = text(REPO_ROOT / "docs" / "releasing.md")
+    # The manual first release stands first in the document.
+    assert doc.index("First stable release") < doc.index("## The two channels")
     for needle in ("set_version.py", "git tag", "nightly", "SHA256SUMS.txt",
                    "first stable"):
         assert needle.lower() in doc.lower(), needle

@@ -61,6 +61,38 @@ def test_manual_nightly_before_first_stable_uses_file_version():
     assert out["action"] == "skip"
 
 
+def test_nightly_base_is_newest_published_stable_never_a_bare_tag():
+    # v0.1.0 published. v0.1.1 tagged, run failed, no release. One
+    # more commit. The nightly base is the published 0.1.0, so the
+    # nightly is 0.1.1-nightly.DATE and v0.1.1 can still publish.
+    releases = [{"tagName": "v0.1.0", "isDraft": False, "isPrerelease": False,
+                 "targetCommitish": HEAD, "createdAt": "2027-01-02T00:00:00Z"}]
+    state = {
+        "head_sha": NEWER, "date_ph": "20270108", "releases": releases,
+        "tags": [{"name": "v0.1.0", "sha": HEAD},
+                 {"name": "v0.1.1", "sha": "d" * 40}],
+    }
+    out = PLAN.plan_from_state("nightly", state)
+    assert out["action"] == "build"
+    assert out["version"] == "0.1.1-nightly.20270108"
+
+
+def test_stable_plan_with_failed_tag_ahead():
+    # The computed stable tag exists at another commit: skip. The
+    # same tag at the head commit: build, and the publish step
+    # repairs the failed run.
+    stable_tags = {"v0.1.1": "d" * 40}
+    out = PLAN.plan("stable", head_sha=NEWER, ph_date=DATE, last_stable=STABLE,
+                    last_nightly=None, nightly_tag_shas={},
+                    stable_tag_shas=stable_tags)
+    assert out["action"] == "skip"
+    assert "already exists" in out["reason"]
+    out = PLAN.plan("stable", head_sha="d" * 40, ph_date=DATE, last_stable=STABLE,
+                    last_nightly=None, nightly_tag_shas={},
+                    stable_tag_shas=stable_tags)
+    assert out["action"] == "build" and out["version"] == "0.1.1"
+
+
 def test_stable_nothing_changed_then_patch():
     same = PLAN.plan("stable", head_sha=HEAD, ph_date=DATE, last_stable=STABLE,
                      last_nightly=None, nightly_tag_shas={})
