@@ -719,8 +719,8 @@ fn box_pass_into(input: &[f32], output: &mut [f32]) {
     for position in -4i64..=4 {
         sum += f64::from(input[reflected_index(position, length)]);
     }
-    for index in 0..length {
-        output[index] = (sum / 9.0) as f32;
+    for (index, slot) in output.iter_mut().enumerate() {
+        *slot = (sum / 9.0) as f32;
         let remove = index as i64 - 4;
         let add = index as i64 + 5;
         let remove_index = if remove < 0 {
@@ -947,6 +947,7 @@ fn restore_whole_file<M: Model>(
 /// reports nothing. The chunk index therefore never jumps back. A
 /// cancel lands after every model call, a rerun call included. A second
 /// run replaces the first only when it counts fewer early tenths.
+#[allow(clippy::too_many_arguments)]
 fn restore_chunked<M: Model>(
     model: &mut M,
     mirrored: &[f32],
