@@ -3963,8 +3963,8 @@ impl BackendOpener for ChunkOpener {
     }
 }
 
-/// Write a ten second stereo WAV. The fixed test chunk of six seconds makes three
-/// mirrored windows per channel, so the file holds six windows in all.
+/// Write a ten second stereo WAV. The fixed test chunk of six seconds makes two
+/// chunks per channel, so the file holds four chunks in all.
 fn write_ten_second_wav(path: &Path) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create the input folder");
@@ -3995,7 +3995,7 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
     let handle = BatchHandle::new();
 
     // The crash unwinds the batch in the third model call. Channel 0 holds two
-    // stored windows at that point, and the job row stays in the restoring state.
+    // stored chunks at that point, and the job row stays in the restoring state.
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_batch(
             &store,
@@ -4037,8 +4037,8 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
     assert_eq!(report.count(JobResult::Restored), 1, "{report:?}");
     assert_eq!(
         state.calls(),
-        6,
-        "the resumed run calls the model for the last channel 0 window and channel 1"
+        4,
+        "the resumed run calls the model only for channel 1"
     );
     let first_progress = events
         .lock()
@@ -4048,7 +4048,7 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
         .expect("the resumed run reports progress");
     assert_eq!(
         (first_progress.channel, first_progress.chunk),
-        (0, 2),
+        (0, 1),
         "the replay report carries the stored channel 0 position first"
     );
     assert!(!file.exists(), "a restored ending deletes the resume file");
@@ -4233,8 +4233,8 @@ fn pipeline_a_job_stopped_on_the_gpu_restarts_from_zero_on_the_cpu() {
     );
     assert_eq!(
         state.calls(),
-        8,
-        "the CPU run computes every chunk from zero (2 before the crash, 6 after)"
+        6,
+        "the CPU run computes every chunk from zero (2 before the crash, 4 after)"
     );
     assert!(
         !file.exists(),

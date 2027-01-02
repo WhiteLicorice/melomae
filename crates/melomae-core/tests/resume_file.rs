@@ -142,14 +142,7 @@ fn settings(chunk: usize, overlap: usize, pad: usize) -> RestoreSettings {
     }
 }
 
-/// The window count of the base chunking over a mirrored channel.
-///
-/// Mirroring adds 88200 samples to every non-empty channel.
-fn mirrored_windows(length: usize, chunk: usize, overlap: usize) -> usize {
-    chunk_offsets(length + 88_200, chunk, overlap).len()
-}
-
-/// Two unlike channels of 80 000 samples. The base chunking makes ten mirrored windows a channel.
+/// Two unlike channels of 80 000 samples. The base chunking makes five chunks a channel.
 fn stereo() -> Vec<Vec<f32>> {
     let first: Vec<f32> = (0..80_000).map(|i| i as f32 / 80_000.0 - 0.5).collect();
     let second: Vec<f32> = (0..80_000).map(|i| 0.25 - i as f32 / 160_000.0).collect();
@@ -208,21 +201,18 @@ fn resume_continues_after_the_third_chunk_and_matches_the_uninterrupted_output()
     let (file, _) = partial_file(&dir, "stop3", &channels[..1], &settings, 2);
     let resumed = run_with(&channels[..1], &settings, Some(&context(&file)), None);
 
-    let windows = mirrored_windows(80_000, 22_050, 4_410);
     assert_eq!(
-        resumed.calls,
-        windows - 2,
-        "windows 0 and 1 come from the file, the rest call the model"
+        resumed.calls, 3,
+        "chunks 0 and 1 come from the file, chunks 2 to 4 call the model"
     );
     assert_bits_eq(
         &resumed.channels.expect("the resumed run completes"),
         &expected,
     );
     let reported: Vec<usize> = resumed.progress.iter().map(|report| report.chunk).collect();
-    let mut expected_report = vec![2, 2];
-    expected_report.extend(3..windows);
     assert_eq!(
-        reported, expected_report,
+        reported,
+        vec![2, 2, 3, 4],
         "one report carries the stored position, then the live reports follow"
     );
 }
@@ -237,11 +227,7 @@ fn resume_after_a_stop_in_the_first_chunk_calls_every_chunk() {
     let (file, _) = partial_file(&dir, "stop0", &channels[..1], &settings, 0);
     let resumed = run_with(&channels[..1], &settings, Some(&context(&file)), None);
 
-    assert_eq!(
-        resumed.calls,
-        mirrored_windows(80_000, 22_050, 4_410),
-        "no chunk was stored, so every chunk runs"
-    );
+    assert_eq!(resumed.calls, 5, "no chunk was stored, so every chunk runs");
     assert_bits_eq(
         &resumed.channels.expect("the resumed run completes"),
         &expected,
@@ -259,15 +245,13 @@ fn resume_after_a_stop_between_channels_replays_the_first_channel() {
     let settings = settings(22_050, 4_410, 2_205);
     let expected = reference(&channels, &settings);
 
-    // Calls 0 to 3 store channel 0 windows 0 to 3. Call 4 is channel 0 window 4.
+    // Calls 0 to 3 store channel 0 chunks 0 to 3. Call 4 is channel 0 chunk 4.
     let (file, _) = partial_file(&dir, "between", &channels, &settings, 4);
     let resumed = run_with(&channels, &settings, Some(&context(&file)), None);
 
-    let windows = mirrored_windows(80_000, 22_050, 4_410);
     assert_eq!(
-        resumed.calls,
-        2 * windows - 4,
-        "channel 0 replays four windows, channel 1 calls for every window"
+        resumed.calls, 6,
+        "channel 0 replays four chunks and calls once, channel 1 calls five times"
     );
     assert_bits_eq(
         &resumed.channels.expect("the resumed run completes"),
@@ -290,8 +274,7 @@ fn resume_after_the_last_chunk_needs_no_model_call() {
 
     let file = dir.join("done.bin");
     let whole = run_with(&channels[..1], &settings, Some(&context(&file)), None);
-    let windows = mirrored_windows(80_000, 22_050, 4_410);
-    assert_eq!(whole.calls, windows);
+    assert_eq!(whole.calls, 5);
     assert!(file.is_file(), "a completed chunked run leaves its records");
 
     let resumed = run_with(&channels[..1], &settings, Some(&context(&file)), None);
@@ -307,7 +290,7 @@ fn resume_after_the_last_chunk_needs_no_model_call() {
     );
     assert_eq!(
         (resumed.progress[0].channel, resumed.progress[0].chunk),
-        (0, windows - 1),
+        (0, 4),
         "the replay report carries the stored position at the last chunk"
     );
 }
@@ -316,8 +299,7 @@ fn resume_after_the_last_chunk_needs_no_model_call() {
 fn whole_file_path_does_not_create_a_resume_file() {
     let dir = TempDir::new("melomae-resume-whole");
     let channels = vec![vec![0.1f32; 1_000]];
-    // The chunk must exceed the mirrored length of 89200 samples.
-    let settings = settings(100_000, 4_410, 0);
+    let settings = settings(22_050, 4_410, 0);
     let file = dir.join("whole.bin");
 
     let run = run_with(&channels, &settings, Some(&context(&file)), None);
@@ -399,8 +381,7 @@ fn each_header_change_starts_from_zero() {
             .chunk_sizes()
             .expect("the case settings resolve")
             .expect("the case settings chunk");
-        let expected_calls =
-            chunk_offsets(channels[0].len() + 88_200, sizes.chunk, sizes.overlap).len();
+        let expected_calls = chunk_offsets(channels[0].len(), sizes.chunk, sizes.overlap).len();
         let expected = reference(&channels[..1], &changed_settings);
         let resumed = run_with(&channels[..1], &changed_settings, Some(&changed), None);
         assert_eq!(
@@ -421,18 +402,16 @@ fn torn_last_record_keeps_the_good_prefix() {
     let settings = settings(22_050, 4_410, 2_205);
     let expected = reference(&channels[..1], &settings);
 
-    // The stop during call 6 stores windows 0 to 5. Windows 0 and 1 hold
-    // mirror parts only. Cut seven bytes off the end, inside the payload
-    // of the last record.
-    let (file, saved) = partial_file(&dir, "torn", &channels[..1], &settings, 6);
+    // The stop during call 3 stores chunks 0, 1, and 2. Cut seven bytes off the end,
+    // inside the payload of the last record.
+    let (file, saved) = partial_file(&dir, "torn", &channels[..1], &settings, 3);
     let torn = &saved[..saved.len() - 7];
     fs::write(&file, torn).expect("write the torn file");
 
     let resumed = run_with(&channels[..1], &settings, Some(&context(&file)), None);
     assert_eq!(
-        resumed.calls,
-        mirrored_windows(80_000, 22_050, 4_410) - 5,
-        "windows 0 to 4 survive, window 5 and the rest call the model"
+        resumed.calls, 3,
+        "chunks 0 and 1 survive, chunks 2 to 4 call the model"
     );
     assert_bits_eq(
         &resumed.channels.expect("the resumed run completes"),
@@ -447,22 +426,20 @@ fn corrupt_byte_in_an_earlier_record_keeps_only_the_records_before_it() {
     let settings = settings(22_050, 4_410, 2_205);
     let expected = reference(&channels[..1], &settings);
 
-    // The stop during call 6 stores windows 0 to 5. Windows 3, 4, and 5
-    // each hold a full 22 050 sample piece. Each record header is 16 bytes
-    // (channel, chunk, length, CRC). The last payload byte of window 3
-    // sits two full records plus one header before the end of the file.
-    // One flipped byte there must drop window 3 and everything after.
-    let (file, saved) = partial_file(&dir, "corrupt", &channels[..1], &settings, 6);
+    // The stop during call 3 stores chunks 0, 1, and 2, each a full kept chunk of
+    // 22 050 samples. Each record header is 16 bytes (channel, chunk, length, CRC).
+    // The last payload byte of record 1 sits one header plus one payload before the
+    // end of the file. One flipped byte there must drop record 1 and everything after.
+    let (file, saved) = partial_file(&dir, "corrupt", &channels[..1], &settings, 3);
     let mut damaged = saved.clone();
-    let at = damaged.len() - 2 * (22_050 * 4 + 16) - 1;
+    let at = damaged.len() - 22_050 * 4 - 16 - 1;
     damaged[at] ^= 0xFF;
     fs::write(&file, &damaged).expect("write the damaged file");
 
     let resumed = run_with(&channels[..1], &settings, Some(&context(&file)), None);
     assert_eq!(
-        resumed.calls,
-        mirrored_windows(80_000, 22_050, 4_410) - 3,
-        "only windows 0 to 2 survive, window 3 and the rest call the model"
+        resumed.calls, 4,
+        "only chunk 0 survives, chunks 1 to 4 call the model"
     );
     assert_bits_eq(
         &resumed.channels.expect("the resumed run completes"),
@@ -483,11 +460,7 @@ fn unwritable_resume_location_does_not_fail_the_restore() {
     let file = blocker.join("job-1.bin");
 
     let run = run_with(&channels[..1], &settings, Some(&context(&file)), None);
-    assert_eq!(
-        run.calls,
-        mirrored_windows(80_000, 22_050, 4_410),
-        "every chunk runs, with no stored help"
-    );
+    assert_eq!(run.calls, 5, "every chunk runs, with no stored help");
     assert_bits_eq(&run.channels.expect("the run completes"), &expected);
 }
 
@@ -502,11 +475,7 @@ fn resume_path_that_is_a_directory_does_not_fail_the_restore() {
     fs::create_dir(&file).expect("create the directory");
 
     let run = run_with(&channels[..1], &settings, Some(&context(&file)), None);
-    assert_eq!(
-        run.calls,
-        mirrored_windows(80_000, 22_050, 4_410),
-        "every chunk runs, with no stored help"
-    );
+    assert_eq!(run.calls, 5, "every chunk runs, with no stored help");
     assert_bits_eq(&run.channels.expect("the run completes"), &expected);
 }
 
@@ -643,12 +612,7 @@ fn gpu_failure_then_cpu_chunks_restart_cleanly_and_never_mix() {
         &cpu_request,
         &flag2,
     );
-    let windows = mirrored_windows(80_000, 22_050, 4_410);
-    assert_eq!(
-        calls2,
-        windows - 2,
-        "the CPU restart replays chunks 0 and 1"
-    );
+    assert_eq!(calls2, 3, "the CPU restart replays chunks 0 and 1");
     match outcome2 {
         RestoreOutcome::Complete(done) => assert_bits_eq(&done, &expected),
         RestoreOutcome::Cancelled => panic!("the CPU restart must complete"),
@@ -673,7 +637,7 @@ fn gpu_failure_then_cpu_chunks_restart_cleanly_and_never_mix() {
     );
     assert!(fell3, "run 2b must fall back to the CPU again");
     assert_eq!(
-        calls3, windows,
+        calls3, 5,
         "the GPU restart starts at zero on the CPU, with no mixed chunks"
     );
     match outcome3 {
@@ -773,7 +737,7 @@ fn little_memory_change_keeps_the_recorded_chunk_through_one_step_of_noise() {
         Some(&context(&dropped_file)),
         None,
     );
-    let expected_calls = chunk_offsets(600_000 + 88_200, 10 * 44_100, 44_100).len();
+    let expected_calls = chunk_offsets(600_000, 10 * 44_100, 44_100).len();
     assert_eq!(
         dropped.calls, expected_calls,
         "the smaller choice restarts the file at zero"
@@ -797,11 +761,7 @@ fn different_channel_count_or_frame_count_starts_from_zero() {
     let two_file = dir.join("two.bin");
     fs::write(&two_file, &saved).expect("copy the saved resume file");
     let two = run_with(&channels, &settings, Some(&context(&two_file)), None);
-    assert_eq!(
-        two.calls,
-        2 * mirrored_windows(80_000, 22_050, 4_410),
-        "a channel count change starts from zero"
-    );
+    assert_eq!(two.calls, 10, "a channel count change starts from zero");
     assert_bits_eq(
         &two.channels.expect("the two channel run completes"),
         &reference(&channels, &settings),
@@ -816,7 +776,7 @@ fn different_channel_count_or_frame_count_starts_from_zero() {
     let short_file = dir.join("short.bin");
     fs::write(&short_file, &saved).expect("copy the saved resume file");
     let short_run = run_with(&short, &settings, Some(&context(&short_file)), None);
-    let expected_calls = chunk_offsets(60_000 + 88_200, 22_050, 4_410).len();
+    let expected_calls = chunk_offsets(60_000, 22_050, 4_410).len();
     assert_eq!(
         short_run.calls, expected_calls,
         "a frame count change starts from zero"

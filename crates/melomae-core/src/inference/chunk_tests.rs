@@ -475,14 +475,11 @@ fn restore_model_errors_stop_at_once() {
         .unwrap_err();
     assert_eq!(error, InferenceError::Model("boom".to_string()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    // The mirror adds 88200 samples, so the run plans windows over the
-    // mirrored length.
-    let windows = chunk_offsets(1000 + 88_200, 600, 100).len();
     assert_eq!(
         seen,
         vec![RestoreProgress {
             chunk: 0,
-            chunks: windows,
+            chunks: 2,
             channel: 0
         }]
     );
@@ -583,11 +580,11 @@ fn restore_non_finite_exact_positions() {
             },
         ),
         (
-            // Window 89 starts at mirrored sample 44500. Input sample 510
-            // sits 110 samples into its segment. It runs as call 90.
+            // Chunk 1 segment position 10 sits at input sample 510. The
+            // segment reads mirrored audio, so the offset counts there.
             SetOnCallModel {
-                at: 90,
-                offset: 110,
+                at: 2,
+                offset: 10,
                 value: f32::NAN,
                 calls: 0,
             },
@@ -651,12 +648,9 @@ fn restore_overlap_zero_segments_and_output() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    // Windows run over the mirrored channel. Every segment holds 600
-    // samples except the last one, which stops at the mirrored end.
-    let windows = chunk_offsets(1000 + 88_200, 600, 0).len();
-    let mut expected = vec![600; windows - 1];
-    expected.push(400);
-    assert_eq!(*lengths.lock().unwrap(), expected);
+    // Every segment holds the full padded length. The last segment
+    // reaches into the right mirror past the input end.
+    assert_eq!(*lengths.lock().unwrap(), vec![600, 600]);
     assert_close(&complete_channels(outcome)[0], &input);
 }
 
@@ -677,16 +671,22 @@ fn restore_overlap_one_sample_is_uncovered_known_limit() {
         )
         .unwrap_err();
     assert_eq!(error, InferenceError::UncoveredOutput);
-    let windows = chunk_offsets(1000 + 88_200, 600, 1).len();
-    assert_eq!(calls.load(Ordering::Relaxed), windows);
-    let expected: Vec<RestoreProgress> = (0..windows)
-        .map(|chunk| RestoreProgress {
-            chunk,
-            chunks: windows,
-            channel: 0,
-        })
-        .collect();
-    assert_eq!(seen, expected);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        seen,
+        vec![
+            RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 0
+            },
+            RestoreProgress {
+                chunk: 1,
+                chunks: 2,
+                channel: 0
+            },
+        ]
+    );
 }
 
 #[test]
@@ -704,9 +704,7 @@ fn restore_segment_lengths_at_new_point() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    // Every mirrored window segment holds the full padded length of 500.
-    let windows = chunk_offsets(1000 + 88_200, 400, 100).len();
-    assert_eq!(*lengths.lock().unwrap(), vec![500; windows]);
+    assert_eq!(*lengths.lock().unwrap(), vec![500, 500, 500]);
     assert_close(&complete_channels(outcome)[0], &input);
 }
 
@@ -727,17 +725,31 @@ fn restore_different_channel_lengths_progress() {
         channels.iter().map(Vec::len).collect::<Vec<_>>(),
         vec![1000, 800]
     );
-    // Each channel reports the windows of its own mirrored length.
-    let mut expected = Vec::new();
-    for (channel, length) in [(0usize, 1000usize), (1, 800)] {
-        let windows = chunk_offsets(length + 88_200, 600, 100).len();
-        expected.extend((0..windows).map(|chunk| RestoreProgress {
-            chunk,
-            chunks: windows,
-            channel,
-        }));
-    }
-    assert_eq!(seen, expected);
+    assert_eq!(
+        seen,
+        vec![
+            RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 0
+            },
+            RestoreProgress {
+                chunk: 1,
+                chunks: 2,
+                channel: 0
+            },
+            RestoreProgress {
+                chunk: 0,
+                chunks: 2,
+                channel: 1
+            },
+            RestoreProgress {
+                chunk: 1,
+                chunks: 2,
+                channel: 1
+            },
+        ]
+    );
 }
 
 #[test]

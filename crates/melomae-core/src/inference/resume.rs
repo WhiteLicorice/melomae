@@ -7,10 +7,11 @@
 //! the blend and calls the model only for the rest. The blend sees the same numbers, so
 //! the output equals the output of a run without a stop.
 //!
-//! Format version 3 layout. Chunk indices name windows over the mirrored
-//! channel. Stored pieces hold the input part of each such window. A
-//! version 2 file holds pieces in the old window positions. It never
-//! matches a version 3 key. The header holds the magic, the format version, the chunk,
+//! Format version 3 layout. Chunk indices name windows over the input
+//! channel. Stored pieces hold kept parts from segments with mirror
+//! context at both file ends. A version 2 file holds pieces from
+//! segments without that context. It never matches a version 3 key.
+//! The header holds the magic, the format version, the chunk,
 //! overlap, and pad sizes, the sample rate, the thread count, the channel count and
 //! frame counts, eleven key strings, and a CRC32 over all of it. The key strings are
 //! the input hash, the model hash, the ONNX Runtime version, the execution provider
@@ -48,8 +49,9 @@ use super::{ChunkSizes, Device, SAMPLE_RATE};
 const MAGIC: &[u8; 4] = b"MLRS";
 /// The format version of the header and the records. Bump it on any layout change.
 ///
-/// Version 3 stores mirrored window pieces. Version 2 stored pieces in
-/// the pre-mirror window positions. A version 2 key never matches.
+/// Version 3 stores pieces from mirrored segments. Version 2 stored
+/// pieces from segments without mirror context. A version 2 key never
+/// matches.
 pub const FORMAT_VERSION: u32 = 3;
 
 /// The decode and resample fingerprint, built from the resample constants and the
@@ -1008,9 +1010,10 @@ mod tests {
 
     #[test]
     fn version_two_header_is_invalid_for_the_mirrored_engine() {
-        // A version 2 file holds kept chunks in the old chunk positions.
-        // The mirrored engine keeps its chunks in mirrored positions, so a
-        // version 2 header must not match, serve sizes, or replay a chunk.
+        // A version 2 file holds kept chunks from segments without mirror
+        // context. The mirrored engine keeps different pieces at the file
+        // ends, so a version 2 header must not match, serve sizes, or
+        // replay a chunk.
         let folder = TempFolder::new("version-two");
         let file = folder.path.join("job-1.bin");
         let context = test_context(file.clone());
