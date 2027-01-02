@@ -75,8 +75,15 @@ def fix_deb(deb: Path, version: str, runner=default_runner) -> Path:
         control_path.write_text(rewrite_control(control, version),
                                 encoding="utf-8")
         target = deb.with_name(renamed_deb_name(deb.name, version))
-        run(["dpkg-deb", "--build", "--root-owner-group", str(root), str(target)])
-    deb.unlink(missing_ok=True)
+        # Build beside the original, then replace. A plain stable
+        # version keeps its file name, so the target can be the
+        # deb path itself. Deleting the original after the build
+        # would delete the new package too.
+        built = deb.with_name(deb.name + ".rebuilt")
+        run(["dpkg-deb", "--build", "--root-owner-group", str(root), str(built)])
+        built.replace(target)
+        if deb != target:
+            deb.unlink(missing_ok=True)
     return target
 
 

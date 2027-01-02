@@ -62,6 +62,27 @@ def test_fix_deb_rebuilds_with_tilde_version(tmp_path: Path):
     assert verbs == ["-e", "-x", "--build"]
 
 
+def test_fix_deb_same_name_keeps_the_rebuilt_file(tmp_path: Path):
+    # A plain stable version keeps its file name. The rebuild must
+    # not delete the package it just built.
+    deb = tmp_path / "Melomae_0.1.0_amd64.deb"
+    deb.write_bytes(b"fake")
+
+    def fake_runner(cmd):
+        if cmd[1] == "-e":
+            control_dir = Path(cmd[3])
+            control_dir.mkdir(parents=True, exist_ok=True)
+            (control_dir / "control").write_text(
+                "Package: melomae\nVersion: 0.1.0\n", encoding="utf-8")
+        if cmd[1] == "--build":
+            Path(cmd[4]).write_bytes(b"rebuilt")
+        return 0, "", ""
+
+    new_path = TOOL.fix_deb(deb, "0.1.0", runner=fake_runner)
+    assert new_path == deb
+    assert new_path.read_bytes() == b"rebuilt"
+
+
 def test_fix_deb_stops_when_dpkg_deb_fails(tmp_path: Path):
     deb = tmp_path / "Melomae_0.1.1_amd64.deb"
     deb.write_bytes(b"fake")
