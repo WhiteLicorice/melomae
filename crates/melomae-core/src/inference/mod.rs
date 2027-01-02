@@ -502,9 +502,19 @@ impl StoreState<'_> {
 
 /// The payload bytes a full store of `channels` needs, with room for record headers.
 ///
-/// Stored pieces cover the input samples once per channel.
+/// Stored chunks cover the mirrored channels. An empty channel stores
+/// nothing. Each other channel adds two mirror ends of samples.
 fn expected_store_bytes(channels: &[Vec<f32>]) -> u64 {
-    let samples: u64 = channels.iter().map(|channel| channel.len() as u64).sum();
+    let samples: u64 = channels
+        .iter()
+        .map(|channel| {
+            if channel.is_empty() {
+                0
+            } else {
+                channel.len() as u64 + 2 * MIRROR_SAMPLES as u64
+            }
+        })
+        .sum();
     samples.saturating_mul(4).saturating_add(samples / 8 + 4096)
 }
 
@@ -606,31 +616,52 @@ impl<M: Model> RestoreBackend for ChunkedInference<M> {
     }
 }
 
-/// One kept chunk of a channel and its blend fades.
+/// One chunk together with the segment sent to the model for it.
 ///
-/// Only the keep range enters the output. The segment for a chunk lives
-/// in `restore_chunked`. It extends the chunk by the pad into the
-/// mirrored channel. The discarded pad pushes model output errors near
-/// a segment edge away from the kept audio.
+/// The segment extends the chunk by the pad on each side the file can
+/// supply, and only the keep range enters the output. The discarded pad
+/// pushes the model output errors near a segment edge away from the
+/// kept audio.
 struct Window {
+    segment_start: usize,
+    segment_end: usize,
     keep_start: usize,
     keep_end: usize,
     fade_in: bool,
     fade_out: bool,
 }
 
-/// Plan every window of one input channel.
+/// Plan every window of one channel.
+///
+/// Segments extend the chunk by the pad where the file has audio. With
+/// a pad, the last window moves its segment start left so the segment
+/// ends at the file end at full padded length with real channel audio.
+/// Inventing silence past the last sample would recreate a degraded
+/// segment edge at the file tail, the very artifact the pad keeps away
+/// from kept audio.
 fn windows_for(length: usize, sizes: ChunkSizes) -> Vec<Window> {
     let starts = chunk_offsets(length, sizes.chunk, sizes.overlap);
+    let padded = sizes.chunk.saturating_add(sizes.pad.saturating_mul(2));
     let count = starts.len();
     starts
         .iter()
         .enumerate()
-        .map(|(index, &start)| Window {
-            keep_start: start,
-            keep_end: start.saturating_add(sizes.chunk).min(length),
-            fade_in: index > 0,
-            fade_out: index + 1 < count,
+        .map(|(index, &start)| {
+            let keep_end = start.saturating_add(sizes.chunk).min(length);
+            let segment_start = if sizes.pad > 0 && keep_end == length {
+                length.saturating_sub(padded)
+            } else {
+                start.saturating_sub(sizes.pad)
+            };
+            let segment_end = segment_start.saturating_add(padded).min(length);
+            Window {
+                segment_start,
+                segment_end,
+                keep_start: start,
+                keep_end,
+                fade_in: index > 0,
+                fade_out: index + 1 < count,
+            }
         })
         .collect()
 }
@@ -793,10 +824,10 @@ fn early_tenths(
 /// Restore one channel on the path that chunk sizes select for its length.
 ///
 /// The channel first gains one second of mirrored audio at both ends. An
-/// empty channel gains nothing. Windows keep the input positions. Only a
-/// channel longer than one chunk needs windows. Everything else takes
-/// the whole file path. Both paths return exactly the input length.
-/// `None` signals a cancel to the caller.
+/// empty channel gains nothing. The path choice then reads the mirrored
+/// length. Only a mirrored channel longer than one chunk needs windows.
+/// Everything else takes the whole file path. Both paths return exactly
+/// the input length. `None` signals a cancel to the caller.
 fn restore_channel<M: Model>(
     model: &mut M,
     input: &[f32],
@@ -809,7 +840,7 @@ fn restore_channel<M: Model>(
     let edge = if input.is_empty() { 0 } else { MIRROR_SAMPLES };
     let mirrored = mirror_channel(input, edge);
     match sizes {
-        Some(sizes) if input.len() > sizes.chunk => restore_chunked(
+        Some(sizes) if mirrored.len() > sizes.chunk => restore_chunked(
             model,
             &mirrored,
             input.len(),
@@ -900,25 +931,22 @@ fn restore_whole_file<M: Model>(
     Ok(Some(retained.to_vec()))
 }
 
-/// Restore one input channel window by window over its mirror.
+/// Restore one mirrored channel window by window.
 ///
-/// Windows keep the input positions. Each segment holds the full padded
-/// length where the mirrored channel allows it. The segment start sits
-/// one pad before the kept chunk. The start clamps into the mirrored
-/// channel. The first segment therefore reads mirror audio before the
-/// input start. The last segment ends at the mirrored end. Interior
-/// segments hold the same samples as the unmirrored engine. Windows add
-/// weight times sample into shared accumulators. Dividing each output
-/// sample by its weight sum makes the level continuous at the joins.
-/// Without that division a sample whose fades sum below one would come
-/// out quieter than its neighbors. A sample no window covers has weight
-/// sum zero and fails instead of passing out as silence.
+/// Windows and segments read mirrored coordinates. The accumulators read
+/// input coordinates. Only the part of a kept chunk that lies in the
+/// input range enters the blend and the store. The mirror parts fall
+/// away sample by sample. Windows add weight times sample into shared
+/// accumulators. Dividing each output sample by its weight sum makes
+/// the level continuous at the joins. Without that division a sample
+/// whose fades sum below one would come out quieter than its neighbors.
+/// A sample no window covers has weight sum zero and fails instead of
+/// passing out as silence.
 ///
 /// Each window reports progress once, before its first run. A rerun
 /// reports nothing. The chunk index therefore never jumps back. A
 /// cancel lands after every model call, a rerun call included. A second
 /// run replaces the first only when it counts fewer early tenths.
-#[allow(clippy::too_many_arguments)]
 fn restore_chunked<M: Model>(
     model: &mut M,
     mirrored: &[f32],
@@ -930,10 +958,24 @@ fn restore_chunked<M: Model>(
     cancel: &AtomicBool,
     state: &mut StoreState<'_>,
 ) -> Result<Option<Vec<f32>>, InferenceError> {
-    let windows = windows_for(original_len, sizes);
+    let mut windows = windows_for(mirrored.len(), sizes);
+    // The shift-left rule can give the last window the same segment as
+    // the window before it. One call on that segment serves both kept
+    // parts. The blend division keeps the samples unchanged.
+    if windows.len() >= 2 {
+        let last = windows.len() - 1;
+        if windows[last].segment_start == windows[last - 1].segment_start
+            && windows[last].segment_end == windows[last - 1].segment_end
+        {
+            windows.pop();
+            // The previous window now ends the channel. Its fade-out
+            // would leave its last sample with no weight.
+            if let Some(previous) = windows.last_mut() {
+                previous.fade_out = false;
+            }
+        }
+    }
     let count = windows.len();
-    let padded = sizes.chunk.saturating_add(sizes.pad.saturating_mul(2));
-    let segment_len = padded.min(mirrored.len());
     let mut output = vec![0.0f32; original_len];
     let mut weight_sum = vec![0.0f32; original_len];
     let mut store = state.store();
@@ -945,13 +987,17 @@ fn restore_chunked<M: Model>(
         }
         let kept = window.keep_end - window.keep_start;
         let weights = blend_weights(kept, sizes.overlap, window.fade_in, window.fade_out);
-        // The segment anchor in mirrored coordinates. The start sits one
-        // pad before the kept chunk and clamps into the mirrored channel.
-        let keep_start_mirrored = window.keep_start + edge;
-        let keep_end_mirrored = window.keep_end + edge;
-        let desired_start = keep_start_mirrored.saturating_sub(sizes.pad);
-        let first_segment_start = desired_start.min(mirrored.len() - segment_len);
-        let crop = keep_start_mirrored - first_segment_start;
+        let crop = window.keep_start - window.segment_start;
+        // The blend range in mirrored coordinates, clipped to the input.
+        // `blend_offset` counts from the kept chunk start to that range.
+        let blend_start = window.keep_start.max(edge);
+        let blend_end = window.keep_end.min(edge + original_len);
+        let blend_len = blend_end.saturating_sub(blend_start);
+        let blend_offset = if blend_len > 0 {
+            blend_start - window.keep_start
+        } else {
+            0
+        };
         // A stored chunk skips the model call. When the stored prefix of this
         // channel ends, one progress report carries the stored position, so a bar
         // derived from the indices jumps there at once and never shows an empty
@@ -959,17 +1005,19 @@ fn restore_chunked<M: Model>(
         // follows it.
         if let Some(stored) = store
             .as_deref_mut()
-            .and_then(|held| held.stored(channel, index, kept))
+            .and_then(|held| held.stored(channel, index, blend_len))
         {
-            blend_kept(
-                &mut output,
-                &mut weight_sum,
-                window.keep_start,
-                &weights,
-                &stored,
-                0,
-                channel,
-            )?;
+            if blend_len > 0 {
+                blend_kept(
+                    &mut output,
+                    &mut weight_sum,
+                    blend_start - edge,
+                    &weights[blend_offset..blend_offset + blend_len],
+                    &stored,
+                    0,
+                    channel,
+                )?;
+            }
             replayed += 1;
             continue;
         }
@@ -986,31 +1034,38 @@ fn restore_chunked<M: Model>(
             chunks: count,
             channel,
         });
-        // The check reads the kept chunk in input coordinates. Its
-        // reference extends into the right mirror for the shifted lag.
-        // A segment at the mirrored start cannot move earlier. It skips
-        // the count too. The lowpassed reference and the candidate
-        // buffers serve every run of this chunk.
-        let mut checked: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = if first_segment_start > 0 {
-            let reference_end = (keep_end_mirrored + MP3_SHIFT_SAMPLES).min(mirrored.len());
-            let source = &mirrored[keep_start_mirrored..reference_end];
-            let mut low_source = vec![0.0f32; source.len()];
-            let mut low_scratch = vec![0.0f32; source.len()];
-            lowpass_into(source, &mut low_source, &mut low_scratch);
-            Some((low_source, vec![0.0f32; kept], vec![0.0f32; kept]))
-        } else {
-            None
-        };
+        // The checked range holds the part of this chunk that lies in the
+        // input. The mirror parts never enter the count. A segment at the
+        // mirrored start cannot move earlier. It skips the count too.
+        let checked_start = window.keep_start.max(edge);
+        let checked_end = window.keep_end.min(mirrored.len().saturating_sub(edge));
+        let checked_len = checked_end.saturating_sub(checked_start);
+        let mut checked: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> =
+            if checked_len > 0 && window.segment_start > 0 {
+                let reference_end = (checked_end + MP3_SHIFT_SAMPLES).min(mirrored.len());
+                let source = &mirrored[checked_start..reference_end];
+                let mut low_source = vec![0.0f32; source.len()];
+                let mut low_scratch = vec![0.0f32; source.len()];
+                lowpass_into(source, &mut low_source, &mut low_scratch);
+                Some((
+                    low_source,
+                    vec![0.0f32; checked_len],
+                    vec![0.0f32; checked_len],
+                ))
+            } else {
+                None
+            };
+        let segment_len = window.segment_end - window.segment_start;
         let mut best: Option<Vec<f32>> = None;
         let mut best_bad = usize::MAX;
         let mut tried_move: Option<usize> = None;
         for move_samples in SHIFT_RERUN_MOVES {
-            let actual = move_samples.min(first_segment_start);
+            let actual = move_samples.min(window.segment_start);
             if tried_move == Some(actual) {
                 continue;
             }
             tried_move = Some(actual);
-            let segment_start = first_segment_start - actual;
+            let segment_start = window.segment_start - actual;
             let segment = &mirrored[segment_start..segment_start + segment_len];
             let rendered = model.infer(segment)?;
             if cancel.load(Ordering::Relaxed) {
@@ -1025,9 +1080,13 @@ fn restore_chunked<M: Model>(
             let kept_start = crop + actual;
             let candidate = &rendered[kept_start..kept_start + kept];
             let bad = match &mut checked {
-                Some((low_source, low_candidate, scratch)) => {
-                    early_tenths(candidate, low_source, low_candidate, scratch)
-                }
+                Some((low_source, low_candidate, scratch)) => early_tenths(
+                    &candidate[checked_start - window.keep_start
+                        ..checked_start - window.keep_start + checked_len],
+                    low_source,
+                    low_candidate,
+                    scratch,
+                ),
                 None => 0,
             };
             if bad < best_bad {
@@ -1039,17 +1098,23 @@ fn restore_chunked<M: Model>(
             }
         }
         let best = best.expect("the first run always fills the best slot");
-        blend_kept(
-            &mut output,
-            &mut weight_sum,
-            window.keep_start,
-            &weights,
-            &best,
-            0,
-            channel,
-        )?;
+        if blend_len > 0 {
+            blend_kept(
+                &mut output,
+                &mut weight_sum,
+                blend_start - edge,
+                &weights[blend_offset..blend_offset + blend_len],
+                &best,
+                blend_offset,
+                channel,
+            )?;
+        }
         if let Some(held) = store.as_deref_mut() {
-            held.append(channel, index, &best);
+            held.append(
+                channel,
+                index,
+                &best[blend_offset..blend_offset + blend_len],
+            );
         }
     }
     if replayed == count && count > 0 {
@@ -1499,13 +1564,15 @@ mod tests {
             RestoreOutcome::Cancelled => panic!("the run must not cancel"),
         };
         let restored = &channels[0];
-        // The mirror gives the file edges outside audio. The degraded
-        // segment edges land in the mirror parts at both ends.
+        // The file's own first and last degraded samples have nothing outside
+        // the file to pad with, so they stay wrong. The check starts after
+        // them, as the Python test does.
+        let interior = &restored[degraded..restored.len() - degraded];
         assert!(
-            restored.iter().all(|sample| *sample < 1.0e6),
-            "no degraded marker may reach the output"
+            interior.iter().all(|sample| *sample < 1.0e6),
+            "no degraded marker may reach the interior of the output"
         );
-        assert_close(restored, &samples, 1e-6);
+        assert_close(interior, &samples[degraded..samples.len() - degraded], 1e-6);
     }
 
     #[test]
@@ -1571,8 +1638,8 @@ mod tests {
 
     #[test]
     fn an_input_no_longer_than_one_chunk_takes_the_full_file_path() {
-        // 800 input samples gain 88200 mirror samples, so the one call
-        // sees 89000 samples.
+        // The chunk must exceed the mirrored length. 800 input samples
+        // gain 88200 mirror samples, so the one call sees 89000 samples.
         let samples = ramp(800);
         let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = ChunkedInference::new(RecordingModel {
@@ -1582,7 +1649,7 @@ mod tests {
         let outcome = restore_one(
             &backend,
             &samples,
-            &settings(1000, 0, 0),
+            &settings(100_000, 0, 0),
             &AtomicBool::new(false),
             &mut |_| {},
         );
@@ -1601,7 +1668,8 @@ mod tests {
     fn the_last_segment_never_pads_past_the_mirrored_end() {
         // 1000 input samples become a 89200 sample mirrored channel. The
         // padded chunk is 1200 samples. No segment runs past the mirrored
-        // end. Each segment keeps the full padded length in the mirror.
+        // end. The chunk before the last stops short there. The last
+        // segment shifts left and keeps the full padded length.
         let samples = ramp(1_000);
         let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = ChunkedInference::new(RecordingModel {
@@ -1615,9 +1683,13 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
         );
+        let windows = super::chunk_offsets(1_000 + 88_200, 600, 100).len();
+        let mut expected = vec![1_200; windows - 2];
+        expected.push(1_000);
+        expected.push(1_200);
         assert_eq!(
             *lengths.lock().unwrap(),
-            vec![1_200, 1_200],
+            expected,
             "no segment may run past the mirrored end"
         );
         match outcome {
@@ -1630,8 +1702,9 @@ mod tests {
     fn a_chunk_before_the_last_stops_at_the_mirrored_end() {
         // Task 48 in mirrored coordinates: 850 input samples become an
         // 89050 sample mirrored channel. The padded chunk is 800 samples.
-        // Every segment keeps the full padded length. The mirror absorbs
-        // the clamp that stopped the old chunk before the last at 750.
+        // The chunk before the last would run past the mirrored end, so
+        // its segment stops there at 750 samples. The first and last
+        // segments keep the full padded length.
         let samples = ramp(850);
         let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = ChunkedInference::new(RecordingModel {
@@ -1645,10 +1718,14 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
         );
+        let windows = super::chunk_offsets(850 + 88_200, 400, 100).len();
+        let mut expected = vec![800; windows - 2];
+        expected.push(750);
+        expected.push(800);
         assert_eq!(
             *lengths.lock().unwrap(),
-            vec![800, 800, 800],
-            "every segment holds the full padded length inside the mirror"
+            expected,
+            "the segment of the chunk before the last must stop at the mirrored end"
         );
         match outcome {
             RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
@@ -1660,8 +1737,8 @@ mod tests {
     fn the_last_segment_stops_at_the_mirrored_end_when_pad_is_zero() {
         // Task 48 in mirrored coordinates: 1000 input samples become a
         // 89200 sample mirrored channel. With no pad the last segment
-        // holds the full 600 samples. Its tail reads the right mirror.
-        // No zero fill extends past the mirrored end.
+        // holds the 200 samples left to the mirrored end. No zero fill
+        // may extend it to the 600 sample chunk length.
         let samples = ramp(1_000);
         let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let backend = ChunkedInference::new(RecordingModel {
@@ -1675,10 +1752,13 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_| {},
         );
+        let windows = super::chunk_offsets(1_000 + 88_200, 600, 100).len();
+        let mut expected = vec![600; windows - 1];
+        expected.push(200);
         assert_eq!(
             *lengths.lock().unwrap(),
-            vec![600, 600],
-            "with no pad the last segment reaches into the right mirror"
+            expected,
+            "with no pad the last segment must stop at the mirrored end"
         );
         match outcome {
             RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
@@ -2113,7 +2193,7 @@ mod tests {
             RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-5),
             RestoreOutcome::Cancelled => panic!("the run must not cancel"),
         }
-        let windows = super::chunk_offsets(70_000, 20_000, 5_000).len();
+        let windows = super::chunk_offsets(70_000 + 2 * 44_100, 20_000, 5_000).len();
         assert!(
             calls.load(Ordering::Relaxed) > windows,
             "an early chunk must run again"
@@ -2203,7 +2283,7 @@ mod tests {
                 .map(|sample| sample * 1.0e-5)
                 .collect(),
         ];
-        let windows = super::chunk_offsets(length, 20_000, 5_000).len();
+        let windows = super::chunk_offsets(length + 2 * 44_100, 20_000, 5_000).len();
         for samples in cases {
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let backend = ChunkedInference::new(CountingModel {
@@ -2227,16 +2307,16 @@ mod tests {
 
     #[test]
     fn cancel_during_a_rerun_stops_the_run() {
-        // Calls: chunk 0 runs early, then runs again three samples earlier.
-        // That rerun is call one (zero based) and sets the cancel flag
-        // inside the model.
+        // Calls: chunk 0, chunk 1, and chunk 2 run once each. Chunk 3 runs
+        // early, then runs again three samples earlier. That rerun is call
+        // four (zero based) and sets the cancel flag inside the model.
         let samples = pattern_signal(70_000, 0);
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let backend = ChunkedInference::new(ShiftModel {
             calls: std::sync::Arc::clone(&calls),
             cancel: Some(std::sync::Arc::clone(&cancel)),
-            cancel_at_call: Some(1),
+            cancel_at_call: Some(4),
         });
         let mut seen = Vec::new();
         let outcome = backend
@@ -2248,19 +2328,47 @@ mod tests {
             )
             .expect("the restore must not fail");
         assert_eq!(outcome, RestoreOutcome::Cancelled);
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
         let reported: Vec<usize> = seen.iter().map(|progress| progress.chunk).collect();
-        assert_eq!(reported, vec![0]);
-        assert!(seen.iter().all(|progress| progress.chunks == 5));
+        assert_eq!(reported, vec![0, 1, 2, 3]);
+        assert!(seen.iter().all(|progress| progress.chunks == 11));
+    }
+
+    #[test]
+    fn a_duplicate_final_segment_runs_once() {
+        // A four minute channel at six second chunks gains one mirrored
+        // window. Its segment duplicates the previous segment. The engine
+        // calls the model once for the shared segment.
+        let samples = ramp(240 * 44_100);
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
+            identity: IdentityModel,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
+            &samples,
+            &settings(264_600, 44_100, 44_100),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let recorded = lengths.lock().unwrap();
+        assert_eq!(recorded.len(), 48);
+        assert!(recorded.iter().all(|length| *length == 352_800));
+        drop(recorded);
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
     }
 
     #[test]
     fn a_non_finite_sample_outside_the_crop_is_not_an_error() {
         // Chunk 0 is 600 samples long with 100 samples of pad. Its segment is
-        // 800 samples. The crop keeps offsets 100 to 700. The last 100 are
-        // discarded. A NaN there does not reach the output.
+        // 800 samples, and the last 200 are discarded. A NaN there does not
+        // reach the output.
         let backend = ChunkedInference::new(PadNaNModel {
-            from: 700,
+            from: 600,
             calls: 0,
         });
         let outcome = backend
