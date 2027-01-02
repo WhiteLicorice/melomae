@@ -2450,6 +2450,78 @@ describe("Blind listening test (ticket 32)", () => {
     expect(await screen.findByRole("button", { name: "Blind test" })).toBeInTheDocument();
   });
 
+  it("shows Trial 1 recorded when the answer arrives before the compare ref effect runs", async () => {
+    let blindTrial = 0;
+    let blindSlot: "a" | "b" | "x" = "x";
+    let rev = 10;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(makeAppState());
+      if (command === "list_jobs") return Promise.resolve([makeJob()]);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 55 });
+      if (command === "close_compare") return Promise.resolve(null);
+      if (command === "get_compare_state") {
+        return Promise.resolve(
+          blindTrial > 0
+            ? makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev })
+            : makeCompareState({ sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_start") {
+        blindTrial = 1;
+        blindSlot = "x";
+        rev += 1;
+        return Promise.resolve(
+          makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev }),
+        );
+      }
+      if (command === "compare_blind_answer") {
+        blindTrial += 1;
+        blindSlot = "x";
+        rev += 1;
+        return Promise.resolve(
+          makeBlindState(blindTrial, blindSlot, { sessionId: 55, revision: rev }),
+        );
+      }
+      return Promise.resolve(null);
+    });
+
+    window.location.hash = "#/queue";
+    render(<App setupClient={completedSetup} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Compare" }));
+    await waitFor(() => expect(createdChannels.length).toBeGreaterThanOrEqual(1));
+    act(() => {
+      createdChannels[createdChannels.length - 1].onmessage?.({
+        kind: "state",
+        state: makeCompareState({ sessionId: 55, revision: 10 }),
+      });
+    });
+    await screen.findByRole("button", { name: "Blind test" });
+
+    // Answer as soon as Trial 1 is in the DOM. The MutationObserver runs in a
+    // microtask, before a passive effect can copy compare into compareRef.
+    const answerAtOnce = new MutationObserver(() => {
+      if (
+        screen.queryByText("Trial 1") &&
+        screen.queryByRole("button", { name: "Answer A" })
+      ) {
+        answerAtOnce.disconnect();
+        fireEvent.click(screen.getByRole("button", { name: "Answer A" }));
+      }
+    });
+    answerAtOnce.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Blind test" }));
+
+    expect(await screen.findByText("Trial 2")).toBeInTheDocument();
+    expect(screen.getByText("Trial 1 recorded")).toBeInTheDocument();
+  });
+
   it("shows unlikely sentence for p < 0.05 and keeps blind session on reload, device loss, and song end", async () => {
     const onPlay = vi.fn();
     const { rerender } = render(

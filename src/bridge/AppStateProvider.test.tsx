@@ -10,9 +10,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
-import type { Envelope, RunKind } from "../bindings";
+import type { Envelope, JobView, RunKind } from "../bindings";
 import { AppStateProvider, useApp } from "./AppStateProvider";
 import { hasRestartBlockingRun } from "./reducer";
 
@@ -1546,6 +1546,93 @@ describe("AppStateProvider", () => {
     expect(screen.getByTestId("jobs-loaded")).toHaveTextContent("true");
     expect(screen.getByTestId("triage-loaded")).toHaveTextContent("true");
     expect(screen.getByTestId("history-version")).toHaveTextContent("1");
+  });
+
+  it("opens compare with the current job details when the click comes before the jobs ref effect", async () => {
+    const makeJob = (overrides?: Partial<JobView>): JobView => ({
+      id: 7,
+      inputPath: "D:\\Music\\Midnight Song.mp3",
+      outputPath: "D:\\Out\\Midnight Song.flac",
+      restoreEnabled: true,
+      state: "restoring",
+      createdAt: 1,
+      provenance: null,
+      unsupportedFields: [],
+      clamped: 0,
+      ...overrides,
+    });
+    let jobs = [makeJob()];
+    let latestApp: ReturnType<typeof useApp> | null = null;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "get_app_state") return Promise.resolve(readyState);
+      if (command === "list_jobs") return Promise.resolve(jobs);
+      if (command === "list_triage_items") return Promise.resolve([]);
+      if (command === "open_compare") return Promise.resolve({ sessionId: 1 });
+      if (command === "close_compare") return Promise.resolve(null);
+      return Promise.resolve(null);
+    });
+
+    function CompareProbe() {
+      const app = useApp();
+      useEffect(() => {
+        latestApp = app;
+      });
+      return (
+        <div>
+          <span data-testid="compare-device">{app.compare.meta?.device ?? ""}</span>
+          {app.jobs
+            .filter((job) => job.state === "done")
+            .map((job) => (
+              <button
+                key={job.id}
+                type="button"
+                onClick={() => app.openCompare({ kind: "job", job_id: job.id }, "queue")}
+              >
+                Open compare {job.id}
+              </button>
+            ))}
+        </div>
+      );
+    }
+
+    render(
+      <AppStateProvider>
+        <CompareProbe />
+      </AppStateProvider>,
+    );
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "list_jobs")).toHaveLength(1),
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const openAtOnce = new MutationObserver(() => {
+      const button = screen.queryByRole("button", { name: "Open compare 7" });
+      if (button) {
+        openAtOnce.disconnect();
+        fireEvent.click(button);
+      }
+    });
+    openAtOnce.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+
+    jobs = [
+      makeJob({
+        state: "done",
+        provenance:
+          "melomae=0.1.0 model=apollo sha256=abc device=gpu chunk=20/1/1 date=2026-12-30T00:00:00Z",
+      }),
+    ];
+    await latestApp!.refreshJobs();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("compare-device")).toHaveTextContent("GPU"),
+    );
   });
 
   it("checks getOutputFolderStatus at launch and on focus, clears when drive returns, and drops late answers for an old folder", async () => {
