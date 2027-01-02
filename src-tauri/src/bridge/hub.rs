@@ -459,7 +459,9 @@ impl RecoveryGate {
     /// A panic in `run` does not leave the gate running. The runner
     /// returns an `internal` error the page can show, the state goes
     /// back to pending, and every waiter wakes: one of them retries
-    /// the run, and a later call retries it too.
+    /// the run, and a later call retries it too. A run that returns
+    /// an error takes the same path. The gate caches no error, so the
+    /// next call runs recovery again.
     pub fn ensure(
         &self,
         run: impl FnOnce() -> Result<RecoveryView, CommandError>,
@@ -492,9 +494,16 @@ impl RecoveryGate {
                     };
                     {
                         let mut done = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-                        let stale_after =
-                            matches!(&*done, RecoveryGateState::Running { stale_after: true });
-                        *done = RecoveryGateState::Done(result.clone(), stale_after);
+                        if result.is_ok() {
+                            let stale_after =
+                                matches!(&*done, RecoveryGateState::Running { stale_after: true });
+                            *done = RecoveryGateState::Done(result.clone(), stale_after);
+                        } else {
+                            // A failed run caches no error. The gate
+                            // goes back to pending, so a waiter retries
+                            // at once and a later call retries too.
+                            *done = RecoveryGateState::Pending;
+                        }
                     }
                     self.inner.settled.notify_all();
                     return result;
