@@ -32,5 +32,7 @@ Promote this record when the owner gives the go for the first stable release, or
 - [ ] The publish script passes the fake-gh tests: a new draft, an old draft with stale files, a failed upload, and a second run that repairs it.
 - [ ] The plan tests pass for no stable release, no change, a nightly after a stable, two nights in one day, a hand tag in the stable week, a failed nightly and its second run, the year change, and the Philippine date at 23:59 and 00:01.
 - [ ] The workflow form tests pass: starts, job order, pinned actions, one writer per workflow, one concurrency group, and the stable download links.
+- [ ] No called workflow holds the group of its caller. A called run that asks for that group deadlocks and GitHub cancels it.
+- [ ] The retention delete step checks each tag against the exact nightly form before it deletes.
 - [ ] A proof run on `build/release-proof` passes the full build and check path with publish skipped.
 - [ ] `python tasks/validate_board.py` is clean.

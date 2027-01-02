@@ -18,6 +18,13 @@ name: nightly-release
 on:
   schedule:
     - cron: '0 18 * * *' # 02:00 Philippine time, 18:00 UTC the day before
+  # A proof push starts this file too. The plan stops before the
+  # first stable release, so the push proves the caller starts and
+  # stops cleanly. It publishes nothing. A manual start from a
+  # proof branch with publish off proves the build path.
+  push:
+    branches:
+      - "build/release-**"
   workflow_dispatch:
     inputs:
       publish:
@@ -92,7 +99,9 @@ jobs:
           python-version: "3.14"
 
       # The plan script lists each tag to delete. It lists only
-      # tags of the exact nightly form, past the newest seven.
+      # tags of the exact nightly form, past the newest seven. The
+      # loop checks each tag once more before it deletes. A wrong
+      # list then stops the step and removes a stable release never.
       - name: Delete older nightly releases with their tags
         env:
           GH_TOKEN: ${{ github.token }}
@@ -102,6 +111,7 @@ jobs:
           cat nightly-delete.txt
           while IFS= read -r tag; do
             if [ -n "$tag" ]; then
+              python3 tools/release_plan.py --retention-check "$tag"
               gh release delete "$tag" --cleanup-tag --yes
             fi
           done < nightly-delete.txt

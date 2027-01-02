@@ -74,14 +74,18 @@ def _build(channel: str, version: str) -> dict:
 
 def plan(channel: str, *, head_sha: str, ph_date: date, last_stable: dict | None,
          last_nightly: dict | None, nightly_tag_shas: dict[str, str],
-         bump: str = "patch", scheduled: bool = True) -> dict:
+         bump: str = "patch", scheduled: bool = True,
+         fallback_version: str | None = None) -> dict:
     if channel not in ("stable", "nightly"):
         raise ValueError(f"unknown channel {channel!r}")
     if last_stable is None:
         if scheduled:
             return _skip(channel, "no stable release yet; schedules stop until "
                                   "the first stable release is published")
-        base = None
+        # A manual nightly build before the first stable takes the
+        # file version as its base. It publishes only on an explicit
+        # publish start, so the guard for schedules still holds.
+        base = fallback_version if channel == "nightly" else None
     else:
         base = last_stable["version"]
     if channel == "stable":
@@ -94,7 +98,7 @@ def plan(channel: str, *, head_sha: str, ph_date: date, last_stable: dict | None
     # Nightly.
     if base is None:
         return _skip(channel, "no stable release yet")
-    if head_sha == last_stable["sha"]:
+    if last_stable and head_sha == last_stable["sha"]:
         return _skip(channel, "nothing changed since the last stable release")
     if last_nightly and head_sha == last_nightly["sha"]:
         return _skip(channel, "nothing changed since the last nightly release")
@@ -186,7 +190,8 @@ def gather_state(runner, repo: str, head_sha: str) -> dict:
 
 
 def plan_from_state(channel: str, state: dict, bump: str = "patch",
-                    scheduled: bool = True) -> dict:
+                    scheduled: bool = True,
+                    fallback_version: str | None = None) -> dict:
     if state.get("date_ph"):
         digits = str(state["date_ph"])
         ph_date = date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
@@ -206,7 +211,8 @@ def plan_from_state(channel: str, state: dict, bump: str = "patch",
                 last_stable=derive_last_stable(releases),
                 last_nightly=derive_last_nightly(releases),
                 nightly_tag_shas=nightly_tag_shas, bump=bump,
-                scheduled=scheduled)
+                scheduled=scheduled,
+                fallback_version=fallback_version or state.get("file_version"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -215,9 +221,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--bump", default="patch", choices=("patch", "minor", "major"))
     parser.add_argument("--state", help="read state JSON instead of gh")
     parser.add_argument("--retention-only", action="store_true")
+    parser.add_argument("--retention-check", metavar="TAG",
+                        help="exit 0 only for a tag of the exact nightly form")
     parser.add_argument("--scheduled", action="store_true",
                         help="apply the first-stable guard (the schedules)")
     args = parser.parse_args(argv)
+    if args.retention_check:
+        if SV.is_nightly_tag(args.retention_check):
+            print(f"{args.retention_check} is a nightly tag")
+            return 0
+        print(f"::error::{args.retention_check} is not a nightly tag. "
+              "The retention step deletes nothing.")
+        return 1
     try:
         if args.state:
             state = json.loads(Path(args.state).read_text(encoding="utf-8"))
@@ -233,8 +248,14 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--channel is required")
         scheduled = args.scheduled or (
             os.environ.get("EVENT_NAME") != "workflow_dispatch")
+        fallback = state.get("file_version")
+        if not fallback:
+            try:
+                fallback = SV.common_version(Path.cwd())
+            except ValueError:
+                fallback = None
         result = plan_from_state(args.channel, state, bump=args.bump,
-                                 scheduled=scheduled)
+                                 scheduled=scheduled, fallback_version=fallback)
         outputs = {
             "action": result["action"], "version": result.get("version", ""),
             "tag": result.get("tag", ""), "channel": args.channel,

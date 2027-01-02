@@ -48,6 +48,19 @@ def test_no_stable_yet_schedules_stop():
         assert "first stable" in out["reason"]
 
 
+def test_manual_nightly_before_first_stable_uses_file_version():
+    out = PLAN.plan("nightly", head_sha=NEWER, ph_date=DATE, last_stable=None,
+                    last_nightly=None, nightly_tag_shas={}, scheduled=False,
+                    fallback_version="0.1.0")
+    assert out["action"] == "build"
+    assert out["version"] == "0.1.1-nightly.20270108"
+    # The schedule still stops without a stable release.
+    out = PLAN.plan("nightly", head_sha=NEWER, ph_date=DATE, last_stable=None,
+                    last_nightly=None, nightly_tag_shas={}, scheduled=True,
+                    fallback_version="0.1.0")
+    assert out["action"] == "skip"
+
+
 def test_stable_nothing_changed_then_patch():
     same = PLAN.plan("stable", head_sha=HEAD, ph_date=DATE, last_stable=STABLE,
                      last_nightly=None, nightly_tag_shas={})

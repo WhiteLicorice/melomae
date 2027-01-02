@@ -77,9 +77,10 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: melomae-release
-  cancel-in-progress: false
+# No workflow concurrency group stands in this file. The channel
+# workflows hold one shared group and call this file. A called run
+# that asks for its caller's group deadlocks, and GitHub cancels
+# it. The publish job below holds one group for each tag instead.
 
 jobs:
   resolve:

@@ -100,6 +100,35 @@ def test_long_workflows_are_callable_and_keep_their_starts():
     assert "set_version.py" in text(LINUX)
 
 
+def top_group(body: str) -> str | None:
+    head = body.split("\njobs:\n", 1)[0]
+    match = re.search(r"^concurrency:\s*\n\s*group:\s*(\S+)", head, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def test_no_called_workflow_holds_its_callers_group():
+    # A called run that asks for the group its caller holds deadlocks:
+    # GitHub cancels it. The channel files share one group. The
+    # release workflow holds no workflow group. Its publish job
+    # holds one group per tag.
+    nightly, weekly, release = text(NIGHTLY), text(WEEKLY), text(RELEASE)
+    assert top_group(nightly) == "melomae-release"
+    assert top_group(weekly) == "melomae-release"
+    assert top_group(release) is None
+    assert top_group(text(WINDOWS)) is None
+    assert top_group(text(LINUX)) is None
+    for caller, callee in ((nightly, release), (weekly, release),
+                           (release, text(WINDOWS)), (release, text(LINUX))):
+        assert top_group(caller) != top_group(callee) or top_group(callee) is None
+
+
+def test_retention_rechecks_nightly_form_in_delete_step():
+    nightly = text(NIGHTLY)
+    check_at = nightly.index("--retention-check")
+    delete_at = nightly.index("gh release delete")
+    assert check_at < delete_at
+
+
 def test_channel_schedules_and_concurrency():
     nightly, weekly, release = text(NIGHTLY), text(WEEKLY), text(RELEASE)
     assert "'0 18 * * *'" in nightly  # 02:00 Philippine next day
@@ -107,7 +136,7 @@ def test_channel_schedules_and_concurrency():
     assert "'0 16 * * 4'" in weekly  # Friday 00:00 Philippine
     assert "Philippine" in weekly
     group = "group: melomae-release"
-    assert group in nightly and group in weekly and group in release
+    assert group in nightly and group in weekly
     publish = job_block(release, "publish")
     assert "cancel-in-progress: false" in publish
     assert "melomae-release-publish-" in publish

@@ -77,6 +77,8 @@ The release job runs in this order:
 
 Only the publish job has `contents: write` in the release workflow. A channel workflow that calls it grants `contents: write` to the calling job. A called workflow can only downgrade token permissions. So the grant must stand at the caller. The publish job is the only job that uses it. Each action is pinned by its full SHA.
 
+The two channel workflows share one concurrency group. The release workflow has no workflow group. A called run that asks for its caller's group deadlocks and GitHub cancels it. The publish job holds one group for each tag. No run cancels another run in its publish step.
+
 A documentation-only commit skips the long verify job. The verify run ends through the docs job with a success conclusion. The gate reads the run conclusion. That case goes on.
 
 A push to `build/release-**` is a proof run. It builds and checks only. It never publishes. It has no verify run, by design.
@@ -115,6 +117,6 @@ Then tag the right commit.
 
 ## Nightly housekeeping
 
-The nightly job keeps the newest seven nightly releases. It deletes older nightly releases with their tags. It deletes only tags of the exact nightly form. A nightly tag ends with `-nightly.` and a valid date. The step never touches a stable release.
+The nightly job keeps the newest seven nightly releases. It deletes older nightly releases with their tags. It deletes only tags of the exact nightly form. A nightly tag ends with `-nightly.` and a valid date. The delete step checks each tag once more before it deletes. The step never touches a stable release.
 
 A nightly text is one line plus the commits since the last stable. A stable text lists what changed since the last stable. A file at `docs/releases/vX.Y.Z.md` takes the place of the generated text for that version.
