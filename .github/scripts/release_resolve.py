@@ -163,11 +163,16 @@ def default_runner(cmd: list[str]) -> tuple[int, str, str]:
 
 def gather(runner) -> dict:
     env = os.environ
+    # The releases API carries target_commitish. The release list
+    # command has no such field.
+    repo = env.get("GITHUB_REPOSITORY", "")
     rc, out, err = runner([
-        "gh", "release", "list", "--limit", "100", "--json",
-        "tagName,isDraft,isPrerelease,targetCommitish,createdAt"])
+        "gh", "api", f"repos/{repo}/releases?per_page=100", "--jq",
+        "[.[] | {tagName: .tag_name, isDraft: .draft, "
+        "isPrerelease: .prerelease, targetCommitish: .target_commitish, "
+        "createdAt: .created_at}]"])
     if rc != 0:
-        raise ResolveError(f"gh release list failed: {err.strip()}")
+        raise ResolveError(f"gh api releases failed: {err.strip()}")
     releases = json.loads(out or "[]")
     current_tag = env.get("REF_NAME", "") if env.get("REF_TYPE") == "tag" else ""
     stable = [

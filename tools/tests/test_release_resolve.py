@@ -42,6 +42,34 @@ def holders(version="0.1.0"):
     return {"Cargo.toml": version, "package.json": version}
 
 
+def test_gather_uses_releases_api_for_target_commit():
+    calls = []
+
+    def runner(cmd):
+        calls.append(cmd)
+        if "releases?" in " ".join(cmd):
+            return 0, '[{"tagName":"v0.1.0","isDraft":false,"isPrerelease":false,' \
+                      '"targetCommitish":"' + "b" * 40 + '","createdAt":"2027-01-02T00:00:00Z"}]', ""
+        return 0, "", ""
+
+    import os
+
+    old = {k: os.environ.get(k) for k in
+           ("GITHUB_REPOSITORY", "EVENT_NAME", "REF_TYPE", "REF_NAME", "SHA")}
+    os.environ.update(GITHUB_REPOSITORY="x/y", EVENT_NAME="push",
+                      REF_TYPE="branch", REF_NAME="build/release-proof", SHA=SHA)
+    try:
+        state = RESOLVE.gather(runner)
+    finally:
+        for key, value in old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    assert state["last_stable"]["version"] == "0.1.0"
+    assert "target_commitish" in " ".join(calls[0])
+
+
 def test_tag_push_requires_files_equal_and_master():
     out = RESOLVE.resolve(state(holders=holders(), last_stable=None))
     assert out["version"] == "0.1.0" and out["publish"] == "true"
