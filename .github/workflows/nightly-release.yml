@@ -60,6 +60,7 @@ jobs:
       - name: Plan the nightly release
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.sha }}
           EVENT_NAME: ${{ github.event_name }}

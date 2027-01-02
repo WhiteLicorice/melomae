@@ -152,6 +152,8 @@ def test_schedulers_call_release_and_retention_is_nightly_only():
         # job in release.yml with write.
         caller = job_block(body, "release")
         assert "contents: write" in caller and "actions: read" in caller
+        # gh needs a token in Actions. The plan step reads releases.
+        assert "GH_TOKEN: ${{ github.token }}" in job_block(body, "plan")
     nightly = text(NIGHTLY)
     assert "select_retention_deletions" not in nightly  # the script holds it
     assert "--retention-only" in nightly
