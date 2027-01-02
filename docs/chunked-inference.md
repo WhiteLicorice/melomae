@@ -60,7 +60,8 @@ Reasons:
 `E` equals 44100 samples.
 The mirrored channel length is `N + 2 * E` for `N > 0`.
 The mirrored channel length is `0` for `N = 0`.
-Chunk starts and segments read mirrored coordinates.
+Chunk starts read input coordinates.
+Segments read mirrored coordinates.
 Output accumulators and the result read input coordinates.
 `C` is the chunk length in samples.
 `O` is the overlap in samples.
@@ -114,8 +115,7 @@ The output is a list of `usize` starts.
 Starts are in increasing order.
 The first start is `0`.
 Section 5 gives the full rule and its precondition.
-The restore path passes the mirrored channel length as `N`.
-The helper itself keeps the rule of section 5 for its input.
+The restore path passes the input length as `N`.
 
 ### 3.3 Blend weights
 
@@ -235,9 +235,9 @@ Fixed example two:
 `N = 1000`, `C = 2000`, and `O = 100`.
 The starts list is `[0]` only.
 
-Fixed counts from restore tests over mirrored lengths:
-1. `N = 80000`, `C = 22050`, and `O = 4410` give `K = 10`.
-2. `N = 44100`, `C = 22050`, and `O = 4410` give `K = 8`.
+Fixed counts from restore tests:
+1. `N = 80000`, `C = 22050`, and `O = 4410` give `K = 5`.
+2. `N = 44100`, `C = 22050`, and `O = 4410` give `K = 3`.
 3. `N = 44100`, `C = 11025`, and `O = 2205` give `K > 1`.
 4. `N = 793800` at `C = 264600` and `O = 44100` gives `K = 4`.
 
@@ -277,7 +277,7 @@ Adjacent chunks pair ramp values that sum to one:
 ### 7.1 Whole file path
 
 If chunking is off then restore uses the whole file path.
-If the mirrored length is at most `C` then restore uses the whole file path.
+If `N <= C` then restore uses the whole file path.
 The whole file path follows this observable order per channel:
 
 1. Restore checks the cancel flag.
@@ -300,50 +300,48 @@ For each chunk `k` restore builds one segment.
 The segment is a contiguous slice of the mirrored channel.
 No segment contains inserted silence.
 No segment runs past the mirrored end.
-The formulas below read the mirrored length as `N`.
-Let `M = C + 2 * P`.
+Let `M = C + 2 * P` be the padded length.
 Let `e_k = min(a_k + C, N)` be the chunk end.
 Let `V_k = e_k - a_k` be the kept length.
-Segment start rule:
-
-1. If `P > 0` and `e_k = N` then `u_k = max(N - M, 0)`.
-2. Otherwise `u_k = max(a_k - P, 0)`.
-
+Let `L` be the mirrored channel length.
+Segment length rule:
+`len_k = min(M, L)`.
+Segment start rule in mirrored coordinates:
+`u_k = min(max(a_k + E - P, 0), L - len_k)`.
 Segment end rule:
-`v_k = min(u_k + M, N)`.
-Segment `S_k` holds samples with indices from `u_k` to `v_k - 1` inclusive.
-Left crop is `a_k - u_k` samples.
-Right crop is `v_k - e_k` samples.
+`v_k = u_k + len_k`.
+Segment `S_k` holds mirrored samples with indices from `u_k` to `v_k - 1` inclusive.
+The kept part starts at mirrored index `a_k + E`.
+Left crop is `a_k + E - u_k` samples.
+Right crop is `v_k - (e_k + E)` samples.
 Restore discards both crops from the model output.
-Restore keeps model positions that align with `a_k` to `e_k`.
+Restore keeps model positions that align with the kept part.
 
 Reading of the rules in audio terms:
 
-1. The first chunk starts its segment at the mirrored start.
-2. The first segment extends `2 * P` samples to the right.
+1. The first chunk starts its segment `P` samples before the input start.
+   Those samples come from the left mirror.
+2. The first segment reaches `C + P` samples past the input start.
 3. An inner chunk extends `P` samples to each side.
-4. A chunk whose right pad passes the mirrored end stops at the mirrored end.
-5. The last chunk with pad shifts its segment start left.
-6. The shift gives the last segment length `min(M, N)`.
-7. The last chunk with no pad starts at `a_k` and ends at `N`.
-8. The degraded model edges land in the mirror parts at the file ends.
-9. Restore drops those parts from the blend.
+   An inner segment holds the same samples as the unmirrored engine.
+4. A segment whose end passes the mirrored end shifts its start left.
+5. The last segment ends at the mirrored end when the shift applies.
+6. The degraded model edges land in the mirror parts at the file ends.
+7. Restore drops those parts with the crops.
 
-Fixed segment lengths from recording models over mirrored channels:
+Fixed segment lengths from recording models:
 
 1. `N = 1000`, `C = 600`, `O = 100`, and `P = 300`.
-   The mirrored length is `89200` with `179` windows.
-   The model receives `1200` samples 177 times, then `1000`, then `1200`.
+   The model receives lengths `1200` and `1200`.
    The restored channel equals the input within `1e-6`.
 2. `N = 850`, `C = 400`, `O = 100`, and `P = 200`.
-   The mirrored length is `89050` with `297` windows.
-   The model receives `800` samples 295 times, then `750`, then `800`.
+   The model receives lengths `800`, `800`, and `800`.
    The restored channel equals the input within `1e-6`.
 3. `N = 1000`, `C = 600`, `O = 100`, and `P = 0`.
-   The model receives `600` samples 178 times, then `200`.
+   The model receives lengths `600` and `600`.
    The restored channel equals the input within `1e-6`.
-4. `N = 800`, `C = 100000`, `O = 0`, and `P = 0`.
-   The model receives one segment of length `89000`.
+4. `N = 800`, `C = 1000`, `O = 0`, and `P = 0`.
+   The whole file path sends one mirrored segment of length `89000`.
    The result equals the input exactly.
 
 The rules above give all four rows.
@@ -404,9 +402,9 @@ The report holds the channel index.
 Reports for one channel run in chunk order.
 Channels run in input order.
 Fixed case: two channels of `80000` samples at `C = 22050` and `O = 4410`.
-Each channel reports `10` chunks over its mirrored length.
-Report indices per channel run from `0` to `9` in order.
-The `chunks` field is `10` in every report for that case.
+Each channel reports `5` chunks.
+Report indices per channel are `0`, `1`, `2`, `3`, and `4`.
+The `chunks` field is `5` in every report for that case.
 
 The whole file path reports once per channel.
 The report is chunk `0`, chunks `1`, and the channel index.
@@ -626,11 +624,11 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
     Case: `N = 1000`, `C = 600`, `O = 1`, and `P = 0` with an identity model.
     Known limit: restore keeps this error for a one sample overlap.
     Expected output: the uncovered output error.
-    Expected model calls: `149` windows over the mirrored channel.
-    Expected progress: chunks `0` to `148` of `149`, channel `0`.
+    Expected model calls: `2`.
+    Expected progress: chunk `0` of `2`, then chunk `1` of `2`, channel `0`.
 18. Zero overlap on the chunked path.
     Case: `N = 1000`, `C = 600`, `O = 0`, and `P = 0` with an identity model.
-    Expected segment lengths: `600` samples 148 times, then `400`.
+    Expected segment lengths: `[600, 600]`.
     Expected output: the input within `1e-6` per sample.
 19. Longer model output on the whole file path.
     Case: a model that appends `999.0` to the whole mirrored channel.
@@ -640,11 +638,11 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
     Case: a model that appends `999.0` to each segment.
     Settings are `N = 1000`, `C = 600`, `O = 100`, and `P = 0`.
     Expected output: Complete, length `1000`, equal to the input within `1e-6`.
-21. Chunk length equal to the input length uses the windowed path.
+21. Chunk length equal to the input length uses the whole file path.
     Case: `N = 600`, `C = 600`, `O = 100`, and `P = 100`.
     A model appends `999.0` to its input.
     Expected output: Complete with length `600`.
-    The mirrored length exceeds the chunk, so windows run.
+    The whole path drops the extra sample with the mirror parts.
 22. Extra whole file sample gets no finite check.
     Case: a model appends NaN to the whole mirrored channel.
     Expected output: Complete with the input within `1e-6`.
@@ -658,7 +656,7 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
     Settings are `N = 1000`, `C = 600`, `O = 100`, and `P = 0`.
     Expected error: the model variant with reason `boom`.
     Expected model calls: `1`.
-    Expected progress: one report with chunk `0`, chunks `179`, and channel `0`.
+    Expected progress: one report with chunk `0`, chunks `2`, and channel `0`.
 25. Model error on the whole file path.
     Case: a model fails on call `1` with message `boom`.
     Settings are default settings with `N = 1000`.
@@ -682,9 +680,9 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
     Case: a model sets mirrored sample `44105` to NaN with default settings.
     Expected error fields: channel `0` and index `5`.
 30. Non finite exact index on the chunked path.
-    Case: window `89` segment position `110` holds NaN.
+    Case: chunk `1` segment position `10` holds NaN.
     Settings are `N = 1000`, `C = 600`, `O = 100`, and `P = 0`.
-    Window `89` starts at mirrored sample `44500`.
+    Chunk `1` starts at input sample `500`.
     Expected error fields: channel `0` and index `510`.
 31. Positive infinity counts as non finite.
     Case: a model sets mirrored sample `44103` to positive infinity.
@@ -696,12 +694,12 @@ Settings written as sample counts mean seconds equal to count divided by `R`.
 33. Channels with different lengths.
     Case: channel lengths `1000` and `800` at `C = 600`, `O = 100`, and `P = 0`.
     Expected output lengths: `1000` and `800`.
-    Expected progress: chunks `0` to `178` of `179` on channel `0`.
-    Then chunks `0` to `177` of `178` on channel `1`.
+    Expected progress: chunk `0` of `2` and chunk `1` of `2` on channel `0`.
+    Then chunk `0` of `2` and chunk `1` of `2` on channel `1`.
 34. Segment formula at a new point.
     Case: `N = 1000`, `C = 400`, `O = 100`, and `P = 50`.
-    The mirrored channel has `297` windows.
-    Expected segment lengths: `500` samples for every window.
+    Starts are `0`, `300`, and `600`.
+    Expected segment lengths: `[500, 500, 500]`.
     Expected output: the input within `1e-6` per sample.
 35. Settings failure beats a preset cancel flag.
     Case: chunk duration `0.0` with the cancel flag true at entry.
