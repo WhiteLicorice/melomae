@@ -406,11 +406,14 @@ fn restore_whole_file_progress_and_longer_output() {
             &AtomicBool::new(false),
         )
         .unwrap();
+    // A longer whole file output loses its extra sample with the mirror
+    // parts. The result holds exactly the input length.
     let channels = complete_channels(outcome);
-    assert_eq!(channels[0].len(), 1001);
-    assert_eq!(channels[0][1000], 999.0);
+    assert_eq!(channels[0].len(), 1000);
+    assert_close(&channels[0], &ramp(1000));
 
-    // A channel that equals the chunk length takes the whole file path.
+    // A channel that equals the chunk length now exceeds one chunk after
+    // mirroring, so it takes the windowed path. Extra samples fall away.
     let backend = ChunkedInference::new(AppendModel { extra: 999.0 });
     let outcome = backend
         .restore(
@@ -420,25 +423,19 @@ fn restore_whole_file_progress_and_longer_output() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    assert_eq!(complete_channels(outcome)[0].len(), 601);
+    assert_eq!(complete_channels(outcome)[0].len(), 600);
 
-    // An extra whole file sample still gets the finite check.
+    // A non-finite extra sample past the mirrored end falls away too.
     let backend = ChunkedInference::new(AppendModel { extra: f32::NAN });
-    let error = backend
+    let outcome = backend
         .restore(
             &[ramp(1000)],
             &RestoreSettings::default(),
             &mut |_| {},
             &AtomicBool::new(false),
         )
-        .unwrap_err();
-    assert_eq!(
-        error,
-        InferenceError::NonFinite {
-            channel: 0,
-            index: 1000
-        }
-    );
+        .unwrap();
+    assert_close(&complete_channels(outcome)[0], &ramp(1000));
 }
 
 #[test]
@@ -478,11 +475,14 @@ fn restore_model_errors_stop_at_once() {
         .unwrap_err();
     assert_eq!(error, InferenceError::Model("boom".to_string()));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    // The mirror adds 88200 samples, so the run plans windows over the
+    // mirrored length.
+    let windows = chunk_offsets(1000 + 88_200, 600, 100).len();
     assert_eq!(
         seen,
         vec![RestoreProgress {
             chunk: 0,
-            chunks: 2,
+            chunks: windows,
             channel: 0
         }]
     );
@@ -533,11 +533,12 @@ fn restore_short_output_fields() {
             &AtomicBool::new(false),
         )
         .unwrap_err();
+    // The whole file path runs on the mirrored channel of 89200 samples.
     assert_eq!(
         error,
         InferenceError::ShortOutput {
-            expected: 1000,
-            got: 999
+            expected: 89_200,
+            got: 89_199
         }
     );
     assert!(error.to_string().contains("shorter"), "got {error}");
@@ -559,6 +560,8 @@ fn restore_cancel_wins_over_short_output() {
 
 #[test]
 fn restore_non_finite_exact_positions() {
+    // Offsets name positions in the mirrored segment. The input starts
+    // 44100 samples into the mirrored channel. Errors name input indices.
     let cases: [(
         SetOnCallModel,
         RestoreSettings,
@@ -568,7 +571,7 @@ fn restore_non_finite_exact_positions() {
         (
             SetOnCallModel {
                 at: 1,
-                offset: 5,
+                offset: 44_105,
                 value: f32::NAN,
                 calls: 0,
             },
@@ -580,9 +583,11 @@ fn restore_non_finite_exact_positions() {
             },
         ),
         (
+            // Window 89 starts at mirrored sample 44500. Input sample 510
+            // sits 110 samples into its segment. It runs as call 90.
             SetOnCallModel {
-                at: 2,
-                offset: 10,
+                at: 90,
+                offset: 110,
                 value: f32::NAN,
                 calls: 0,
             },
@@ -596,7 +601,7 @@ fn restore_non_finite_exact_positions() {
         (
             SetOnCallModel {
                 at: 1,
-                offset: 3,
+                offset: 44_103,
                 value: f32::INFINITY,
                 calls: 0,
             },
@@ -610,7 +615,7 @@ fn restore_non_finite_exact_positions() {
         (
             SetOnCallModel {
                 at: 2,
-                offset: 0,
+                offset: 44_100,
                 value: f32::NAN,
                 calls: 0,
             },
@@ -646,7 +651,12 @@ fn restore_overlap_zero_segments_and_output() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    assert_eq!(*lengths.lock().unwrap(), vec![600, 400]);
+    // Windows run over the mirrored channel. Every segment holds 600
+    // samples except the last one, which stops at the mirrored end.
+    let windows = chunk_offsets(1000 + 88_200, 600, 0).len();
+    let mut expected = vec![600; windows - 1];
+    expected.push(400);
+    assert_eq!(*lengths.lock().unwrap(), expected);
     assert_close(&complete_channels(outcome)[0], &input);
 }
 
@@ -667,22 +677,16 @@ fn restore_overlap_one_sample_is_uncovered_known_limit() {
         )
         .unwrap_err();
     assert_eq!(error, InferenceError::UncoveredOutput);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        seen,
-        vec![
-            RestoreProgress {
-                chunk: 0,
-                chunks: 2,
-                channel: 0
-            },
-            RestoreProgress {
-                chunk: 1,
-                chunks: 2,
-                channel: 0
-            },
-        ]
-    );
+    let windows = chunk_offsets(1000 + 88_200, 600, 1).len();
+    assert_eq!(calls.load(Ordering::Relaxed), windows);
+    let expected: Vec<RestoreProgress> = (0..windows)
+        .map(|chunk| RestoreProgress {
+            chunk,
+            chunks: windows,
+            channel: 0,
+        })
+        .collect();
+    assert_eq!(seen, expected);
 }
 
 #[test]
@@ -700,7 +704,9 @@ fn restore_segment_lengths_at_new_point() {
             &AtomicBool::new(false),
         )
         .unwrap();
-    assert_eq!(*lengths.lock().unwrap(), vec![500, 500, 500]);
+    // Every mirrored window segment holds the full padded length of 500.
+    let windows = chunk_offsets(1000 + 88_200, 400, 100).len();
+    assert_eq!(*lengths.lock().unwrap(), vec![500; windows]);
     assert_close(&complete_channels(outcome)[0], &input);
 }
 
@@ -721,31 +727,17 @@ fn restore_different_channel_lengths_progress() {
         channels.iter().map(Vec::len).collect::<Vec<_>>(),
         vec![1000, 800]
     );
-    assert_eq!(
-        seen,
-        vec![
-            RestoreProgress {
-                chunk: 0,
-                chunks: 2,
-                channel: 0
-            },
-            RestoreProgress {
-                chunk: 1,
-                chunks: 2,
-                channel: 0
-            },
-            RestoreProgress {
-                chunk: 0,
-                chunks: 2,
-                channel: 1
-            },
-            RestoreProgress {
-                chunk: 1,
-                chunks: 2,
-                channel: 1
-            },
-        ]
-    );
+    // Each channel reports the windows of its own mirrored length.
+    let mut expected = Vec::new();
+    for (channel, length) in [(0usize, 1000usize), (1, 800)] {
+        let windows = chunk_offsets(length + 88_200, 600, 100).len();
+        expected.extend((0..windows).map(|chunk| RestoreProgress {
+            chunk,
+            chunks: windows,
+            channel,
+        }));
+    }
+    assert_eq!(seen, expected);
 }
 
 #[test]
@@ -910,11 +902,12 @@ fn restore_short_output_wins_over_non_finite() {
             &AtomicBool::new(false),
         )
         .unwrap_err();
+    // The whole file path runs on the mirrored channel of 89200 samples.
     assert_eq!(
         error,
         InferenceError::ShortOutput {
-            expected: 1000,
-            got: 999
+            expected: 89_200,
+            got: 89_199
         }
     );
 }

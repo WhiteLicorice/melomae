@@ -3963,8 +3963,9 @@ impl BackendOpener for ChunkOpener {
     }
 }
 
-/// Write a ten second stereo WAV. The fixed test chunk of six seconds makes two
-/// chunks per channel, so the file holds four chunks in all.
+/// Write a ten second stereo WAV. The fixed test chunk of six seconds makes three
+/// mirrored windows per channel. The final window segment duplicates the
+/// previous one, so the engine runs two windows per channel.
 fn write_ten_second_wav(path: &Path) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create the input folder");
@@ -3995,7 +3996,7 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
     let handle = BatchHandle::new();
 
     // The crash unwinds the batch in the third model call. Channel 0 holds two
-    // stored chunks at that point, and the job row stays in the restoring state.
+    // stored windows at that point, and the job row stays in the restoring state.
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_batch(
             &store,
@@ -4038,7 +4039,7 @@ fn pipeline_resume_continues_a_crashed_job_from_its_last_chunk() {
     assert_eq!(
         state.calls(),
         4,
-        "the resumed run calls the model only for channel 1"
+        "the resumed run replays channel 0 and calls the model only for channel 1"
     );
     let first_progress = events
         .lock()

@@ -41,6 +41,13 @@ const MAX_ABS_LIMIT: f32 = 1e-3;
 /// The SRS §12.1 parity limit on the root-mean-square error.
 const RMSE_LIMIT: f64 = 1e-4;
 
+/// Samples at each file end that the golden comparison skips.
+///
+/// The stock golden holds the degraded segment edges at the file ends.
+/// The mirror repair moves those edges into the dropped mirror parts.
+/// The interior still compares against the stock golden.
+const GOLDEN_END_SAMPLES: usize = SAMPLE_RATE as usize;
+
 /// The chunk settings of the golden run (task 04 scope 10).
 const CHUNK_SECONDS: f64 = 6.0;
 const OVERLAP_SECONDS: f64 = 1.0;
@@ -268,6 +275,8 @@ fn inference_parity_with_stock_apollo_on_the_18s_input() {
     assert_eq!(restored.len(), golden.len(), "channel count");
     for (channel, (got, want)) in restored.iter().zip(&golden).enumerate() {
         assert_eq!(got.len(), want.len(), "channel {channel} length");
+        let got = &got[GOLDEN_END_SAMPLES..got.len() - GOLDEN_END_SAMPLES];
+        let want = &want[GOLDEN_END_SAMPLES..want.len() - GOLDEN_END_SAMPLES];
         let max_abs = max_abs_diff(got, want);
         let channel_rmse = rmse(got, want);
         println!(
@@ -319,6 +328,8 @@ fn inference_parity_holds_across_chunk_lengths() {
         assert_eq!(restored.len(), golden.len(), "channel count");
         for (channel, (got, want)) in restored.iter().zip(&golden).enumerate() {
             assert_eq!(got.len(), want.len(), "channel {channel} length");
+            let got = &got[GOLDEN_END_SAMPLES..got.len() - GOLDEN_END_SAMPLES];
+            let want = &want[GOLDEN_END_SAMPLES..want.len() - GOLDEN_END_SAMPLES];
             let max_abs = max_abs_diff(got, want);
             let channel_rmse = rmse(got, want);
             println!(

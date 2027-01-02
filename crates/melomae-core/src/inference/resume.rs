@@ -7,7 +7,10 @@
 //! the blend and calls the model only for the rest. The blend sees the same numbers, so
 //! the output equals the output of a run without a stop.
 //!
-//! Format version 2 layout. The header holds the magic, the format version, the chunk,
+//! Format version 3 layout. Chunk indices name windows over the mirrored
+//! channel. Stored pieces hold the input part of each such window. A
+//! version 2 file holds pieces in the old window positions. It never
+//! matches a version 3 key. The header holds the magic, the format version, the chunk,
 //! overlap, and pad sizes, the sample rate, the thread count, the channel count and
 //! frame counts, eleven key strings, and a CRC32 over all of it. The key strings are
 //! the input hash, the model hash, the ONNX Runtime version, the execution provider
@@ -44,7 +47,10 @@ use super::{ChunkSizes, Device, SAMPLE_RATE};
 /// The magic at the start of every resume file.
 const MAGIC: &[u8; 4] = b"MLRS";
 /// The format version of the header and the records. Bump it on any layout change.
-pub const FORMAT_VERSION: u32 = 2;
+///
+/// Version 3 stores mirrored window pieces. Version 2 stored pieces in
+/// the pre-mirror window positions. A version 2 key never matches.
+pub const FORMAT_VERSION: u32 = 3;
 
 /// The decode and resample fingerprint, built from the resample constants and the
 /// pinned decoder and resampler versions. The input hash covers the file bytes only,
@@ -997,6 +1003,37 @@ mod tests {
             reopened.stored(0, 0, 2),
             None,
             "the old version chunks start again"
+        );
+    }
+
+    #[test]
+    fn version_two_header_is_invalid_for_the_mirrored_engine() {
+        // A version 2 file holds kept chunks in the old chunk positions.
+        // The mirrored engine keeps its chunks in mirrored positions, so a
+        // version 2 header must not match, serve sizes, or replay a chunk.
+        let folder = TempFolder::new("version-two");
+        let file = folder.path.join("job-1.bin");
+        let context = test_context(file.clone());
+        let sizes = ChunkSizes {
+            chunk: 11_025,
+            overlap: 4_410,
+            pad: 0,
+        };
+        let mut old_key = ResumeKey::from_context(&context, sizes);
+        old_key.format_version = 2;
+        fs::write(&file, old_key.encode()).expect("write the old header");
+
+        let key = ResumeKey::from_context(&context, sizes);
+        assert_eq!(
+            key.recorded_sizes_if_matches(&file),
+            None,
+            "a version 2 header serves no sizes to the mirrored engine"
+        );
+        let mut reopened = ChunkStore::open(&context, sizes, 0).expect("the store opens");
+        assert_eq!(
+            reopened.stored(0, 0, 3),
+            None,
+            "no chunk replays from a version 2 file"
         );
     }
 

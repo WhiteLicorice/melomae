@@ -431,7 +431,18 @@ fn gpu_restore_matches_the_cpu_restore_and_the_golden_within_srs_12_1() {
     let gpu_output = restore(&gpu, &input);
 
     assert_within_srs_12_1(&gpu_output, &cpu_output, "GPU vs CPU");
-    assert_within_srs_12_1(&gpu_output, &golden, "GPU vs golden");
+    // The stock golden holds the degraded edges at the file ends. The
+    // mirror repair changes those seconds on purpose. Compare interiors.
+    let end = SAMPLE_RATE as usize;
+    let gpu_interior: Vec<Vec<f32>> = gpu_output
+        .iter()
+        .map(|channel| channel[end..channel.len() - end].to_vec())
+        .collect();
+    let golden_interior: Vec<Vec<f32>> = golden
+        .iter()
+        .map(|channel| channel[end..channel.len() - end].to_vec())
+        .collect();
+    assert_within_srs_12_1(&gpu_interior, &golden_interior, "GPU vs golden interior");
 }
 
 /// The total VRAM, in MiB, through `nvidia-smi`.
