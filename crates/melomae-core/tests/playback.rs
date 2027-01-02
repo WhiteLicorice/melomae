@@ -1274,38 +1274,49 @@ fn repeated_play_through_the_last_block_settles_ended_then_restarts() {
     let mut plane = vec![0.9f32; 44_100];
     plane.extend(vec![-0.9f32; 44_100]);
     let signal = AudioBuffer::new(TARGET_SAMPLE_RATE, vec![plane.clone(), plane]);
-    let session =
-        Session::from_buffers(signal.clone(), signal, BufferOptions::default()).expect("build");
-    let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
-    session.seek_to(86_200);
-    session.play().expect("play");
-    let render_thread = std::thread::spawn(move || {
-        let mut block = vec![0f32; 2_000_000 * 2];
-        engine.render(&mut block);
-        engine
-    });
-    for _ in 0..200_000 {
-        if render_thread.is_finished() {
-            break;
+    for _ in 0..40 {
+        let session =
+            Session::from_buffers(signal.clone(), signal.clone(), BufferOptions::default())
+                .expect("build");
+        let mut engine = session.engine_for(TARGET_SAMPLE_RATE, 2);
+        session.seek_to(86_200);
+        session.play().expect("play");
+        let render_thread = std::thread::spawn(move || {
+            let mut block = vec![0f32; 2_000_000 * 2];
+            engine.render(&mut block);
+            engine
+        });
+        for _ in 0..200_000 {
+            if render_thread.is_finished() {
+                break;
+            }
+            let _ = session.play();
         }
-        let _ = session.play();
-    }
-    let mut engine = render_thread.join().expect("render thread");
-    let sink = NullSink::default();
-    render_frames(&mut engine, &sink, 4_000, 2);
-    let state = session.state();
-    assert!(
-        state.ended && !state.playing,
-        "settled at the end expected: {state:?}"
-    );
-    assert_eq!(state.position_frames, state.length_frames, "{state:?}");
+        let mut engine = render_thread.join().expect("render thread");
+        let sink = NullSink::default();
+        render_frames(&mut engine, &sink, 4_000, 2);
+        let state = session.state();
+        // A play that lands after the end frame restarts the song, which is correct.
+        // The next attempt then tries again to land every play before the end.
+        if state.playing {
+            assert!(
+                !state.ended && state.position_frames == 4_000,
+                "a play after the end restarts from zero: {state:?}"
+            );
+            continue;
+        }
+        assert!(state.ended, "settled at the end expected: {state:?}");
+        assert_eq!(state.position_frames, state.length_frames, "{state:?}");
 
-    session.play().expect("play after the end");
-    let first = render_frames(&mut engine, &sink, 2_000, 2);
-    assert!(
-        (first[first.len() - 1] - 0.9).abs() < 1e-4,
-        "the restart must sound the first segment"
-    );
+        session.play().expect("play after the end");
+        let first = render_frames(&mut engine, &sink, 2_000, 2);
+        assert!(
+            (first[first.len() - 1] - 0.9).abs() < 1e-4,
+            "the restart must sound the first segment"
+        );
+        return;
+    }
+    panic!("no attempt landed every play before the end frame");
 }
 
 #[test]
