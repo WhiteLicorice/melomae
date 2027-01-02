@@ -295,6 +295,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-075 | [Find where the model moves its output 25 ms early](backlog/B-075-find-where-the-model-moves-its-output-25-ms-early.md) | DONE | — |
 | B-079 | [Make the timing check of a restored chunk cheaper](backlog/B-079-make-the-timing-check-of-a-restored-chunk-cheaper.md) | TODO | — |
 | B-080 | [Keep the end of a short clip on time when every run is early](backlog/B-080-keep-the-end-of-a-short-clip-on-time-when-every-run-is-early.md) | TODO | B-075 |
+| B-081 | [Put the release job and its two channels under test](backlog/B-081-put-the-release-job-and-its-two-channels-under-test.md) | TODO | — |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 
