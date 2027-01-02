@@ -961,12 +961,17 @@ fn restore_chunked<M: Model>(
 ) -> Result<Option<Vec<f32>>, InferenceError> {
     let mut windows = windows_for(mirrored.len(), sizes);
     // The shift-left rule can give the last window the same segment as
-    // the window before it. One call on that segment serves both kept
-    // parts. The blend division keeps the samples unchanged.
+    // the window before it. When the last input part also sits inside
+    // the previous input part, one call on that segment serves both.
+    // The blend division keeps the samples unchanged.
     if windows.len() >= 2 {
         let last = windows.len() - 1;
+        let blend_start = |window: &Window| window.keep_start.max(edge);
+        let blend_end = |window: &Window| window.keep_end.min(edge + original_len);
         if windows[last].segment_start == windows[last - 1].segment_start
             && windows[last].segment_end == windows[last - 1].segment_end
+            && blend_start(&windows[last]) >= blend_start(&windows[last - 1])
+            && blend_end(&windows[last]) <= blend_end(&windows[last - 1])
         {
             windows.pop();
             // The previous window now ends the channel. Its fade-out
@@ -2360,6 +2365,31 @@ mod tests {
             RestoreOutcome::Complete(channels) => {
                 assert_eq!(channels[0].len(), samples.len());
             }
+            RestoreOutcome::Cancelled => panic!("the run must not cancel"),
+        }
+    }
+
+    #[test]
+    fn a_shared_segment_with_wider_last_keep_runs_both_windows() {
+        // A six second channel at six second chunks mirrors to two
+        // windows over one shared whole segment. The last kept part
+        // reaches past the previous kept part, so both windows run.
+        let samples = pattern_signal(264_600, 0);
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backend = ChunkedInference::new(RecordingModel {
+            identity: IdentityModel,
+            lengths: std::sync::Arc::clone(&lengths),
+        });
+        let outcome = restore_one(
+            &backend,
+            &samples,
+            &settings(264_600, 44_100, 44_100),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert_eq!(*lengths.lock().unwrap(), vec![352_800, 352_800]);
+        match outcome {
+            RestoreOutcome::Complete(channels) => assert_close(&channels[0], &samples, 1e-6),
             RestoreOutcome::Cancelled => panic!("the run must not cancel"),
         }
     }
