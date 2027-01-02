@@ -206,6 +206,14 @@ def test_each_job_needs_every_job_whose_output_it_reads():
             assert not missing, f"{path.name} job {name} reads {missing} without needs"
 
 
+def test_tauri_driver_cache_key_names_the_ubuntu_version():
+    # A driver built on Ubuntu 24.04 needs GLIBC_2.39. The 22.04 jobs
+    # must never restore it. Each cache key names its Ubuntu version.
+    body = text(LINUX)
+    assert "key: tauri-driver-2.2.0-linux\n" not in body
+    assert body.count("tauri-driver-2.2.0-linux-") >= 2
+
+
 def test_releasing_doc_and_v010_notes():
     doc = text(REPO_ROOT / "docs" / "releasing.md")
     # The manual first release stands first in the document.

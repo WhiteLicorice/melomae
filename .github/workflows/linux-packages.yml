@@ -352,7 +352,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/tauri-driver-install
-          key: tauri-driver-2.2.0-linux
+          # The key names the Ubuntu version. A driver built on
+          # 24.04 needs GLIBC_2.39 and cannot run on 22.04.
+          key: tauri-driver-2.2.0-linux-${{ matrix.ubuntu }}
 
       - name: Install tauri-driver 2.2.0 if missing
         run: |
@@ -521,7 +523,9 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .cache/tauri-driver-install
-          key: tauri-driver-2.2.0-linux
+          # The key names the Ubuntu version. A driver built on
+          # 24.04 needs GLIBC_2.39 and cannot run on 22.04.
+          key: tauri-driver-2.2.0-linux-22.04
 
       - name: Install tauri-driver 2.2.0 if missing
         run: |
