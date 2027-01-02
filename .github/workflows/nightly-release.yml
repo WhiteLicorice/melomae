@@ -1,0 +1,107 @@
+name: nightly-release
+
+# Nightly channel. It runs at 02:00 Philippine time (UTC+8), which
+# is 18:00 UTC on the day before. Philippine time has no daylight
+# saving change. GitHub cron fields are UTC.
+#
+# The plan stops with one line until a first stable release stands
+# published. Nothing publishes before the owner's go. A manual
+# start has publish off by default. It builds and checks only.
+#
+# The version is the next patch plus the Philippine date, for
+# example 0.1.1-nightly.20270108. The release is a pre-release and
+# never becomes latest. Seven nightly releases stay. The retention
+# job deletes older nightly releases with their tags. It touches
+# only tags of the exact nightly form. It never touches a stable
+# release.
+
+on:
+  schedule:
+    - cron: '0 18 * * *' # 02:00 Philippine time, 18:00 UTC the day before
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the nightly. Off builds and checks only.
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: melomae-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Plan the nightly release
+        id: plan
+        env:
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 tools/release_plan.py --channel nightly
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.action == 'build'
+    # The called workflow can only downgrade these. Its publish
+    # job makes the tag and the release. Its gate reads CI runs.
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      commit: ${{ github.sha }}
+      channel: nightly
+      publish: ${{ github.event_name == 'schedule' || inputs.publish }}
+
+  retention:
+    needs: [plan, release]
+    if: >-
+      ${{ needs.plan.outputs.action == 'build'
+      && (github.event_name == 'schedule' || inputs.publish) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      # The plan script lists each tag to delete. It lists only
+      # tags of the exact nightly form, past the newest seven.
+      - name: Delete older nightly releases with their tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 tools/release_plan.py --retention-only > nightly-delete.txt
+          cat nightly-delete.txt
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              gh release delete "$tag" --delete-tag --yes
+            fi
+          done < nightly-delete.txt

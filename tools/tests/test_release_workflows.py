@@ -1,0 +1,155 @@
+"""Form tests for the release workflows and the download documents.
+
+These tests read the workflow files as text. They hold the shape the
+brief requires: starts, job order, one writer, pinned actions, no input
+text inside a shell line, the two channels, and the stable links.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+RELEASE = WORKFLOWS / "release.yml"
+NIGHTLY = WORKFLOWS / "nightly-release.yml"
+WEEKLY = WORKFLOWS / "weekly-release.yml"
+WINDOWS = WORKFLOWS / "windows-installer.yml"
+LINUX = WORKFLOWS / "linux-packages.yml"
+
+
+def text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def job_block(body: str, name: str) -> str:
+    match = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", body)
+    assert match, f"missing job {name}"
+    return match.group(1)
+
+
+def hash_pins(body: str) -> list[str]:
+    return re.findall(r"uses:\s*([^\s#]+)", body)
+
+
+def test_release_starts_and_job_order():
+    body = text(RELEASE)
+    assert re.search(r"tags:\s*\n\s*-\s*'v\*'", body)
+    assert "workflow_dispatch:" in body
+    assert "workflow_call:" in body
+    assert '"build/release-**"' in body
+    jobs = body.split("\njobs:\n", 1)[1]
+    order = []
+    for name in ("resolve", "gate", "windows", "linux", "publish"):
+        match = re.search(rf"^  {name}:\n", jobs, re.MULTILINE)
+        assert match, name
+        order.append(match.start())
+    assert order == sorted(order), "resolve, gate, builds, publish order"
+
+
+def test_release_calls_the_long_workflows_never_copies_them():
+    body = text(RELEASE)
+    assert "uses: ./.github/workflows/windows-installer.yml" in body
+    assert "uses: ./.github/workflows/linux-packages.yml" in body
+    assert "pnpm release:windows" not in body
+    assert "tauri build" not in body
+
+
+def test_only_publish_job_writes():
+    body = text(RELEASE)
+    head = body.split("jobs:")[0]
+    assert re.search(r"^permissions:\s*\n\s*contents: read$", head, re.MULTILINE)
+    for name in ("resolve", "gate", "windows", "linux"):
+        assert "contents: write" not in job_block(body, name), name
+    publish = job_block(body, "publish")
+    assert "contents: write" in publish
+    assert "publish_release.py" in publish
+    assert "--draft=false" in publish
+
+
+def test_every_action_pinned_by_full_sha():
+    for path in (RELEASE, NIGHTLY, WEEKLY, WINDOWS, LINUX):
+        for ref in hash_pins(text(path)):
+            if ref.startswith("./"):
+                continue
+            assert re.search(r"@[0-9a-f]{40}$", ref), f"{path.name}: {ref}"
+
+
+def test_no_workflow_expression_inside_run_lines():
+    for path in (RELEASE, NIGHTLY, WEEKLY):
+        for line in text(path).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("run:") and "${{" in stripped:
+                raise AssertionError(f"{path.name}: expression in run line: {line}")
+            if "${{" in stripped and stripped.endswith("|"):
+                raise AssertionError(f"{path.name}: expression in run block: {line}")
+    # Inputs reach shell steps through env blocks.
+    assert "env:" in text(RELEASE)
+
+
+def test_long_workflows_are_callable_and_keep_their_starts():
+    for path, branch in ((WINDOWS, "build/windows-**"), (LINUX, "build/linux-**")):
+        body = text(path)
+        assert "workflow_call:" in body, path.name
+        assert "workflow_dispatch:" in body, path.name
+        assert branch in body, path.name
+        call = body.split("workflow_call:")[1].split("push:")[0]
+        assert "version:" in call, path.name
+    assert "set_version.py" in text(WINDOWS)
+    assert "set_version.py" in text(LINUX)
+
+
+def test_channel_schedules_and_concurrency():
+    nightly, weekly, release = text(NIGHTLY), text(WEEKLY), text(RELEASE)
+    assert "'0 18 * * *'" in nightly  # 02:00 Philippine next day
+    assert "Philippine" in nightly
+    assert "'0 16 * * 4'" in weekly  # Friday 00:00 Philippine
+    assert "Philippine" in weekly
+    group = "group: melomae-release"
+    assert group in nightly and group in weekly and group in release
+    publish = job_block(release, "publish")
+    assert "cancel-in-progress: false" in publish
+    assert "melomae-release-publish-" in publish
+
+
+def test_schedulers_call_release_and_retention_is_nightly_only():
+    for body in (text(NIGHTLY), text(WEEKLY)):
+        assert "uses: ./.github/workflows/release.yml" in body
+        assert "release_plan.py" in body
+        # A called workflow can only downgrade token permissions.
+        # The caller grants write so the publish job inside
+        # release.yml can use it. The publish job stays the only
+        # job in release.yml with write.
+        caller = job_block(body, "release")
+        assert "contents: write" in caller and "actions: read" in caller
+    nightly = text(NIGHTLY)
+    assert "select_retention_deletions" not in nightly  # the script holds it
+    assert "--retention-only" in nightly
+    assert "gh release delete" in nightly
+    assert "contents: write" in job_block(nightly, "retention")
+
+
+def test_download_documents_point_to_stable_latest():
+    latest = "https://github.com/WhiteLicorice/melomae/releases/latest"
+    for path in (REPO_ROOT / "README.md", REPO_ROOT / "web" / "index.html",
+                 REPO_ROOT / "INSTALLING.md"):
+        assert latest in text(path), str(path)
+    installing = text(REPO_ROOT / "INSTALLING.md")
+    assert "SHA256SUMS.txt" in installing
+    assert "its `.sha256` file" not in installing
+    assert "sha256sum -c SHA256SUMS.txt" in installing
+    readme = text(REPO_ROOT / "README.md")
+    nightly_lines = [ln for ln in readme.splitlines() if "nightly" in ln.lower()]
+    assert len(nightly_lines) <= 1
+
+
+def test_releasing_doc_and_v010_notes():
+    doc = text(REPO_ROOT / "docs" / "releasing.md")
+    for needle in ("set_version.py", "git tag", "nightly", "SHA256SUMS.txt",
+                   "first stable"):
+        assert needle.lower() in doc.lower(), needle
+    notes = text(REPO_ROOT / "docs" / "releases" / "v0.1.0.md")
+    for needle in ("Melomae_0.1.0_x64-setup.exe", "Melomae_0.1.0_amd64.deb",
+                   "Melomae_0.1.0_amd64.AppImage", "SHA256SUMS.txt"):
+        assert needle in notes, needle

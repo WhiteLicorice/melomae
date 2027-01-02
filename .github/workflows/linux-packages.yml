@@ -7,6 +7,18 @@ name: linux-packages
 # this workflow.
 
 on:
+  workflow_call:
+    inputs:
+      version:
+        description: Build version set at run time. Empty keeps the file version.
+        required: false
+        default: ""
+        type: string
+      commit:
+        description: Commit to check out. Empty keeps the caller commit.
+        required: false
+        default: ""
+        type: string
   workflow_dispatch:
   push:
     branches:
@@ -44,6 +56,17 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Set the build version
+        if: inputs.version != ''
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python tools/set_version.py "$RELEASE_VERSION"
+          python tools/set_version.py --deb-version "$RELEASE_VERSION" \
+            --write-deb-override src-tauri/tauri.release-override.json
 
       # The model is in Git LFS. The steps match verify.yml.
       - name: Write the Git LFS object list
@@ -112,8 +135,14 @@ jobs:
       # package. Panic location strings name source files. With
       # the remap they start below the home folder of the runner.
       - name: Build the AppImage and the .deb
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build --config src-tauri/tauri.linux.conf.json
+          build_args=(--config src-tauri/tauri.linux.conf.json)
+          if [ -n "$RELEASE_VERSION" ]; then
+            build_args+=(--config src-tauri/tauri.release-override.json)
+          fi
+          RUSTFLAGS="--remap-path-prefix=$HOME/=" pnpm tauri build "${build_args[@]}"
 
       - name: Write the checksum files and list the packages
         run: |
@@ -146,6 +175,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt
@@ -268,6 +299,8 @@ jobs:
         form: [deb, appimage]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
 
       # The walk copies the licensed parity fixture wav. It
       # stands in Git LFS. Fetch it like the build job does.
@@ -446,6 +479,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Write the Git LFS object list
         run: git lfs ls-files --long > .git/lfs-objects.txt

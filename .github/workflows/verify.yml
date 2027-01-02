@@ -172,4 +172,5 @@ jobs:
         run: >-
           uv run --project tools pytest
           tools/tests/test_web.py
+          tools/tests/test_release_workflows.py
           tools/tests/test_license_exception.py::test_readme_license_section_names_the_exceptions_file
