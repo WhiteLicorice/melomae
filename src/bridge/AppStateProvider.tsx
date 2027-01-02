@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -501,11 +502,11 @@ export function AppStateProvider({
     routeRef.current = route;
   }, [route]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     jobsRef.current = jobs;
   }, [jobs]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     compareRef.current = compare;
   }, [compare]);
 
