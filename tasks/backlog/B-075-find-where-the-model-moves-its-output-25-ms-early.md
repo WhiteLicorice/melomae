@@ -1,6 +1,6 @@
 # B-075 — Find where the model moves its output 25 ms early
 
-**Status:** TODO
+**Status:** DONE
 **Severity:** Future-deferred non-MVP
 **Depends on:** —
 
@@ -51,4 +51,6 @@ Promote this record when the measurement finds a move inside a file that Melomae
 
 - [x] A map of the offset in steps of 0.1 s exists for lossy inputs in MP3, AAC, and Vorbis and for a lossless input, made with the real chunk settings of the app.
 - [x] The record says whether the original model and the exported model differ on the same window.
-- [ ] No output of that set changes its offset inside a song, and the two channels never differ.
+- [x] No output of that set changes its offset inside a song, and the two channels never differ.
+
+**Outcome:** The engine mirrors one second at both channel ends and drops the mirror parts after the blend. It checks each chunk below 5 kHz and runs an early chunk again three and six samples earlier. The best run wins only with fewer early tenths. Resume format version 3 does not use chunks that an older build stored. The command line tool, built from `3e8c854`, restored 21 songs on the GPU: MP3, AAC, Ogg Vorbis and lossless input, one song at 48 kHz and one in mono. The 19 songs with an old output had 149 early tenths of a second before the repair. All 21 have none after it. In the last half second of the songs with the fault, the old output was as far from the input as the input is loud (+3.7 dB to -1.4 dB below 5 kHz). The repaired output is as close there as in the middle of the song (-20 dB to -25 dB). The stock golden file holds the old ends, so the golden tests compare the interior only. Limit: a shift of sound that has energy only above about 13 kHz stays unseen. A four-minute song needs about 8 percent more time on the GPU (B-079).

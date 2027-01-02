@@ -1,6 +1,6 @@
 # B-074 — Keep the tag and peak notes of a finished song after a restart
 
-**Status:** TODO
+**Status:** DONE
 **Severity:** Future-deferred non-MVP
 **Depends on:** 21
 

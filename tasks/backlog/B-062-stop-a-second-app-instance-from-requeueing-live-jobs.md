@@ -1,6 +1,6 @@
 # B-062 — Stop a second app instance from requeueing live jobs
 
-**Status:** TODO
+**Status:** DONE
 **Severity:** Future-deferred non-MVP
 **Depends on:** 14, 17
 

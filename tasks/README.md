@@ -280,7 +280,7 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-059 | [Prototype live restore through a virtual cable on Windows](backlog/B-059-prototype-live-restore-through-a-virtual-cable-on-windows.md) | TODO | B-058 |
 | B-060 | [Choose the shipped Windows capture path](backlog/B-060-choose-the-shipped-windows-capture-path.md) | TODO | B-055, B-059 |
 | B-061 | [Stop the buffer copy when the sample rate already matches](backlog/B-061-stop-the-buffer-copy-when-the-sample-rate-already-matches.md) | TODO | 03, 05 |
-| B-062 | [Stop a second app instance from requeueing live jobs](backlog/B-062-stop-a-second-app-instance-from-requeueing-live-jobs.md) | TODO | 14, 17 |
+| B-062 | [Stop a second app instance from requeueing live jobs](backlog/B-062-stop-a-second-app-instance-from-requeueing-live-jobs.md) | DONE | 14, 17 |
 | B-063 | [Reject chunk settings that the crossfade cannot hold](backlog/B-063-reject-chunk-settings-that-the-crossfade-cannot-hold.md) | TODO | 04 |
 | B-064 | [Keep the real path when a file name is not valid Unicode](backlog/B-064-keep-the-real-path-when-a-file-name-is-not-valid-unicode.md) | TODO | 16 |
 | B-065 | [Treat mu-law and A-law WAV files as lossy](backlog/B-065-treat-mu-law-and-a-law-wav-files-as-lossy.md) | TODO | 16 |
@@ -291,8 +291,9 @@ After a board edit, run `python tasks/validate_board.py`. The task file and its 
 | B-070 | [Re-measure the four-minute CPU speed at the shipping chunk](backlog/B-070-re-measure-the-four-minute-cpu-speed-at-the-shipping-chunk.md) | DONE | 46, 63 |
 | B-071 | [Download the CUDA runtime on Linux on demand](backlog/B-071-download-the-cuda-runtime-on-linux-on-demand.md) | TODO | B-069, 37, 38 |
 | B-073 | [Offer ID3v2.3 tags for old MP3 players](backlog/B-073-offer-id3v2-3-tags-for-old-mp3-players.md) | TODO | 76 |
-| B-074 | [Keep the tag and peak notes of a finished song after a restart](backlog/B-074-keep-the-tag-and-peak-notes-of-a-finished-song-after-a-restart.md) | TODO | 21 |
-| B-075 | [Find where the model moves its output 25 ms early](backlog/B-075-find-where-the-model-moves-its-output-25-ms-early.md) | TODO | — |
+| B-074 | [Keep the tag and peak notes of a finished song after a restart](backlog/B-074-keep-the-tag-and-peak-notes-of-a-finished-song-after-a-restart.md) | DONE | 21 |
+| B-075 | [Find where the model moves its output 25 ms early](backlog/B-075-find-where-the-model-moves-its-output-25-ms-early.md) | DONE | — |
+| B-079 | [Make the timing check of a restored chunk cheaper](backlog/B-079-make-the-timing-check-of-a-restored-chunk-cheaper.md) | TODO | — |
 
 Each backlog record states why it does not block the MVP. Each record also states its promotion condition.
 
