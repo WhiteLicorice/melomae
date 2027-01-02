@@ -144,8 +144,9 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           deb_version="$(python tools/set_version.py --deb-version "$RELEASE_VERSION")"
-          deb="$(find src-tauri/target/release/bundle/deb -name '*.deb' | head -n 1)"
-          appimage="$(find src-tauri/target/release/bundle/appimage -name '*.AppImage' | head -n 1)"
+          deb="$(find . -name '*.deb' -type f -not -path './node_modules/*' | head -n 1)"
+          appimage="$(find . -name '*.AppImage' -type f -not -path './node_modules/*' | head -n 1)"
+          test -n "$deb" && test -n "$appimage"
           python tools/fix_deb_version.py "$deb" "$deb_version" "$appimage"
 
       - name: Write the checksum files and list the packages

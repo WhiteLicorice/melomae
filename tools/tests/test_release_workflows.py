@@ -239,6 +239,13 @@ def test_linux_build_fixes_deb_version_after_tauri_build():
     body = text(LINUX)
     assert "fix_deb_version.py" in body
     assert "tauri.release-override" not in body
+    # Tauri bundles land in the cargo target directory at the
+    # repository root, not under src-tauri/target. The tilde step
+    # searches from the root, like the checksum step does.
+    step = body.split("Give the deb its tilde version", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+    assert "src-tauri/target" not in step
+    assert "find ." in step
 
 
 def test_tauri_driver_cache_key_names_the_ubuntu_version():
